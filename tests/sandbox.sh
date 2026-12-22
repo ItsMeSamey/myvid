@@ -37,6 +37,7 @@ jobs="$! $jobs"
 pipewire >"$run/pipewire.log" 2>&1 &
 jobs="$! $jobs"
 pipewire-pulse >"$run/pipewire-pulse.log" 2>&1 &
+export MYVID_PRIVATE_PULSE_PID="$!"
 jobs="$! $jobs"
 wait_socket() {
   attempts=0

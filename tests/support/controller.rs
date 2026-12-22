@@ -892,3 +892,99 @@ fn isolated_corrupt_video_packet_does_not_freeze_playback() {
     });
     assert_eq!(count(&eof, "corrupt-video-errors"), 1);
 }
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn stopped_private_audio_server_cannot_block_seek_stop_or_drop() {
+    secure_test_audio();
+    let pid = std::env::var("MYVID_PRIVATE_PULSE_PID").unwrap().parse::<u32>().unwrap();
+    let private_runtime = std::env::var("PIPEWIRE_RUNTIME_DIR").unwrap();
+    let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    assert!(matches!(exe.file_name().unwrap().to_str().unwrap(), "pipewire" | "pipewire-pulse"));
+    let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    assert!(cmd.split(|b| *b == 0).next().unwrap().ends_with(b"pipewire-pulse"));
+    assert!(env.split(|b| *b == 0).any(|b| b == format!("PIPEWIRE_RUNTIME_DIR={private_runtime}").as_bytes()));
+    let f = Fixtures::new();
+    let path = f.clip("probe.mp4", "160x90");
+    let player = Player::new();
+    player.open(path.to_str().unwrap());
+    player.wait("private audio started", |s| count(s, "played-audio-frames") > 4800);
+    let kill = move |signal: &str| assert!(Command::new("kill").args([signal, &pid.to_string()]).status().unwrap().success());
+    kill("-STOP");
+    let resume_later = || thread::spawn(move || {
+        thread::sleep(Duration::from_millis(700));
+        kill("-CONT");
+    });
+    let guard = resume_later();
+    let start = Instant::now();
+    player.command("set", "pause", "yes");
+    while prop(&player.snapshot(), "pause") != "yes" && start.elapsed() < Duration::from_millis(200) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let paused = prop(&player.snapshot(), "pause") == "yes";
+    player.command("seek", "0.40", "absolute+exact");
+    let pts = loop {
+        let state = player.snapshot();
+        if prop(&state, "seek-outcome") == "presented" {
+            break prop(&state, "seek-frame-pts").parse::<f64>().ok();
+        }
+        if start.elapsed() >= Duration::from_millis(350) {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(paused, "private daemon stall blocked playback pause");
+    assert!(pts.is_some_and(|t| (0.40..0.45).contains(&t)), "no exact seek output while Pulse stalled: {pts:?}");
+    player.command("set", "pause", "no");
+    guard.join().unwrap();
+    let after_continue = count(&player.snapshot(), "played-audio-frames");
+    player.wait("new PCM written after the same private daemon continues", |state| {
+        count(state, "played-audio-frames") > after_continue + 1600
+            && prop(state, "pause") == "no"
+    });
+    kill("-STOP");
+    let guard = resume_later();
+    player.command("stop", "", "");
+    let stop_started = Instant::now();
+    drop(player);
+    let stop_and_drop = stop_started.elapsed();
+    guard.join().unwrap();
+    assert!(stop_and_drop < Duration::from_millis(150), "Stop/drop waited on daemon: {stop_and_drop:?}");
+    eprintln!("private daemon stalled; paused, exact seek PTS {pts:?}, joined Stop/drop in {stop_and_drop:?}");
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh with private muted audio and clock diagnostics"]
+fn realtime_audio_resume_rate_and_clock_stay_bounded() {
+    if std::env::var_os("MYVID_AUDIO_CLOCK_DIAGNOSTICS").is_none() {
+        return;
+    }
+    secure_test_audio();
+    let f = Fixtures::new();
+    let path = f.0.join("clock.mp4");
+    f.ffmpeg(["-f","lavfi","-i","testsrc2=size=160x90:rate=24",
+              "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","9",
+              "-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",
+              path.to_str().unwrap()]);
+    let player = Player::new();
+    player.open(path.to_str().unwrap());
+    player.command("set", "volume", "99");
+    let playing = player.wait("actual audio clock samples", |s| count(s, "audio-clock-samples") >= 5);
+    assert_eq!(count(&playing, "volume"), 5);
+    player.command("set", "pause", "yes");
+    let paused = player.wait("audio pause", |s| prop(s, "pause") == "yes");
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(count(&paused, "played-audio-frames"), count(&player.snapshot(), "played-audio-frames"));
+    player.command("set", "speed", "1.5");
+    player.command("set", "pause", "no");
+    let resumed = player.wait("audio resumed at 1.5x with same volume bound", |s| {
+        prop(s,"pause") == "no" && prop(s,"speed") == "1.5" && count(s,"audio-clock-samples") >= 11
+            && count(s,"played-audio-frames") > count(&paused,"played-audio-frames") + 16_000
+    });
+    let number = |key| prop(&resumed,key).parse::<f64>().unwrap();
+    let (lo, hi) = (number("audio-clock-min-drift-ms"),number("audio-clock-max-drift-ms"));
+    assert!(lo >= -175.0 && hi <= 175.0, "audio clock drift range {lo:.1}..{hi:.1}ms");
+    eprintln!("private muted output 1x and 1.5x, clock drift {lo:.1}..{hi:.1}ms over {} samples, written frames {}",
+        count(&resumed,"audio-clock-samples"),count(&resumed,"played-audio-frames"));
+}

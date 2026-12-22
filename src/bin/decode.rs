@@ -6,7 +6,9 @@ mod cuda_gl;
 mod egl_test;
 #[path = "../native.rs"]
 mod native;
-use native::{open_decoder, AudioPcm, AudioSink, CudaPlanes, HwMemoryProfile, PlaybackClock};
+mod decode_audio;
+use decode_audio::AudioSink;
+use native::{open_decoder, AudioPcm, CudaPlanes, HwMemoryProfile, PlaybackClock};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;

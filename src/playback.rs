@@ -1,5 +1,5 @@
 use crate::native::{
-    open_decoder, AtempoPcm, AudioPcm, AudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
+    open_decoder, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
 use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
@@ -126,8 +126,8 @@ struct Audio {
     next: Option<(std::ops::Range<usize>, f64)>,
     sealed: bool,
     drained: bool,
-    sink: Option<AudioSink>,
-    attempted_sink: bool,
+    sink: Option<RealtimeAudioSink>,
+    reconnect_audio_at: Option<Instant>,
     last_write: Option<(Instant, f64)>,
 }
 pub struct BitmapCue {
@@ -323,7 +323,7 @@ impl Audio {
             sealed: false,
             drained: false,
             sink: None,
-            attempted_sink: false,
+            reconnect_audio_at: None,
             last_write: None,
         })
     }
@@ -436,43 +436,56 @@ impl Audio {
         if *pts > at + lead {
             return Ok(None);
         }
-        let Some((range, pts)) = self.next.take() else {
+        let Some((range, pts)) = self.next.as_mut() else {
             return Ok(None);
         };
-        // The resampler owns the one output allocation. No next receive can
-        // mutate it until this paced write consumes the pending range.
+        // The only pending PCM is the processor's current output. The
+        // range is advanced by accepted sample frames, retaining no copies.
         let bytes = match self.processor.as_ref() {
-            Some(AudioProcessor::Resample(pcm)) => pcm.buffered(range),
-            Some(AudioProcessor::Stretch(_)) => self.adjusted.get(range),
+            Some(AudioProcessor::Resample(pcm)) => pcm.buffered(range.clone()),
+            Some(AudioProcessor::Stretch(_)) => self.adjusted.get(range.clone()),
             None => None,
         }.ok_or(ffmpeg::Error::InvalidData)?;
-        let decoded = (bytes.len() / 8) as u64;
-        let mut played = 0;
-        if enabled && !bytes.is_empty() {
-            if !self.attempted_sink {
-                self.attempted_sink = true;
-                self.sink = AudioSink::new(None).ok();
-            }
-            if let Some(sink) = self.sink.as_mut() {
-                if sink.write(bytes).is_err() {
-                    self.sink = None;
-                } else {
-                    played = (bytes.len() / 8) as u64;
-                    if measure_clock {
-                        self.last_write =
-                            Some((Instant::now(), pts + played as f64 * speed / 48_000.0));
-                    }
+        let remaining = (bytes.len() / 8) as u64;
+        if !enabled {
+            self.next = None;
+            return Ok(Some((0, remaining)));
+        }
+        let now = Instant::now();
+        if self.reconnect_audio_at.is_some_and(|retry| now < retry) {
+            self.next = None;
+            return Ok(Some((0, remaining)));
+        }
+        if self.sink.is_none() {
+            self.sink = RealtimeAudioSink::new().ok();
+        }
+        match self.sink.as_mut().ok_or(()).and_then(|sink| sink.try_write(bytes)) {
+            Ok(n) if n > 0 => {
+                let played = (n / 8) as u64;
+                let end = *pts + played as f64 * speed / 48_000.0;
+                if measure_clock {
+                    self.last_write = Some((now, end));
                 }
+                *pts = end;
+                range.start += n;
+                if range.is_empty() {
+                    self.next = None;
+                }
+                Ok(Some((played, played)))
+            }
+            Ok(0) if at - *pts < 0.090 * speed => Ok(None),
+            _ => {
+                self.sink = None;
+                self.last_write = None;
+                self.reconnect_audio_at = Some(now + Duration::from_millis(250));
+                self.next = None;
+                Ok(Some((0, remaining)))
             }
         }
-        Ok(Some((played, decoded)))
     }
     fn drop_output(&mut self) {
-        if let Some(sink) = self.sink.as_mut() {
-            let _ = sink.flush();
-        }
         self.sink = None;
-        self.attempted_sink = false;
+        self.reconnect_audio_at = None;
         self.last_write = None;
         self.next = None;
         self.adjusted = Vec::new();

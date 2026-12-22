@@ -5,11 +5,11 @@ binary=${1:?expected linked MyVid executable}
 report=$(LC_ALL=C readelf -d -- "$binary")
 libs=$(printf '%s\n' "$report" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p')
 case "$libs" in
-  *libmpv*|*libnode*|*libjavascriptcore*|*libmozjs*|*libpython*)
+  *libmpv*|*libpulse-simple*|*libnode*|*libjavascriptcore*|*libmozjs*|*libpython*)
     printf 'Unexpected playback/script runtime linkage in %s:\n%s\n' "$binary" "$libs" >&2
     exit 1 ;;
 esac
-for expected in libavformat.so libavcodec.so libavutil.so libswresample.so libswscale.so libavfilter.so libpulse-simple.so libarchive.so libcurl.so; do
+for expected in libavformat.so libavcodec.so libavutil.so libswresample.so libswscale.so libavfilter.so libpulse.so libarchive.so libcurl.so; do
   if ! printf '%s\n' "$libs" | grep -Fq "$expected"; then
     printf 'Native playback/transport dependency %s missing from %s\n' "$expected" "$binary" >&2
     exit 1
