@@ -22,7 +22,7 @@ else:
     ENV.setdefault("QT_QPA_PLATFORM","wayland")
 
 def run(source):
-    result=subprocess.run([str(ROOT/"build/myvid"),"--self-test",str(source)],env=ENV,
+    result=subprocess.run([os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/myvid")),"--self-test",str(source)],env=ENV,
                           capture_output=True,text=True,timeout=25)
     print(result.stderr.strip(),flush=True)
     assert result.returncode==0,(source,result.returncode,result.stderr)

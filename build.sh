@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cargo build --release
+RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo build --release --locked
 mkdir -p build
 cd build
 qmake6 ../myvid.pro
