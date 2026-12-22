@@ -26,7 +26,7 @@ async function local(path:string):Promise<string>{
 }
 async function inspect(source:string){
  try{
-  const r=await fetch(source,{method:"HEAD",redirect:"follow",headers:{"accept-encoding":"identity"},signal:AbortSignal.timeout(5000)});
+  const r=await fetch(source,{method:"HEAD",redirect:"follow",headers:{"accept-encoding":"identity"},signal:AbortSignal.timeout(1500)});
   const length=Number(r.headers.get("content-length"));
   const disposition=r.headers.get("content-disposition")??"";
   const archive=/application\/(?:zip|x-zip-compressed)/i.test(r.headers.get("content-type")??"")||/\.zip["; ]*$/i.test(disposition);
@@ -36,7 +36,7 @@ async function inspect(source:string){
 async function resolve(source:string,name=source,depth=0){
  if(depth>8)throw Error("Archive nesting exceeds 8 levels");
  const remote=/^https?:\/\//i.test(source);
- const info=remote&&depth===0?await inspect(source):{forward:false,size:0,archive:false};
+ const info=remote&&depth===0&&!/\.(m3u8|mpd)(?:[?#]|$)/i.test(source)?await inspect(source):{forward:false,size:0,archive:false};
  if(zip(name)||info.archive){
   let url=new URL(remote?source:await local(source));
   if(remote&&info.size&&(forward||info.forward)){
