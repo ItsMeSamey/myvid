@@ -1,3 +1,4 @@
+#include <QWindow>
 #include <QtWidgets>
 #include <QOpenGLWidget>
 #include <QOpenGLContext>
@@ -705,6 +706,16 @@ class Window:public QMainWindow{
  void positionBar(){if(!bar)return;bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();if(inlinePopup)inlinePopup->raise();if(video)video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,videoHost->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}updateSample();}
  void resizeEvent(QResizeEvent* e)override{if(inlinePopup)closeInline();QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
  void fullscreen(){bool enter=!isFullScreen();if(enter){setWindowState((windowState()&~Qt::WindowMinimized)|Qt::WindowFullScreen);showFullScreen();}else{hideTimer.stop();setWindowState(windowState()&~Qt::WindowFullScreen);showNormal();}if(fullButton)fullButton->icon(enter?"restore":"full");bar->show();positionBar();videoHost->unsetCursor();hideTimer.start(3000);}
+ void setVisible(bool visible)override{
+  // A real Wayland hide relinquishes the xdg role. Reusing that same
+  // wl_surface can race the old EGL buffer's asynchronous detach on
+  // remap. Retire only the hidden native surface; keep the Qt widget,
+  // decoder and media clock. Compositor minimize is not a QWidget hide.
+  const bool retireSurface=!visible&&isVisible()&&QGuiApplication::platformName().startsWith("wayland");
+  QMainWindow::setVisible(visible);
+  if(retireSurface)
+   if(auto* native=windowHandle();native&&!native->isVisible())native->destroy();
+ }
  void changeEvent(QEvent* e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::WindowStateChange){if(video)video->windowAvailabilityChanged();if(fullButton)fullButton->icon(isFullScreen()?"restore":"full");QTimer::singleShot(0,this,[this]{positionBar();});}}
  bool canHideControls(){return video&&get("idle-active")!="yes"&&get("pause")!="yes"&&!get("path").isEmpty();}
  void reveal(){if(!bar->isVisible()){bar->show();positionBar();}videoHost->unsetCursor();hideTimer.start(3000);}
@@ -1178,6 +1189,8 @@ public:
   auto* check=new QTimer(this);check->setTimerType(Qt::PreciseTimer);
   connect(check,&QTimer::timeout,this,[this,check,started=myvidPerfMonotonicNs(),
       windowMinimize=qEnvironmentVariableIsSet("MYVID_SEEK_COMPOSITOR_MINIMIZE"),
+      verifyStill=qEnvironmentVariableIsSet("MYVID_SEEK_VERIFY_PAUSED_STILL"),
+      still=QImage{},stillContext=QPointer<QOpenGLContext>{},idleSeekCount=uint64_t{},
       entered=qint64{0},requested=qint64{0},expected=0.,frame=uint64_t{0},prior=uint64_t{0},
       stale=uint64_t{0},ticket=uint64_t{0},serial=quint64{0},phase=0,index=0]() mutable {
    const auto now=myvidPerfMonotonicNs();
@@ -1237,6 +1250,34 @@ public:
        video->presentedFrames()!=frame||video->staleSeekPaints()!=stale){fail("paused frame did not hold");return;}
     if(now-entered<150000000LL)return;
     if(++index<6){phase=1;return;}
+    if(verifyStill&&!windowMinimize){
+     still=video->grabFramebuffer();stillContext=video->context();idleSeekCount=get("seek-count").toULongLong();
+     if(still.isNull()||!stillContext){fail("paused frame has no rendered pixels");return;}
+     hide();entered=now;phase=7;return;
+    }
+    testKey(Qt::Key_Space);entered=now;phase=4;return;
+   }
+   if(phase==7){
+    if(isVisible()||get("pause")!="yes"){fail("paused video failed to stay withdrawn");return;}
+    if(now-entered<350000000LL)return;
+    show();entered=now;phase=8;return;
+   }
+   if(phase==8){
+    if(now-entered>2200000000LL){fail("paused window did not remap");return;}
+    if(!windowHandle()||!windowHandle()->isExposed()||now-entered<150000000LL)return;
+    const auto restored=video->grabFramebuffer();
+    if(restored.size()!=still.size()||!stillContext||video->context()!=stillContext||
+       get("pause")!="yes"||video->presentedEpoch()!=prior||video->presentedFrames()!=frame||
+       get("seek-count").toULongLong()!=idleSeekCount){fail("paused surface restore changed the media frame or GL context");return;}
+    int colored=0,changed=0;
+    for(int y=1;y<=9;y++)for(int x=1;x<=9;x++){
+     const int px=still.width()*x/10,py=still.height()*y/10;
+     const auto a=still.pixelColor(px,py),b=restored.pixelColor(px,py);
+     if(qMax(a.red(),qMax(a.green(),a.blue()))>30)++colored;
+     if(qMax(qAbs(a.red()-b.red()),qMax(qAbs(a.green()-b.green()),qAbs(a.blue()-b.blue())))>2)++changed;
+    }
+    if(colored<20||changed>1){fail("paused surface restore lost its previous rendered pixels");return;}
+    emitSample({{"kind","paused-still"},{"colored",colored},{"changed",changed},{"context-preserved",true}});
     testKey(Qt::Key_Space);entered=now;phase=4;return;
    }
    if(phase==4){

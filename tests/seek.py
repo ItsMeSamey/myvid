@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import resource
 import statistics
 import subprocess
@@ -53,6 +54,37 @@ def fixture(folder, case, reuse):
     return path, {"sha256": checksum(path), "keyframes": keyframes}
 
 
+def remapped_surface_generations(lines):
+    """Require a new wl_surface object, not only a new xdg role or numeric ID."""
+    generation, role, verified = {}, None, 0
+    after_seeks = False
+    destroyed = False
+    create = re.compile(r"-> wl_compositor#\d+\.create_surface\(new id wl_surface#(\d+)\)")
+    assign = re.compile(r"-> xdg_wm_base#\d+\.get_xdg_surface\(new id xdg_surface#\d+, wl_surface#(\d+)\)")
+    destroy = re.compile(r"-> wl_surface#(\d+)\.destroy\(\)")
+    for index, line in enumerate(lines):
+        if line.startswith(PREFIX):
+            kind = json.loads(line[len(PREFIX):]).get("kind")
+            if kind == "scrub":
+                after_seeks = True
+            elif kind == "complete":
+                break
+        if found := create.search(line):
+            generation[found[1]] = index
+        if found := destroy.search(line):
+            if role == (found[1], generation.get(found[1])):
+                destroyed = True
+        if found := assign.search(line):
+            assigned = found[1], generation.get(found[1])
+            if after_seeks:
+                if not destroyed or assigned[1] is None or assigned == role:
+                    return -1
+                verified += 1
+            role = assigned
+            destroyed = False
+    return verified
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, default=ROOT / "build/myvid")
@@ -65,8 +97,12 @@ def main():
                    help="Use the isolated A/B queue override only for limit 1.")
     p.add_argument("--compositor-minimize", action="store_true",
                    help="Require actual compositor minimize; default covers explicit hide/show.")
+    p.add_argument("--require-fresh-wayland-surface", action="store_true",
+                   help="Verify published Wayland protocol remaps and a retained paused still.")
     p.add_argument("--max-p95-ms", type=float, default=300.0)
     args = p.parse_args()
+    if args.require_fresh_wayland_surface and args.compositor_minimize:
+        p.error("fresh native surface is specific to explicit hide/show, not minimize")
     if args.max_p95_ms <= 0:
         p.error("--max-p95-ms must be positive")
     if args.fixtures_from:
@@ -82,7 +118,10 @@ def main():
         env.pop("MYVID_PERF_TEST", None)
         env.pop("MYVID_HEADLESS_TEST", None)
         env.pop("MYVID_SEEK_COMPOSITOR_MINIMIZE", None)
+        env.pop("MYVID_SEEK_VERIFY_PAUSED_STILL", None)
         env.update(MYVID_SEEK_TEST="1", MYVID_HWDEC=args.backend)
+        if args.require_fresh_wayland_surface:
+            env.update(WAYLAND_DEBUG="client", MYVID_SEEK_VERIFY_PAUSED_STILL="1")
         if args.compositor_minimize:
             env["MYVID_SEEK_COMPOSITOR_MINIMIZE"] = "1"
         binary = args.binary.resolve(strict=True)
@@ -121,14 +160,22 @@ def main():
                     time.sleep(.5)
             finally:
                 terminate(proc)
-        records = [json.loads(line[len(PREFIX):]) for line in log.read_text(errors="replace").splitlines()
-                   if line.startswith(PREFIX)]
+        lines = log.read_text(errors="replace").splitlines()
+        records = [json.loads(line[len(PREFIX):]) for line in lines if line.startswith(PREFIX)]
         seeks = [r for r in records if r["kind"] in {"paused", "scrub"}]
         latency = sorted(r["ms"] for r in seeks)
         issues = []
         completion = {"kind": "complete", "lifecycle": "minimize" if args.compositor_minimize else "hide-show"}
         if status != 0 or not records or records[-1] != completion:
             issues.append("missing successful production completion")
+        if args.require_fresh_wayland_surface:
+            if remapped_surface_generations(lines) != 2:
+                issues.append("playing and paused hide/show did not each allocate a fresh wl_surface")
+            paused_stills = [record for record in records if record["kind"] == "paused-still"]
+            if (len(paused_stills) != 1 or not paused_stills[0].get("context-preserved")
+                    or paused_stills[0].get("colored", 0) < 20
+                    or paused_stills[0].get("changed", 999) > 1):
+                issues.append("real previously paused pixels or GL context did not survive remapping")
         if len(seeks) != 6 or sum(r["kind"] == "scrub" for r in seeks) != 1:
             issues.append("missing five paused seeks and one coalesced scrub")
         for r in seeks:
