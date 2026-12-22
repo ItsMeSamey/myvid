@@ -12,3 +12,8 @@ QMAKE_CXXFLAGS_RELEASE += -O3 -flto
 QMAKE_LFLAGS_RELEASE += -flto -Wl,--gc-sections
 
 RESOURCES += packaging/myvid.qrc
+
+equals(MYVID_NATIVE, 1) {
+ DEFINES += MYVID_NATIVE
+ LIBS += -lavformat -lavcodec -lavutil -lswresample -lpulse-simple
+}

@@ -6,6 +6,7 @@ uniform sampler2D planeUV;
 uniform sampler2D planeV;
 uniform sampler2D rgbFrame;
 uniform sampler2D backdrop;
+uniform int flipVideo;
 uniform int pixelLayout; // 0 RGB, 1 NV12/P010, 2 planar YUV
 uniform mat3 yuvMatrix;
 uniform vec3 yuvOffset;
@@ -39,6 +40,7 @@ vec3 adjusted(vec3 c) {
 }
 vec3 video(vec2 p) {
     if(pixelLayout==0) return adjusted(texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb);
+    if(flipVideo!=0)p.y=1.0-p.y;
     vec2 chroma = pixelLayout==1 ? texture(planeUV,p).rg : vec2(texture(planeUV,p).r,texture(planeV,p).r);
     return adjusted(yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale));
 }

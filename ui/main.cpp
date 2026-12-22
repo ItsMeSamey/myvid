@@ -35,6 +35,50 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx){
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
  if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,source(":/native_video.frag"))||!program->link()){qWarning()<<program->log();return {};}return program;
 }
+#ifdef MYVID_NATIVE
+extern "C" {
+struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; };
+void* my_native_open(const char*);
+int my_native_next(void*,NativeFrameInfo*);
+int my_native_upload(void*,unsigned,unsigned);
+void my_native_close(void*);
+void my_native_release_textures(void*);
+}
+class NativePreview final:public QOpenGLWidget {
+ QString path;void* decoder=nullptr;GLuint planes[2]{};QSize size;bool ten=false;NativeFrameInfo info{};QTimer timer;QElapsedTimer clock;double origin=0;bool pending=false;int frames=0;
+ std::unique_ptr<QOpenGLShaderProgram> shader;QOpenGLVertexArrayObject vao;
+public:
+ explicit NativePreview(QString p):path(std::move(p)){resize(960,540);connect(&timer,&QTimer::timeout,this,[this]{update();});}
+ ~NativePreview(){makeCurrent();my_native_close(decoder);if(planes[0])context()->extraFunctions()->glDeleteTextures(2,planes);shader.reset();vao.destroy();doneCurrent();}
+ void initializeGL()override{
+  shader=fusedProgram(context());decoder=my_native_open(path.toUtf8().constData());
+  if(!shader||!decoder){QCoreApplication::exit(20);return;}vao.create();timer.start(5);
+ }
+ void paintGL()override{
+  if(!decoder||!shader)return;
+  auto gl=context()->extraFunctions();
+  if(!pending){int r=my_native_next(decoder,&info);if(r<=0){timer.stop();fprintf(stderr,"Native Qt frames=%d\n",frames);QCoreApplication::exit(r==0&&frames>0?0:21);return;}pending=true;if(!clock.isValid()){origin=info.pts;clock.start();}}
+  if(info.pts-origin>clock.elapsed()/1000.0)return;
+  pending=false;
+  if(size!=QSize(info.width,info.height)||ten!=bool(info.ten_bit)){
+   my_native_release_textures(decoder);if(planes[0])gl->glDeleteTextures(2,planes);gl->glGenTextures(2,planes);size=QSize(info.width,info.height);ten=info.ten_bit;
+   for(int i=0;i<2;i++){gl->glBindTexture(GL_TEXTURE_2D,planes[i]);gl->glTexImage2D(GL_TEXTURE_2D,0,i?(ten?GL_RG16:GL_RG8):(ten?GL_R16:GL_R8),i?(size.width()+1)/2:size.width(),i?(size.height()+1)/2:size.height(),0,i?GL_RG:GL_RED,ten?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE,nullptr);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);}
+  }
+  if(my_native_upload(decoder,planes[0],planes[1])){QCoreApplication::exit(22);return;}
+  gl->glViewport(0,0,width()*devicePixelRatioF(),height()*devicePixelRatioF());gl->glDisable(GL_BLEND);
+  for(int i=0;i<2;i++){gl->glActiveTexture(GL_TEXTURE0+i);gl->glBindTexture(GL_TEXTURE_2D,planes[i]);}
+  shader->bind();shader->setUniformValue("historyPass",0);shader->setUniformValue("pixelLayout",1);shader->setUniformValue("planeY",0);shader->setUniformValue("planeUV",1);shader->setUniformValue("flipVideo",1);
+  float m[]={1,0,1.5748f,1,-0.1873f,-0.4681f,1,1.8556f,0};QMatrix3x3 matrix(m);shader->setUniformValue("yuvMatrix",matrix);
+  shader->setUniformValue("yuvOffset",QVector3D(16.f/255,128.f/255,128.f/255));shader->setUniformValue("yuvScale",QVector3D(255.f/219,255.f/224,255.f/224));
+  shader->setUniformValue("videoRect",QVector4D(0,0,1,1));shader->setUniformValue("contrast",1.f);shader->setUniformValue("saturation",1.f);shader->setUniformValue("gammaValue",1.f);shader->setUniformValue("ambientStrength",0.f);shader->setUniformValue("overlayStrength",0.f);
+  vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader->release();frames++;
+  if(frames==1&&qEnvironmentVariableIsSet("MYVID_NATIVE_VERIFY")){
+   unsigned char pixels[16*16*4];gl->glReadPixels(width()/2-8,height()/2-8,16,16,GL_RGBA,GL_UNSIGNED_BYTE,pixels);bool colored=false;for(int i=0;i<sizeof(pixels);i+=4)colored|=qAbs(int(pixels[i])-int(pixels[i+1]))>20||qAbs(int(pixels[i+1])-int(pixels[i+2]))>20;
+   if(!colored){QCoreApplication::exit(23);return;}fprintf(stderr,"Native Qt pixel verification passed\n");
+  }
+ }
+};
+#endif
 class RenderWorker:public QObject{
 public:
  mpv_handle* h; mpv_render_context* render=nullptr;  std::unique_ptr<QOpenGLFramebufferObject> history; QElapsedTimer ambientClock; bool resetHistory=false; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; QRect popupRegion; int strip=0; bool ambient=true; bool separateText=false; QSize source; double aspect=0;
@@ -529,7 +573,11 @@ public:
   });check->start(100);
  }
 };
-int main(int argc,char** argv){if(argc==3&&QByteArray(argv[1])=="--self-test"&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){qputenv("MYVID_QUIET_TEST","1");qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
+int main(int argc,char** argv){if(argc==3&&QByteArray(argv[1])=="--self-test"&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){qputenv("MYVID_QUIET_TEST","1");qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
+#ifdef MYVID_NATIVE
+ if(argc==3&&QByteArray(argv[1])=="--native-preview"){NativePreview preview(QString::fromLocal8Bit(argv[2]));preview.show();return QApplication::exec();}
+#endif
+auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
 QWidget#transport{border-top:1px solid palette(mid)}
 QLabel#mediaTitle{font-weight:600}
 QLabel#status,QLabel#time{color:palette(window-text)}
