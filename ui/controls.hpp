@@ -33,7 +33,7 @@ protected:
 };
 
 class Timeline final : public QSlider {
- int cached=0; double duration=0;bool previewing=false;
+ double duration=0;bool previewing=false;QString cacheHint;
 public:
  explicit Timeline(QWidget* parent=nullptr):QSlider(Qt::Horizontal,parent){setRange(0,10000);setFixedHeight(20);setMouseTracking(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);}
  void setDuration(double n){duration=n;}
@@ -41,17 +41,16 @@ public:
   if(previewing==value)return;previewing=value;
   setAccessibleDescription(value?QString("Scrub preview; release to seek"):QString());update();
  }
- void setCached(int n){n=qBound(0,n,maximum());if(cached!=n){cached=n;update();}}
+ void setCacheHint(const QString& hint){if(cacheHint!=hint)cacheHint=hint;}
 protected:
  int at(int x)const{return qBound(0,qRound((x-7.0)*maximum()/qMax(1,width()-14)),maximum());}
  void mousePressEvent(QMouseEvent* e)override{if(e->button()!=Qt::LeftButton)return;setSliderDown(true);setSliderPosition(at(e->position().x()));}
- void mouseMoveEvent(QMouseEvent* e)override{if(isSliderDown())setSliderPosition(at(e->position().x()));if(duration>0){int sec=int(duration*at(e->position().x())/maximum());QToolTip::showText(e->globalPosition().toPoint(),QString("%1:%2").arg(sec/60).arg(sec%60,2,10,QChar('0')),this);}}
+ void mouseMoveEvent(QMouseEvent* e)override{if(isSliderDown())setSliderPosition(at(e->position().x()));QString note;if(duration>0){int sec=int(duration*at(e->position().x())/maximum());note=QString("%1:%2").arg(sec/60).arg(sec%60,2,10,QChar('0'));}if(!cacheHint.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+cacheHint;if(!note.isEmpty())QToolTip::showText(e->globalPosition().toPoint(),note,this);}
  void mouseReleaseEvent(QMouseEvent* e)override{if(e->button()==Qt::LeftButton&&isSliderDown()){setSliderPosition(at(e->position().x()));setSliderDown(false);}}
  void paintEvent(QPaintEvent*)override{
   QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);
   qreal w=width()-14,y=height()/2.0;auto x=[&](int n){return 7+w*n/maximum();};
   p.setBrush(palette().color(QPalette::Mid));p.drawRoundedRect(QRectF(7,y-2,w,4),2,2);
-  p.setBrush(palette().color(QPalette::Midlight));p.drawRoundedRect(QRectF(7,y-2,x(cached)-7,4),2,2);
   p.setBrush(palette().color(QPalette::Highlight));p.drawRoundedRect(QRectF(7,y-2,x(sliderPosition())-7,4),2,2);
   const auto center=QPointF(x(sliderPosition()),y);
   if(previewing){

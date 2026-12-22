@@ -1,4 +1,5 @@
 mod adapter_notices;
+mod cache_view;
 mod cuda_gl;
 mod native;
 mod native_bridge;
@@ -60,6 +61,7 @@ struct Player {
     subtitles: std::collections::HashMap<String, Vec<String>>,
     loaded_subs: std::collections::HashSet<String>,
     loaded_path: String,
+    cache_view: cache_view::CacheView,
 }
 enum Work {
     Open(String, bool, u64),
@@ -142,6 +144,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             subtitles: Default::default(),
             loaded_subs: Default::default(),
             loaded_path: String::new(),
+            cache_view: cache_view::CacheView::default(),
         };
         p.engine.use_seek_control(out_seeks.clone());
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
@@ -224,7 +227,14 @@ pub extern "C" fn my_new() -> *mut c_void {
             }
             if changed || sought || last_snapshot.elapsed() >= Duration::from_millis(35) {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
-                let next = p.engine.snapshot(&p.status, source);
+                let mut next = p.engine.snapshot(&p.status, source);
+                p.cache_view.update(
+                    next.revision,
+                    next.serial,
+                    &p.loaded_path,
+                    p.adapter.as_ref().map(|adapter| adapter.streams.as_ref()),
+                    &mut next.properties,
+                );
                 let retired = output
                     .lock()
                     .ok()
