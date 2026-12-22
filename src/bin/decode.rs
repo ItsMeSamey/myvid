@@ -1,11 +1,18 @@
 use ffmpeg_next as ffmpeg;
 use std::time::Instant;
+#[path = "../cuda_gl.rs"]
+mod cuda_gl;
+#[path = "../egl_test.rs"]
+mod egl_test;
 #[path = "../native.rs"]
 mod native;
 use native::{open_decoder, AudioPcm, AudioSink, CudaPlanes, PlaybackClock};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;
+    if std::env::var_os("MYVID_TEST_CUDA_DRIVER").is_some() {
+        cuda_gl::CudaGl::new().map_err(|e| format!("CUDA driver error {e}"))?;
+    }
     let path = std::env::args().nth(1).ok_or("usage: myvid-decode MEDIA")?;
     let mut input = ffmpeg::format::input(&path)?;
     let stream = input
@@ -77,6 +84,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut count = 0;
     let mut gpu_frames = 0;
     let mut cuda_planes = 0;
+    let egl = if std::env::var_os("MYVID_TEST_CUDA_GL").is_some() {
+        Some(egl_test::Egl::new()?)
+    } else {
+        None
+    };
+    let api = if egl.is_some() {
+        Some(cuda_gl::CudaGl::new().map_err(|e| format!("CUDA {e}"))?)
+    } else {
+        None
+    };
+    let mut textures = None;
+    let mut registered = None;
+    let mut gl_frames = 0;
     let mut first = None;
     let mut last = None;
     let mut receive = |decoder: &mut ffmpeg::decoder::Video| -> Result<(), ffmpeg::Error> {
@@ -95,6 +115,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return Err(ffmpeg::Error::InvalidData);
                         }
                         cuda_planes += 1;
+                        if let (Some(egl), Some(api)) = (&egl, &api) {
+                            if textures.is_none() {
+                                textures = Some(
+                                    egl.textures(p.width, p.height, p.ten_bit).map_err(|e| {
+                                        eprintln!("{e}");
+                                        ffmpeg::Error::External
+                                    })?,
+                                );
+                                registered = Some(
+                                    api.register_planes(p.context, textures.as_ref().unwrap().0)
+                                        .map_err(|e| {
+                                            eprintln!("CUDA GL register {e}");
+                                            ffmpeg::Error::External
+                                        })?,
+                                );
+                            }
+                            registered.as_mut().unwrap().upload(&p).map_err(|e| {
+                                eprintln!("CUDA GL upload {e}");
+                                ffmpeg::Error::External
+                            })?;
+                            if gl_frames == 0
+                                && !textures.as_ref().unwrap().verify(p.width, p.height)
+                            {
+                                return Err(ffmpeg::Error::InvalidData);
+                            }
+                            gl_frames += 1;
+                        }
                     }
                     if matches!(
                         frame.format(),
@@ -167,7 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sink.drain().map_err(|e| format!("audio drain error {e}"))?;
     }
     println!("audio_samples={audio_samples} audio_rate={audio_rate} pcm_bytes={pcm_bytes}");
-    println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} cuda_planes={cuda_planes} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
+    println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} cuda_planes={cuda_planes} gl_frames={gl_frames} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
     if backend != "software" && gpu_frames != count {
         return Err("hardware decode did not produce GPU frames".into());
     }

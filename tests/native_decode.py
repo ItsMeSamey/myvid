@@ -22,4 +22,6 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
     assert "frames=60 " in auto
     if os.getenv("MYVID_TEST_CUDA") == "1":
         assert "backend=cuda" in auto and "gpu_frames=60 cuda_planes=60 " in auto
+    if os.getenv("MYVID_TEST_CUDA_GL") == "1":
+        assert "gl_frames=60 " in auto
     assert "libmpv" not in subprocess.check_output(["ldd", str(binary)], text=True)

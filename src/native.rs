@@ -305,6 +305,7 @@ mod clock_tests {
 /// Borrow a decoded CUDA frame's device planes for GPU interop. The borrow
 /// prevents releasing the FFmpeg surface before the consumer finishes.
 pub struct CudaPlanes<'a> {
+    pub context: *mut std::ffi::c_void,
     pub y: u64,
     pub uv: u64,
     pub y_pitch: usize,
@@ -337,7 +338,13 @@ impl<'a> CudaPlanes<'a> {
             {
                 return None;
             }
+            let device = &*hw.device_ctx;
+            let context = *device.hwctx.cast::<*mut std::ffi::c_void>();
+            if context.is_null() {
+                return None;
+            }
             Some(Self {
+                context,
                 y: f.data[0] as usize as u64,
                 uv: f.data[1] as usize as u64,
                 y_pitch: f.linesize[0] as usize,
