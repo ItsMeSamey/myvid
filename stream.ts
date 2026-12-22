@@ -4,9 +4,11 @@ import { startRestreamServer } from "../../js/restream/common/restream.ts";
 import { createServer } from "node:http";
 import { createReadStream, statSync } from "node:fs";
 import { basename } from "node:path";
+import { progressive } from "./progressive.ts";
 const forward = process.argv[2] === "forward";
 const servers: {close:()=>unknown}[] = [];
-const emit = (value:unknown) => console.log(JSON.stringify(value));
+let emitted=0;
+const emit = (value:Record<string,unknown>) => {if(value.url)emitted++;console.log(JSON.stringify(value));};
 const zip = (name:string) => name.split(/[?#]/)[0].toLowerCase().endsWith(".zip");
 const media = (name:string) => /\.(mkv|mp4|webm|avi|mov|m4v|ts|mpg|mpeg|mp3|flac|m4a|ogg|wav|wmv|vob|srt|ass|ssa|vtt)$/i.test(name);
 async function local(path:string):Promise<string>{
@@ -25,7 +27,7 @@ async function local(path:string):Promise<string>{
 async function forwardOnly(source:string):Promise<boolean>{
  try{
   const r=await fetch(source,{method:"HEAD",redirect:"follow",signal:AbortSignal.timeout(5000)});
-  return r.ok && r.headers.get("accept-ranges")?.toLowerCase()==="none";
+  return r.ok && (r.headers.get("accept-ranges")?.toLowerCase()==="none"||(!r.headers.has("accept-ranges")&&!r.headers.has("content-length")));
  }catch{return false}
 }
 async function resolve(source:string,name=source,depth=0){
@@ -33,14 +35,37 @@ async function resolve(source:string,name=source,depth=0){
  if(zip(name)){
   const url=new URL(/^https?:\/\//i.test(source)?source:await local(source));
   const running=await startAutoZipServer({archiveUrl:url,archiveName:name,host:"127.0.0.1",port:0});servers.push(running.server);
-  const seen=new Set<string>();
-  async function scan(){for(const f of running.files){if(seen.has(f.url))continue;seen.add(f.url);if(zip(f.name))await resolve(f.url,f.name,depth+1);else if(media(f.name)&&!/\.(srt|ass|ssa|vtt)$/i.test(f.name))emit({url:f.url});}}
+  const seen=new Set<string>(), paired=new Set<string>(), playable=new Map<string,string>();
+  const isSub=(n:string)=>/\.(srt|ass|ssa|vtt)$/i.test(n);
+  const stem=(n:string)=>n.replace(/\.[^.]+$/,"").toLowerCase();
+  async function scan(){
+   for(const f of running.files){
+    if(seen.has(f.url))continue;
+    const needsSeek=/\.(mp4|mov|m4v|m4a)$/i.test(f.name);
+    if(needsSeek&&running.streaming&&!f.complete)continue;
+    seen.add(f.url);
+    if(zip(f.name))await resolve(f.url,f.name,depth+1);
+    else if(media(f.name)&&!isSub(f.name)){
+     let url=f.url;
+     if(needsSeek&&!running.streaming&&f.method===8&&f.size!==null&&f.size>0){
+      const cache=await progressive(f.url,f.name,f.size);servers.push(cache.server);url=cache.url;
+     }
+     playable.set(f.url,url);emit({url,name:f.name});
+    }
+   }
+   for(const f of running.files.filter(f=>media(f.name)&&!isSub(f.name))){
+    for(const sub of running.files.filter(s=>isSub(s.name)&&(stem(s.name)===stem(f.name)||stem(s.name).startsWith(stem(f.name)+".")))){
+     const url=playable.get(f.url);if(!url)continue;const key=url+"\n"+sub.url;if(!paired.has(key)){paired.add(key);emit({media:url,sub:sub.url});}
+    }
+   }
+  }
   if(running.streaming){let done=false;let failure:unknown;running.done.then(()=>done=true,e=>{failure=e;done=true});while(!done){await scan();await Bun.sleep(150)}if(failure)throw failure}
   await scan();
  }else if(/^https?:\/\//i.test(source)&&! /\.(m3u8|mpd)(?:[?#]|$)/i.test(source) && (forward||await forwardOnly(source))){
-  const running=await startRestreamServer({sourceUrl:new URL(source),host:"127.0.0.1",port:0,idleBytesPerSecond:1024,idleTickMs:250});servers.push(running.server);emit({url:running.localUrl});
- }else emit({url:source});
+  const running=await startRestreamServer({sourceUrl:new URL(source),host:"127.0.0.1",port:0,idleBytesPerSecond:1024,idleTickMs:250});servers.push(running.server);emit({url:running.localUrl,name:source});
+ }else emit({url:source,name:source,direct:true});
 }
 for(const source of process.argv.slice(3)){try{await resolve(source)}catch(e){emit({error:String(e)})}}
 process.on("SIGTERM",()=>{for(const s of servers)s.close();process.exit(0)});
-setInterval(()=>{},60000);
+if(emitted===0)emit({error:"No playable media found."});
+if(servers.length===0)emit({done:true});else setInterval(()=>{},60000);

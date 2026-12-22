@@ -68,6 +68,10 @@ struct Player {
     adapter: Option<Adapter>,
     status: String,
     pending: Vec<String>,
+    names: std::collections::HashMap<String, String>,
+    subtitles: std::collections::HashMap<String, Vec<String>>,
+    loaded_subs: std::collections::HashSet<String>,
+    loaded_path: String,
 }
 fn player<'a>(p: *mut c_void) -> &'a mut Player {
     unsafe { &mut *p.cast::<Player>() }
@@ -84,6 +88,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         ("hwdec", "auto-safe"),
         ("gpu-hwdec-interop", "auto"),
         ("audio-pitch-correction", "yes"),
+        ("volume-max", "100"),
         ("cache", "auto"),
         ("demuxer-max-bytes", "32MiB"),
         ("demuxer-max-back-bytes", "8MiB"),
@@ -113,6 +118,10 @@ pub extern "C" fn my_new() -> *mut c_void {
         adapter: None,
         status: String::new(),
         pending: vec![],
+        names: Default::default(),
+        subtitles: Default::default(),
+        loaded_subs: Default::default(),
+        loaded_path: String::new(),
     }))
     .cast()
 }
@@ -149,7 +158,13 @@ pub extern "C" fn my_cmd(
 }
 #[no_mangle]
 pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
-    cs(&prop(player(p).h, &input(k))).into_raw()
+    let p = player(p);
+    let k = input(k);
+    if k == "subtitle-source" {
+        let path = prop(p.h, "path");
+        return cs(p.names.get(&path).unwrap_or(&path)).into_raw();
+    }
+    cs(&prop(p.h, &k)).into_raw()
 }
 #[no_mangle]
 pub extern "C" fn my_free(p: *mut c_char) {
@@ -159,6 +174,12 @@ pub extern "C" fn my_free(p: *mut c_char) {
 }
 fn normalize(s: &str) -> String {
     let s = s.trim().trim_matches(|c| c == '"' || c == '\'');
+    if let Some(rest) = s.strip_prefix("https:/").filter(|r| !r.starts_with('/')) {
+        return format!("https://{}", rest.replace(' ', "%20"));
+    }
+    if let Some(rest) = s.strip_prefix("http:/").filter(|r| !r.starts_with('/')) {
+        return format!("http://{}", rest.replace(' ', "%20"));
+    }
     if s.starts_with("www.") {
         format!("https://{}", s.replace(' ', "%20"))
     } else if s.starts_with("http://") || s.starts_with("https://") {
@@ -180,6 +201,10 @@ pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
     command(p.h, &["stop"]);
     p.adapter = None;
     p.pending.clear();
+    p.names.clear();
+    p.subtitles.clear();
+    p.loaded_subs.clear();
+    p.loaded_path.clear();
     p.status.clear();
     let urls: Vec<_> = input(raw)
         .lines()
@@ -250,24 +275,91 @@ pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
         }
     }
 }
+fn load(p: &mut Player, url: &str, mode: &str, direct: bool) {
+    if direct && (url.starts_with("http://") || url.starts_with("https://")) {
+        let reconnect="reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=5,reconnect_max_retries=3";
+        let options = format!("stream-lavf-o=%{}%{}", reconnect.len(), reconnect);
+        if command(p.h, &["loadfile", url, mode, "-1", &options]) < 0 {
+            command(p.h, &["loadfile", url, mode]);
+        }
+    } else {
+        command(p.h, &["loadfile", url, mode]);
+    }
+}
+fn attach_subs(p: &mut Player) {
+    let path = prop(p.h, "path");
+    if path.is_empty() || path != p.loaded_path {
+        return;
+    }
+    if let Some(subs) = p.subtitles.get(&path) {
+        for sub in subs {
+            if !p.loaded_subs.contains(sub) {
+                let sid = prop(p.h, "sid");
+                let mode = if sid.is_empty() || sid == "no" {
+                    "select"
+                } else {
+                    "auto"
+                };
+                let rc = command(p.h, &["sub-add", sub, mode]);
+                if rc >= 0 {
+                    p.loaded_subs.insert(sub.clone());
+                } else {
+                    eprintln!("Archive subtitle load failed: {rc}");
+                }
+            }
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn my_loaded(p: *mut c_void) {
+    let p = player(p);
+    p.loaded_subs.clear();
+    p.loaded_path = prop(p.h, "path");
+    attach_subs(p);
+}
 #[no_mangle]
 pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
     let p = player(p);
-    if let Some(a) = &p.adapter {
-        for line in a.rx.try_iter() {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if let Some(url) = v["url"].as_str() {
-                    let mode = if p.pending.is_empty() {
-                        "replace"
-                    } else {
-                        "append"
-                    };
-                    command(p.h, &["loadfile", url, mode]);
-                    p.pending.push(url.into());
-                    p.status.clear();
-                } else if let Some(e) = v["error"].as_str() {
-                    p.status = e.into();
+    let mut done = false;
+    let messages: Vec<_> = p
+        .adapter
+        .as_ref()
+        .map(|a| a.rx.try_iter().collect())
+        .unwrap_or_default();
+    for line in messages {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Some(url) = v["url"].as_str() {
+                let mode = if p.pending.is_empty() {
+                    "replace"
+                } else {
+                    "append"
+                };
+                if let Some(name) = v["name"].as_str() {
+                    p.names.insert(url.into(), name.into());
                 }
+                load(p, url, mode, v["direct"].as_bool().unwrap_or(false));
+                p.pending.push(url.into());
+                p.status.clear();
+            } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {
+                p.subtitles
+                    .entry(media.into())
+                    .or_default()
+                    .push(sub.into());
+                attach_subs(p);
+            } else if let Some(e) = v["error"].as_str() {
+                p.status = e.into();
+            } else if v["done"].as_bool() == Some(true) {
+                done = true;
+            }
+        }
+    }
+    if done {
+        p.adapter = None;
+    } else if let Some(a) = p.adapter.as_mut() {
+        if let Ok(Some(status)) = a.child.try_wait() {
+            if !status.success() {
+                p.status = format!("Stream adapter exited: {status}");
+                p.adapter = None;
             }
         }
     }
@@ -277,6 +369,18 @@ pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
 mod tests {
     use super::*;
     #[test]
+    fn hash_known_value() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(format!("hash-test-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; 131072]).unwrap();
+        assert_eq!(
+            movie_hash(path.to_str().unwrap()).as_deref(),
+            Some("0000000000020000")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn urls() {
         assert_eq!(
             normalize(" www.example.org/a b "),
@@ -284,6 +388,7 @@ mod tests {
         );
         assert_eq!(normalize("https://a/b c"), "https://a/b%20c");
         assert!(archive("https://a/B.ZIP?x=1"));
+        assert_eq!(normalize("https:/example.org/a"), "https://example.org/a");
     }
 }
 
@@ -305,18 +410,42 @@ fn movie_hash(path: &str) -> Option<String> {
     }
     Some(format!("{sum:016x}"))
 }
+#[derive(Default, Clone)]
+struct SubtitleAuth {
+    key: String,
+    token: String,
+}
+static SUB_AUTH: std::sync::OnceLock<std::sync::Mutex<SubtitleAuth>> = std::sync::OnceLock::new();
+fn auth() -> &'static std::sync::Mutex<SubtitleAuth> {
+    SUB_AUTH.get_or_init(|| {
+        std::sync::Mutex::new(SubtitleAuth {
+            key: std::env::var("OPENSUBTITLES_API_KEY").unwrap_or_default(),
+            token: std::env::var("OPENSUBTITLES_TOKEN").unwrap_or_default(),
+        })
+    })
+}
 fn api(args: &[&str]) -> Result<Value, String> {
-    let key = std::env::var("OPENSUBTITLES_API_KEY").map_err(|_| {
-        "Set OPENSUBTITLES_API_KEY to your OpenSubtitles application key.".to_string()
-    })?;
+    let a = auth()
+        .lock()
+        .map_err(|_| "Subtitle settings unavailable")?
+        .clone();
+    api_with(&a, args, None)
+}
+fn api_with(a: &SubtitleAuth, args: &[&str], body: Option<&Value>) -> Result<Value, String> {
+    if a.key.is_empty() {
+        return Err(
+            "OpenSubtitles application key required. Open Account in the subtitle dialog.".into(),
+        );
+    }
+    let key = &a.key;
     use std::io::Write;
     let mut headers = vec![
         format!("Api-Key: {key}"),
         "User-Agent: myvid v0.1.0".into(),
         "Accept: application/json".into(),
     ];
-    if let Ok(token) = std::env::var("OPENSUBTITLES_TOKEN") {
-        headers.push(format!("Authorization: Bearer {token}"));
+    if !a.token.is_empty() {
+        headers.push(format!("Authorization: Bearer {}", a.token));
     }
     if headers.iter().any(|h| h.contains(['\r', '\n', '"', '\\'])) {
         return Err("Invalid OpenSubtitles credential".into());
@@ -341,6 +470,10 @@ fn api(args: &[&str]) -> Result<Value, String> {
         for header in headers {
             writeln!(stdin, "header = \"{header}\"").map_err(|e| e.to_string())?;
         }
+        if let Some(body) = body {
+            let data = serde_json::to_string(&body.to_string()).map_err(|e| e.to_string())?;
+            writeln!(stdin, "data = {data}").map_err(|e| e.to_string())?;
+        }
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&out.stdout)
@@ -352,6 +485,59 @@ fn api(args: &[&str]) -> Result<Value, String> {
             .into());
     }
     Ok(v)
+}
+#[no_mangle]
+pub extern "C" fn my_sub_configure(
+    key: *const c_char,
+    user: *const c_char,
+    password: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> Result<Value, String> {
+        let mut a = auth()
+            .lock()
+            .map_err(|_| "Subtitle settings unavailable")?
+            .clone();
+        let key = input(key);
+        let user = input(user);
+        let password = input(password);
+        if !key.is_empty() {
+            a.key = key;
+            a.token.clear();
+        }
+        if a.key.is_empty() {
+            return Err("An OpenSubtitles application API key is required.".into());
+        }
+        let mut result = serde_json::json!({"message":"Application key set for this session."});
+        if !user.is_empty() {
+            let v = api_with(
+                &SubtitleAuth {
+                    key: a.key.clone(),
+                    token: String::new(),
+                },
+                &[
+                    "--request",
+                    "POST",
+                    "https://api.opensubtitles.com/api/v1/login",
+                    "--header",
+                    "Content-Type: application/json",
+                ],
+                Some(&serde_json::json!({"username":user,"password":password})),
+            )?;
+            a.token = v["token"]
+                .as_str()
+                .ok_or("Login did not return a token")?
+                .to_owned();
+            result = serde_json::json!({"message":format!("Signed in. Daily download limit: {}",v["user"]["allowed_downloads"].as_i64().unwrap_or(0))});
+        }
+        *auth().lock().map_err(|_| "Subtitle settings unavailable")? = a;
+        Ok(result)
+    })();
+    cs(&match result {
+        Ok(v) => v,
+        Err(e) => serde_json::json!({"error":e}),
+    }
+    .to_string())
+    .into_raw()
 }
 fn search_subs(
     path: &str,
@@ -409,6 +595,13 @@ fn search_subs(
 }
 fn download_sub(id: &str) -> Result<String, String> {
     let id: u64 = id.parse().map_err(|_| "Invalid subtitle ID")?;
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/subtitles");
+    for ext in ["srt", "ass", "ssa", "vtt", "sub"] {
+        let path = base.join(format!("{id}.{ext}"));
+        if path.is_file() {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+    }
     let body = format!("{{\"file_id\":{id}}}");
     let v = api(&[
         "--request",
@@ -423,7 +616,6 @@ fn download_sub(id: &str) -> Result<String, String> {
     if !link.starts_with("https://") {
         return Err("Invalid download link".into());
     }
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/subtitles");
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let ext = std::path::Path::new(v["file_name"].as_str().unwrap_or("subtitle.srt"))
         .extension()
