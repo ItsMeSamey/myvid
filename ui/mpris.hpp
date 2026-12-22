@@ -32,6 +32,7 @@ public:
   bool active=!read("path").isEmpty()&&read("idle-active")!="yes";
   QVariantMap meta;
   if(active)meta={{"mpris:trackid",QVariant::fromValue(QDBusObjectPath("/org/mpris/MediaPlayer2/track/"+QString::number(qHash(read("path")))))},{"xesam:title",read("media-title")},{"mpris:length",qlonglong(read("duration").toDouble()*1000000)}};
+  if(active&&!read("art-url").isEmpty())meta.insert("mpris:artUrl",read("art-url"));
   return {{"PlaybackStatus",!active?"Stopped":read("pause")=="yes"?"Paused":"Playing"},{"Metadata",meta},{"Position",qlonglong(read("time-pos").toDouble()*1000000)},{"Rate",read("speed").toDouble()},{"Volume",read("volume").toDouble()/100},{"MinimumRate",0.1},{"MaximumRate",10.0},{"CanControl",true},{"CanPlay",active},{"CanPause",active},{"CanSeek",active&&read("duration").toDouble()>0},{"CanGoNext",read("playlist-count").toInt()>1},{"CanGoPrevious",read("playlist-count").toInt()>1}};
  }
  void publish(){auto now=values("org.mpris.MediaPlayer2.Player");now.remove("Position");QVariantMap changed;for(auto i=now.begin();i!=now.end();++i)if(previous.value(i.key())!=i.value())changed.insert(i.key(),i.value());if(changed.isEmpty())return;previous=now;auto signal=QDBusMessage::createSignal("/org/mpris/MediaPlayer2","org.freedesktop.DBus.Properties","PropertiesChanged");signal<<QString("org.mpris.MediaPlayer2.Player")<<changed<<QStringList{};bus.send(signal);}
