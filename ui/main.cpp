@@ -261,23 +261,26 @@ class Window:public QMainWindow{
  void setSubtitleScale(double n){subtitleScale=qBound(0.25,n,4.0);cmd("set","sub-scale",QString::number(subtitleScale,'f',2));if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QSettings("myvid","myvid").setValue("subtitleScale",subtitleScale);}
  void setSubtitlePosition(int n){subtitlePosition=qBound(0,n,100);positionBar();if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QSettings("myvid","myvid").setValue("subtitlePosition",subtitlePosition);}
  void subtitleSettings(){
-  QDialog d(this,Qt::Popup);d.setWindowTitle("Subtitle settings");QFormLayout form(&d);
-  QSpinBox size,pos;size.setRange(25,400);size.setSuffix("%");size.setSingleStep(10);size.setValue(qRound(subtitleScale*100));
-  pos.setRange(0,100);pos.setSuffix("%");pos.setValue(subtitlePosition);
-  QDoubleSpinBox delay;delay.setRange(-3600,3600);delay.setDecimals(3);delay.setSingleStep(0.1);delay.setSuffix(" s");delay.setValue(subtitleDelayMs/1000.0);
-  form.addRow("Size",&size);form.addRow("Vertical position (top to bottom)",&pos);form.addRow("Delay (positive = later)",&delay);
-  QCheckBox overrideStyle("Override ASS subtitle styling");overrideStyle.setChecked(get("sub-ass-override")=="force");form.addRow(&overrideStyle);
-  connect(&size,&QSpinBox::valueChanged,&d,[this](int n){setSubtitleScale(n/100.0);});
-  connect(&pos,&QSpinBox::valueChanged,&d,[this](int n){setSubtitlePosition(n);});
-  connect(&delay,&QDoubleSpinBox::valueChanged,&d,[this](double n){setSubtitleDelay(qRound(n*1000));});
-  connect(&overrideStyle,&QCheckBox::toggled,&d,[this](bool on){cmd("set","sub-ass-override",on?"force":"scale");});
-  QDialogButtonBox buttons(QDialogButtonBox::Reset|QDialogButtonBox::Close);form.addRow(&buttons);
-  connect(buttons.button(QDialogButtonBox::Reset),&QPushButton::clicked,&d,[&]{size.setValue(100);pos.setValue(100);delay.setValue(0);overrideStyle.setChecked(false);});
-  connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);form.setSizeConstraint(QLayout::SetFixedSize);d.setMinimumWidth(460);d.adjustSize();d.move(QCursor::pos()-QPoint(d.width()/2,d.height()+8));
-  if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,&d,[&]{d.grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));size.setValue(150);pos.setValue(65);delay.setValue(0.2);overrideStyle.setChecked(true);d.accept();});
-  d.exec();
+  auto pop=new QWidget(this);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("subtitleSettings",true);auto form=new QFormLayout(pop);
+  auto size=new QSpinBox;size->setRange(25,400);size->setSuffix("%");size->setSingleStep(10);size->setValue(qRound(subtitleScale*100));
+  auto pos=new QSlider(Qt::Vertical);pos->setRange(0,100);pos->setInvertedAppearance(true);pos->setValue(subtitlePosition);pos->setMinimumHeight(130);
+  auto preview=new QLabel;preview->setMinimumSize(230,140);preview->setAlignment(Qt::AlignCenter);
+  auto draw=[=]{QPixmap pix(230,140);pix.fill(QColor("#252b32"));QPainter p(&pix);p.setRenderHint(QPainter::Antialiasing);p.setPen(QColor("#68737d"));p.drawRect(4,4,221,131);QFont f=p.font();f.setPixelSize(qBound(8,qRound(14*size->value()/100.0),45));f.setBold(true);p.setFont(f);int h=p.fontMetrics().height();int y=8+qRound((124-h)*pos->value()/100.0);QRect r(6,y,218,h);p.setPen(Qt::black);p.drawText(r.translated(1,1),Qt::AlignCenter,"Sample subtitle");p.setPen(Qt::white);p.drawText(r,Qt::AlignCenter,"Sample subtitle");preview->setPixmap(pix);};
+  auto visual=new QWidget;auto row=new QHBoxLayout(visual);row->setContentsMargins(0,0,0,0);row->addWidget(preview);auto rail=new QVBoxLayout;rail->addWidget(new QLabel("Top"));rail->addWidget(pos,1,Qt::AlignHCenter);rail->addWidget(new QLabel("Bottom"));row->addLayout(rail);
+  auto delay=new QDoubleSpinBox;delay->setRange(-3600,3600);delay->setDecimals(3);delay->setSingleStep(0.1);delay->setSuffix(" s");delay->setValue(subtitleDelayMs/1000.0);
+  auto timing=new QLabel;auto timingText=[=]{timing->setText(delay->value()==0?"In sync":QString("%1 ms %2").arg(qAbs(qRound(delay->value()*1000))).arg(delay->value()<0?"earlier":"later"));};timingText();
+  form->addRow("Position",visual);form->addRow("Text size",size);form->addRow("Timing",delay);form->addRow("",timing);
+  auto style=new QCheckBox("Override embedded ASS styling");style->setChecked(get("sub-ass-override")=="force");form->addRow(style);
+  auto reset=new QPushButton("Reset to bottom / default");form->addRow(reset);
+  connect(size,&QSpinBox::valueChanged,pop,[=,this](int n){setSubtitleScale(n/100.0);draw();});
+  connect(pos,&QSlider::valueChanged,pop,[=,this](int n){setSubtitlePosition(n);draw();});
+  connect(delay,&QDoubleSpinBox::valueChanged,pop,[=,this](double n){setSubtitleDelay(qRound(n*1000));timingText();});
+  connect(style,&QCheckBox::toggled,pop,[this](bool on){cmd("set","sub-ass-override",on?"force":"scale");});
+  connect(reset,&QPushButton::clicked,pop,[=]{size->setValue(100);pos->setValue(100);delay->setValue(0);style->setChecked(false);});
+  draw();placePopup(pop,QCursor::pos());
+  if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{pop->grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));size->setValue(150);pos->setValue(65);delay->setValue(0.2);style->setChecked(true);closeInline();});
  }
- void positionBar(){if(!bar)return;bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();if(video)video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,videoHost->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}}
+ void positionBar(){if(!bar)return;bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();if(inlinePopup)inlinePopup->raise();if(video)video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,videoHost->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}}
  void resizeEvent(QResizeEvent* e)override{if(inlinePopup)closeInline();QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
  void fullscreen(){bool enter=!isFullScreen();if(enter){setWindowState((windowState()&~Qt::WindowMinimized)|Qt::WindowFullScreen);showFullScreen();}else{hideTimer.stop();setWindowState(windowState()&~Qt::WindowFullScreen);showNormal();}if(fullButton)fullButton->icon(enter?"restore":"full");bar->show();positionBar();videoHost->unsetCursor();if(enter)hideTimer.start(3000);}
  void changeEvent(QEvent* e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::WindowStateChange){if(fullButton)fullButton->icon(isFullScreen()?"restore":"full");QTimer::singleShot(0,this,[this]{positionBar();});}}
@@ -286,7 +289,7 @@ class Window:public QMainWindow{
  void addTracks(bool audio){auto files=QFileDialog::getOpenFileNames(this,audio?"Add audio tracks":"Add subtitle tracks",{},audio?"Audio (*.aac *.ac3 *.dts *.flac *.m4a *.mka *.mp3 *.ogg *.opus *.wav);;All files (*)":"Subtitles (*.srt *.ass *.ssa *.vtt *.sub *.idx *.sup);;All files (*)");for(int i=0;i<files.size();++i)cmd(audio?"audio-add":"sub-add",files[i],i==0?"select":"auto");}
  void addSub(){addTracks(false);}
  void setAudioDelay(int ms){audioDelayMs=qBound(-3600000,ms,3600000);cmd("set","audio-delay",QString::number(audioDelayMs/1000.0,'f',3));}
- void audioSettings(){auto pop=new QWidget(this,Qt::Popup);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);auto delay=new QDoubleSpinBox;delay->setRange(-3600,3600);delay->setDecimals(3);delay->setSingleStep(0.1);delay->setSuffix(" s");delay->setValue(audioDelayMs/1000.0);form->addRow("Audio delay (positive = later)",delay);auto reset=new QPushButton("Reset");form->addRow(reset);connect(delay,&QDoubleSpinBox::valueChanged,pop,[this](double n){setAudioDelay(qRound(n*1000));});connect(reset,&QPushButton::clicked,delay,[delay]{delay->setValue(0);});placePopup(pop,QCursor::pos());}
+ void audioSettings(){auto pop=new QWidget(this,Qt::Popup);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);auto delay=new QDoubleSpinBox;delay->setRange(-3600,3600);delay->setDecimals(3);delay->setSingleStep(0.1);delay->setSuffix(" s");delay->setValue(audioDelayMs/1000.0);form->addRow("Audio delay (positive = later)",delay);auto timing=new QLabel;auto explain=[=]{timing->setText(delay->value()==0?"In sync":QString("%1 ms %2 than video").arg(qAbs(qRound(delay->value()*1000))).arg(delay->value()<0?"earlier":"later"));};explain();form->addRow("",timing);auto reset=new QPushButton("Reset");form->addRow(reset);connect(delay,&QDoubleSpinBox::valueChanged,pop,[=,this](double n){setAudioDelay(qRound(n*1000));explain();});connect(reset,&QPushButton::clicked,delay,[delay]{delay->setValue(0);});placePopup(pop,QCursor::pos());}
  void closeInline(){if(inlinePopup){auto p=inlinePopup;inlinePopup=nullptr;p->close();}if(video)video->blurPopup({});}
  void placePopup(QWidget* pop,QPoint anchor){
 
