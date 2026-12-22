@@ -718,16 +718,40 @@ class Window:public QMainWindow{
   int center=videoHost->width()/2;if(inlinePopup&&inlinePopup->geometry().intersects(QRect(center-sampleSubtitle->width()/2,y,sampleSubtitle->width(),sampleSubtitle->height())))center=inlinePopup->x()/2;sampleSubtitle->move(qMax(0,center-sampleSubtitle->width()/2),y);sampleSubtitle->raise();if(inlinePopup)inlinePopup->raise();
  }
  void closeInline(){if(inlinePopup){auto p=inlinePopup;inlinePopup=nullptr;p->close();}if(video)video->blurPopup({});updateSample();hideTimer.start(3000);}
+ void preparePopup(QWidget* pop){
+  if(pop->property("myvidPopupPolished").toBool())return;
+  if(pop->parentWidget()!=videoHost||pop->isWindow())pop->setParent(videoHost,Qt::Widget);
+  pop->setObjectName("frostPopup");pop->setAutoFillBackground(false);
+  pop->setStyleSheet(
+   "QWidget#frostPopup{background:transparent;border:0;}"
+   "QWidget#frostPopup QFrame,QWidget#frostPopup QScrollArea,QWidget#frostPopup QAbstractItemView,QWidget#frostPopup QLineEdit,QWidget#frostPopup QAbstractSpinBox,QWidget#frostPopup QPlainTextEdit,QWidget#popupViewport,QWidget#popupRows{background:transparent;border:0;}"
+   "QWidget#frostPopup QPushButton{background:transparent;border:1px solid transparent;padding:5px 9px;border-radius:4px;}"
+   "QWidget#frostPopup QPushButton[myvidMenuRow=true]{text-align:left;}"
+   "QWidget#frostPopup QPushButton:focus:enabled{border:1px solid palette(highlight);}"
+   "QWidget#frostPopup QPushButton:hover:enabled,QWidget#frostPopup QAbstractItemView::item:hover:enabled,"
+   "QWidget#frostPopup QPushButton:pressed:enabled,QWidget#frostPopup QAbstractItemView::item:selected{background:palette(highlight);color:palette(highlighted-text);}"
+   "QWidget#frostPopup QLineEdit:focus,QWidget#frostPopup QAbstractSpinBox:focus,QWidget#frostPopup QPlainTextEdit:focus{background:palette(base);}"
+   );
+  pop->ensurePolished();
+  pop->setAttribute(Qt::WA_StyledBackground,false);pop->setAttribute(Qt::WA_NoSystemBackground);
+  pop->installEventFilter(this);
+  for(auto child:pop->findChildren<QWidget*>())child->ensurePolished();
+  for(auto button:pop->findChildren<QPushButton*>())button->setAttribute(Qt::WA_Hover);
+  for(auto view:pop->findChildren<QAbstractItemView*>()){
+   view->setMouseTracking(true);view->viewport()->setMouseTracking(true);view->viewport()->setAttribute(Qt::WA_Hover);
+  }
+  if(pop->layout())pop->layout()->activate();
+  pop->setProperty("myvidPopupPolished",true);
+ }
  void placePopup(QWidget* pop,QPoint anchor){
-
-  closeInline();if(pop->parentWidget()!=videoHost||pop->isWindow())pop->setParent(videoHost,Qt::Widget);pop->setObjectName("frostPopup");pop->setAttribute(Qt::WA_StyledBackground);auto tint=palette().color(QPalette::Window);pop->setStyleSheet(QString(
-   "QWidget#frostPopup{background:rgba(%1,%2,%3,165);border:1px solid rgba(128,128,128,65);border-radius:8px;}"
-   "QWidget#frostPopup QFrame,QWidget#frostPopup QScrollArea,QWidget#frostPopup QAbstractItemView,QWidget#frostPopup QLineEdit,QWidget#frostPopup QAbstractSpinBox,QWidget#frostPopup QPlainTextEdit{background:transparent;border:0;}"
-   "QWidget#frostPopup QPushButton{background:transparent;border:0;padding:6px 10px;border-radius:4px;}"
-   "QWidget#frostPopup QPushButton:hover,QWidget#frostPopup QAbstractItemView::item:hover{background:rgba(128,128,128,45);}"
-   "QWidget#frostPopup QPushButton:pressed,QWidget#frostPopup QAbstractItemView::item:selected{background:rgba(128,128,128,75);}"
-   "QWidget#frostPopup QLineEdit:focus,QWidget#frostPopup QAbstractSpinBox:focus,QWidget#frostPopup QPlainTextEdit:focus{background:rgba(128,128,128,30);}"
-   ).arg(tint.red()).arg(tint.green()).arg(tint.blue()));pop->adjustSize();
+  closeInline();preparePopup(pop);
+  // The QWidget is a videoHost child; use the polished layout's real
+  // natural size instead of a pre-style or top-level size hint.
+  if(auto layout=pop->layout()){
+   layout->invalidate();layout->activate();
+   const QSize wanted=layout->sizeHint().expandedTo(layout->minimumSize());
+   if(wanted.isValid())pop->resize(wanted);
+  }
   reveal();auto a=videoHost->mapFromGlobal(anchor);pop->move(qBound(0,a.x()-pop->width()/2,qMax(0,videoHost->width()-pop->width())),qBound(0,qMin(a.y(),videoHost->height()-(bar->isVisible()?bar->height():0))-pop->height()-8,qMax(0,videoHost->height()-pop->height())));
   inlinePopup=pop;pop->show();pop->raise();if(video)video->blurPopup(pop->geometry());updateSample();
  }
@@ -739,17 +763,45 @@ class Window:public QMainWindow{
  }
  void showMenuPanel(QMenu* menu,QPoint anchor,QMenu* root=nullptr){
   if(!root)root=menu;
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto layout=new QVBoxLayout(pop);layout->setContentsMargins(6,6,6,6);layout->setSpacing(2);
-  if(menu!=root){auto back=new QPushButton("‹ Back");layout->addWidget(back);connect(back,&QPushButton::clicked,pop,[=,this]{showMenuPanel(root,anchor,root);});}
-  auto scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);scroll->setStyleSheet("QScrollArea,QScrollArea>QWidget,QScrollArea>QWidget>QWidget{background:transparent;border:0;}");auto content=new QWidget;content->setAutoFillBackground(false);auto rows=new QVBoxLayout(content);rows->setContentsMargins(0,0,0,0);rows->setSpacing(2);
+  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);
+  auto layout=new QVBoxLayout(pop);layout->setContentsMargins(6,6,6,6);layout->setSpacing(2);
+  QList<QPushButton*> choices;
+  auto makeRow=[&](QPushButton* row){
+   row->setProperty("myvidMenuRow",true);row->setFocusPolicy(Qt::StrongFocus);row->installEventFilter(this);
+   if(row->isEnabled())choices.append(row);
+  };
+  QPushButton* back=nullptr;
+  if(menu!=root){
+   back=new QPushButton("‹ Back");makeRow(back);layout->addWidget(back);
+   connect(back,&QPushButton::clicked,pop,[=,this]{showMenuPanel(root,anchor,root);});
+  }
+  auto scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  scroll->viewport()->setObjectName("popupViewport");scroll->viewport()->setAutoFillBackground(false);
+  auto content=new QWidget;content->setObjectName("popupRows");content->setAutoFillBackground(false);
+  auto rows=new QVBoxLayout(content);rows->setContentsMargins(0,0,0,0);rows->setSpacing(2);
   for(auto action:menu->actions()){
    if(action->isSeparator()){auto line=new QFrame;line->setFrameShape(QFrame::HLine);rows->addWidget(line);continue;}
-   auto button=new QPushButton(action->icon(),(action->isCheckable()?(action->isChecked()?"✓  ":"    "):"")+action->text()+(action->menu()?"  ›":""));button->setEnabled(action->isEnabled());button->setStyleSheet("text-align:left;");rows->addWidget(button);
+   auto button=new QPushButton(action->icon(),(action->isCheckable()?(action->isChecked()?"✓  ":"    "):"")+action->text()+(action->menu()?"  ›":""));
+   button->setEnabled(action->isEnabled());makeRow(button);rows->addWidget(button);
    connect(button,&QPushButton::clicked,pop,[=,this]{if(action->menu()){showMenuPanel(action->menu(),anchor,root);return;}closeInline();action->trigger();});
   }
-  rows->addStretch();scroll->setWidget(content);scroll->setMinimumWidth(250);scroll->setFixedHeight(qMin(content->sizeHint().height()+4,qMax(100,videoHost->height()-bar->height()-30)));layout->addWidget(scroll);
-  // Transfer the menu tree before closing the previous panel.
+  scroll->setWidget(content);layout->addWidget(scroll);
+  preparePopup(pop);
+  // Size the actual polished rows once. No stretch can absorb the
+  // difference between styled and pre-styled button heights.
+  rows->invalidate();rows->activate();
+  const auto natural=rows->sizeHint();
+  const int lost=layout->contentsMargins().top()+layout->contentsMargins().bottom()
+      +(back?back->sizeHint().height()+layout->spacing():0);
+  const int available=qMax(36,videoHost->height()-(bar->isVisible()?bar->height():0)-16-lost);
+  const bool overflows=natural.height()>available;
+  scroll->setVerticalScrollBarPolicy(overflows?Qt::ScrollBarAlwaysOn:Qt::ScrollBarAlwaysOff);
+  const int scrollbar=overflows?scroll->verticalScrollBar()->sizeHint().width():0;
+  scroll->setFixedSize(qMin(qMax(120,videoHost->width()-28),qMax(230,natural.width()+scrollbar)),
+      qMin(natural.height(),available));
   root->setParent(pop,Qt::Widget);root->hide();placePopup(pop,anchor);
+  if(!choices.isEmpty())choices.first()->setFocus(Qt::PopupFocusReason);
  }
  void contextMenu(QPoint pos){
   auto rootMenu=new QMenu(this);auto& menu=*rootMenu;auto action=[&](QMenu* m,QString label,QString shortcut,std::function<void()> f){auto a=m->addAction(label);if(!shortcut.isEmpty())a->setShortcut(QKeySequence(shortcut));connect(a,&QAction::triggered,this,f);return a;};
@@ -766,6 +818,39 @@ class Window:public QMainWindow{
 
  }
  bool eventFilter(QObject* o,QEvent* e)override{
+  if(e->type()==QEvent::Paint&&o->property("myvidPopupPolished").toBool()){
+   if(auto panel=qobject_cast<QWidget*>(o)){
+    // Draw just the rounded panel. A generic QWidget style background can
+    // fill the whole rectangular child before its rounded border is drawn.
+    QPainter painter(panel);painter.setRenderHint(QPainter::Antialiasing);
+    auto tint=panel->palette().color(QPalette::Window);tint.setAlpha(180);
+    painter.setBrush(tint);painter.setPen(panel->palette().color(QPalette::Mid));
+    painter.drawRoundedRect(QRectF(panel->rect()).adjusted(.5,.5,-.5,-.5),8,8);
+    return true;
+   }
+  }
+  if(inlinePopup&&e->type()==QEvent::KeyPress){
+   auto row=qobject_cast<QPushButton*>(o);
+   if(row&&row->property("myvidMenuRow").toBool()&&inlinePopup->isAncestorOf(row)){
+    const auto key=static_cast<QKeyEvent*>(e);
+    const auto code=key->key();
+    if(code==Qt::Key_Escape){closeInline();return true;}
+    if(code==Qt::Key_Up||code==Qt::Key_Down||code==Qt::Key_Home||code==Qt::Key_End||code==Qt::Key_Tab||code==Qt::Key_Backtab){
+     QList<QPushButton*> enabled;
+     for(auto candidate:inlinePopup->findChildren<QPushButton*>())
+      if(candidate->property("myvidMenuRow").toBool()&&candidate->isEnabled()&&candidate->isVisible())enabled.append(candidate);
+     if(!enabled.isEmpty()){
+      const int i=enabled.indexOf(row),size=enabled.size();
+      const int step=code==Qt::Key_Up||code==Qt::Key_Backtab||(code==Qt::Key_Tab&&key->modifiers()&Qt::ShiftModifier)?-1:1;
+      auto next=enabled[code==Qt::Key_Home?0:code==Qt::Key_End?size-1:(i+size+step)%size];
+      next->setFocus(step<0?Qt::BacktabFocusReason:Qt::TabFocusReason);
+      for(auto parent=next->parentWidget();parent;parent=parent->parentWidget())
+       if(auto scroll=qobject_cast<QScrollArea*>(parent)){scroll->ensureWidgetVisible(next,0,2);break;}
+     }
+     return true;
+    }
+   }
+  }
   if(seeking&&((o==seek&&e->type()==QEvent::UngrabMouse)||(o==this&&e->type()==QEvent::WindowDeactivate)))
    stopScrub(true);
   if(inlinePopup&&(o==video||o==videoHost)&&e->type()==QEvent::MouseButtonPress)closeInline();
