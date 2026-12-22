@@ -104,6 +104,19 @@ pub(crate) fn decoder_worker_count(decoder: &ffmpeg::decoder::Video) -> usize {
     unsafe { (*decoder.as_ptr()).thread_count.max(1) as usize }
 }
 
+// Experimental exact render-node selection, only for the opt-in importer.
+pub(crate) fn vaapi_render_node() -> Option<std::ffi::CString> {
+    use std::os::{unix::fs::FileTypeExt,unix::ffi::OsStrExt};
+    let path=std::path::PathBuf::from(std::env::var_os("MYVID_VAAPI_RENDER_NODE")?);
+    let basename=path.file_name()?.to_str()?.strip_prefix("renderD")?;
+    if path.parent()!=Some(std::path::Path::new("/dev/dri"))
+        || !basename.parse::<u32>().is_ok_and(|n| (128..=255).contains(&n))
+        || !std::fs::metadata(&path).ok()?.file_type().is_char_device() {
+        return None;
+    }
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
 pub fn open_decoder(
     params: ffmpeg::codec::Parameters,
     mode: &str,
@@ -153,10 +166,22 @@ pub fn open_decoder_for_rate(
             } else {
                 0
             };
+            let vaapi_node=if cuda {None} else {vaapi_render_node()};
+            if !cuda && std::env::var_os("MYVID_VAAPI_RENDER_NODE").is_some()
+                && vaapi_node.is_none()
+            {
+                eprintln!("Ignoring VAAPI: configured render node is invalid or inaccessible");
+                // Respect the explicit device selection without guessing a
+                // different render node. Auto still retains software fallback.
+                if mode == "auto" {
+                    continue;
+                }
+                return Err(ffmpeg::Error::InvalidData);
+            }
             let mut status = av_hwdevice_ctx_create(
                 &mut device,
                 kind,
-                std::ptr::null(),
+                vaapi_node.as_ref().map_or(std::ptr::null(),|path|path.as_ptr()),
                 std::ptr::null_mut(),
                 primary,
             );

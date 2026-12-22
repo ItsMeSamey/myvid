@@ -30,13 +30,14 @@ char* my_snapshot_delta(void*,uint64_t,uint64_t);
 void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t);
 uint64_t my_seek(void*,const char*,const char*);
 int my_display_fd(void*); void my_display_drain(void*);
-struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift; };
+struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift,dma_buf; };
 void* my_video_renderer_new(void*,bool);
 int my_video_next(void*,NativeFrameInfo*);
 bool my_video_pending(void*);
 bool my_video_surface_current(void*,uint64_t);
 int my_video_upload(void*,unsigned,unsigned,unsigned);
 void my_video_release_textures(void*);
+void my_video_enable_dmabuf(void*); void my_video_sampled(void*);
 bool my_video_idle_current(void*); void my_video_reclaim_idle(void*);
 void my_video_renderer_drop(void*);
 struct NativeSubtitleInfo { uint64_t id; unsigned width,height; float x,y,w,h; const uint8_t* rgba; };
@@ -80,7 +81,7 @@ class NativeSurface {
 public:
  void* renderer=nullptr;
  std::unique_ptr<QOpenGLFramebufferObject> history; QElapsedTimer ambientClock;
- bool resetHistory=false, clearFrame=false, haveFrame=false, dirty=true;
+ bool resetHistory=false, clearFrame=false, haveFrame=false, dirty=true, importBusy=false, historySampled=false;
  QRect popupRegion; int strip=0; bool ambient=true;
  NativeFrameInfo info{};
  quint64 uploads=0;
@@ -109,7 +110,7 @@ public:
   shader.setUniformValue("sourceRect",QVector4D(0,0,1,1));
  }
  void preparePlanes(QOpenGLExtraFunctions* gl,const NativeFrameInfo& next){
-  if(planes[0]&&next.width==info.width&&next.height==info.height&&next.ten_bit==info.ten_bit&&next.layout==info.layout)return;
+  if(planes[0]&&next.width==info.width&&next.height==info.height&&next.ten_bit==info.ten_bit&&next.layout==info.layout&&next.dma_buf==info.dma_buf)return;
   my_video_release_textures(renderer);
   if(planes[0])gl->glDeleteTextures(3,planes);
   planes[0]=planes[1]=planes[2]=0;
@@ -122,13 +123,13 @@ public:
    const bool paired=next.layout==1&&i==1;
    const int width=i?(next.width+1)/2:next.width,height=i?(next.height+1)/2:next.height;
    gl->glBindTexture(GL_TEXTURE_2D,planes[i]);
-   gl->glTexImage2D(GL_TEXTURE_2D,0,rgb?GL_RGBA8:paired?(next.ten_bit?GL_RG16:GL_RG8):(next.ten_bit?GL_R16:GL_R8),
+   if(!next.dma_buf)gl->glTexImage2D(GL_TEXTURE_2D,0,rgb?GL_RGBA8:paired?(next.ten_bit?GL_RG16:GL_RG8):(next.ten_bit?GL_R16:GL_R8),
        width,height,0,rgb?GL_RGBA:paired?GL_RG:GL_RED,next.ten_bit?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE,nullptr);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-   bytes+=uint64_t(width)*height*(rgb?4:paired?2:1)*(next.ten_bit?2:1);
+   if(!next.dma_buf)bytes+=uint64_t(width)*height*(rgb?4:paired?2:1)*(next.ten_bit?2:1);
   }
   gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,GLuint(unpackBuffer));
   if(profileMemory)fprintf(stderr,"MYVID_MEMORY video_texture_nominal=%llu width=%u height=%u layout=%u bit_depth=%u cpu_upload=%u\n",
@@ -176,6 +177,7 @@ public:
   subtitleId=next.id;subtitleRect=QVector4D(next.x,next.y,next.w,next.h);
  }
  bool updateTextures(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& program,QOpenGLVertexArrayObject& vao,bool profile){
+  importBusy=false;historySampled=false;
   const bool clearing=std::exchange(clearFrame,false);
   if(clearing){haveFrame=false;resetHistory=true;}
   bool advanced=false;
@@ -185,13 +187,23 @@ public:
    MeasureStage measure(profile?&prepareCost:nullptr);
    prepared=my_video_next(renderer,&next);
   }
+  if(prepared==-2){importBusy=true;return false;}
+  if(prepared==-3){haveFrame=false;resetHistory=true;importBusy=true;return false;}
   if(prepared>0&&next.width&&next.height){
    MeasureStage measure(profile?&uploadCost:nullptr);
    const bool newEpoch=next.epoch!=info.epoch;
    // Keep the existing native plane allocation/registration for seeks
    // on the same live decoder. Only the small visual history is reset.
    preparePlanes(gl,next);info=next;
-   haveFrame=my_video_upload(renderer,planes[0],planes[1],planes[2])==0;
+   int status=my_video_upload(renderer,planes[0],planes[1],planes[2]);
+   if(next.dma_buf&&status==1){
+    NativeFrameInfo fallback{};
+    if(my_video_next(renderer,&fallback)==1&&!fallback.dma_buf&&fallback.epoch==next.epoch){
+     preparePlanes(gl,fallback);info=fallback;
+     status=my_video_upload(renderer,planes[0],planes[1],planes[2]);
+    }
+   }
+   haveFrame=status==0;
    if(haveFrame){++uploads;if(newEpoch)resetHistory=true;}
    advanced=haveFrame;
   }
@@ -233,19 +245,21 @@ public:
   effect.bind();bindVideo(effect,gl);
   effect.setUniformValue("historyPass",1);effect.setUniformValue("historyAlpha",fresh?1.f:alpha);
   effect.setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
-  vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();gl->glDisable(GL_BLEND);
+  vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();gl->glDisable(GL_BLEND);historySampled=info.dma_buf!=0;
 
  }
 
 };
 class Video:public QOpenGLWidget{
  void* player; NativeSurface renderer;
- QTimer videoTick,idleReclaim; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
+ QTimer videoTick,idleReclaim,importRetry; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
  QElapsedTimer seekFrameDeadline;
  bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
  int idleAttempts=0; unsigned idleReclaims=0;
  double pendingSwapPts=0,lastSwapPts=0;
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
+ unsigned pendingSwapDma=0,lastSwapDma=0;
+ uint64_t vaapiDmaSwaps=0;
  qint64 lastSwapSteadyNs=0;
  GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
  std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
@@ -294,7 +308,7 @@ class Video:public QOpenGLWidget{
       target.width(),target.height(),bits,samples);
  }
  void releaseGl(){
-  videoTick.stop();
+  videoTick.stop();importRetry.stop();
   if(!context()||(!renderer.renderer&&!presentation))return;
   makeCurrent();renderer.cleanup(context()->extraFunctions());
   presentationVao.destroy();adjustedPresentation.reset();presentation.reset();
@@ -307,7 +321,8 @@ public:
   connect(this,&QOpenGLWidget::frameSwapped,this,[this]{
    if(const auto epoch=std::exchange(pendingSwapEpoch,uint64_t{0})){
     if(my_video_presented(player,epoch)){
-     lastSwapEpoch=epoch;lastSwapPts=pendingSwapPts;
+     lastSwapEpoch=epoch;lastSwapPts=pendingSwapPts;lastSwapDma=pendingSwapDma;
+     if(lastSwapDma==1)++vaapiDmaSwaps;
      lastSwapSteadyNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
          std::chrono::steady_clock::now().time_since_epoch()).count();
     }else if(seekDemand){++rejectedSeekSwaps;}
@@ -317,7 +332,7 @@ public:
     if(swaps++)swapCadence.add(std::chrono::duration_cast<std::chrono::nanoseconds>(now-lastSwap).count());
     lastSwap=now;
    }
-   if(nativePending())requestPaint();
+   if(!importRetry.isActive()&&nativePending())requestPaint();
   });
   const int fd=my_display_fd(player);
   if(fd>=0){
@@ -327,6 +342,8 @@ public:
     my_display_drain(player);requestPaint();
    });
   }
+  importRetry.setSingleShot(true);importRetry.setTimerType(Qt::PreciseTimer);
+  connect(&importRetry,&QTimer::timeout,this,[this]{requestPaint();});
   idleReclaim.setSingleShot(true);
   connect(&idleReclaim,&QTimer::timeout,this,[this]{
    if(!noVideo||retired||!context())return;
@@ -408,6 +425,10 @@ public:
   if(!presentation)presentation=fusedProgram(context());
   if(presentation)presentationVao.create();
   renderer.renderer=my_video_renderer_new(player,!context()->isOpenGLES()||context()->hasExtension("GL_EXT_texture_norm16"));
+  if(qEnvironmentVariableIntValue("MYVID_VAAPI_DMABUF")==1){
+   if(context()->hasExtension("GL_OES_EGL_image")) my_video_enable_dmabuf(renderer.renderer);
+   else fprintf(stderr,"MYVID_DMABUF rejected=GL_OES_EGL_image_missing; copy fallback\n");
+  }
   refreshWatchdog();
   if(nativePending())requestPaint();
  }
@@ -415,13 +436,18 @@ public:
   MeasureStage measure(profile?&paintCost:nullptr);
   auto gl=context()->extraFunctions();
   bool advanced=presentation&&renderer.updateTextures(gl,*presentation,presentationVao,profile);
+  if(renderer.importBusy){
+   if(!importRetry.isActive())importRetry.start(2);
+   return;
+  }
+  importRetry.stop();
   if(advanced&&!my_video_surface_current(renderer.renderer,renderer.info.epoch)){
    renderer.haveFrame=false;renderer.resetHistory=true;advanced=false;
   }
   if(nativePending())requestPaint();
   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());
   reportVideoTarget(gl);
-  if(!renderer.haveFrame||!presentation){gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
+  if(!renderer.haveFrame||!presentation){pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    double ar=aspect>0?aspect:double(w)/h;
@@ -462,8 +488,9 @@ public:
    }
    drawProgram->setUniformValue("ambientStrength",renderer.ambient&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",history?1.f:0.f);
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
+   if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
    if(advanced){
-    pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;
+    pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;pendingSwapDma=renderer.info.dma_buf;
     ++uniquePaints;
     if(!renderer.info.software)++zeroCopyPaints;
     if(!firstPaintNs)firstPaintNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -473,6 +500,7 @@ public:
  }
  QJsonObject graphicsMetrics()const{
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
+      {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
       {"prepare",renderer.prepareCost.json()},{"upload",renderer.uploadCost.json()},
       {"paint",paintCost.json()},{"swap_cadence",swapCadence.json()}};
  }

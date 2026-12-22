@@ -1,5 +1,7 @@
 #[path = "native_bridge/cpu_planes.rs"]
 mod cpu_planes;
+#[path = "native_bridge/vaapi_dma.rs"]
+mod vaapi_dma;
 
 use crate::cuda_gl::CudaGl;
 use crate::native::{open_decoder, CudaPlanes};
@@ -162,6 +164,7 @@ pub struct PlaybackFrameInfo {
     pub epoch: u64,
     pub layout: u32,
     pub shift: u32,
+    pub dma_buf: u32,
 }
 
 fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
@@ -199,6 +202,11 @@ pub struct PlaybackRenderer {
     cpu_upload: Option<cpu_planes::Upload>,
     retry_transfer: bool,
     norm16: bool,
+    vaapi: Option<vaapi_dma::VaapiDma>,
+    vaapi_rejected: Option<(u32, u32, bool)>,
+    importing: u32,
+    vaapi_dma_allowed: bool,
+    import_busy_at: Option<std::time::Instant>,
 }
 
 #[cfg(test)]
@@ -253,7 +261,29 @@ pub extern "C" fn my_video_renderer_new(
         cpu_upload: None,
         retry_transfer: false,
         norm16,
+        vaapi: None,
+        vaapi_rejected: None,
+        importing: 0,
+        vaapi_dma_allowed: std::env::var("MYVID_VAAPI_DMABUF").as_deref() == Ok("1"),
+        import_busy_at: None,
     }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_enable_dmabuf(renderer: *mut PlaybackRenderer) {
+    if let Some(renderer) = renderer.as_mut() {
+        renderer.vaapi = vaapi_dma::VaapiDma::probe();
+        if renderer.vaapi.is_none() {
+            eprintln!("MYVID_DMABUF rejected=render_node_or_egl_capability; copy fallback");
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_sampled(renderer: *mut PlaybackRenderer) {
+    if let Some(vaapi) = renderer.as_mut().and_then(|r| r.vaapi.as_mut()) {
+        vaapi.sampled();
+    }
 }
 
 impl PlaybackRenderer {
@@ -329,6 +359,7 @@ impl PlaybackRenderer {
             epoch: native.epoch,
             layout: upload.layout,
             shift: upload.shift,
+            dma_buf: 0,
         };
         self.cpu_upload = Some(upload);
         Ok(info)
@@ -440,7 +471,37 @@ pub unsafe extern "C" fn my_video_next(
     let (Some(renderer), Some(info)) = (renderer.as_mut(), info.as_mut()) else {
         return -1;
     };
-    let frame = if std::mem::take(&mut renderer.retry_transfer) {
+    if let Some(importer) = renderer.vaapi.as_ref() {
+        let readiness = importer.readiness();
+        if readiness != vaapi_dma::Readiness::Ready {
+            let pending =
+                renderer.retry_transfer || renderer.frames.lock().is_ok_and(|f| f.is_some());
+            if !pending {
+                renderer.import_busy_at = None;
+                return 0;
+            }
+            let started = renderer
+                .import_busy_at
+                .get_or_insert_with(std::time::Instant::now);
+            if readiness == vaapi_dma::Readiness::Pending
+                && started.elapsed() < std::time::Duration::from_millis(12)
+            {
+                return -2;
+            }
+            // A stalled or broken fence is not a completion receipt. Drop
+            // imports for this GL context; exact-context retirement drains
+            // before releasing its decoder pin and next frame uses copy.
+            eprintln!("MYVID_DMABUF rejected=fence; copy fallback");
+            if let Some(mut importer) = renderer.vaapi.take() {
+                importer.retire(true);
+            }
+            return -3; // discard the retired GL siblings before consuming a fresh copy
+        }
+    }
+    renderer.import_busy_at = None;
+    renderer.importing = 0;
+    let transfer_retry = std::mem::take(&mut renderer.retry_transfer);
+    let frame = if transfer_retry {
         renderer.current.take()
     } else {
         renderer
@@ -460,6 +521,47 @@ pub unsafe extern "C" fn my_video_next(
     }
     renderer.current = Some(frame);
     let current = renderer.current.as_ref().unwrap();
+    if current.frame.format() == ffmpeg::format::Pixel::VAAPI
+        && renderer.vaapi.is_some()
+        && renderer.vaapi_dma_allowed
+    {
+        let hardware = &*current.frame.as_ptr();
+        let format = hardware
+            .hw_frames_ctx
+            .as_ref()
+            .and_then(|reference| {
+                reference
+                    .data
+                    .cast::<ffmpeg::ffi::AVHWFramesContext>()
+                    .as_ref()
+            })
+            .map(|frames| frames.sw_format);
+        let ten = format == Some(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE);
+        let valid = format == Some(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12)
+            || (ten && renderer.norm16 && cfg!(target_endian = "little"));
+        let key = (current.frame.width(), current.frame.height(), ten);
+        if let Some((kr, kb, _)) =
+            frame_matrix(&current.frame).filter(|_| valid && renderer.vaapi_rejected != Some(key))
+        {
+            renderer.importing = 1;
+            *info = PlaybackFrameInfo {
+                width: current.frame.width(),
+                height: current.frame.height(),
+                ten_bit: u32::from(ten),
+                pts: current.pts,
+                context: std::ptr::null_mut(),
+                software: 0,
+                full_range: u32::from(current.frame.color_range() == ffmpeg::color::Range::JPEG),
+                kr,
+                kb,
+                epoch: current.epoch,
+                layout: 1,
+                shift: if ten { 6 } else { 0 },
+                dma_buf: 1,
+            };
+            return 1;
+        }
+    }
     if !renderer
         .rgba_fallback
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -483,6 +585,7 @@ pub unsafe extern "C" fn my_video_next(
                     epoch: current.epoch,
                     layout: 1,
                     shift: if p.ten_bit { 6 } else { 0 },
+                    dma_buf: 0,
                 };
                 return 1;
             }
@@ -617,6 +720,40 @@ pub unsafe extern "C" fn my_video_upload(
             -1
         };
     }
+    let import_kind = std::mem::take(&mut r.importing);
+    if import_kind == 1 {
+        let raw = &*frame.frame.as_ptr();
+        let ten = raw
+            .hw_frames_ctx
+            .as_ref()
+            .and_then(|reference| {
+                reference
+                    .data
+                    .cast::<ffmpeg::ffi::AVHWFramesContext>()
+                    .as_ref()
+            })
+            .is_some_and(|frames| {
+                frames.sw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE
+            });
+        let okay = r
+            .vaapi
+            .as_mut()
+            .is_some_and(|vaapi| vaapi.set_frame(&frame.frame, ten, [y, uv]).is_ok());
+        let current = epoch
+            == r.present_revision
+                .load(std::sync::atomic::Ordering::Acquire);
+        if !okay {
+            eprintln!("MYVID_DMABUF rejected=vaapi_import; software copy fallback");
+            r.vaapi_rejected = Some((frame.frame.width(), frame.frame.height(), ten));
+            if current {
+                r.current = Some(frame);
+                r.retry_transfer = true;
+                return 1;
+            }
+            return -1;
+        }
+        return if current { 0 } else { -1 };
+    }
     let Some(planes) = CudaPlanes::from_frame(&frame.frame) else {
         return -1;
     };
@@ -658,6 +795,9 @@ pub unsafe extern "C" fn my_video_upload(
 pub unsafe extern "C" fn my_video_release_textures(renderer: *mut PlaybackRenderer) {
     if let Some(r) = renderer.as_mut() {
         r.registered = None;
+        if let Some(vaapi) = r.vaapi.as_mut() {
+            vaapi.retire(true);
+        }
         r.textures = [0; 2];
         r.context = std::ptr::null_mut();
     }
@@ -693,6 +833,7 @@ pub unsafe extern "C" fn my_video_reclaim_idle(renderer: *mut PlaybackRenderer) 
         renderer.cpu_upload.take();
         renderer.current.take();
         renderer.retry_transfer = false;
+        renderer.import_busy_at = None;
         renderer.bitmap.take();
         renderer.clear_transfer();
         renderer.scale.take();
