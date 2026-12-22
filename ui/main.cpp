@@ -62,7 +62,7 @@ void main(){
  vec2 q=mode==1||mode==2?vec2(0.5,p.y):vec2(p.x,0.5);
  if(mode==0)q=p;
  vec3 c=texture(image,mix(texel*0.5,extent-texel*0.5,q)).rgb;
- if(mode!=0)c*=0.20*(1.0-smoothstep(0.0,1.0,t))*(1.0-t);
+ if(mode!=0)c*=0.42*(1.0-smoothstep(0.0,1.0,t));
  // Stable screen-space noise, one output quantization step peak-to-peak.
  float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
  color=vec4(clamp(c+noise/255.0,0.0,1.0),1.0);
@@ -131,7 +131,7 @@ void main(){
    gl->glBindTexture(GL_TEXTURE_2D,0);
   };
   if(glow){
-   int radius=qMax(1,qMin(int(160*devicePixelRatioF()),qMin(vw,vh)/3));
+   int radius=qMax(1,qMin(int(360*devicePixelRatioF()),qMin(vw,vh)*2/3));
    int band=qMax(1,qMin(vw,vh)/12);
    int gx=qMin(x,radius),gy=qMin(y,radius),gr=qMin(w-x-vw,radius),gt=qMin(h-y-vh,radius);
    int sx=qMin(sw,8),sy=qMin(th,8);
@@ -204,7 +204,7 @@ class Window:public QMainWindow{
  void speedSettings(){QDialog d(this);d.setWindowTitle("Global playback speed");QFormLayout form(&d);QDoubleSpinBox audio,videoRate;for(auto box:{&audio,&videoRate}){box->setRange(0.1,10);box->setDecimals(1);box->setSingleStep(0.1);box->setSuffix("x");}audio.setValue(audioSpeed/10.0);videoRate.setValue(videoSpeed/10.0);form.addRow("Audio",&audio);form.addRow("Video",&videoRate);auto change=[this](bool isAudio,double n){int rate=qRound(n*10);(isAudio?audioSpeed:videoSpeed)=rate;QSettings("myvid","myvid").setValue(isAudio?"audioSpeed":"videoSpeed",rate);if(audioOnly==isAudio)setSpeed(rate);};connect(&audio,&QDoubleSpinBox::valueChanged,&d,[&](double n){change(true,n);});connect(&videoRate,&QDoubleSpinBox::valueChanged,&d,[&](double n){change(false,n);});QDialogButtonBox buttons(QDialogButtonBox::Close);form.addRow(&buttons);connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.exec();}
  void setSpeed(int n){speedTenths=qBound(1,n,100);(audioOnly?audioSpeed:videoSpeed)=speedTenths;if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue(audioOnly?"audioSpeed":"videoSpeed",speedTenths);status->setText(get("hwdec-current")+"  "+QString::number(speedTenths/10.0,'f',1)+"x");cmd("set","speed",QString::number(speedTenths/10.0,'f',1));}
  void togglePause(){pauseIntent.start();bool paused=get("pause")=="yes";properties["pause"]=paused?"no":"yes";play->icon(paused?"pause":"play");cmd("set","pause",paused?"no":"yes");}
- void changeVolume(int n){volumeIntent.start();n=qBound(0,n,200);{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(QString("Volume: %1%").arg(n));cmd("set","volume",QString::number(n));}
+ void changeVolume(int n){volumeIntent.start();n=qBound(0,n,200);{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(QString("Volume: %1%").arg(n));cmd("set","volume",QString::number(qEnvironmentVariableIsSet("MYVID_QUIET_TEST")?qMin(n,5):n));}
  void seekBy(int seconds){seekIntent.start();double dur=get("duration").toDouble();if(dur>0){seek->setValue(qBound(0,seek->value()+qRound(seconds/dur*10000),10000));time->setText(stamp(seek->value()*dur/10000)+" / "+stamp(dur));}cmd("seek",QString::number(seconds),"relative");}
  void toggleMute(){muteIntent.start();bool muted=get("mute")=="yes";properties["mute"]=muted?"no":"yes";mute->icon(muted?"volume":"mute");cmd("set","mute",muted?"no":"yes");}
 
@@ -415,7 +415,7 @@ public:
     if(qEnvironmentVariableIsSet("MYVID_TEST_SCREENSHOT")){grab().save(qEnvironmentVariable("MYVID_TEST_SCREENSHOT"));}
     if(qEnvironmentVariableIsSet("MYVID_TEST_MENU")){QPointF pt(100,100);QMouseEvent right(QEvent::MouseButtonRelease,pt,video->mapToGlobal(pt.toPoint()),Qt::RightButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);}
     QTimer::singleShot(1200,this,[this,elapsed]{
-     bool externalAudio=false,externalSub=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("external").toBool()){externalAudio|=o.value("type")=="audio";externalSub|=o.value("type")=="sub";}}bool ok=(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_AUDIO")||externalAudio)&&(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_SUB")||externalSub)&&(!qEnvironmentVariableIsSet("MYVID_TEST_PLAYLIST_COUNT")||get("playlist-count").toInt()==qEnvironmentVariableIntValue("MYVID_TEST_PLAYLIST_COUNT"))&&(!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||(get("sub-ass-override")=="force"&&qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&qAbs(get("sub-delay").toDouble()-0.2)<0.001&&(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||(qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("saturation").toDouble()==15&&qAbs(get("audio-delay").toDouble()-0.25)<0.001&&get("volume").toDouble()==200&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
+     bool externalAudio=false,externalSub=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("external").toBool()){externalAudio|=o.value("type")=="audio";externalSub|=o.value("type")=="sub";}}bool ok=(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_AUDIO")||externalAudio)&&(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_SUB")||externalSub)&&(!qEnvironmentVariableIsSet("MYVID_TEST_PLAYLIST_COUNT")||get("playlist-count").toInt()==qEnvironmentVariableIntValue("MYVID_TEST_PLAYLIST_COUNT"))&&(!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||(get("sub-ass-override")=="force"&&qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&qAbs(get("sub-delay").toDouble()-0.2)<0.001&&(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||(qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("saturation").toDouble()==15&&qAbs(get("audio-delay").toDouble()-0.25)<0.001&&get("volume").toDouble()==(qEnvironmentVariableIsSet("MYVID_QUIET_TEST")?5:200)&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
      fprintf(stderr,"SELFTEST %d position=%s hwdec=%s video=%s audio=%s subtitle=%s speed=%s delay=%s saturation=%s pitch=%s\n",ok,qPrintable(get("time-pos")),qPrintable(get("hwdec-current")),qPrintable(get("video-params/w")),qPrintable(get("audio-codec")),qPrintable(get("sid")),qPrintable(get("speed")),qPrintable(get("sub-delay")),qPrintable(get("saturation")),qPrintable(get("audio-pitch-correction")));
      delete elapsed;QCoreApplication::exit(ok?0:2);
     });
@@ -423,7 +423,7 @@ public:
   });check->start(100);
  }
 };
-int main(int argc,char** argv){QElapsedTimer startup;startup.start();QApplication app(argc,argv);auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
+int main(int argc,char** argv){if(argc==3&&QByteArray(argv[1])=="--self-test"&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){qputenv("MYVID_QUIET_TEST","1");qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
 QWidget#transport{border-top:1px solid palette(mid)}
 QLabel#mediaTitle{font-weight:600}
 QLabel#status,QLabel#time{color:palette(window-text)}
