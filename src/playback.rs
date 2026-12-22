@@ -69,6 +69,27 @@ pub struct Snapshot {
     pub revision: u64,
 }
 
+const MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS: u8 = 32;
+
+#[derive(Default)]
+struct VideoCorruption {
+    consecutive: u8,
+    discarded: u64,
+}
+
+impl VideoCorruption {
+    fn recover(&mut self, error: ffmpeg::Error) -> Result<(), ffmpeg::Error> {
+        if error != ffmpeg::Error::InvalidData
+            || self.consecutive == MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS
+        {
+            return Err(error);
+        }
+        self.consecutive += 1;
+        self.discarded = self.discarded.saturating_add(1);
+        Ok(())
+    }
+}
+
 struct Video {
     stream: usize,
     time_base: f64,
@@ -76,6 +97,7 @@ struct Video {
     backend: &'static str,
     attached_picture: bool,
     hw_memory: Option<HwMemoryProfile>,
+    corruption: VideoCorruption,
     next: Option<(ffmpeg::frame::Video, f64)>,
     rate: f64,
     next_pts: f64,
@@ -230,6 +252,7 @@ impl Video {
                 .disposition()
                 .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC),
             hw_memory: HwMemoryProfile::from_env(),
+            corruption: VideoCorruption::default(),
             next: None,
             next_pts: 0.0,
             sealed: false,
@@ -248,6 +271,7 @@ impl Video {
         let mut frame = ffmpeg::frame::Video::empty();
         match self.decoder.receive_frame(&mut frame) {
             Ok(()) => {
+                self.corruption.consecutive = 0;
                 if let Some(profile) = &mut self.hw_memory {
                     profile.observe(&self.decoder, &frame);
                 }
@@ -270,7 +294,7 @@ impl Video {
                 Ok(false)
             }
             Err(e) if decoder_empty(e) => Ok(false),
-            Err(e) => Err(e),
+            Err(e) => self.corruption.recover(e).map(|()| false),
         }
     }
 
@@ -1237,6 +1261,7 @@ impl Playback {
         let file = self.file.as_mut().ok_or(ffmpeg::Error::StreamNotFound)?;
         if let Some(v) = file.video.as_mut() {
             v.decoder.flush();
+            v.corruption.consecutive = 0;
             v.next = None;
             v.next_pts = at;
             v.sealed = false;
@@ -2014,7 +2039,13 @@ impl Playback {
                                 false
                             }
                             Err(e) if decoder_empty(e) => true,
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                // An isolated malformed packet is not a decoder
+                                // reset. Preserve interframe state and move to
+                                // the next packet; sustained/fatal errors stop.
+                                v.corruption.recover(e)?;
+                                false
+                            }
                         }
                     }
                 } else if let Some(a) = file.audio.as_mut().filter(|a| a.stream == stream) {
@@ -2276,6 +2307,12 @@ impl Playback {
             self.preroll_frames.to_string(),
         );
         p.insert("video-packets".into(), self.video_packets.to_string());
+        if let Some(v) = self.file.as_ref().and_then(|f| f.video.as_ref()) {
+            p.insert(
+                "corrupt-video-errors".into(),
+                v.corruption.discarded.to_string(),
+            );
+        }
         p.insert("seek-count".into(), self.seek_count.to_string());
         let probe = &self.audio_clock_probe;
         if probe.enabled {
@@ -2485,5 +2522,32 @@ mod presentation_preroll_tests {
         assert!(!player.check_preroll());
         assert_eq!(player.preroll_result, "not-visible");
         assert_eq!(shown.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod video_corruption_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_invalid_video_is_bounded_and_unrelated_errors_are_never_ignored() {
+        let mut corruption = VideoCorruption::default();
+        for _ in 0..MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS {
+            assert_eq!(corruption.recover(ffmpeg::Error::InvalidData), Ok(()));
+        }
+        assert_eq!(
+            corruption.recover(ffmpeg::Error::InvalidData),
+            Err(ffmpeg::Error::InvalidData)
+        );
+        assert_eq!(
+            corruption.recover(ffmpeg::Error::Bug),
+            Err(ffmpeg::Error::Bug)
+        );
+        corruption.consecutive = 0;
+        assert_eq!(corruption.recover(ffmpeg::Error::InvalidData), Ok(()));
+        assert_eq!(
+            corruption.discarded,
+            u64::from(MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS) + 1
+        );
     }
 }

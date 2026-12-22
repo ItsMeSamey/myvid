@@ -752,3 +752,143 @@ fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
         started.elapsed().as_secs_f64() * 1000.0
     );
 }
+
+#[test]
+#[ignore = "requires the private software-only controller fixture"]
+fn isolated_corrupt_video_packet_does_not_freeze_playback() {
+    use crate::native_bridge::{
+        my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
+        PlaybackRenderer,
+    };
+    use std::io::{Seek, SeekFrom};
+
+    if std::env::var_os("MYVID_CORRUPT_FRAME_CHILD").is_none() {
+        secure_test_audio();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller_tests::isolated_corrupt_video_packet_does_not_freeze_playback",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_remove("MYVID_HEADLESS_TEST")
+            .env("MYVID_HWDEC", "software")
+            .env("MYVID_CORRUPT_FRAME_CHILD", "1")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+    let fixture = Fixtures::new();
+    let path = fixture.0.join("one-invalid-packet.mp4");
+    fixture.ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000",
+        "-t",
+        "4",
+        "-threads",
+        "1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "24",
+        "-c:a",
+        "aac",
+        path.to_str().unwrap(),
+    ]);
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pos,size,flags",
+            "-of",
+            "json",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let index: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let packet = &index["packets"][13];
+    assert!(!packet["flags"].as_str().unwrap().contains('K'));
+    let offset = packet["pos"].as_str().unwrap().parse::<u64>().unwrap();
+    let bytes = packet["size"].as_str().unwrap().parse::<usize>().unwrap();
+    assert!(bytes > 8 && bytes < 16_384);
+    // Keep the container, the next keyframe and every audio packet intact.
+    // FFmpeg must reject this sample's invalid H.264 NAL size, not EOF/seek.
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&vec![0xff; bytes]).unwrap();
+    drop(file);
+
+    let player = Player::new();
+    player.command("set", "hwdec", "no");
+    player.open(path.to_str().unwrap());
+    struct Renderer(*mut PlaybackRenderer);
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            unsafe { my_video_renderer_drop(self.0) };
+        }
+    }
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
+    assert!(!renderer.0.is_null());
+    let take_pts = || {
+        let mut info = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+        let status = unsafe { my_video_next(renderer.0, info.as_mut_ptr()) };
+        assert!(status >= 0, "software frame preparation failed");
+        (status == 1).then(|| {
+            let frame = unsafe { info.assume_init() };
+            assert_eq!(frame.software, 1);
+            frame.pts
+        })
+    };
+
+    let recovered = player.wait(
+        "actual video frame from clean GOP after corruption",
+        |state| {
+            prop(state, "pause") == "no"
+                && count(state, "played-audio-frames") > 55_000
+                && take_pts().is_some_and(|pts| (1.25..1.75).contains(&pts))
+        },
+    );
+    assert_eq!(prop(&recovered, "hwdec-current"), "software");
+    assert_eq!(count(&recovered, "corrupt-video-errors"), 1);
+    player.command("set", "pause", "yes");
+    player.wait("pause after corrupt packet recovery", |state| {
+        prop(state, "pause") == "yes"
+    });
+    player.command("seek", "2.625", "absolute+exact");
+    let sought = player.wait(
+        "actual exact software frame on paused post-corruption seek",
+        |state| {
+            prop(state, "pause") == "yes"
+                && prop(state, "seek-outcome") == "presented"
+                && take_pts().is_some_and(|pts| (pts - 2.625).abs() < 0.001)
+        },
+    );
+    assert_eq!(count(&sought, "corrupt-video-errors"), 1);
+    player.command("set", "pause", "no");
+    player.wait("real video advancing after resume", |state| {
+        prop(state, "pause") == "no" && take_pts().is_some_and(|pts| pts > 2.75)
+    });
+    let eof = player.wait("EOF after recovered and resumed audio/video", |state| {
+        // Continue consuming the visible queue as Qt does.
+        let _ = take_pts();
+        prop(state, "playback-eof") == "yes" && count(state, "played-audio-frames") > 105_000
+    });
+    assert_eq!(count(&eof, "corrupt-video-errors"), 1);
+}
