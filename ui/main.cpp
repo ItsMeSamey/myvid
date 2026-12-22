@@ -27,7 +27,7 @@ char* my_sub_download(const char*); char* my_sub_configure(const char*,const cha
 }
 static QString take(char* p){QString s=QString::fromUtf8(p);my_free(p);return s;}
 class Video:public QOpenGLWidget{
- mpv_handle* h; mpv_render_context* render=nullptr; std::atomic_bool queued{false}; std::unique_ptr<QOpenGLFramebufferObject> blur; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; int strip=0; bool ambient=true; QSize source; double aspect=0;
+ mpv_handle* h; mpv_render_context* render=nullptr; std::atomic_bool queued{false}; std::unique_ptr<QOpenGLFramebufferObject> blur; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; GLuint gpuQueries[4]{}; int gpuIndex=0,gpuCount=0; quint64 gpuTotal=0; bool gpuPending[4]{}; int strip=0; bool ambient=true; QSize source; double aspect=0;
  static void* proc(void*,const char* n){return reinterpret_cast<void*>(QOpenGLContext::currentContext()->getProcAddress(n));}
  static void updated(void* p){auto v=static_cast<Video*>(p);if(!v->queued.exchange(true))QMetaObject::invokeMethod(v,[v]{v->queued=false;v->update();},Qt::QueuedConnection);}
 public:
@@ -35,7 +35,7 @@ public:
  void setAmbient(bool on){if(ambient!=on){ambient=on;update();}}
  void videoSize(QSize size,double a){if(source!=size||aspect!=a){source=size;aspect=a;update();}}
  void blurStrip(int h){if(strip!=h){strip=h;update();}}
- ~Video(){if(render){makeCurrent();blur.reset();effect.reset();vao.destroy();mpv_render_context_set_update_callback(render,nullptr,nullptr);mpv_render_context_free(render);doneCurrent();}}
+ ~Video(){if(render){makeCurrent();blur.reset();effect.reset();vao.destroy();if(gpuQueries[0])context()->extraFunctions()->glDeleteQueries(4,gpuQueries);mpv_render_context_set_update_callback(render,nullptr,nullptr);mpv_render_context_free(render);doneCurrent();}}
  void initializeGL() override{
   mpv_opengl_init_params gl{proc,nullptr};
   mpv_render_param params[]={{MPV_RENDER_PARAM_API_TYPE,(void*)MPV_RENDER_API_TYPE_OPENGL},{MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,&gl},{MPV_RENDER_PARAM_INVALID,nullptr}};
@@ -93,6 +93,21 @@ void main(){
   auto gl=context()->extraFunctions();
   if(!effect)return;
   QElapsedTimer perf;bool measure=qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE");if(measure)perf.start();
+  using Query64=void(*)(GLuint,GLenum,GLuint64*);
+  static constexpr GLenum elapsed=0x88BF, result=0x8866, available=0x8867;
+  auto query64=reinterpret_cast<Query64>(context()->getProcAddress(context()->isOpenGLES()?"glGetQueryObjectui64vEXT":"glGetQueryObjectui64v"));
+  bool gpuMeasure=measure&&query64&&(!context()->isOpenGLES()||context()->hasExtension("GL_EXT_disjoint_timer_query"));
+  using Begin=void(*)(GLenum,GLuint);using End=void(*)(GLenum);
+  auto begin=reinterpret_cast<Begin>(context()->getProcAddress(context()->isOpenGLES()?"glBeginQueryEXT":"glBeginQuery"));
+  auto end=reinterpret_cast<End>(context()->getProcAddress(context()->isOpenGLES()?"glEndQueryEXT":"glEndQuery"));
+  gpuMeasure=gpuMeasure&&begin&&end;
+  bool issued=false;
+  if(gpuMeasure){
+   if(!gpuQueries[0])gl->glGenQueries(4,gpuQueries);
+   int slot=gpuIndex;
+   if(gpuPending[slot]){GLuint ready=0;gl->glGetQueryObjectuiv(gpuQueries[slot],available,&ready);if(ready){GLuint64 ns=0;query64(gpuQueries[slot],result,&ns);gpuPending[slot]=false;gpuTotal+=ns;if(++gpuCount==20){fprintf(stderr,"Effect GPU mean: %.2f us\n",gpuTotal/20000.0);gpuTotal=0;gpuCount=0;}}}
+   if(!gpuPending[slot]){begin(elapsed,gpuQueries[slot]);issued=true;}
+  }
   auto draw=[&](int l,int b,int r,int t,int dl,int db,int dr,int dt,int tw,int rows,int mode){
    if(dr<=dl||dt<=db)return;
    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo.fbo);
@@ -126,8 +141,9 @@ void main(){
    int rows=qMax(1,(qMin(sh,source.isValid()?source.height():sh)+47)/48);
    draw(0,0,w,sh,0,0,w,sh,sw,rows,0);
   }
+  if(issued){end(elapsed);gpuPending[gpuIndex]=true;gpuIndex=(gpuIndex+1)%4;}
   gl->glViewport(0,0,w,h);
-  if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==60){fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d\n",total/60000.0,sw,th);count=0;total=0;}}
+  if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==20){fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d\n",total/20000.0,sw,th);count=0;total=0;}}
   gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
  }
 };
