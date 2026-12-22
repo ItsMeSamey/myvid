@@ -6,6 +6,15 @@ edition = "2021"
 crate-type = ["staticlib"]
 [dependencies]
 serde_json = "1"
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format"], optional = true }
+
+[features]
+native-decoder = ["dep:ffmpeg-next"]
+
+[[bin]]
+name = "myvid-decode"
+path = "src/bin/decode.rs"
+required-features = ["native-decoder"]
 [profile.release]
 opt-level = 3
 lto = "fat"
