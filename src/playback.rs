@@ -153,6 +153,7 @@ struct File {
     input: ffmpeg::format::context::Input,
     duration: f64,
     start: f64,
+    regular_local: bool,
     video: Option<Video>,
     audio: Option<Audio>,
     subtitle: Option<Subtitle>,
@@ -165,6 +166,44 @@ struct File {
     eof: bool,
     title: String,
 }
+impl File {
+    // FFmpeg owns this demux index. Only copy the keyframe identity; no
+    // packet, index entry pointer or second index is retained by the actor.
+    fn indexed_cut(&self, target: f64) -> Option<(i64, i64)> {
+        if !self.regular_local {
+            return None;
+        }
+        let video = self.video.as_ref()?;
+        if !video.time_base.is_finite() || video.time_base <= 0.0 {
+            return None;
+        }
+        let stream = self.input.stream(video.stream)?;
+        let timestamp = ((target + self.start) / video.time_base).floor() as i64;
+        unsafe {
+            let entry = ffmpeg::ffi::avformat_index_get_entry_from_timestamp(
+                stream.as_ptr().cast_mut(),
+                timestamp,
+                ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
+            ).as_ref()?;
+            if entry.pos < 0 || entry.timestamp == ffmpeg::ffi::AV_NOPTS_VALUE
+                || entry.flags() & ffmpeg::ffi::AVINDEX_KEYFRAME == 0
+            {
+                return None;
+            }
+            Some((entry.pos, entry.timestamp))
+        }
+    }
+
+    fn same_seek_cut(&self, earlier: f64, later: f64) -> bool {
+        match (self.indexed_cut(earlier), self.indexed_cut(later)) {
+            (Some(a), Some(b)) => a == b,
+            // No reliable index is common on streaming and some inputs.
+            // Keep the prior small, bounded candidate rule in that case.
+            _ => (earlier - later).abs() <= 0.250,
+        }
+    }
+}
+
 struct ExternalTrack {
     id: usize,
     path: String,
@@ -896,6 +935,7 @@ pub struct Playback {
     visible_renderer: Arc<AtomicBool>,
     seek_control: Arc<SeekControl>,
     active_seek: Option<SeekRequest>,
+    retargetable_demux: bool,
     scrub_preview: Option<ScrubPreview>,
     paused_target_ready: bool,
     pause_read_cut: Option<f64>,
@@ -910,6 +950,7 @@ pub struct Playback {
     frame_id: u64,
     gpu_frames: u64,
     seek_count: u64,
+    seek_forward_reused: u64,
     video_packets: u64,
     preroll_frames: u64,
     late_frames: Loss,
@@ -983,6 +1024,7 @@ impl Playback {
             visible_renderer,
             seek_control: Arc::new(SeekControl::default()),
             active_seek: None,
+            retargetable_demux: false,
             scrub_preview: None,
             paused_target_ready: false,
             pause_read_cut: None,
@@ -996,6 +1038,7 @@ impl Playback {
             frame_id: 0,
             gpu_frames: 0,
             seek_count: 0,
+            seek_forward_reused: 0,
             video_packets: 0,
             preroll_frames: 0,
             late_frames: Loss::default(),
@@ -1096,6 +1139,7 @@ impl Playback {
                 self.frame_id = 0;
                 self.gpu_frames = 0;
                 self.seek_count = 0;
+                self.seek_forward_reused = 0;
                 self.network_pause_interrupts = 0;
                 self.video_packets = 0;
                 self.preroll_frames = 0;
@@ -1220,6 +1264,8 @@ impl Playback {
             input,
             duration,
             start,
+            regular_local: !entry.direct
+                && std::fs::metadata(&*entry.row.path).is_ok_and(|m| m.is_file()),
             video,
             audio,
             subtitle,
@@ -1266,6 +1312,7 @@ impl Playback {
         self.seek_with_kind(time, false)
     }
     fn seek_with_kind(&mut self, time: f64, preview: bool) -> Result<(), ffmpeg::Error> {
+        self.retargetable_demux = false;
         self.scrub_preview = None;
         if !time.is_finite() {
             return Err(ffmpeg::Error::InvalidData);
@@ -1684,7 +1731,7 @@ impl Playback {
         if request.source != self.epoch || self.seek_control.newer_than(request) {
             return;
         }
-        self.active_seek = None;
+        let previous = self.active_seek.take();
         let Some(file) = self.file.as_ref() else {
             self.seek_control.settle(request, Err(()));
             return;
@@ -1701,19 +1748,37 @@ impl Playback {
             self.seek_control.settle(request, Err(()));
             return;
         }
-        let reusable = !request.preview && self.scrub_preview.as_ref().is_some_and(|p| {
-            p.pts + 0.0001 < target && (p.target - target).abs() <= 0.250
-                && file.external_audio.is_none() && file.external_subtitle.is_none()
+        let reuse_allowed = seekable_video
+            && !request.preview
+            && self.pause_read_cut.is_none()
+            && file.external_audio.is_none()
+            && file.external_subtitle.is_none();
+        let from_preview = reuse_allowed && self.scrub_preview.as_ref().is_some_and(|p| {
+            p.pts + 0.0001 < target && file.same_seek_cut(p.target, target)
         });
-        if reusable {
-            // Nothing was decoded or consumed beyond the shown preview frame.
-            // Keep DPB references and advance to the exact released target.
+        let from_pending = reuse_allowed
+            && file.regular_local
+            && self.retargetable_demux
+            && previous.is_some_and(|prior| {
+                !prior.preview && prior.source == request.source && target >= self.floor
+                    && file.same_seek_cut(self.floor, target)
+            });
+        let can_retarget_again = file.regular_local;
+        if from_preview || from_pending {
+            // The current decoder cannot have passed the new floor: either
+            // it is parked at a real earlier preview frame, or the previous
+            // forward target has not yet consumed its exact first frame.
+            // Keep the same codec/DPB state but publish only in a fresh epoch.
+            if from_pending {
+                self.seek_forward_reused = self.seek_forward_reused.saturating_add(1);
+            }
             self.scrub_preview = None;
             self.invalidate_presented();
             self.floor = target;
             self.anchor = (Instant::now(), target);
             self.begin_preroll();
             self.active_seek = Some(request);
+            self.retargetable_demux = can_retarget_again;
             return;
         }
         match self.seek_with_kind(target, request.preview) {
@@ -1721,6 +1786,7 @@ impl Playback {
                 self.status.clear();
                 if seekable_video {
                     self.active_seek = Some(request);
+                    self.retargetable_demux = !request.preview;
                 } else {
                     self.seek_control
                         .settle(request, Ok((None, self.present_epoch)));
@@ -1864,6 +1930,9 @@ impl Playback {
                                     preroll.submitted = true;
                                 }
                                 if seeking.is_some() {
+                                    // Even if a newer ticket races this submission,
+                                    // the candidate frame has already left the decoder.
+                                    self.retargetable_demux = false;
                                     seek_result = Some(Ok(pts));
                                 }
                             }
@@ -1872,6 +1941,7 @@ impl Playback {
                         break;
                     }
                     if v.drained {
+                        self.retargetable_demux = false;
                         release_preroll = Some("no-video-frame");
                         if seeking.is_some() {
                             seek_result = Some(Err(()));
@@ -2404,6 +2474,9 @@ impl Playback {
             );
         }
         p.insert("seek-count".into(), self.seek_count.to_string());
+        if self.buffer_diagnostics {
+            p.insert("seek-forward-reused".into(), self.seek_forward_reused.to_string());
+        }
         p.insert("network-pause-interrupts".into(), self.network_pause_interrupts.to_string());
         let probe = &self.audio_clock_probe;
         if probe.enabled {

@@ -384,6 +384,7 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
             .env_remove("MYVID_HEADLESS_TEST")
             .env("MYVID_HWDEC", "software")
             .env("MYVID_CONTROLLER_FRAME_CHILD", "1")
+            .env("MYVID_HW_MEMORY_PROFILE", "1")
             .stdin(Stdio::null())
             .status()
             .unwrap();
@@ -522,17 +523,58 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
     assert!((13.49..13.55).contains(&prop(&preview, "seek-target").parse().unwrap()));
     assert_eq!(prop(&preview, "pause"), "yes");
 
-    player.command("seek", "75", "absolute-percent+exact");
+    player.command("seek", "80", "absolute-percent+exact");
     let exact = player.wait("a separate accurate release", |state| {
         prop(state, "seek-outcome") == "presented" && count(state, "seek-ticket") > preview_ticket
     });
     let release_frame = next_video().expect("exact release must deliver an actual frame");
-    assert!((13.49..13.56).contains(&release_frame), "real exact frame PTS {release_frame}");
+    assert!((14.39..14.46).contains(&release_frame), "real exact frame PTS {release_frame}");
     assert!(count(&exact, "seek-frame-epoch") > preview_epoch);
     assert_eq!(count(&exact, "seek-count"), count(&preview, "seek-count"),
-        "same-target release should decode forward from the preview, not repeat the demux seek");
+        "same indexed GOP release shifted 0.9s should reuse the existing decoder");
     eprintln!("drag preview at {keyframe:.3}s, exact release at {release_frame:.3}s, both in {:.1}ms",
         preview_start.elapsed().as_secs_f64() * 1_000.0);
+
+    // Cross a different indexed keyframe: seek again rather than needlessly
+    // decoding the whole previous GOP to get to the immediate new cut.
+    player.command("seek", "55", "absolute-percent+preview");
+    let earlier = player.wait("preview before a keyframe boundary", |state| {
+        prop(state, "seek-outcome") == "preview" && count(state, "seek-ticket") > preview_ticket
+    });
+    assert!(next_video().is_some_and(|pts| pts.abs() < 0.030));
+    player.command("seek", "58", "absolute-percent+exact");
+    let next_gop = player.wait("an exact frame on the next indexed GOP", |state| {
+        prop(state, "seek-outcome") == "presented" && count(state, "seek-ticket") > count(&earlier, "seek-ticket")
+    });
+    assert!(next_video().is_some_and(|pts| (10.44..10.49).contains(&pts)));
+    assert_eq!(count(&next_gop, "seek-count"), count(&earlier, "seek-count") + 1);
+
+    // Supersede an in-flight exact seek only after the native demuxer
+    // admitted its first target. Both targets are inside the same long GOP.
+    let baseline_count = count(&next_gop, "seek-count");
+    let baseline_reuse = count(&next_gop, "seek-forward-reused");
+    player.command("seek", "9.60", "absolute+exact");
+    let admitted_deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let now = player.snapshot();
+        assert_eq!(prop(&now, "seek-outcome"), "working", "missed pending seek: {now}");
+        if count(&now, "seek-count") > baseline_count {
+            break;
+        }
+        assert!(Instant::now() < admitted_deadline);
+        thread::sleep(Duration::from_micros(100));
+    }
+    let retargeted = Instant::now();
+    player.command("seek", "9.74", "absolute+exact");
+    let forward = player.wait("superseding exact forward target", |state| {
+        prop(state, "seek-outcome") == "presented"
+            && prop(state, "time-pos").parse::<f64>().is_ok_and(|p| (9.765..9.790).contains(&p))
+    });
+    let pts = next_video().expect("retargeted seek must deliver a native frame");
+    assert!((9.74..9.79).contains(&pts));
+    assert_eq!(count(&forward, "seek-count"), baseline_count + 1);
+    assert_eq!(count(&forward, "seek-forward-reused"), baseline_reuse + 1);
+    eprintln!("same indexed GOP shifted release decoded {release_frame:.3}s without re-seek; next indexed GOP sought, in-flight final decoded {pts:.3}s after {:.1}ms", retargeted.elapsed().as_secs_f64() * 1000.0);
 
 }
 
