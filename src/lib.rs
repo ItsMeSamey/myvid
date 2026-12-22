@@ -485,6 +485,28 @@ fn poll_player(p: &mut Player) {
 mod tests {
     use super::*;
     #[test]
+    fn subtitle_credentials_are_escaped_and_reject_header_injection() {
+        let auth = SubtitleAuth {
+            key: "test-key".into(),
+            token: "test-token".into(),
+        };
+        let body = serde_json::json!({"username":"test","password":"quote\"\\line\n"});
+        let config = subtitle_curl_config(&auth, Some(&body)).unwrap();
+        assert!(config.contains("Api-Key: test-key"));
+        assert!(config.contains("Authorization: Bearer test-token"));
+        let encoded = config
+            .lines()
+            .find_map(|line| line.strip_prefix("data = "))
+            .unwrap();
+        let decoded: String = serde_json::from_str(encoded).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&decoded).unwrap(), body);
+        let invalid = SubtitleAuth {
+            key: "key\nheader = evil".into(),
+            token: String::new(),
+        };
+        assert!(subtitle_curl_config(&invalid, None).is_err());
+    }
+    #[test]
     fn hash_known_value() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
         std::fs::create_dir_all(&root).unwrap();
@@ -547,14 +569,8 @@ fn api(args: &[&str]) -> Result<Value, String> {
         .clone();
     api_with(&a, args, None)
 }
-fn api_with(a: &SubtitleAuth, args: &[&str], body: Option<&Value>) -> Result<Value, String> {
-    if a.key.is_empty() {
-        return Err(
-            "OpenSubtitles application key required. Open Account in the subtitle dialog.".into(),
-        );
-    }
+fn subtitle_curl_config(a: &SubtitleAuth, body: Option<&Value>) -> Result<String, String> {
     let key = &a.key;
-    use std::io::Write;
     let mut headers = vec![
         format!("Api-Key: {key}"),
         "User-Agent: myvid v0.1.0".into(),
@@ -566,6 +582,24 @@ fn api_with(a: &SubtitleAuth, args: &[&str], body: Option<&Value>) -> Result<Val
     if headers.iter().any(|h| h.contains(['\r', '\n', '"', '\\'])) {
         return Err("Invalid OpenSubtitles credential".into());
     }
+    let mut config = String::new();
+    for header in headers {
+        config.push_str(&format!("header = \"{header}\"\n"));
+    }
+    if let Some(body) = body {
+        let data = serde_json::to_string(&body.to_string()).map_err(|e| e.to_string())?;
+        config.push_str(&format!("data = {data}\n"));
+    }
+    Ok(config)
+}
+fn api_with(a: &SubtitleAuth, args: &[&str], body: Option<&Value>) -> Result<Value, String> {
+    if a.key.is_empty() {
+        return Err(
+            "OpenSubtitles application key required. Open Account in the subtitle dialog.".into(),
+        );
+    }
+    use std::io::Write;
+    let config = subtitle_curl_config(a, body)?;
     let mut child = Command::new("curl")
         .args([
             "--silent",
@@ -583,13 +617,9 @@ fn api_with(a: &SubtitleAuth, args: &[&str], body: Option<&Value>) -> Result<Val
         .spawn()
         .map_err(|e| e.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
-        for header in headers {
-            writeln!(stdin, "header = \"{header}\"").map_err(|e| e.to_string())?;
-        }
-        if let Some(body) = body {
-            let data = serde_json::to_string(&body.to_string()).map_err(|e| e.to_string())?;
-            writeln!(stdin, "data = {data}").map_err(|e| e.to_string())?;
-        }
+        stdin
+            .write_all(config.as_bytes())
+            .map_err(|e| e.to_string())?;
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&out.stdout)

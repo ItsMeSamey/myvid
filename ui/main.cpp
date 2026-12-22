@@ -190,7 +190,7 @@ void main(){
  }
 };
 class Video:public QOpenGLWidget{
- mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;QSize source;double aspect=0;int strip=0;QRect popup;bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;
+ mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;QSize source;double aspect=0;int strip=0;QRect popup;std::atomic_bool presentationQueued{false};bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;
  void syncState(){if(!worker)return;auto w=worker;auto size=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));auto d=devicePixelRatioF();auto a=ambient;auto s=source;auto ar=aspect;auto st=strip;auto p=popup;QMetaObject::invokeMethod(w,[=]{w->target=size;w->dpr=d;w->ambient=a;w->source=s;w->aspect=ar;w->strip=st;w->popupRegion=p;w->request();},Qt::QueuedConnection);}
 public:
  Video(mpv_handle* handle):h(handle){QSurfaceFormat f;f.setDepthBufferSize(0);f.setStencilBufferSize(0);f.setSamples(0);setFormat(f);setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::PartialUpdate);}
@@ -206,11 +206,12 @@ public:
   if(worker)return;
   makeCurrent();auto ctx=new QOpenGLContext;ctx->setFormat(context()->format());ctx->setShareContext(context());if(!ctx->create()){delete ctx;doneCurrent();qWarning("Cannot create shared rendering context");return;}
   surface=new QOffscreenSurface;surface->setFormat(ctx->format());surface->create();doneCurrent();
-  worker=new RenderWorker(h);worker->ctx=ctx;worker->surface=surface;worker->ready=[this]{QMetaObject::invokeMethod(this,[this]{update();},Qt::QueuedConnection);};
+  worker=new RenderWorker(h);worker->ctx=ctx;worker->surface=surface;worker->ready=[this]{if(!presentationQueued.exchange(true))QMetaObject::invokeMethod(this,[this]{update();},Qt::QueuedConnection);};
   ctx->moveToThread(&thread);worker->moveToThread(&thread);connect(&thread,&QThread::finished,worker,&QObject::deleteLater);thread.start();QMetaObject::invokeMethod(worker,[this,w=worker]{if(w->ctx->makeCurrent(w->surface)){w->initializeRenderer();w->ctx->doneCurrent();}bool ok=w->render!=nullptr;QMetaObject::invokeMethod(this,[this,ok]{if(!ok){qWarning("Cannot initialize renderer");return;}initialized=true;syncState();if(onReady){auto cb=std::move(onReady);cb();}},Qt::QueuedConnection);},Qt::QueuedConnection);
  }
  void resizeGL(int,int)override{syncState();}
  void paintGL()override{
+  presentationQueued.store(false);
   if(!worker||!initialized){auto gl=context()->functions();gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
   std::unique_lock<std::mutex> lock(worker->mutex,std::try_to_lock);if(!lock.owns_lock()){scheduleRetry();return;}
   auto gl=context()->extraFunctions();if(!worker->frame||!worker->fence){scheduleRetry();return;}
@@ -221,7 +222,7 @@ public:
   if(worker->consumerFence)gl->glDeleteSync(worker->consumerFence);
   worker->consumerFence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();
  }
- void scheduleRetry(){if(!retry){retry=true;QTimer::singleShot(2,this,[this]{retry=false;update();});}}
+ void scheduleRetry(){if(!retry){retry=true;QTimer::singleShot(5,this,[this]{retry=false;update();});}}
 };
 class FrostBar:public QWidget{public:using QWidget::QWidget;protected:void paintEvent(QPaintEvent*)override{QPainter p(this);auto c=palette().color(QPalette::Window);c.setAlpha(205);p.fillRect(rect(),c);}};
 class Window:public QMainWindow{
@@ -340,7 +341,7 @@ class Window:public QMainWindow{
   connect(style,&QCheckBox::toggled,pop,[this](bool on){cmd("set","sub-ass-override",on?"force":"scale");});
   connect(reset,&QPushButton::clicked,pop,[=]{size->setValue(85);pos->setValue(100);delay->setValue(0);style->setChecked(false);});
   draw();placePopup(pop,videoHost->mapToGlobal(QPoint(videoHost->width()-pop->sizeHint().width()/2-12,videoHost->height()-bar->height())));
-  if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{if(!sampleSubtitle->isVisible()){QCoreApplication::exit(9);return;}pos->setValue(100);int before=sampleSubtitle->y();size->setValue(150);pos->setValue(65);if(sampleSubtitle->y()>=before){QCoreApplication::exit(9);return;}grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));delay->setValue(0.2);style->setChecked(true);closeInline();});
+  if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{if(!sampleSubtitle->isVisible()){QCoreApplication::exit(9);return;}pos->setValue(100);int before=sampleSubtitle->y();size->setValue(150);pos->setValue(65);if(sampleSubtitle->y()>=before){QCoreApplication::exit(9);return;}sampleSubtitle->grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));delay->setValue(0.2);style->setChecked(true);closeInline();});
  }
  void positionBar(){if(!bar)return;bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();if(inlinePopup)inlinePopup->raise();if(video)video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,videoHost->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}updateSample();}
  void resizeEvent(QResizeEvent* e)override{if(inlinePopup)closeInline();QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
