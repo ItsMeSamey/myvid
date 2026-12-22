@@ -49,8 +49,7 @@ fn software_worker_budget(
     // Limit the extra context to the measured workload. Keep tiny, unknown,
     // oversized (e.g. 4K), still, single-core and unverified codecs at one.
     let fps_floor = match format {
-        Id::H264 => 29.0,
-        Id::HEVC => 23.0,
+        Id::H264 | Id::HEVC => 23.0,
         _ => return 1,
     };
     let area = i64::from(width) * i64::from(height);
@@ -1340,11 +1339,13 @@ mod software_worker_tests {
     #[test]
     fn frame_worker_budget_is_bounded_and_requires_a_measured_pipeline() {
         assert_eq!(software_worker_budget(Id::H264, 1920, 1080, 60.0, 2, true, true), 2);
+        assert_eq!(software_worker_budget(Id::H264, 1920, 1080, 24000.0 / 1001.0, 2, true, true), 2);
+        assert_eq!(software_worker_budget(Id::H264, 1920, 1080, 24.0, 2, true, true), 2);
         assert_eq!(software_worker_budget(Id::HEVC, 1080, 1920, 24.0, 32, true, true), 2);
         for (codec, w, h, fps, cores, available, layout) in [
             (Id::H264, 1920, 1080, 60.0, 1, true, true),
             (Id::HEVC, 1920, 1080, 60.0, 16, false, true),
-            (Id::H264, 1920, 1080, 24.0, 16, true, true),
+            (Id::H264, 1920, 1080, 22.0, 16, true, true),
             (Id::HEVC, 3840, 2160, 60.0, 16, true, true),
             (Id::H264, 1280, 720, 60.0, 16, true, true),
             (Id::HEVC, 1920, 1080, f64::NAN, 16, true, true),
