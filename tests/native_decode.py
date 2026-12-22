@@ -1,0 +1,20 @@
+"""Verify the independent FFmpeg decoder, optionally with NVIDIA hardware."""
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+(root / ".tmp").mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
+    clip = Path(directory) / "clip.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=640x360:rate=30", "-t", "2",
+                    "-c:v", "libx264", str(clip)], check=True)
+    binary = root / "target/release/myvid-decode"
+    for hardware in (False, True) if os.getenv("MYVID_TEST_CUDA") == "1" else (False,):
+        result = subprocess.check_output([str(binary), str(clip)] + (["--cuda"] if hardware else []), text=True)
+        print(result.strip())
+        assert "frames=60 " in result and f"gpu_frames={60 if hardware else 0} " in result
+        assert "first_pts=Some(0)" in result and "last_pts=Some(30208)" in result
+    assert "libmpv" not in subprocess.check_output(["ldd", str(binary)], text=True)
