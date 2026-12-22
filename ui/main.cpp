@@ -58,33 +58,47 @@ public:
   bool glow=ambient&&source.isValid()&&aspect>0&&(x>1||y>1);
   if(!glow&&!sh){blur.reset();return;}
   // One scratch texture serves both effects, bounded by source and viewport.
-  int sw=qMax(1,(qMin(glow?vw:w,source.isValid()?source.width():w)+47)/48);
-  int bh=glow?qMin(vh,source.height()):0;
+  int sw=qMax(1,(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
+  int bh=glow?qMin(384,qMin(vh,source.height())):0;
   int th=qMax(1,(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
   QSize tiny(sw,th);
   if(!blur||blur->size()!=tiny)blur=std::make_unique<QOpenGLFramebufferObject>(tiny);
   if(!blur->isValid())return;
   auto gl=context()->extraFunctions();
-  auto copy=[&](int l,int b,int r,int t){
-   gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo.fbo);
-   gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,blur->handle());
-   gl->glBlitFramebuffer(l,b,r,t,0,0,sw,th,GL_COLOR_BUFFER_BIT,GL_LINEAR);
-   gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,blur->handle());
-   gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fbo.fbo);
-  };
-  auto stretch=[&](int l,int b,int r,int t){if(r>l&&t>b)gl->glBlitFramebuffer(0,0,sw,th,l,b,r,t,GL_COLOR_BUFFER_BIT,GL_LINEAR);};
   if(glow){
-   copy(x,y,x+vw,y+vh);
-   stretch(0,0,x,h);stretch(x+vw,0,w,h);
-   stretch(x,0,x+vw,y);stretch(x,y+vh,x+vw,h);
+   // Sample only a narrow band inside each edge, not a copy of the scene.
+   // Stretch one row/column along its own edge, then fade to black with distance.
+   int radius=qMax(1,qMin(int(160*devicePixelRatioF()),qMin(vw,vh)/3));
+   int band=qMax(1,qMin(vw,vh)/12);
+   auto edge=[&](int l,int b,int r,int t,int dl,int db,int dr,int dt,int tw,int th){
+    if(dr<=dl||dt<=db)return;
+    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo.fbo);
+    gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,blur->handle());
+    gl->glBlitFramebuffer(l,b,r,t,0,0,tw,th,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,blur->handle());
+    gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fbo.fbo);
+    gl->glBlitFramebuffer(0,0,tw,th,dl,db,dr,dt,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+   };
+   int gx=qMin(x,radius),gy=qMin(y,radius);
+   int gr=qMin(w-x-vw,radius),gt=qMin(h-y-vh,radius);
+   int samplesX=qMin(sw,8),samplesY=qMin(th,8);
+   edge(x,y,x+band,y+vh,x-gx,y,x,y+vh,1,samplesY);
+   edge(x+vw-band,y,x+vw,y+vh,x+vw,y,x+vw+gr,y+vh,1,samplesY);
+   edge(x,y,x+vw,y+band,x,y-gy,x+vw,y,samplesX,1);
+   edge(x,y+vh-band,x+vw,y+vh,x,y+vh,x+vw,y+vh+gt,samplesX,1);
    gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
    QOpenGLPaintDevice device(QSize(w,h));
    QPainter painter(&device);
-   QColor shade(0,0,0,224);
-   painter.fillRect(QRect(0,0,x,h),shade);
-   painter.fillRect(QRect(x+vw,0,w-x-vw,h),shade);
-   painter.fillRect(QRect(x,0,vw,h-y-vh),shade);
-   painter.fillRect(QRect(x,h-y,vw,y),shade);
+   auto fade=[&](QRect rect,QPointF near,QPointF far){
+    if(rect.isEmpty())return;
+    QLinearGradient g(near,far);g.setColorAt(0,QColor(0,0,0,205));g.setColorAt(0.35,QColor(0,0,0,230));g.setColorAt(0.75,QColor(0,0,0,251));g.setColorAt(1,Qt::black);
+    painter.fillRect(rect,g);
+   };
+   int top=h-y-vh,bottom=h-y;
+   fade(QRect(x-gx,top,gx,vh),QPointF(x,0),QPointF(x-gx,0));
+   fade(QRect(x+vw,top,gr,vh),QPointF(x+vw,0),QPointF(x+vw+gr,0));
+   fade(QRect(x,top-gt,vw,gt),QPointF(0,top),QPointF(0,top-gt));
+   fade(QRect(x,bottom,vw,gy),QPointF(0,bottom),QPointF(0,bottom+gy));
    painter.end();
   }
   if(sh){
@@ -253,7 +267,7 @@ public:
     if(qEnvironmentVariableIsSet("MYVID_TEST_SCREENSHOT")){grab().save(qEnvironmentVariable("MYVID_TEST_SCREENSHOT"));}
     if(qEnvironmentVariableIsSet("MYVID_TEST_MENU")){QPointF pt(100,100);QMouseEvent right(QEvent::MouseButtonRelease,pt,video->mapToGlobal(pt.toPoint()),Qt::RightButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);}
     QTimer::singleShot(1200,this,[this,elapsed]{
-     bool ok=get("time-pos").toDouble()>2&&get("speed").toDouble()>1.29&&get("sub-delay").toDouble()>0.19&&get("saturation").toDouble()==15&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
+     bool ok=get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&get("sub-delay").toDouble()>0.19&&get("saturation").toDouble()==15&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
      fprintf(stderr,"SELFTEST %d position=%s hwdec=%s video=%s audio=%s subtitle=%s speed=%s delay=%s saturation=%s pitch=%s\n",ok,qPrintable(get("time-pos")),qPrintable(get("hwdec-current")),qPrintable(get("video-params/w")),qPrintable(get("audio-codec")),qPrintable(get("sid")),qPrintable(get("speed")),qPrintable(get("sub-delay")),qPrintable(get("saturation")),qPrintable(get("audio-pitch-correction")));
      delete elapsed;QCoreApplication::exit(ok?0:2);
     });
