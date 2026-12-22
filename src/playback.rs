@@ -121,6 +121,7 @@ struct Audio {
     drained: bool,
     sink: Option<RealtimeAudioSink>,
     reconnect_audio_at: Option<Instant>,
+    audio_not_writable_since: Option<Instant>,
     last_write: Option<(Instant, f64)>,
 }
 pub struct BitmapCue {
@@ -420,6 +421,7 @@ impl Audio {
             drained: false,
             sink: None,
             reconnect_audio_at: None,
+            audio_not_writable_since: None,
             last_write: None,
         })
     }
@@ -556,7 +558,8 @@ impl Audio {
             self.sink = RealtimeAudioSink::new().ok();
         }
         match self.sink.as_mut().ok_or(()).and_then(|sink| sink.try_write(bytes)) {
-            Ok(n) if n > 0 => {
+            Ok(n @ 1..) => {
+                self.audio_not_writable_since = None;
                 let played = (n / 8) as u64;
                 let end = *pts + played as f64 * speed / 48_000.0;
                 if measure_clock {
@@ -569,8 +572,21 @@ impl Audio {
                 }
                 Ok(Some((played, played)))
             }
-            Ok(0) if at - *pts < 0.090 * speed => Ok(None),
-            _ => {
+            Ok(0) if now.duration_since(*self.audio_not_writable_since.get_or_insert(now))
+                < Duration::from_secs(2) => {
+                if at - *pts < 0.090 * speed {
+                    return Ok(None);
+                }
+                // A connecting or full Pulse stream is not a failed stream.
+                // Discard only the stale PCM: reconnecting here can keep
+                // late/interleaved audio from ever completing its handshake.
+                self.next = None;
+                Ok(Some((0, remaining)))
+            }
+            // Recover from genuine errors or a daemon that has accepted no
+            // samples for a bounded interval of continuously active playback.
+            Ok(0) | Err(()) => {
+                self.audio_not_writable_since = None;
                 self.sink = None;
                 self.last_write = None;
                 self.reconnect_audio_at = Some(now + Duration::from_millis(250));
@@ -580,6 +596,7 @@ impl Audio {
         }
     }
     fn cork(&mut self, paused: bool) {
+        self.audio_not_writable_since = None;
         self.last_write = None;
         if self.sink.as_mut().is_some_and(|sink| sink.cork(paused).is_err()) {
             self.sink = None;
@@ -589,6 +606,7 @@ impl Audio {
     fn drop_output(&mut self) {
         self.sink = None;
         self.reconnect_audio_at = None;
+        self.audio_not_writable_since = None;
         self.last_write = None;
         self.next = None;
         self.adjusted = Vec::new();
