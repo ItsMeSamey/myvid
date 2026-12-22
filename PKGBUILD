@@ -1,6 +1,6 @@
 pkgname=myvid
 pkgver=0.1.0
-pkgrel=16
+pkgrel=17
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -18,6 +18,7 @@ build() {
 check() {
   cd "$startdir"
   cargo test --locked
+  python tests/streams.py
   MYVID_TEST_BIN="$startdir/build/myvid" python tests/playback.py
 }
 package() {

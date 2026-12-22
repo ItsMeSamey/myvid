@@ -12,7 +12,3 @@ sed -i "s|^Exec=myvid %U$|Exec=\"$HOME/.local/bin/myvid\" %U|" "$data/applicatio
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$data/applications"
 fi
-install -Dm644 stream.ts "$data/myvid/stream.ts"
-install -Dm644 progressive.ts "$data/myvid/progressive.ts"
-install -Dm644 transport/restream.ts "$data/myvid/transport/restream.ts"
-install -Dm644 transport/zipstream.ts "$data/myvid/transport/zipstream.ts"
