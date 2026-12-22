@@ -13,6 +13,7 @@ extern "C" {
     fn mpv_create() -> Handle;
     fn mpv_initialize(h: Handle) -> c_int;
     fn mpv_set_option_string(h: Handle, k: *const c_char, v: *const c_char) -> c_int;
+    fn mpv_command_async(h: Handle, id: u64, args: *const *const c_char) -> c_int;
     fn mpv_command(h: Handle, args: *const *const c_char) -> c_int;
     fn mpv_get_property_string(h: Handle, k: *const c_char) -> *mut c_char;
     fn mpv_free(p: *mut c_void);
@@ -159,7 +160,13 @@ pub extern "C" fn my_cmd(
     if !c.is_empty() {
         args.push(&c)
     }
-    command(player(p).h, &args)
+    let a: Vec<_> = args.iter().map(|s| cs(s)).collect();
+    let ptrs: Vec<_> = a
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(ptr::null()))
+        .collect();
+    unsafe { mpv_command_async(player(p).h, 0, ptrs.as_ptr()) }
 }
 #[no_mangle]
 pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
