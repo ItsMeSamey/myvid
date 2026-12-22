@@ -2,6 +2,8 @@
 #include <QOpenGLWidget>
 #include <atomic>
 #include <QOpenGLContext>
+#include <QOffscreenSurface>
+#include <mutex>
 
 #include <QOpenGLFunctions>
 #include <QOpenGLExtraFunctions>
@@ -28,20 +30,30 @@ char* my_sub_search(const char*,const char*,const char*,const char*,const char*,
 char* my_sub_download(const char*); char* my_sub_configure(const char*,const char*,const char*);
 }
 static QString take(char* p){QString s=QString::fromUtf8(p);my_free(p);return s;}
-class Video:public QOpenGLWidget{
- mpv_handle* h; mpv_render_context* render=nullptr; std::atomic_bool queued{false}; std::unique_ptr<QOpenGLFramebufferObject> blur; std::unique_ptr<QOpenGLFramebufferObject> history[4]; QElapsedTimer ambientClock; bool resetHistory=false; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; GLuint gpuQueries[4]{}; int gpuIndex=0,gpuCount=0; quint64 gpuTotal=0; bool gpuPending[4]{}; QRect popupRegion; int strip=0; bool ambient=true; QSize source; double aspect=0;
- static void* proc(void*,const char* n){return reinterpret_cast<void*>(QOpenGLContext::currentContext()->getProcAddress(n));}
- static void updated(void* p){auto v=static_cast<Video*>(p);if(!v->queued.exchange(true))QMetaObject::invokeMethod(v,[v]{v->update();},Qt::QueuedConnection);}
+class RenderWorker:public QObject{
 public:
- Video(mpv_handle* h):QOpenGLWidget(),h(h){QSurfaceFormat f;f.setDepthBufferSize(0);f.setStencilBufferSize(0);f.setSamples(0);setFormat(f);setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);}
- void resetAmbient(){resetHistory=true;update();}
- void setAmbient(bool on){if(ambient!=on){ambient=on;update();}}
- void videoSize(QSize size,double a){if(source!=size||aspect!=a){source=size;aspect=a;update();}}
- void blurPopup(QRect r){if(popupRegion!=r){popupRegion=r;update();}}
- void blurStrip(int h){if(strip!=h){strip=h;update();}}
- ~Video(){if(render){makeCurrent();blur.reset();for(auto& f:history)f.reset();effect.reset();vao.destroy();if(gpuQueries[0])context()->extraFunctions()->glDeleteQueries(4,gpuQueries);mpv_render_context_set_update_callback(render,nullptr,nullptr);mpv_render_context_free(render);doneCurrent();}}
- void initializeGL() override{}
- void prepare(){if(render||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))return;makeCurrent();initializeRenderer();doneCurrent();update();}
+ mpv_handle* h; mpv_render_context* render=nullptr;  std::unique_ptr<QOpenGLFramebufferObject> blur; std::unique_ptr<QOpenGLFramebufferObject> history[4]; QElapsedTimer ambientClock; bool resetHistory=false; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; GLuint gpuQueries[4]{}; int gpuIndex=0,gpuCount=0; quint64 gpuTotal=0; bool gpuPending[4]{}; QRect popupRegion; int strip=0; bool ambient=true; QSize source; double aspect=0;
+
+ QOpenGLContext* ctx=nullptr;QOffscreenSurface* surface=nullptr;std::unique_ptr<QOpenGLFramebufferObject> frame;
+ std::atomic_bool pending{false};std::atomic_bool stopped{false};std::mutex mutex;GLsync fence=nullptr,consumerFence=nullptr;double dpr=1;QSize target;std::function<void()> ready;
+ QOpenGLContext* context(){return ctx;}
+ static void* proc(void*,const char* n){return reinterpret_cast<void*>(QOpenGLContext::currentContext()->getProcAddress(n));}
+ static void updated(void* p){static_cast<RenderWorker*>(p)->request();}
+ explicit RenderWorker(mpv_handle* handle):h(handle){}
+ void request(){if(stopped||pending.exchange(true))return;QMetaObject::invokeMethod(this,[this]{pending=false;renderNext();},Qt::QueuedConnection);}
+ void renderNext(){
+  if(stopped||!ctx||!surface||target.isEmpty())return;
+  std::unique_lock<std::mutex> lock(mutex,std::try_to_lock);if(!lock.owns_lock()){QTimer::singleShot(2,this,[this]{request();});return;}
+  if(!ctx->makeCurrent(surface))return;
+  auto gl=ctx->extraFunctions();
+  if(consumerFence){auto state=gl->glClientWaitSync(consumerFence,0,0);if(state==GL_TIMEOUT_EXPIRED){ctx->doneCurrent();QTimer::singleShot(2,this,[this]{request();});return;}gl->glDeleteSync(consumerFence);consumerFence=nullptr;}
+  if(fence){auto state=gl->glClientWaitSync(fence,0,0);if(state==GL_TIMEOUT_EXPIRED){ctx->doneCurrent();QTimer::singleShot(2,this,[this]{request();});return;}gl->glDeleteSync(fence);fence=nullptr;}
+  if(!render)initializeRenderer();
+  if(!frame||frame->size()!=target)frame=std::make_unique<QOpenGLFramebufferObject>(target);
+  if(frame->isValid()){frame->bind();drawFrame();fence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();}
+  ctx->doneCurrent();lock.unlock();if(ready)ready();
+ }
+ void cleanup(){stopped=true;if(ctx&&ctx->makeCurrent(surface)){auto gl=ctx->extraFunctions();if(fence)gl->glDeleteSync(fence);if(consumerFence)gl->glDeleteSync(consumerFence);frame.reset();blur.reset();for(auto& f:history)f.reset();effect.reset();vao.destroy();if(gpuQueries[0])gl->glDeleteQueries(4,gpuQueries);if(render){mpv_render_context_set_update_callback(render,nullptr,nullptr);mpv_render_context_free(render);render=nullptr;}ctx->doneCurrent();}delete ctx;ctx=nullptr;}
  void initializeRenderer(){
   mpv_opengl_init_params gl{proc,nullptr};
   mpv_render_param params[]={{MPV_RENDER_PARAM_API_TYPE,(void*)MPV_RENDER_API_TYPE_OPENGL},{MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,&gl},{MPV_RENDER_PARAM_INVALID,nullptr}};
@@ -74,16 +86,15 @@ void main(){
 )")&&effect->link();
   if(!ok){fprintf(stderr,"shader %s\n",qPrintable(effect->log()));effect.reset();}else vao.create();
  }
- void paintGL() override{
-  queued.store(false);
+ void drawFrame(){
   if(!render){auto f=context()->functions();f->glClearColor(0,0,0,1);f->glClear(GL_COLOR_BUFFER_BIT);return;}
-  mpv_opengl_fbo fbo{int(defaultFramebufferObject()),int(width()*devicePixelRatioF()),int(height()*devicePixelRatioF()),0};int flip=1,block=0;
+  mpv_opengl_fbo fbo{int(frame->handle()),frame->width(),frame->height(),0};int flip=1,block=0;
   mpv_render_param params[]={{MPV_RENDER_PARAM_OPENGL_FBO,&fbo},{MPV_RENDER_PARAM_FLIP_Y,&flip},{MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,&block},{MPV_RENDER_PARAM_INVALID,nullptr}};
   mpv_render_context_render(render,params);
   if(resetHistory){for(auto& f:history)f.reset();ambientClock.invalidate();resetHistory=false;}
   int w=fbo.w,h=fbo.h;
   if(w<=0||h<=0)return;
-  int sh=qBound(0,int(strip*devicePixelRatioF()),h);
+  int sh=qBound(0,int(strip*dpr),h);
   int vw=w,vh=h;
   if(aspect>0&&source.isValid()){
    if(double(w)/h>aspect)vw=qBound(1,qRound(h*aspect),w);
@@ -93,9 +104,9 @@ void main(){
   bool glow=ambient&&source.isValid()&&aspect>0&&(x>1||y>1);
   if(!glow&&!sh&&popupRegion.isEmpty()){blur.reset();for(auto& f:history)f.reset();ambientClock.invalidate();return;}
   // One scratch texture serves both effects, bounded by source and viewport.
-  int sw=qMax(qMax(1,(int(popupRegion.width()*devicePixelRatioF())+47)/48),(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
+  int sw=qMax(qMax(1,(int(popupRegion.width()*dpr)+47)/48),(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
   int bh=glow?qMin(384,qMin(vh,source.height())):0;
-  int th=qMax(qMax(1,(int(popupRegion.height()*devicePixelRatioF())+47)/48),(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
+  int th=qMax(qMax(1,(int(popupRegion.height()*dpr)+47)/48),(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
   QSize tiny(sw,th);
   if(!blur||blur->size()!=tiny)blur=std::make_unique<QOpenGLFramebufferObject>(tiny);
   if(!blur->isValid())return;
@@ -152,7 +163,7 @@ void main(){
    gl->glBindTexture(GL_TEXTURE_2D,0);
   };
   if(glow){
-   int radius=qMax(1,qMin(int(360*devicePixelRatioF()),qMin(vw,vh)*2/3));
+   int radius=qMax(1,qMin(int(360*dpr),qMin(vw,vh)*2/3));
    int band=qMax(1,qMin(vw,vh)/12);
    int gx=qMin(x,radius),gy=qMin(y,radius),gr=qMin(w-x-vw,radius),gt=qMin(h-y-vh,radius);
    int sx=qMin(sw,8),sy=qMin(th,8);
@@ -162,7 +173,7 @@ void main(){
    draw(x,y+vh-band,x+vw,y+vh,x,y+vh,x+vw,y+vh+gt,sx,1,4);
   }
   if(!popupRegion.isEmpty()){
-   double d=devicePixelRatioF();QRect r(qRound(popupRegion.x()*d),qRound(popupRegion.y()*d),qRound(popupRegion.width()*d),qRound(popupRegion.height()*d));r=r.intersected(QRect(0,0,w,h));
+   double d=dpr;QRect r(qRound(popupRegion.x()*d),qRound(popupRegion.y()*d),qRound(popupRegion.width()*d),qRound(popupRegion.height()*d));r=r.intersected(QRect(0,0,w,h));
    if(!r.isEmpty())draw(r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),qMin(sw,qMax(1,(r.width()+47)/48)),qMin(th,qMax(1,(r.height()+47)/48)),0);
   }
   if(sh){
@@ -174,6 +185,38 @@ void main(){
   if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==20){fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d\n",total/20000.0,sw,th);count=0;total=0;}}
   gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
  }
+};
+class Video:public QOpenGLWidget{
+ mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;QSize source;double aspect=0;int strip=0;QRect popup;bool retry=false;
+ void syncState(){if(!worker)return;auto w=worker;auto size=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));auto d=devicePixelRatioF();auto a=ambient;auto s=source;auto ar=aspect;auto st=strip;auto p=popup;QMetaObject::invokeMethod(w,[=]{w->target=size;w->dpr=d;w->ambient=a;w->source=s;w->aspect=ar;w->strip=st;w->popupRegion=p;w->request();},Qt::QueuedConnection);}
+public:
+ Video(mpv_handle* handle):h(handle){QSurfaceFormat f;f.setDepthBufferSize(0);f.setStencilBufferSize(0);f.setSamples(0);setFormat(f);setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::PartialUpdate);}
+ void resetAmbient(){if(worker)QMetaObject::invokeMethod(worker,[w=worker]{w->resetHistory=true;w->request();},Qt::QueuedConnection);}
+ void setAmbient(bool on){if(ambient!=on){ambient=on;syncState();}}
+ void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;syncState();}}
+ void blurPopup(QRect r){if(popup!=r){popup=r;syncState();}}
+ void blurStrip(int h){if(strip!=h){strip=h;syncState();}}
+ ~Video(){if(worker){QMetaObject::invokeMethod(worker,[w=worker]{w->cleanup();},Qt::BlockingQueuedConnection);thread.quit();thread.wait();delete surface;}}
+ void initializeGL()override{}
+ void prepare(){
+  if(worker||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))return;
+  makeCurrent();auto ctx=new QOpenGLContext;ctx->setFormat(context()->format());ctx->setShareContext(context());if(!ctx->create()){delete ctx;doneCurrent();return;}
+  surface=new QOffscreenSurface;surface->setFormat(ctx->format());surface->create();doneCurrent();
+  worker=new RenderWorker(h);worker->ctx=ctx;worker->surface=surface;worker->ready=[this]{QMetaObject::invokeMethod(this,[this]{update();},Qt::QueuedConnection);};
+  ctx->moveToThread(&thread);worker->moveToThread(&thread);connect(&thread,&QThread::finished,worker,&QObject::deleteLater);thread.start();QMetaObject::invokeMethod(worker,[w=worker]{if(w->ctx->makeCurrent(w->surface)){w->initializeRenderer();w->ctx->doneCurrent();}},Qt::BlockingQueuedConnection);syncState();
+ }
+ void resizeGL(int,int)override{syncState();}
+ void paintGL()override{
+  if(!worker){auto gl=context()->functions();gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
+  std::unique_lock<std::mutex> lock(worker->mutex,std::try_to_lock);if(!lock.owns_lock()){scheduleRetry();return;}
+  auto gl=context()->extraFunctions();if(!worker->frame||!worker->fence){scheduleRetry();return;}
+  auto state=gl->glClientWaitSync(worker->fence,0,0);if(state==GL_TIMEOUT_EXPIRED){scheduleRetry();return;}
+  // FBO names are context-local; attach the shared texture to a temporary read FBO.
+  GLuint read=0;gl->glGenFramebuffers(1,&read);gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,read);gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,worker->frame->texture(),0);gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,defaultFramebufferObject());gl->glBlitFramebuffer(0,0,worker->frame->width(),worker->frame->height(),0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()),GL_COLOR_BUFFER_BIT,GL_LINEAR);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glDeleteFramebuffers(1,&read);
+  if(worker->consumerFence)gl->glDeleteSync(worker->consumerFence);
+  worker->consumerFence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();
+ }
+ void scheduleRetry(){if(!retry){retry=true;QTimer::singleShot(2,this,[this]{retry=false;update();});}}
 };
 class FrostBar:public QWidget{public:using QWidget::QWidget;protected:void paintEvent(QPaintEvent*)override{QPainter p(this);auto c=palette().color(QPalette::Window);c.setAlpha(205);p.fillRect(rect(),c);}};
 class Window:public QMainWindow{
