@@ -63,10 +63,20 @@ fn main() {{
  let args:Vec<_>=std::env::args().collect();
  let p=transport::progressive(args[1].clone(),args[2].clone().into()).unwrap();
  println!("{{}}",p.url);
- std::thread::sleep(std::time::Duration::from_secs(30));
+ use std::io::BufRead;
+ for _ in std::io::stdin().lock().lines() {{
+    let stats=loop {{ if let Some(s)=p.cache_stats(){{ break s; }} std::thread::yield_now(); }};
+    println!("{{}} {{}} {{}} {{}} {{}} {{}} {{}}",stats.allocated_bytes,stats.limit_bytes,
+        stats.source_allocated_bytes,stats.source_valid_bytes,stats.cursor,
+        stats.interval.map_or(0,|r|r.0), stats.interval.map_or(0,|r|r.1));
+ }}
 }}''')
     binary=tmp/"progressive"
     subprocess.run(["rustc","--edition=2021","-Awarnings",str(harness),"-o",str(binary)],check=True)
+    def stats(p):
+        p.stdin.write("stats\n");p.stdin.flush()
+        return list(map(int,p.stdout.readline().split()))
+
     data=bytes(range(256))*4096
     class Slow(http.server.BaseHTTPRequestHandler):
         calls=0
@@ -80,7 +90,7 @@ fn main() {{
             type(self).finished=True
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Slow)
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(tmp/"cache")],stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(tmp/"cache")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         start=time.monotonic();url=p.stdout.readline().strip()
         with urllib.request.urlopen(url,timeout=5) as r:
@@ -113,7 +123,7 @@ fn main() {{
             except (BrokenPipeError,ConnectionResetError):pass
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Interrupted)
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(tmp/"retry-cache")],stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(tmp/"retry-cache")],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         with urllib.request.urlopen(p.stdout.readline().strip(),timeout=5) as r:assert r.read()==data
         assert Interrupted.calls==2
@@ -128,13 +138,18 @@ fn main() {{
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Changed)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     cache=tmp/"changed-cache"
-    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         import http.client
+        url=p.stdout.readline().strip()
         try:
-            with urllib.request.urlopen(p.stdout.readline().strip(),timeout=5) as r:r.read()
+            with urllib.request.urlopen(url,timeout=5) as r:r.read()
         except (urllib.error.HTTPError,http.client.IncompleteRead):
-            assert Changed.calls==2 and cache.read_bytes()==data[:131072]
+            assert Changed.calls==2 and not cache.exists()
+            req=urllib.request.Request(url,headers={"Range":"bytes=0-131071"})
+            with urllib.request.urlopen(req,timeout=3) as prefix:
+                assert prefix.read()==data[:131072]
+            assert Changed.calls==2
         else:raise AssertionError("changed representation was accepted")
         print("PASS changed strong validator cannot append to an admitted prefix")
     finally:p.terminate();p.wait();server.shutdown()
@@ -153,24 +168,28 @@ fn main() {{
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Prefetch)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     cache=tmp/"prefetch-cache"
-    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         url=p.stdout.readline().strip()
-        limit=4*(1<<20)
-        deadline=time.monotonic()+4
-        while cache.stat().st_size<limit-65536 and time.monotonic()<deadline:time.sleep(.01)
-        idle=cache.stat().st_size
-        time.sleep(.1)
-        assert limit-65536<=idle<=limit and cache.stat().st_size==idle
+        time.sleep(.08)
+        assert Prefetch.calls==0 and stats(p)[2:4]==[0,0] and not cache.exists()
         with urllib.request.urlopen(urllib.request.Request(url,method="HEAD"),timeout=5) as r:
             assert int(r.headers["Content-Length"])==Prefetch.size
-        assert cache.stat().st_size==idle
+        limit=8*(1<<20)
+        deadline=time.monotonic()+4
+        while stats(p)[3]<limit-65536 and time.monotonic()<deadline:time.sleep(.01)
+        idle=stats(p)[3]
+        time.sleep(.1)
+        assert limit-65536<=idle<=limit and stats(p)[3]==idle
+        with urllib.request.urlopen(urllib.request.Request(url,method="HEAD"),timeout=5) as r:
+            assert int(r.headers["Content-Length"])==Prefetch.size
+        assert stats(p)[3]==idle and not cache.exists()
         start=Prefetch.size-145
         req=urllib.request.Request(url,headers={"Range":f"bytes={start}-"})
         with urllib.request.urlopen(req,timeout=5) as r:
             assert r.status==206 and r.read()==bytes(v%256 for v in range(start,Prefetch.size))
         assert Prefetch.calls==1
-        print("PASS progressive idle prefetch is bounded and tail seek advances one upstream GET")
+        print("PASS idle cache allocates and fetches nothing until a reader; 8 MiB bounded prefetch and tail follow one upstream GET")
     finally:p.terminate();p.wait();server.shutdown()
 
     # A verified range must complete before the source supplies its
@@ -208,7 +227,7 @@ fn main() {{
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),RandomSeek)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     cache=tmp/"random-cache"
-    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
         url=p.stdout.readline().strip()
         start,end=(48*(1<<20))+37,(48*(1<<20))+292
@@ -216,9 +235,16 @@ fn main() {{
         with urllib.request.urlopen(req,timeout=3) as r:
             assert r.status==206 and r.read()==bytes(i%256 for i in range(start,end+1))
         assert RandomSeek.requests==[(None,None),(f"bytes={start}-{end}",'"RandomExact"')]
-        assert cache.stat().st_size<=len(RandomSeek.payload)
-        print("PASS far precise range seek skips 48 MiB of undelivered prefix and writes none to spool")
+        assert not cache.exists() and stats(p)[3]<=len(RandomSeek.payload)+(end-start+1)
+        print("PASS far precise range seek skips 48 MiB of undelivered prefix without a spool")
         RandomSeek.changed=True
+        with urllib.request.urlopen(req,timeout=3) as r:
+            assert r.read()==bytes(i%256 for i in range(start,end+1))
+        assert len(RandomSeek.requests)==2
+        print("PASS validated far-range rewind is served entirely from RAM even when the origin changes")
+        start+=1<<20
+        end+=1<<20
+        req=urllib.request.Request(url,headers={"Range":f"bytes={start}-{end}"})
         try:
             urllib.request.urlopen(req,timeout=3).read()
         except urllib.error.HTTPError as error:
@@ -258,7 +284,7 @@ fn main() {{
             except http.client.IncompleteRead as error:assert not error.partial
             else:raise AssertionError("superseded far relay was retained")
             assert len([r for r,_ in RandomSeek.requests if r is None])==1
-            assert cache.stat().st_size<=len(RandomSeek.payload)
+            assert not cache.exists() and stats(p)[3]<=len(RandomSeek.payload)+2*256
             print(f"PASS far-to-far replacement retires idle relay and returns new exact bytes in {elapsed*1000:.0f} ms")
         finally:old.close()
 

@@ -27,6 +27,7 @@ struct Origin {
     released: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     gets: Arc<AtomicUsize>,
+    deny_new_gets: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Origin {
@@ -38,6 +39,7 @@ impl Origin {
         let released = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let gets = Arc::new(AtomicUsize::new(0));
+        let deny_new_gets = Arc::new(AtomicBool::new(false));
         let worker = {
             let (blocked, released, stop, gets) = (
                 blocked.clone(),
@@ -46,6 +48,7 @@ impl Origin {
                 gets.clone(),
             );
             let bytes = Arc::new(bytes);
+            let deny_new_gets = deny_new_gets.clone();
             thread::spawn(move || {
                 thread::scope(|scope| {
                     while !stop.load(Ordering::Acquire) {
@@ -64,9 +67,17 @@ impl Origin {
                             gets.clone(),
                             bytes.clone(),
                         );
+                        let deny_new_gets = deny_new_gets.clone();
                         scope.spawn(move || {
                             let _ = Self::serve(
-                                stream, &bytes, cutoff, &blocked, &released, &stop, &gets,
+                                stream,
+                                &bytes,
+                                cutoff,
+                                &blocked,
+                                &released,
+                                &stop,
+                                &gets,
+                                &deny_new_gets,
                             );
                         });
                     }
@@ -79,6 +90,7 @@ impl Origin {
             released,
             stop,
             gets,
+            deny_new_gets,
             worker: Some(worker),
         }
     }
@@ -91,6 +103,7 @@ impl Origin {
         released: &AtomicBool,
         stop: &AtomicBool,
         gets: &AtomicUsize,
+        deny_new_gets: &AtomicBool,
     ) -> std::io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -120,6 +133,13 @@ impl Origin {
         if !head && !first.starts_with("GET ") {
             return Ok(());
         }
+        if !head {
+            gets.fetch_add(1, Ordering::Relaxed);
+            if deny_new_gets.load(Ordering::Acquire) {
+                write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+        }
         let (start, end) = range.map_or((0, bytes.len() - 1), |(a, b)| {
             (a, b.unwrap_or(bytes.len() - 1).min(bytes.len() - 1))
         });
@@ -140,7 +160,6 @@ impl Origin {
         if head {
             return Ok(());
         }
-        gets.fetch_add(1, Ordering::Relaxed);
         let ready_end = cutoff.max(start).min(end + 1);
         socket.write_all(&bytes[start..ready_end])?;
         if ready_end <= end && !released.load(Ordering::Acquire) {
@@ -149,7 +168,7 @@ impl Origin {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        if !stop.load(Ordering::Acquire) {
+        if ready_end <= end && !stop.load(Ordering::Acquire) {
             socket.write_all(&bytes[ready_end..=end])?;
         }
         Ok(())
@@ -209,60 +228,7 @@ fn pause_resume_during_origin_stall() {
     }
     assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
     assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
-    let fixture = Fixtures::new();
-    let path = fixture.0.join("network-pause.mp4");
-    fixture.ffmpeg([
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=640x360:rate=30",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000",
-        "-t",
-        "9",
-        "-threads",
-        "1",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "18",
-        "-g",
-        "30",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        path.to_str().unwrap(),
-    ]);
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "packet=pts_time,pos",
-            "-of",
-            "json",
-            path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(probe.status.success());
-    let meta: Value = serde_json::from_slice(&probe.stdout).unwrap();
-    let packet = meta["packets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|packet| packet["pts_time"].as_str().unwrap().parse::<f64>().unwrap() >= 3.0)
-        .unwrap();
-    let cutoff = packet["pos"].as_str().unwrap().parse::<usize>().unwrap();
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(cutoff > 200_000 && cutoff < bytes.len());
+    let (bytes, cutoff) = network_fixture();
     let origin = Origin::new(bytes, cutoff);
     let player = Player::new();
     player.command("set", "hwdec", "no");
@@ -406,9 +372,136 @@ fn pause_resume_during_origin_stall() {
         }
         prop(state, "pause") == "no" && latest_pts.get() > before_position + 0.13
     });
-    assert!(rapid_start.elapsed() < Duration::from_secs(1), "rapid pause/play stalled");
-    assert_eq!(count(&rapid, "seek-count"), count(&before_rapid, "seek-count"));
-    assert_eq!(count(&rapid, "network-pause-interrupts"), count(&before_rapid, "network-pause-interrupts"));
+    assert!(
+        rapid_start.elapsed() < Duration::from_secs(1),
+        "rapid pause/play stalled"
+    );
+    assert_eq!(
+        count(&rapid, "seek-count"),
+        count(&before_rapid, "seek-count")
+    );
+    assert_eq!(
+        count(&rapid, "network-pause-interrupts"),
+        count(&before_rapid, "network-pause-interrupts")
+    );
     eprintln!("32 rapid Pause/Play pairs left newest Play active at actual PTS {:.3}s without another seek", latest_pts.get());
+}
 
+fn network_fixture() -> (Vec<u8>, usize) {
+    let fixture = Fixtures::new();
+    let path = fixture.0.join("network-pause.mp4");
+    fixture.ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=30",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000",
+        "-t",
+        "9",
+        "-threads",
+        "1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-g",
+        "30",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        path.to_str().unwrap(),
+    ]);
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,pos",
+            "-of",
+            "json",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let meta: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let packet = meta["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|packet| packet["pts_time"].as_str().unwrap().parse::<f64>().unwrap() >= 3.0)
+        .unwrap();
+    let cutoff = packet["pos"].as_str().unwrap().parse::<usize>().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(cutoff > 200_000 && cutoff < bytes.len());
+    (bytes, cutoff)
+}
+
+#[test]
+#[ignore = "requires the private software-only controller fixture with HTTP RAM cache"]
+fn backward_seek_uses_delivered_ram_without_origin_get() {
+    if std::env::var_os("MYVID_NET_CACHE_CHILD").is_none() {
+        secure_test_audio();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "controller_tests::network_origin::backward_seek_uses_delivered_ram_without_origin_get",
+                   "--ignored", "--nocapture"])
+            .env_remove("MYVID_HEADLESS_TEST")
+            .env("MYVID_HWDEC", "software")
+            .env("MYVID_NET_CACHE_CHILD", "1")
+            .stdin(Stdio::null()).status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+    let (bytes, cutoff) = network_fixture();
+    let origin = Origin::new(bytes, cutoff);
+    origin.released.store(true, Ordering::Release);
+    let player = Player::new();
+    player.command("set", "hwdec", "no");
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
+    assert!(!renderer.0.is_null());
+    my_video_expect(player.0, true);
+    player.open(&origin.url);
+    player.wait(
+        "genuine network video delivered past the cache test window",
+        |_| renderer.take(&player).is_some_and(|pts| pts > 3.30),
+    );
+    player.command("set", "pause", "yes");
+    player.wait("pause before backwards cache test", |state| {
+        prop(state, "pause") == "yes"
+    });
+
+    let before = origin.gets.load(Ordering::Acquire);
+    assert!(before > 0);
+    origin.deny_new_gets.store(true, Ordering::Release);
+    let requested = Instant::now();
+    player.command("seek", "1.25", "absolute+exact");
+    let result = player.wait(
+        "cached exact backward frame after origin stops serving requests",
+        |state| {
+            prop(state, "pause") == "yes"
+                && prop(state, "seek-outcome") == "presented"
+                && renderer
+                    .take(&player)
+                    .is_some_and(|pts| (1.245..1.285).contains(&pts))
+        },
+    );
+    assert_eq!(
+        origin.gets.load(Ordering::Acquire),
+        before,
+        "a cached backward seek requested the origin"
+    );
+    let pts = prop(&result, "seek-frame-pts").parse::<f64>().unwrap();
+    assert!((1.245..1.285).contains(&pts));
+    eprintln!("Previously delivered RAM seek landed at exact CPU PTS {pts:.3}s in {:.1}ms with zero new origin requests",
+              requested.elapsed().as_secs_f64() * 1000.0);
 }

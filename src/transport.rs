@@ -4,6 +4,11 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+#[path = "transport/byte_cache.rs"]
+mod byte_cache;
+use byte_cache::ByteCache;
+pub(crate) use byte_cache::CacheStats;
+
 #[link(name = "archive")]
 extern "C" {
     fn archive_read_new() -> *mut c_void;
@@ -258,6 +263,59 @@ fn extract_entries(
 mod tests {
     use super::*;
     #[test]
+    fn dormant_routes_share_one_hub_and_start_no_writer() {
+        let routes: Vec<_> = (0..256)
+            .map(|i| progressive_ram(format!("http://127.0.0.1:9/queued-{i}.mp4")).unwrap())
+            .collect();
+        let base = routes[0].url.split("/media/").next().unwrap();
+        assert!(routes.iter().all(|route| route.url.starts_with(base)
+            && route.endpoint.begin.lock().unwrap().is_some()
+            && !route.endpoint.state.0.lock().unwrap().admitted
+            && route
+                .cache_stats()
+                .is_some_and(|s| s.source_allocated_bytes == 0)));
+        let (_, id) = routes[0].url.rsplit_once('/').unwrap();
+        let id = id.parse::<u64>().unwrap();
+        drop(routes);
+        assert!(!cache_hub()
+            .unwrap()
+            .routes
+            .lock()
+            .unwrap()
+            .contains_key(&id));
+    }
+
+    #[test]
+    fn media_suffixes_avoid_probes_and_unknown_manifest_can_use_final_mime() {
+        use std::{io::Read, net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        assert!(remote_kind(&format!("{url}/file.MP4?key=1")) == RemoteKind::Media);
+        assert!(remote_kind(&format!("{url}/file.m3u8?key=1")) == RemoteKind::Adaptive);
+        assert!(remote_kind(&format!("{url}/file.ZIP?key=1")) == RemoteKind::Zip);
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+        listener.set_nonblocking(false).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"HEAD /lookup "));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        assert!(remote_kind(&format!("{url}/lookup")) == RemoteKind::Adaptive);
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn rejects_invalid_archive() {
         let dir = std::env::temp_dir().join(format!("myvid-zip-{}", std::process::id()));
         assert!(extract(Path::new("/nonexistent.zip"), &dir, 0).is_err());
@@ -286,11 +344,10 @@ mod tests {
 
     fn local_request(url: &str, headers: &str) -> String {
         use std::io::Read;
-        let host = url
+        let (host, path) = url
             .strip_prefix("http://")
             .unwrap()
-            .split('/')
-            .next()
+            .split_once('/')
             .unwrap();
         let mut stream = std::net::TcpStream::connect(host).unwrap();
         stream
@@ -298,7 +355,7 @@ mod tests {
             .unwrap();
         write!(
             stream,
-            "GET /media HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n"
+            "GET /{path} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n"
         )
         .unwrap();
         let mut response = String::new();
@@ -324,7 +381,7 @@ mod tests {
         assert!(local_request(&cache.url, "Range: bytes=4-2\r\n").starts_with("HTTP/1.1 416"));
         drop(cache);
         server.join().unwrap();
-        std::fs::remove_file(path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
@@ -340,7 +397,7 @@ mod tests {
         );
         drop(cache);
         server.join().unwrap();
-        std::fs::remove_file(path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
@@ -364,13 +421,14 @@ mod tests {
         });
         let path = tmp_path("cancelled");
         let cache = progressive(format!("http://{origin}/sample"), path.clone()).unwrap();
-        header_ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        let host = cache
+        assert!(header_ready
+            .recv_timeout(Duration::from_millis(60))
+            .is_err());
+        let (host, route) = cache
             .url
             .strip_prefix("http://")
             .unwrap()
-            .split('/')
-            .next()
+            .split_once('/')
             .unwrap();
         let mut downstream = TcpStream::connect(host).unwrap();
         downstream
@@ -378,7 +436,7 @@ mod tests {
             .unwrap();
         write!(
             downstream,
-            "GET /media HTTP/1.1\r\nHost: {host}\r\nRange: bytes=99-99\r\n\r\n"
+            "GET /{route} HTTP/1.1\r\nHost: {host}\r\nRange: bytes=99-99\r\n\r\n"
         )
         .unwrap();
         let mut header = Vec::new();
@@ -392,7 +450,7 @@ mod tests {
         assert_eq!(downstream.read(&mut byte).unwrap(), 0);
         release.send(()).unwrap();
         server.join().unwrap();
-        std::fs::remove_file(path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
@@ -401,18 +459,29 @@ mod tests {
             loopback(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n123");
         let path = tmp_path("truncated");
         let cache = progressive(source, path.clone()).unwrap();
+        let _ = local_request(&cache.url, "");
         server.join().unwrap();
-        let state = cache.wake.0.lock().unwrap();
+        let state = cache.endpoint.state.0.lock().unwrap();
         let (state, _) = cache
-            .wake
+            .endpoint
+            .state
             .1
-            .wait_timeout_while(state, std::time::Duration::from_secs(3), |s| !s.2)
+            .wait_timeout_while(state, std::time::Duration::from_secs(3), |s| !s.done)
             .unwrap();
-        assert_eq!(*state, (3, Some(10), true, true, 0));
+        assert_eq!(
+            (
+                state.frontier,
+                state.length,
+                state.done,
+                state.failed,
+                state.admitted
+            ),
+            (3, Some(10), true, true, true)
+        );
         drop(state);
         assert!(local_request(&cache.url, "").starts_with("HTTP/1.1 502"));
         drop(cache);
-        std::fs::remove_file(path).unwrap();
+        assert!(!path.exists());
     }
 }
 
@@ -525,13 +594,44 @@ pub fn is_adaptive_manifest(url: &str) -> bool {
     })
 }
 
-/// Probe headers without consuming a one-shot media response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteKind {
+    Media,
+    Zip,
+    Adaptive,
+}
+
+/// Known media filenames need no extra origin HEAD. Unknown endpoints use
+/// the final response's media type to preserve archive/manifest dispatch.
+pub(crate) fn remote_kind(url: &str) -> RemoteKind {
+    if is_adaptive_manifest(url) {
+        return RemoteKind::Adaptive;
+    }
+    let route = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some((_, ext)) = route.rsplit_once('.') {
+        match ext.to_ascii_lowercase().as_str() {
+            "zip" => return RemoteKind::Zip,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "mpg" | "mpeg" | "mp3"
+            | "m4a" | "aac" | "flac" | "ogg" | "oga" | "ogv" | "opus" | "wav" | "wmv" | "vob" => {
+                return RemoteKind::Media
+            }
+            _ => {}
+        }
+    }
+    remote_headers(url).1
+}
+
 pub fn remote_info(url: &str) -> (bool, bool) {
     if is_adaptive_manifest(url) {
         return (true, false);
     }
+    let (ranges, kind) = remote_headers(url);
+    (ranges, kind == RemoteKind::Zip)
+}
+
+fn remote_headers(url: &str) -> (bool, RemoteKind) {
     let Ok(h) = Curl::new(url) else {
-        return (false, false);
+        return (false, RemoteKind::Media);
     };
     let mut headers = Vec::<u8>::new();
     h.long(44, 1);
@@ -545,7 +645,7 @@ pub fn remote_info(url: &str) -> (bool, bool) {
         curl_easy_setopt(h.0, 10029, (&mut headers as *mut Vec<u8>).cast::<c_void>());
     }
     if h.perform() != 0 {
-        return (false, false);
+        return (false, RemoteKind::Media);
     }
     let headers = String::from_utf8_lossy(&headers).to_ascii_lowercase();
     let last = headers
@@ -553,12 +653,36 @@ pub fn remote_info(url: &str) -> (bool, bool) {
         .rsplit("\r\n\r\n")
         .next()
         .unwrap_or(&headers);
-    (
-        last.lines().any(|l| l.trim() == "accept-ranges: bytes"),
-        last.contains("content-type: application/zip")
-            || last.contains("content-type: application/x-zip")
-            || last.contains(".zip\""),
-    )
+    let mut lines = last.lines();
+    if !lines
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .is_some_and(|status| (200..300).contains(&status))
+    {
+        return (false, RemoteKind::Media);
+    }
+    let (mut ranges, mut kind) = (false, RemoteKind::Media);
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        let value = value.trim();
+        match name {
+            "accept-ranges" => ranges = value == "bytes",
+            "content-type" => match value.split(';').next().unwrap_or(value).trim() {
+                "application/zip" | "application/x-zip" | "application/x-zip-compressed" => {
+                    kind = RemoteKind::Zip
+                }
+                "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "audio/mpegurl"
+                | "audio/x-mpegurl"
+                | "application/dash+xml" => return (ranges, RemoteKind::Adaptive),
+                _ => {}
+            },
+            "content-disposition" if value.contains(".zip\"") => kind = RemoteKind::Zip,
+            _ => {}
+        }
+    }
+    (ranges, kind)
 }
 pub fn download(url: &str, path: &Path) -> Result<(), String> {
     download_cancelled(url, path, &std::sync::atomic::AtomicBool::new(false))
@@ -854,17 +978,23 @@ pub fn extract_remote_streaming(
     })
 }
 
-/// Disk-backed HTTP cache. Readers can seek ahead and wait for the requested
-/// bytes without forcing another upstream request.
+/// Process-bounded compressed byte cache. No media bytes are written to disk.
 pub struct Progressive {
     pub url: String,
-    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    wake: std::sync::Arc<CacheState>,
+    endpoint: Arc<CacheEndpoint>,
+}
+impl Progressive {
+    pub(crate) fn cache_stats(&self) -> Option<CacheStats> {
+        self.endpoint.cache.stats()
+    }
 }
 impl Drop for Progressive {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.wake.1.notify_all();
+        self.endpoint.stop.store(true, Ordering::Release);
+        self.endpoint.state.1.notify_all();
+        if let Ok(hub) = cache_hub() {
+            hub.routes.lock().unwrap().remove(&self.endpoint.cache.id());
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -961,11 +1091,13 @@ fn relay_random_range(
     seek_generation: &std::sync::atomic::AtomicU64,
     generation: u64,
     known_unsupported: &std::sync::atomic::AtomicBool,
+    cache: &ByteCache,
 ) -> RandomRead {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     struct Relay<'a> {
         entity: &'a SeekEntity,
         stream: &'a mut std::net::TcpStream,
+        cache: &'a ByteCache,
         response: &'a str,
         stop: &'a AtomicBool,
         seek_generation: &'a AtomicU64,
@@ -979,6 +1111,7 @@ fn relay_random_range(
         invalid: bool,
         committed: bool,
         refused_range: bool,
+        activity: std::time::Instant,
     }
     impl Relay<'_> {
         fn current(&self) -> bool {
@@ -999,6 +1132,7 @@ fn relay_random_range(
         if !relay.current() {
             return 0;
         }
+        relay.activity = std::time::Instant::now();
         let len = size.saturating_mul(n);
         let line = String::from_utf8_lossy(std::slice::from_raw_parts(data, len));
         if line
@@ -1034,7 +1168,9 @@ fn relay_random_range(
                 return 0;
             }
             relay.committed = true;
-            if relay.stream.write_all(relay.response.as_bytes()).is_err() {
+            if !relay.response.is_empty()
+                && relay.stream.write_all(relay.response.as_bytes()).is_err()
+            {
                 return 0;
             }
         } else if !relay.committed {
@@ -1065,13 +1201,31 @@ fn relay_random_range(
         if !relay.current() || !relay.committed || len as u64 > relay.remaining {
             return 0;
         }
-        if relay
-            .stream
-            .write_all(std::slice::from_raw_parts(data, len))
-            .is_err()
-        {
-            return 0;
+        let start = relay.expected.1 + 1 - relay.remaining;
+        let bytes = std::slice::from_raw_parts(data, len);
+        // Bytes are admitted only after positive exact 206/representation
+        // proof. Both relayed bytes and ordinary reads share the same pool.
+        relay.cache.write(start, bytes);
+        let mut pending = bytes;
+        while !pending.is_empty() {
+            if !relay.current() {
+                return 0;
+            }
+            match relay.stream.write(pending) {
+                Ok(0) => return 0,
+                Ok(n) => pending = &pending[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return 0,
+            }
         }
+        relay.cache.delivered(start + len as u64);
+        relay.activity = std::time::Instant::now();
         relay.remaining -= len as u64;
         len
     }
@@ -1092,9 +1246,13 @@ fn relay_random_range(
     if headers_list.0.is_null() {
         return RandomRead::Sequential;
     }
+    // Keep superseding a relay quick even if its old local socket is idle
+    // and full. An unchanged paused client can resume the same transfer.
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
     let mut relay = Relay {
         entity,
         stream,
+        cache,
         response,
         stop,
         seek_generation,
@@ -1108,12 +1266,14 @@ fn relay_random_range(
         invalid: false,
         committed: false,
         refused_range: false,
+        activity: std::time::Instant::now(),
     };
     let ptr = (&mut relay as *mut Relay<'_>).cast::<c_void>();
     curl.long(52, 0); // The exact effective URL was already proven by the original GET.
     curl.long(43, 0);
-    curl.long(19, 1);
-    curl.long(20, 15);
+    // Open/idle availability remains bounded, but a paused reader does
+    // not impose a wall-clock deadline on the duration of a valid body.
+    curl.long(20, 0);
     let setup = unsafe {
         curl_easy_setopt(curl.0, 10007, range.as_ptr())
             | curl_easy_setopt(curl.0, 10023, headers_list.0)
@@ -1155,6 +1315,7 @@ fn relay_random_range(
         {
             if curl_multi_perform(multi, &mut running) != 0
                 || running == 0
+                || relay.activity.elapsed() >= std::time::Duration::from_secs(30)
                 || curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut()) != 0
             {
                 break;
@@ -1163,6 +1324,9 @@ fn relay_random_range(
         curl_multi_remove_handle(multi, curl.0);
         curl_multi_cleanup(multi);
     }
+    let _ = relay
+        .stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(1)));
     if !relay.current() || relay.committed {
         return RandomRead::Finished;
     }
@@ -1172,65 +1336,42 @@ fn relay_random_range(
     }
     // Returning an honest failure here avoids silently changing the entity
     // or restarting the original GET after a mismatched 206.
-    let _ = relay
-        .stream
-        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    if !response.is_empty() {
+        let _ = relay.stream.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    }
     RandomRead::Finished
 }
 
-const CACHE_READ_AHEAD: u64 = 4 * 1024 * 1024;
+const CACHE_READ_AHEAD: u64 = 8 * 1024 * 1024;
+const DIRECT_GAP: u64 = 256 * 1024;
 
-type CacheState = (
-    // downloaded, known length, complete, failed, highest requested cursor
-    std::sync::Mutex<(u64, Option<u64>, bool, bool, u64)>,
-    std::sync::Condvar,
-);
+#[derive(Default)]
+struct Transfer {
+    frontier: u64,
+    length: Option<u64>,
+    done: bool,
+    failed: bool,
+    demand: u64,
+    admitted: bool,
+    identity_refused: bool,
+}
+type CacheState = (std::sync::Mutex<Transfer>, std::sync::Condvar);
 
-pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String> {
-    progressive_inner(source, path, None)
+pub fn progressive(source: String, _legacy_spool_path: PathBuf) -> Result<Progressive, String> {
+    progressive_ram(source)
 }
 
-pub fn progressive_with_lease(
-    source: String,
-    path: PathBuf,
-    lease: std::sync::Arc<dyn Send + Sync>,
-) -> Result<Progressive, String> {
-    progressive_inner(source, path, Some(lease))
-}
-
-fn progressive_inner(
-    source: String,
-    path: PathBuf,
-    lease: Option<std::sync::Arc<dyn Send + Sync>>,
-) -> Result<Progressive, String> {
-    use std::{
-        io::{Read, Seek, SeekFrom},
-        net::TcpListener,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Condvar, Mutex,
-        },
-        time::Duration,
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let url = format!(
-        "http://{}/media",
-        listener.local_addr().map_err(|e| e.to_string())?
-    );
+pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
+    use std::{sync::Condvar, time::Duration};
+    let hub = cache_hub()?;
     let stop = Arc::new(AtomicBool::new(false));
-    // downloaded bytes, expected total, completed, failed
-    let state = Arc::new((
-        Mutex::new((0u64, None::<u64>, false, false, 0)),
-        Condvar::new(),
-    ));
-    let seek_entity = Arc::new(std::sync::OnceLock::<SeekEntity>::new());
-    let seek_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let range_unsupported = Arc::new(AtomicBool::new(false));
-    let relay_slot = Arc::new(Mutex::new(()));
-    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let state = Arc::new((Mutex::new(Transfer::default()), Condvar::new()));
+    let seek_entity = Arc::new(OnceLock::<SeekEntity>::new());
+    let cache = Arc::new(ByteCache::new());
     struct Writer {
-        file: std::fs::File,
+        cache: Arc<ByteCache>,
         state: Arc<CacheState>,
         stop: Arc<AtomicBool>,
         status: u16,
@@ -1266,16 +1407,15 @@ fn progressive_inner(
         let Ok(mut s) = w.state.0.lock() else {
             return 0;
         };
-        let Some(end) = s.0.checked_add(len as u64) else {
+        let Some(end) = s.frontier.checked_add(len as u64) else {
             return 0;
         };
-        if s.1.is_some_and(|total| end > total) {
+        if s.length.is_some_and(|total| end > total) {
             return 0;
         }
-        // Sequential reads grant cache space as they consume it. An explicit
-        // far seek grants the prefix up to that offset, needed for tail-
-        // indexed media. An unknown-length origin has no reliable seek target.
-        while s.1.is_some() && end > s.4.saturating_add(CACHE_READ_AHEAD) {
+        // Only a real sequential reader grants read-ahead, even when the
+        // origin has no declared length. A validated direct range is independent.
+        while end > s.demand.saturating_add(CACHE_READ_AHEAD) {
             if w.stop.load(Ordering::Acquire) {
                 return 0;
             }
@@ -1287,18 +1427,14 @@ fn progressive_inner(
         if w.stop.load(Ordering::Acquire) {
             return 0;
         }
+        let offset = s.frontier;
         drop(s);
-        if w.file
-            .write_all(std::slice::from_raw_parts(data, len))
-            .is_err()
-        {
-            return 0;
-        }
+        w.cache.write(offset, std::slice::from_raw_parts(data, len));
         s = match w.state.0.lock() {
             Ok(s) => s,
             Err(_) => return 0,
         };
-        s.0 = end;
+        s.frontier = end;
         w.last_activity = std::time::Instant::now();
         w.state.1.notify_all();
         len
@@ -1350,16 +1486,17 @@ fn progressive_inner(
             }
             let url = CStr::from_ptr(url);
             if let Some(start) = w.resume_from {
-                let Some(total) = state.1 else {
+                let Some(total) = state.length else {
                     return 0;
                 };
                 if w.status != 206
-                    || state.0 != start
+                    || state.frontier != start
                     || w.content_range != Some((start, total - 1, total))
                     || w.length != Some(total - start)
                     || w.response_tag.as_ref() != w.original_tag.as_ref()
                     || w.original_url.as_deref() != Some(url)
                 {
+                    state.identity_refused = true;
                     return 0;
                 }
             } else {
@@ -1376,7 +1513,7 @@ fn progressive_inner(
                     });
                 }
                 w.started = true;
-                state.1 = w.length;
+                state.length = w.length;
             }
             w.ready = true;
             w.state.1.notify_all();
@@ -1419,7 +1556,7 @@ fn progressive_inner(
         0
     }
     let mut writer = Writer {
-        file,
+        cache: cache.clone(),
         state: state.clone(),
         stop: stop.clone(),
         status: 0,
@@ -1438,9 +1575,7 @@ fn progressive_inner(
         stalled: false,
         ready: false,
     };
-    let producer_lease = lease.clone();
-    std::thread::spawn(move || {
-        let _lease = producer_lease;
+    let begin = Box::new(move || {
         let result: Result<(), String> = (|| {
             for _ in 0..3 {
                 if writer.stop.load(Ordering::Acquire) {
@@ -1499,15 +1634,18 @@ fn progressive_inner(
                 let result = h.perform();
                 writer.handle = 0;
                 let state = writer.state.0.lock().unwrap();
-                if result == 0 && writer.ready && state.1.is_none_or(|total| total == state.0) {
+                if result == 0
+                    && writer.ready
+                    && state.length.is_none_or(|total| total == state.frontier)
+                {
                     return Ok(());
                 }
                 // No blind replay: restarts attach only to the same identified
                 // representation and only after a resumable network failure.
-                let Some(total) = state.1 else {
+                let Some(total) = state.length else {
                     break;
                 };
-                let offset = state.0;
+                let offset = state.frontier;
                 if !(matches!(result, 18 | 28 | 55 | 56 | 92) || result == 42 && writer.stalled)
                     || !writer.ready
                     || writer.original_tag.is_none()
@@ -1525,245 +1663,379 @@ fn progressive_inner(
             Err("download failed".into())
         })();
         let mut s = writer.state.0.lock().unwrap();
-        s.2 = true;
-        s.3 = result.is_err();
+        s.done = true;
+        s.failed = result.is_err();
         writer.state.1.notify_all();
     });
-    let wake = state.clone();
-    let cancel = stop.clone();
-    let readers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    struct ReaderSlot(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ReaderSlot {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Release);
+    let id = cache.id();
+    let endpoint = Arc::new(CacheEndpoint {
+        state,
+        stop,
+        cache,
+        seek_entity,
+        seek_generation: AtomicU64::new(0),
+        range_unsupported: AtomicBool::new(false),
+        relay_slot: Mutex::new(()),
+        readers: AtomicUsize::new(0),
+        begin: Mutex::new(Some(begin)),
+    });
+    hub.routes
+        .lock()
+        .unwrap()
+        .insert(id, Arc::downgrade(&endpoint));
+    Ok(Progressive {
+        url: format!("http://{}/media/{id}", hub.address),
+        endpoint,
+    })
+}
+
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
+};
+type CacheRoutes = Mutex<HashMap<u64, Weak<CacheEndpoint>>>;
+struct CacheEndpoint {
+    state: Arc<CacheState>,
+    stop: Arc<AtomicBool>,
+    cache: Arc<ByteCache>,
+    seek_entity: Arc<OnceLock<SeekEntity>>,
+    seek_generation: AtomicU64,
+    range_unsupported: AtomicBool,
+    relay_slot: Mutex<()>,
+    readers: AtomicUsize,
+    begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+struct CacheHub {
+    address: SocketAddr,
+    routes: Arc<CacheRoutes>,
+}
+struct ReaderSlot<'a>(&'a AtomicUsize);
+impl<'a> ReaderSlot<'a> {
+    fn claim(count: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        if count.fetch_add(1, Ordering::AcqRel) >= limit {
+            count.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        Some(Self(count))
+    }
+}
+impl Drop for ReaderSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn cache_hub() -> Result<&'static CacheHub, String> {
+    use std::{net::TcpListener, time::Duration};
+    static HUB: OnceLock<Result<CacheHub, String>> = OnceLock::new();
+    HUB.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let routes = Arc::new(Mutex::new(HashMap::new()));
+        let clients = routes.clone();
+        std::thread::Builder::new()
+            .name("myvid-loopback".into())
+            .spawn(move || {
+                static READERS: AtomicUsize = AtomicUsize::new(0);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let Some(slot) = ReaderSlot::claim(&READERS, 32) else {
+                                continue;
+                            };
+                            let clients = clients.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("myvid-loopback-read".into())
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    serve_cached_reader(stream, &clients);
+                                });
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(CacheHub { address, routes })
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
+    use std::{io::Read, time::Duration};
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let mut request_bytes = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while request_bytes.len() < 16384 && std::time::Instant::now() < deadline {
+        let Ok(n) = stream.read(&mut buffer) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if request_bytes.len() + n > 16384 {
+            return;
+        }
+        request_bytes.extend_from_slice(&buffer[..n]);
+        if request_bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            break;
         }
     }
-    std::thread::spawn(move || {
-        while !cancel.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
+    let Ok(request) = std::str::from_utf8(&request_bytes) else {
+        return;
+    };
+    let Some((headers, _)) = request.split_once("\r\n\r\n") else {
+        return;
+    };
+    let mut lines = headers.split("\r\n");
+    let mut method = lines.next().unwrap_or("").split_whitespace();
+    let verb = method.next();
+    let head = verb == Some("HEAD");
+    if !(head || verb == Some("GET")) {
+        return;
+    }
+    let Some(id) = method
+        .next()
+        .and_then(|path| path.strip_prefix("/media/"))
+        .and_then(|id| id.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let Some(endpoint) = routes.lock().unwrap().get(&id).and_then(Weak::upgrade) else {
+        return;
+    };
+    let Some(_reader_slot) = ReaderSlot::claim(&endpoint.readers, 8) else {
+        return;
+    };
+    let CacheEndpoint {
+        state,
+        stop,
+        seek_entity,
+        seek_generation,
+        range_unsupported,
+        relay_slot,
+        cache,
+        begin,
+        ..
+    } = endpoint.as_ref();
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let chunk_capable = method.next() == Some("HTTP/1.1");
+    let raw_range = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .map(|(_, v)| v.trim());
+    let range = raw_range.map(parse_range).transpose();
+    drop(request_bytes);
+    let mut s = state.0.lock().unwrap();
+    if !s.admitted {
+        s.admitted = true;
+        if let Some(begin) = begin.lock().unwrap().take() {
+            if std::thread::Builder::new()
+                .name("myvid-origin".into())
+                .spawn(begin)
+                .is_err()
+            {
+                s.done = true;
+                s.failed = true;
+            }
+        }
+    }
+    while s.length.is_none() && s.frontier == 0 && !s.done && !stop.load(Ordering::Acquire) {
+        s = state
+            .1
+            .wait_timeout(s, Duration::from_millis(100))
+            .unwrap()
+            .0;
+    }
+    let total = s.length.or(if s.done && !s.failed {
+        Some(s.frontier)
+    } else {
+        None
+    });
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let (frontier, done, failed) = (s.frontier, s.done, s.failed);
+    drop(s);
+    let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
+    let bounds = match (range, total) {
+        (Ok(Some(range)), Some(n)) => range.resolve(n),
+        (Ok(Some(ByteRange::From(0, None))), None) | (Ok(None), _) => {
+            Some((0, total.and_then(|n| n.checked_sub(1))))
+        }
+        _ => None,
+    };
+    let Some((start, end)) = bounds else {
+        let _ = write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        total.map(|n| format!("Content-Range: bytes */{n}\r\n")).unwrap_or_default());
+        return;
+    };
+    let mut response = format!(
+        "HTTP/1.1 {}\r\nConnection: close\r\n",
+        if partial {
+            "206 Partial Content"
+        } else {
+            "200 OK"
+        }
+    );
+    if let Some(n) = total {
+        response.push_str("Accept-Ranges: bytes\r\n");
+        if partial {
+            response.push_str(&format!(
+                "Content-Range: bytes {}-{}/{}\r\n",
+                start,
+                end.unwrap(),
+                n
+            ));
+        }
+    }
+    let chunked = total.is_none() && chunk_capable;
+    if chunked {
+        response.push_str("Transfer-Encoding: chunked\r\n");
+    } else if total == Some(0) {
+        response.push_str("Content-Length: 0\r\n");
+    }
+    if let Some(e) = end {
+        if e < start {
+            return;
+        }
+        response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
+    }
+    response.push_str("\r\n");
+    let generation = if head {
+        seek_generation.load(Ordering::Acquire)
+    } else {
+        seek_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    };
+    let current =
+        || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
+    let relay = |pos, end, stream: &mut std::net::TcpStream, header: &str| {
+        if state.0.lock().unwrap().identity_refused {
+            return RandomRead::Sequential;
+        }
+        if let Some((entity, end)) = seek_entity.get().zip(end) {
+            if range_unsupported.load(Ordering::Acquire) {
+                return RandomRead::Sequential;
+            }
+            let _relay = loop {
+                if !current() {
+                    return RandomRead::Finished;
+                }
+                if let Ok(slot) = relay_slot.try_lock() {
+                    break slot;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             };
-            if readers.fetch_add(1, Ordering::Acquire) >= 8 {
-                readers.fetch_sub(1, Ordering::Release);
+            if !current() {
+                return RandomRead::Finished;
+            }
+            if !range_unsupported.load(Ordering::Acquire) {
+                return relay_random_range(
+                    entity,
+                    pos,
+                    end,
+                    stream,
+                    header,
+                    &stop,
+                    &seek_generation,
+                    generation,
+                    &range_unsupported,
+                    &cache,
+                );
+            }
+        }
+        RandomRead::Sequential
+    };
+    let mut pos = start;
+    let mut buf = [0u8; IO_BLOCK];
+    if failed && seek_entity.get().is_none() && end.is_none_or(|e| e >= frontier) {
+        let _ = stream.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    if !head && total != Some(0) && cache.read(start, &mut buf[..1]) == 0 {
+        let evicted = start < frontier;
+        if evicted || failed || start > frontier.saturating_add(DIRECT_GAP) {
+            if matches!(
+                relay(start, end, &mut stream, &response),
+                RandomRead::Finished
+            ) {
+                return;
+            }
+        }
+        if evicted || failed || done {
+            let status = if evicted && !failed {
+                "410 Gone"
+            } else {
+                "502 Bad Gateway"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return;
+        }
+    }
+    if stream.write_all(response.as_bytes()).is_err() || head || total == Some(0) {
+        return;
+    }
+    while current() && end.is_none_or(|e| pos <= e) {
+        let limit = end.map_or(buf.len(), |e| (e - pos + 1).min(buf.len() as u64) as usize);
+        let len = cache.read(pos, &mut buf[..limit]);
+        if len == 0 {
+            let mut s = state.0.lock().unwrap();
+            // Re-read after a new sequential publication raced the
+            // first lookup; only a positively missing old byte
+            // can be treated as an eviction.
+            if s.frontier > pos && cache.read(pos, &mut buf[..1]) != 0 {
+                drop(s);
                 continue;
             }
-            let slot = ReaderSlot(readers.clone());
-            let state = state.clone();
-            let path = path.clone();
-            let stop = cancel.clone();
-            let reader_lease = lease.clone();
-            let seek_entity = Arc::clone(&seek_entity);
-            let seek_generation = Arc::clone(&seek_generation);
-            let range_unsupported = Arc::clone(&range_unsupported);
-            let relay_slot = Arc::clone(&relay_slot);
-            std::thread::spawn(move || {
-                let _lease = reader_lease;
-                let _slot = slot;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let mut request_bytes = Vec::new();
-                let mut buffer = [0u8; 1024];
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while request_bytes.len() < 16384
-                    && !stop.load(Ordering::Acquire)
-                    && std::time::Instant::now() < deadline
-                {
-                    let Ok(n) = stream.read(&mut buffer) else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    if request_bytes.len() + n > 16384 {
-                        return;
-                    }
-                    request_bytes.extend_from_slice(&buffer[..n]);
-                    if request_bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let Ok(request) = std::str::from_utf8(&request_bytes) else {
-                    return;
-                };
-                let Some((headers, _)) = request.split_once("\r\n\r\n") else {
-                    return;
-                };
-                let mut lines = headers.split("\r\n");
-                let mut method = lines.next().unwrap_or("").split_whitespace();
-                let verb = method.next();
-                let head = verb == Some("HEAD");
-                if !(head || verb == Some("GET")) || method.next() != Some("/media") {
-                    return;
-                }
-                let chunk_capable = method.next() == Some("HTTP/1.1");
-                let raw_range = lines
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(name, _)| name.eq_ignore_ascii_case("range"))
-                    .map(|(_, v)| v.trim());
-                let range = raw_range.map(parse_range).transpose();
-                drop(request_bytes);
-                let mut s = state.0.lock().unwrap();
-                while s.1.is_none() && s.0 == 0 && !s.2 && !stop.load(Ordering::Acquire) {
-                    s = state
-                        .1
-                        .wait_timeout(s, Duration::from_millis(100))
-                        .unwrap()
-                        .0;
-                }
-                let total = s.1.or(if s.2 && !s.3 { Some(s.0) } else { None });
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if s.3 {
-                    let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    return;
-                }
-                let contiguous = s.0;
+            if s.frontier > pos || s.failed {
                 drop(s);
-                let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
-                let bounds = match (range, total) {
-                    (Ok(Some(range)), Some(n)) => range.resolve(n),
-                    (Ok(Some(ByteRange::From(0, None))), None) | (Ok(None), _) => {
-                        Some((0, total.and_then(|n| n.checked_sub(1))))
-                    }
-                    _ => None,
-                };
-                let Some((start, end)) = bounds else {
-                    let _ = write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
-                        total.map(|n| format!("Content-Range: bytes */{n}\r\n")).unwrap_or_default());
-                    return;
-                };
-                let mut response = format!(
-                    "HTTP/1.1 {}\r\nConnection: close\r\n",
-                    if partial {
-                        "206 Partial Content"
-                    } else {
-                        "200 OK"
-                    }
-                );
-                if let Some(n) = total {
-                    response.push_str("Accept-Ranges: bytes\r\n");
-                    if partial {
-                        response.push_str(&format!(
-                            "Content-Range: bytes {}-{}/{}\r\n",
-                            start,
-                            end.unwrap(),
-                            n
-                        ));
-                    }
-                }
-                let chunked = total.is_none() && chunk_capable;
-                if chunked {
-                    response.push_str("Transfer-Encoding: chunked\r\n");
-                } else if total == Some(0) {
-                    response.push_str("Content-Length: 0\r\n");
-                }
-                if let Some(e) = end {
-                    if e < start {
-                        return;
-                    }
-                    response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
-                }
-                response.push_str("\r\n");
-                if partial && !head {
-                    // Revoke earlier random seeks even if this seek hits
-                    // the existing contiguous cache and needs no request.
-                    let generation = seek_generation
-                        .fetch_add(1, Ordering::AcqRel)
-                        .wrapping_add(1);
-                    if start > contiguous.saturating_add(256 * 1024)
-                        && !range_unsupported.load(Ordering::Acquire)
-                    {
-                        if let Some((entity, end)) = seek_entity.get().zip(end) {
-                            // Only the newest generation can acquire the relay.
-                            // Never stack multiple foreign transfer buffers while an
-                            // older origin is still acknowledging cancellation.
-                            let _relay = loop {
-                                if stop.load(Ordering::Acquire)
-                                    || seek_generation.load(Ordering::Acquire) != generation
-                                {
-                                    return;
-                                }
-                                if let Ok(slot) = relay_slot.try_lock() {
-                                    break slot;
-                                }
-                                std::thread::sleep(Duration::from_millis(5));
-                            };
-                            if stop.load(Ordering::Acquire)
-                                || seek_generation.load(Ordering::Acquire) != generation
-                            {
-                                return;
-                            }
-                            if !range_unsupported.load(Ordering::Acquire)
-                                && matches!(
-                                    relay_random_range(
-                                        entity,
-                                        start,
-                                        end,
-                                        &mut stream,
-                                        &response,
-                                        &stop,
-                                        &seek_generation,
-                                        generation,
-                                        &range_unsupported
-                                    ),
-                                    RandomRead::Finished
-                                )
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-                if stream.write_all(response.as_bytes()).is_err() || head || total == Some(0) {
-                    return;
-                }
-                let Ok(mut file) = std::fs::File::open(path) else {
-                    return;
-                };
-                if file.seek(SeekFrom::Start(start)).is_err() {
-                    return;
-                }
-                let mut pos = start;
-                let mut buf = [0u8; IO_BLOCK];
-                while !stop.load(Ordering::Acquire) && end.is_none_or(|e| pos <= e) {
-                    let mut s = state.0.lock().unwrap();
-                    if pos > s.4 {
-                        s.4 = pos;
-                        state.1.notify_all();
-                    }
-                    while s.0 <= pos && !s.2 && !stop.load(Ordering::Acquire) {
-                        s = state
-                            .1
-                            .wait_timeout(s, Duration::from_millis(100))
-                            .unwrap()
-                            .0;
-                    }
-                    let available = s.0.saturating_sub(pos).min(
-                        end.map(|e| e.saturating_add(1).saturating_sub(pos))
-                            .unwrap_or(u64::MAX),
-                    );
-                    let clean_eof = s.2 && !s.3 && !stop.load(Ordering::Acquire);
+                let _ = relay(pos, end, &mut stream, "");
+                return;
+            }
+            if s.done {
+                if chunked && !s.failed && current() {
                     drop(s);
-                    if available == 0 {
-                        if chunked && clean_eof {
-                            let _ = stream.write_all(b"0\r\n\r\n");
-                        }
-                        break;
-                    }
-                    let len = available.min(buf.len() as u64) as usize;
-                    if file.read_exact(&mut buf[..len]).is_err()
-                        || (chunked && write!(stream, "{len:x}\r\n").is_err())
-                        || stream.write_all(&buf[..len]).is_err()
-                        || (chunked && stream.write_all(b"\r\n").is_err())
-                    {
-                        break;
-                    }
-                    pos += len as u64;
+                    let _ = stream.write_all(b"0\r\n\r\n");
                 }
-            });
+                return;
+            }
+            if pos > s.demand {
+                s.demand = pos;
+                state.1.notify_all();
+            }
+            drop(state.1.wait_timeout(s, Duration::from_millis(100)).unwrap());
+            continue;
         }
-    });
-    Ok(Progressive { url, stop, wake })
+        if (chunked && write!(stream, "{len:x}\r\n").is_err())
+            || stream.write_all(&buf[..len]).is_err()
+            || (chunked && stream.write_all(b"\r\n").is_err())
+        {
+            break;
+        }
+        pos += len as u64;
+        cache.delivered(pos);
+        let mut s = state.0.lock().unwrap();
+        // Consuming a far sparse range must not make the original
+        // sequential producer download all skipped bytes.
+        if pos <= s.frontier && pos > s.demand {
+            s.demand = pos;
+            state.1.notify_all();
+        }
+    }
 }

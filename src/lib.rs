@@ -606,7 +606,7 @@ impl ArchiveEntries {
     }
 }
 
-fn open_player(p: &mut Player, raw: &str, forward: bool) {
+fn open_player(p: &mut Player, raw: &str, _forward: bool) {
     p.engine.stop();
     p.adapter = None;
     p.pending.clear();
@@ -623,13 +623,11 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
     if urls.is_empty() {
         return;
     }
-    if !forward
-        && !urls.iter().any(|s| {
-            archive(s)
-                || ((s.starts_with("http://") || s.starts_with("https://"))
-                    && !transport::is_adaptive_manifest(s))
-        })
-    {
+    if !urls.iter().any(|s| {
+        archive(s)
+            || ((s.starts_with("http://") || s.starts_with("https://"))
+                && !transport::is_adaptive_manifest(s))
+    }) {
         for (i, s) in urls.iter().enumerate() {
             p.engine.add(
                 s,
@@ -648,10 +646,6 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
             .unwrap_or_default()
             .as_nanos()
     ));
-    if let Err(e) = std::fs::create_dir_all(&temp) {
-        p.status = e.to_string();
-        return;
-    }
     {
         let (tx, rx) = mpsc::sync_channel(adapter_notices::BATCH);
         let temp = Arc::new(TempLease(temp));
@@ -668,24 +662,20 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                     break;
                 }
                 let remote = url.starts_with("http://") || url.starts_with("https://");
-                let manifest = transport::is_adaptive_manifest(url);
-                let named_zip = archive(url);
-                let (ranges, remote_zip) = if remote && !manifest && !named_zip {
-                    transport::remote_info(url)
+                use transport::RemoteKind::{Adaptive, Media, Zip};
+                let kind = if archive(url) {
+                    Zip
+                } else if remote {
+                    transport::remote_kind(url)
                 } else {
-                    (true, false)
+                    Media
                 };
-                let zip = named_zip || remote_zip;
-                if !zip && (!remote || manifest || (!forward && ranges)) {
-                    let _ = send(serde_json::json!({"url":url,"name":url,"direct":true}));
+                if kind != Zip && (!remote || kind == Adaptive) {
+                    let _ = send(serde_json::json!({"url":url,"name":url,"direct":remote}));
                     continue;
                 }
-                if remote && !zip {
-                    match transport::progressive_with_lease(
-                        url.clone(),
-                        root.join(format!("download-{i}.media")),
-                        directory.clone(),
-                    ) {
+                if remote && kind != Zip {
+                    match transport::progressive_ram(url.clone()) {
                         Ok(stream) => {
                             let _ = send(serde_json::json!({"url":stream.url,"name":url}));
                             let mut active = active.lock().unwrap();
