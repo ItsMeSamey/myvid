@@ -8,5 +8,5 @@ Icon=myvid
 Terminal=false
 Categories=AudioVideo;Video;Player;
 Keywords=video;audio;media;stream;zip;player;
-MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/x-ms-wmv;video/ogg;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-wav;application/zip;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/x-ms-wmv;video/ogg;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-wav;
 StartupWMClass=myvid
