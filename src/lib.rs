@@ -266,6 +266,29 @@ fn archive(s: &str) -> bool {
 pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
     let _ = frontend(p).tx.send(Work::Open(input(raw), forward));
 }
+fn runtime_script() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("MYVID_STREAM_SCRIPT") {
+        return path.into();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(|p| p.parent()) {
+            let path = prefix.join("share/myvid/stream.ts");
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("stream.ts")
+}
+fn cache_root() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("MYVID_CACHE_DIR") {
+        return path.into();
+    }
+    if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+        return std::path::PathBuf::from(path).join("myvid");
+    }
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/myvid")
+}
 fn open_player(p: &mut Player, raw: &str, forward: bool) {
     command(p.h, &["stop"]);
     p.adapter = None;
@@ -301,17 +324,15 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         }
         return;
     }
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("stream.ts");
-    let temp = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(".tmp")
-        .join(format!(
-            "stream-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+    let script = runtime_script();
+    let temp = cache_root().join(format!(
+        "stream-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
     if let Err(e) = std::fs::create_dir_all(&temp) {
         p.status = e.to_string();
         return;
@@ -322,7 +343,15 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
             std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(".bun/bin/bun")
         });
-    let mut cmd = Command::new(if bun.is_file() { bun } else { "bun".into() });
+    let mut cmd = Command::new(
+        if std::env::var_os("MYVID_BUN").is_some()
+            || !std::path::Path::new("/usr/bin/bun").is_file() && bun.is_file()
+        {
+            bun
+        } else {
+            "bun".into()
+        },
+    );
     cmd.env("TMPDIR", &temp)
         .arg(script)
         .arg(if forward { "forward" } else { "normal" })
@@ -681,7 +710,7 @@ fn search_subs(
 }
 fn download_sub(id: &str) -> Result<String, String> {
     let id: u64 = id.parse().map_err(|_| "Invalid subtitle ID")?;
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp/subtitles");
+    let base = cache_root().join("subtitles");
     for ext in ["srt", "ass", "ssa", "vtt", "sub"] {
         let path = base.join(format!("{id}.{ext}"));
         if path.is_file() {

@@ -1,6 +1,6 @@
-// Reuse the existing tested restream transport on this machine.
-import { startAutoZipServer } from "../../js/restream/common/zipstream.ts";
-import { startRestreamServer } from "../../js/restream/common/restream.ts";
+// Transport sources pinned from restream d7ec773b538134c2479dee879d0af5f597a798da.
+import { startAutoZipServer } from "./transport/zipstream.ts";
+import { startRestreamServer } from "./transport/restream.ts";
 import { createServer } from "node:http";
 import { createReadStream, statSync } from "node:fs";
 import { basename } from "node:path";
