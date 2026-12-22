@@ -597,6 +597,84 @@ mod tests {
     }
 
     #[test]
+    fn progressive_resume_requires_one_unambiguous_validator() {
+        use std::{
+            io::Read,
+            net::TcpListener,
+            time::{Duration, Instant},
+        };
+        for (tag, accepted) in [
+            ("ETag: \"base\"\r\n", true),
+            ("ETag: \"changed\"\r\n", false),
+            ("ETag: W/\"changed\"\r\nETag: \"base\"\r\n", false),
+            ("ETag: \"base\"\r\nETag: W/\"changed\"\r\n", false),
+            ("ETag: \"base\"\r\nETag: \"base\"\r\n", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/sample", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let origin = std::thread::spawn(move || {
+                for resumed in [false, true] {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(e) => panic!("missing expected origin GET: {e}"),
+                        }
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    if resumed {
+                        let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                        assert!(request.contains("range: bytes=3-\r\n"));
+                        assert!(request.contains("if-range: \"base\"\r\n"));
+                        let _ = write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 7\r\nContent-Range: bytes 3-9/10\r\n{tag}Connection: close\r\n\r\n3456789");
+                    } else {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"base\"\r\nConnection: close\r\n\r\n012").unwrap();
+                    }
+                }
+            });
+            let cache = progressive_ram(url).unwrap();
+            let response = local_request(&cache.url, "");
+            origin.join().unwrap();
+            assert_eq!(
+                response.ends_with("\r\n\r\n0123456789"),
+                accepted,
+                "{tag:?}: {response:?}"
+            );
+            if !accepted {
+                assert!(!response.contains("3456789"), "{tag:?}: {response:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn progressive_full_response_with_ambiguous_tag_still_plays() {
+        let (source, server) = loopback(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"base\"\r\nETag: \"base\"\r\nConnection: close\r\n\r\n012",
+        );
+        let cache = progressive_ram(source).unwrap();
+        let received = local_request(&cache.url, "");
+        assert!(received.starts_with("HTTP/1.1 200"));
+        assert!(received.ends_with("\r\n\r\n012"));
+        assert!(cache.endpoint.seek_entity.get().is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn dropping_cache_wakes_waiting_reader() {
         use std::{
             io::Read,
@@ -1631,6 +1709,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         status: u16,
         length: Option<u64>,
         response_tag: Option<String>,
+        response_tag_seen: bool,
         content_range: Option<(u64, u64, u64)>,
         encoded: bool,
         bad_headers: bool,
@@ -1714,6 +1793,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                 .unwrap_or(0);
             w.length = None;
             w.response_tag = None;
+            w.response_tag_seen = false;
             w.content_range = None;
             w.encoded = false;
             w.bad_headers = false;
@@ -1784,10 +1864,11 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                     w.bad_headers |= range.is_none() || w.content_range.is_some();
                     w.content_range = range;
                 } else if name.eq_ignore_ascii_case("etag") {
-                    if strong_tag(value) {
-                        w.bad_headers |= w.response_tag.is_some();
-                        w.response_tag = Some(value.into());
-                    }
+                    // An ambiguous validator can never prove byte identity.
+                    // A complete initial 200 can still be played sequentially.
+                    w.response_tag =
+                        (!w.response_tag_seen && strong_tag(value)).then(|| value.into());
+                    w.response_tag_seen = true;
                 } else if name.eq_ignore_ascii_case("content-encoding") {
                     w.encoded |= !value.eq_ignore_ascii_case("identity");
                 }
@@ -1816,6 +1897,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         status: 0,
         length: None,
         response_tag: None,
+        response_tag_seen: false,
         content_range: None,
         encoded: false,
         bad_headers: false,
