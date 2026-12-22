@@ -9,9 +9,13 @@ from pathlib import Path
 import resource
 import statistics
 import subprocess
+import sys
 import tempfile
+import time
 
-from performance import FORMATS, ROOT, SCRATCH, checksum, isolated_environment
+# Import the shared helper without leaving bytecode in the checkout.
+sys.dont_write_bytecode = True
+from performance import FORMATS, ROOT, SCRATCH, checksum, installed_player_active, isolated_environment, terminate
 
 PREFIX = "MYVID_SEEK_JSON "
 
@@ -57,6 +61,8 @@ def main():
     p.add_argument("--format", action="append", choices=FORMATS)
     p.add_argument("--fixtures-from", type=Path)
     p.add_argument("--fixtures-only", action="store_true")
+    p.add_argument("--queue", type=int, choices=(1, 2), default=2,
+                   help="Use the isolated A/B queue override only for limit 1.")
     p.add_argument("--compositor-minimize", action="store_true",
                    help="Require actual compositor minimize; default covers explicit hide/show.")
     p.add_argument("--max-p95-ms", type=float, default=300.0)
@@ -68,7 +74,11 @@ def main():
         if not args.fixtures_from.is_dir() or not args.fixtures_from.is_relative_to(SCRATCH.resolve()):
             p.error("--fixtures-from must stay inside .tmp")
     if not args.fixtures_only:
+        if args.backend == "cuda" and installed_player_active():
+            p.error("CUDA seek benchmark deferred while installed MyVid is running")
         env = isolated_environment()
+        if args.queue == 1:
+            env["MYVID_TEST_PRESENT_QUEUE"] = "1"
         env.pop("MYVID_PERF_TEST", None)
         env.pop("MYVID_HEADLESS_TEST", None)
         env.pop("MYVID_SEEK_COMPOSITOR_MINIMIZE", None)
@@ -85,7 +95,7 @@ def main():
     print("Seek artifacts:", folder, flush=True)
     results = {"runs": {}}
     if not args.fixtures_only:
-        results.update(binary=str(binary), sha256=digest, backend=args.backend)
+        results.update(binary=str(binary), sha256=digest, backend=args.backend, queue_requested=args.queue)
     failed = False
     for case in args.format or FORMATS:
         path, proof = fixture(folder, case, args.fixtures_from)
@@ -93,14 +103,24 @@ def main():
             print(case, proof, flush=True)
             results["runs"][case] = proof
             continue
+        if args.backend == "cuda" and installed_player_active():
+            raise RuntimeError("Installed MyVid opened during CUDA matrix; further cases deferred")
         log = folder / f"{case}.log"
         with log.open("wb") as out:
+            proc = subprocess.Popen([str(binary), "--self-test", str(path)], env=env,
+                                    stdout=out, stderr=subprocess.STDOUT)
             try:
-                proc = subprocess.run([str(binary), "--self-test", str(path)], env=env,
-                                      stdout=out, stderr=subprocess.STDOUT, timeout=45)
-                status = proc.returncode
-            except subprocess.TimeoutExpired:
-                status = "timeout"
+                deadline = time.monotonic() + 45
+                while (status := proc.poll()) is None:
+                    if args.backend == "cuda" and installed_player_active():
+                        status = "installed player opened"
+                        break
+                    if time.monotonic() >= deadline:
+                        status = "timeout"
+                        break
+                    time.sleep(.5)
+            finally:
+                terminate(proc)
         records = [json.loads(line[len(PREFIX):]) for line in log.read_text(errors="replace").splitlines()
                    if line.startswith(PREFIX)]
         seeks = [r for r in records if r["kind"] in {"paused", "scrub"}]
