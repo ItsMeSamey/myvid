@@ -11,6 +11,7 @@ pub struct NativeVideo {
     eof: bool,
     registered: Option<crate::cuda_gl::Registered>,
     textures: [u32; 2],
+    context: *mut c_void,
 }
 #[repr(C)]
 pub struct NativeFrameInfo {
@@ -45,6 +46,7 @@ pub unsafe extern "C" fn my_native_open(path: *const c_char) -> *mut NativeVideo
             eof: false,
             registered: None,
             textures: [0; 2],
+            context: std::ptr::null_mut(),
         })
     };
     match open() {
@@ -120,7 +122,7 @@ pub unsafe extern "C" fn my_native_upload(v: *mut NativeVideo, y: u32, uv: u32) 
     let Some(p) = CudaPlanes::from_frame(&v.frame) else {
         return -1;
     };
-    if v.textures != [y, uv] || v.registered.is_none() {
+    if v.textures != [y, uv] || v.context != p.context || v.registered.is_none() {
         v.registered = None;
         let Ok(api) = CudaGl::new() else { return -2 };
         let Ok(registered) = std::rc::Rc::new(api).register_planes(p.context, [y, uv]) else {
@@ -128,6 +130,17 @@ pub unsafe extern "C" fn my_native_upload(v: *mut NativeVideo, y: u32, uv: u32) 
         };
         v.registered = Some(registered);
         v.textures = [y, uv];
+        v.context = p.context;
     }
     v.registered.as_mut().unwrap().upload(&p).err().unwrap_or(0)
+}
+
+/// Release registration before the caller reallocates or deletes GL textures.
+#[no_mangle]
+pub unsafe extern "C" fn my_native_release_textures(v: *mut NativeVideo) {
+    if let Some(v) = v.as_mut() {
+        v.registered = None;
+        v.textures = [0; 2];
+        v.context = std::ptr::null_mut();
+    }
 }

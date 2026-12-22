@@ -50,13 +50,14 @@ pub fn open_decoder(
             if !supported {
                 continue;
             }
+            let mut context = ffmpeg::codec::context::Context::from_parameters(params.clone())?;
             let mut device = std::ptr::null_mut();
             if av_hwdevice_ctx_create(&mut device, kind, std::ptr::null(), std::ptr::null_mut(), 0)
                 < 0
             {
                 continue;
             }
-            let mut context = ffmpeg::codec::context::Context::from_parameters(params.clone())?;
+
             (*context.as_mut_ptr()).hw_device_ctx = device;
             (*context.as_mut_ptr()).get_format = Some(choose_hardware);
             (*context.as_mut_ptr()).extra_hw_frames = 0;
