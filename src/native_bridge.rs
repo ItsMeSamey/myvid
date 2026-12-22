@@ -156,6 +156,7 @@ pub struct PlaybackFrameInfo {
     pub full_range: u32,
     pub kr: f32,
     pub kb: f32,
+    pub epoch: u64,
 }
 
 fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
@@ -297,6 +298,20 @@ impl PlaybackRenderer {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn my_video_surface_current(
+    renderer: *const PlaybackRenderer,
+    epoch: u64,
+) -> bool {
+    renderer.as_ref().is_some_and(|renderer| {
+        epoch != 0
+            && renderer
+                .present_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn my_video_pending(renderer: *const PlaybackRenderer) -> bool {
     let Some(renderer) = renderer.as_ref() else {
         return false;
@@ -361,12 +376,14 @@ pub unsafe extern "C" fn my_video_next(
                 full_range: u32::from(current.frame.color_range() == ffmpeg::color::Range::JPEG),
                 kr,
                 kb,
+                epoch: current.epoch,
             };
             return 1;
         }
     }
     renderer.software = true;
     let pts = current.pts;
+    let epoch = current.epoch;
     if renderer.prepare_rgba().is_err() {
         return -1;
     }
@@ -380,6 +397,7 @@ pub unsafe extern "C" fn my_video_next(
         full_range: 1,
         kr: 0.0,
         kb: 0.0,
+        epoch,
     };
     1
 }
@@ -407,12 +425,13 @@ pub unsafe extern "C" fn my_video_upload(renderer: *mut PlaybackRenderer, y: u32
     let Some(r) = renderer.as_mut() else {
         return -1;
     };
+    let Some(epoch) = r.current.as_ref().map(|frame| frame.epoch) else {
+        return -1;
+    };
     if y == 0
-        || r.current.as_ref().is_none_or(|frame| {
-            frame.epoch
-                != r.present_revision
-                    .load(std::sync::atomic::Ordering::Acquire)
-        })
+        || epoch
+            != r.present_revision
+                .load(std::sync::atomic::Ordering::Acquire)
     {
         return -1;
     }
@@ -450,7 +469,14 @@ pub unsafe extern "C" fn my_video_upload(renderer: *mut PlaybackRenderer, y: u32
         glPixelStorei(0x0cf2, row);
         glPixelStorei(0x0cf5, align);
         glBindTexture(0x0de1, bound as u32);
-        return 0;
+        return if epoch
+            == r.present_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0
+        } else {
+            -1
+        };
     }
     let Some(planes) = r
         .current
@@ -475,7 +501,16 @@ pub unsafe extern "C" fn my_video_upload(renderer: *mut PlaybackRenderer, y: u32
             .store(true, std::sync::atomic::Ordering::Relaxed);
         return if error == 0 { -1 } else { error };
     }
-    0
+    // An explicit seek may supersede this surface while the driver was
+    // uploading it. Never acknowledge that superseded texture to Qt.
+    if epoch
+        == r.present_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        0
+    } else {
+        -1
+    }
 }
 
 #[no_mangle]

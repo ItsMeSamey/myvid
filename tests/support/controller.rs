@@ -361,3 +361,363 @@ fn dropping_player_interrupts_actual_stalled_http() {
     );
     assert!(io.closed.recv_timeout(TIMEOUT).unwrap());
 }
+
+#[test]
+#[ignore = "requires the private software-only controller fixture"]
+fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
+    use crate::native_bridge::{
+        my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
+    };
+
+    // The stock headless engine intentionally discards decoded video. A
+    // child still uses the private audio server but enables its real CPU
+    // frame queue without creating a Qt window or touching the GPU.
+    if std::env::var_os("MYVID_CONTROLLER_FRAME_CHILD").is_none() {
+        secure_test_audio();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller_tests::burst_seek_lands_near_latest_target_and_video_advances_after_resume",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_remove("MYVID_HEADLESS_TEST")
+            .env("MYVID_HWDEC", "software")
+            .env("MYVID_CONTROLLER_FRAME_CHILD", "1")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+    let fixture = Fixtures::new();
+    let path = fixture.0.join("long-gop.mp4");
+    fixture.ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=30",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000",
+        "-t",
+        "18",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "1",
+        "-g",
+        "300",
+        "-sc_threshold",
+        "0",
+        "-c:a",
+        "aac",
+        path.to_str().unwrap(),
+    ]);
+    let player = Player::new();
+    player.command("set", "hwdec", "no");
+    player.open(path.to_str().unwrap());
+    player.wait("video and audio to start", |state| {
+        count(state, "decoded-video-frames") > 0 && count(state, "played-audio-frames") > 0
+    });
+    struct Renderer(*mut crate::native_bridge::PlaybackRenderer);
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            unsafe { my_video_renderer_drop(self.0) };
+        }
+    }
+    let renderer = Renderer(my_video_renderer_new(player.0));
+    assert!(!renderer.0.is_null());
+    let next_video = || {
+        let mut frame = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+        let status = unsafe { my_video_next(renderer.0, frame.as_mut_ptr()) };
+        assert!(status >= 0);
+        (status == 1).then(|| {
+            let frame = unsafe { frame.assume_init() };
+            assert_eq!(frame.software, 1);
+            frame.pts
+        })
+    };
+    player.command("set", "pause", "yes");
+    player.wait("paused state", |state| prop(state, "pause") == "yes");
+    let seek_started = Instant::now();
+    for i in 0..64 {
+        player.command(
+            "seek",
+            if i % 2 == 0 { "15.5" } else { "4.5" },
+            "absolute+exact",
+        );
+    }
+    player.command("seek", "11.25", "absolute+exact");
+
+    let seek_deadline = seek_started + Duration::from_millis(850);
+    let landed = loop {
+        if let Some(pts) = next_video().filter(|pts| (11.22..11.50).contains(pts)) {
+            break pts;
+        }
+        assert!(
+            Instant::now() < seek_deadline,
+            "no matching video frame after burst: {}",
+            player.snapshot()
+        );
+        thread::sleep(Duration::from_millis(3));
+    };
+    let seek_latency = seek_started.elapsed();
+    let landed_state = player.wait("the exact seek completion snapshot", |state| {
+        prop(state, "seek-outcome") == "presented"
+            && prop(state, "seek-frame-pts")
+                .parse::<f64>()
+                .is_ok_and(|pts| (pts - landed).abs() < 0.0001)
+    });
+    player.command("set", "pause", "no");
+    let resume_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if next_video().is_some_and(|pts| pts > landed + 0.12) {
+            break;
+        }
+        assert!(
+            Instant::now() < resume_deadline,
+            "video stopped advancing after seek: {}",
+            player.snapshot()
+        );
+        thread::sleep(Duration::from_millis(4));
+    }
+    let resumed = player.wait("the resumed playback snapshot", |state| {
+        prop(state, "pause") == "no"
+            && prop(state, "time-pos")
+                .parse::<f64>()
+                .is_ok_and(|pts| pts > landed + 0.08)
+    });
+    assert_eq!(
+        count(&resumed, "seek-count"),
+        count(&landed_state, "seek-count"),
+        "resuming a ready paused target must not repeat its demux seek"
+    );
+    eprintln!(
+        "burst seek landed on actual video PTS {landed:.3}s in {:.1}ms ({} admitted demux seeks)",
+        seek_latency.as_secs_f64() * 1_000.0,
+        count(&landed_state, "seek-count")
+    );
+}
+
+/// A range origin which deliberately stops the first nonzero GET reached by
+/// a seek after responding to its headers. Subsequent requests are served.
+struct SeekRangeHttp {
+    url: String,
+    arm: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    blocked: mpsc::Receiver<usize>,
+    closed: mpsc::Receiver<bool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl SeekRangeHttp {
+    fn new(bytes: Vec<u8>) -> Self {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/faststart.mp4", listener.local_addr().unwrap());
+        let arm = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let claimed = Arc::new(AtomicBool::new(false));
+        let (blocked_send, blocked) = mpsc::channel();
+        let (closed_send, closed) = mpsc::channel();
+        let (worker_arm, worker_stop) = (arm.clone(), stop.clone());
+        let data = Arc::new(bytes);
+        let worker = thread::spawn(move || {
+            thread::scope(|s| {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let data = data.clone();
+                    let arm = worker_arm.clone();
+                    let claimed = claimed.clone();
+                    let blocked_send = blocked_send.clone();
+                    let closed_send = closed_send.clone();
+                    s.spawn(move || {
+                        let _ =
+                            Self::serve(stream, &data, &arm, &claimed, blocked_send, closed_send);
+                    });
+                }
+            });
+        });
+        Self {
+            url,
+            arm,
+            stop,
+            blocked,
+            closed,
+            worker: Some(worker),
+        }
+    }
+
+    fn serve(
+        mut stream: std::net::TcpStream,
+        bytes: &[u8],
+        arm: &std::sync::atomic::AtomicBool,
+        claimed: &std::sync::atomic::AtomicBool,
+        blocked: mpsc::Sender<usize>,
+        closed: mpsc::Sender<bool>,
+    ) -> std::io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let mut header = Vec::new();
+        let mut chunk = [0; 2048];
+        while !header.ends_with(b"\r\n\r\n") && header.len() < 16_384 {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(());
+            }
+            header.extend_from_slice(&chunk[..n]);
+        }
+        let request = String::from_utf8_lossy(&header);
+        let head = request.starts_with("HEAD ");
+        if !head && !request.starts_with("GET ") {
+            return Ok(());
+        }
+        let range = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.eq_ignore_ascii_case("range") {
+                return None;
+            }
+            let (start, end) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+            Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()))
+        });
+        let (start, end) = range.map_or((0, bytes.len() - 1), |(start, end)| {
+            (start, end.unwrap_or(bytes.len() - 1).min(bytes.len() - 1))
+        });
+        if start > end || end >= bytes.len() {
+            write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",bytes.len())?;
+            return Ok(());
+        }
+        write!(stream,"HTTP/1.1 {}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"mid-seek-fixture\"\r\nConnection: close\r\n",
+            if range.is_some(){"206 Partial Content"}else{"200 OK"},end-start+1)?;
+        if range.is_some() {
+            write!(
+                stream,
+                "Content-Range: bytes {start}-{end}/{}\r\n",
+                bytes.len()
+            )?;
+        }
+        write!(stream, "\r\n")?;
+        if head {
+            return Ok(());
+        }
+        if start > 0 && arm.load(Ordering::Acquire) && !claimed.swap(true, Ordering::AcqRel) {
+            let _ = blocked.send(start);
+            let ended = match stream.read(&mut chunk) {
+                Ok(0) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+                Ok(_) => false,
+            };
+            let _ = closed.send(ended);
+            return Ok(());
+        }
+        stream.write_all(&bytes[start..=end])
+    }
+}
+
+impl Drop for SeekRangeHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
+    secure_test_audio();
+    let fixture = Fixtures::new();
+    let movie = fixture.0.join("faststart.mp4");
+    fixture.ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=30",
+        "-t",
+        "8",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "1",
+        "-g",
+        "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
+        "-crf",
+        "18",
+        "-movflags",
+        "+faststart",
+        movie.to_str().unwrap(),
+    ]);
+    let bytes = std::fs::read(movie).unwrap();
+    assert!(
+        bytes.len() > 500_000,
+        "fixture must force a nonzero HTTP range"
+    );
+    let origin = SeekRangeHttp::new(bytes);
+    let player = Player::new();
+    player.open(&origin.url);
+    player.wait("a real network frame before arming the blocked seek", |s| {
+        prop(s, "path") == origin.url && count(s, "decoded-video-frames") > 0
+    });
+    player.command("set", "pause", "yes");
+    player.wait("paused network timeline", |s| prop(s, "pause") == "yes");
+    let mode = CString::new("absolute+exact").unwrap();
+    let seek = |amount: &str| {
+        let amount = CString::new(amount).unwrap();
+        super::my_seek(player.0, amount.as_ptr(), mode.as_ptr())
+    };
+    origin.arm.store(true, Ordering::Release);
+    let first = seek("6.2");
+    assert_ne!(first, 0);
+    assert!(origin.blocked.recv_timeout(Duration::from_secs(2)).unwrap() > 0);
+    let started = Instant::now();
+    let last = seek("2.25");
+    assert!(last > first);
+    let deadline = started + Duration::from_millis(1600);
+    let landed = loop {
+        let s = player.snapshot();
+        if count(&s, "seek-ticket") == last && prop(&s, "seek-outcome") == "presented" {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "latest seek waited on superseded I/O: {s}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    let pts = prop(&landed, "seek-frame-pts").parse::<f64>().unwrap();
+    assert!(
+        pts >= 2.25 - 0.0001 && pts <= 2.25 + 1.0 / 30.0 + 0.0001,
+        "{landed}"
+    );
+    assert!(count(&landed, "seek-frame-epoch") > 0);
+    assert_eq!(prop(&landed, "pause"), "yes");
+    assert!(
+        origin.closed.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "superseded HTTP response remained open before player shutdown"
+    );
+    eprintln!(
+        "Superseded blocked range {first}; {last} decoded exact PTS {pts:.3} in {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+}

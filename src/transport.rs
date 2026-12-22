@@ -791,6 +791,253 @@ fn parse_range(raw: &str) -> Result<ByteRange, ()> {
     Ok(ByteRange::From(start, end))
 }
 
+#[derive(Clone)]
+struct SeekEntity {
+    url: CString,
+    tag: String,
+    length: u64,
+}
+
+fn strong_tag(s: &str) -> bool {
+    s.len() >= 2
+        && s.len() <= 1024
+        && s.starts_with('"')
+        && s.ends_with('"')
+        && s.as_bytes()[1..s.len() - 1]
+            .iter()
+            .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b))
+}
+
+fn response_range(s: &str) -> Option<(u64, u64, u64)> {
+    let (scheme, value) = s.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (interval, total) = value.split_once('/')?;
+    let (start, end) = interval.split_once('-')?;
+    let number = |v: &str| {
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else {
+            v.parse::<u64>().ok()
+        }
+    };
+    Some((number(start)?, number(end)?, number(total)?))
+}
+
+enum RandomRead {
+    Sequential,
+    Finished,
+}
+
+/// Relay a far seek directly from the byte-addressable origin. It never
+/// modifies the disk spool or its contiguous position. Before committing
+/// HTTP headers downstream, establish that this exact original resource
+/// granted the entire requested interval without representation change.
+fn relay_random_range(
+    entity: &SeekEntity,
+    start: u64,
+    end: u64,
+    stream: &mut std::net::TcpStream,
+    response: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    seek_generation: &std::sync::atomic::AtomicU64,
+    generation: u64,
+    known_unsupported: &std::sync::atomic::AtomicBool,
+) -> RandomRead {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    struct Relay<'a> {
+        entity: &'a SeekEntity,
+        stream: &'a mut std::net::TcpStream,
+        response: &'a str,
+        stop: &'a AtomicBool,
+        seek_generation: &'a AtomicU64,
+        generation: u64,
+        expected: (u64, u64, u64),
+        remaining: u64,
+        status: u16,
+        length: Option<u64>,
+        range: Option<(u64, u64, u64)>,
+        tag_matches: Option<bool>,
+        invalid: bool,
+        committed: bool,
+        refused_range: bool,
+    }
+    impl Relay<'_> {
+        fn current(&self) -> bool {
+            !self.stop.load(Ordering::Acquire)
+                && self.seek_generation.load(Ordering::Acquire) == self.generation
+        }
+    }
+    unsafe extern "C" fn progress(ptr: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
+        (!(&*ptr.cast::<Relay<'_>>()).current()) as i32
+    }
+    unsafe extern "C" fn headers(
+        data: *const u8,
+        size: usize,
+        n: usize,
+        ptr: *mut c_void,
+    ) -> usize {
+        let relay = &mut *ptr.cast::<Relay<'_>>();
+        if !relay.current() {
+            return 0;
+        }
+        let len = size.saturating_mul(n);
+        let line = String::from_utf8_lossy(std::slice::from_raw_parts(data, len));
+        if line
+            .get(..5)
+            .is_some_and(|v| v.eq_ignore_ascii_case("http/"))
+        {
+            relay.status = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            relay.length = None;
+            relay.range = None;
+            relay.tag_matches = None;
+            relay.invalid = false;
+        } else if line == "\r\n" {
+            if (100..200).contains(&relay.status) || relay.committed {
+                return len;
+            }
+            if relay.status != 206
+                || relay.invalid
+                || relay.length != Some(relay.remaining)
+                || relay.range != Some(relay.expected)
+                || relay.tag_matches != Some(true)
+            {
+                // A matching full response can only mean Range was ignored;
+                // a changed validator, redirect or mismatched 206 cannot
+                // justify fallback or client bytes.
+                relay.refused_range = relay.status == 200
+                    && !relay.invalid
+                    && relay.length == Some(relay.entity.length)
+                    && relay.tag_matches == Some(true);
+                return 0;
+            }
+            relay.committed = true;
+            if relay.stream.write_all(relay.response.as_bytes()).is_err() {
+                return 0;
+            }
+        } else if !relay.committed {
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    let length = value.parse::<u64>().ok();
+                    relay.invalid |=
+                        length.is_none() || relay.length.is_some_and(|old| Some(old) != length);
+                    relay.length = length;
+                } else if name.eq_ignore_ascii_case("content-range") {
+                    let range = response_range(value);
+                    relay.invalid |= relay.range.is_some() || range.is_none();
+                    relay.range = range;
+                } else if name.eq_ignore_ascii_case("etag") {
+                    relay.invalid |= relay.tag_matches.is_some();
+                    relay.tag_matches = Some(strong_tag(value) && value == relay.entity.tag);
+                } else if name.eq_ignore_ascii_case("content-encoding") {
+                    relay.invalid |= !value.eq_ignore_ascii_case("identity");
+                }
+            }
+        }
+        len
+    }
+    unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, ptr: *mut c_void) -> usize {
+        let relay = &mut *ptr.cast::<Relay<'_>>();
+        let len = size.saturating_mul(n);
+        if !relay.current() || !relay.committed || len as u64 > relay.remaining {
+            return 0;
+        }
+        if relay
+            .stream
+            .write_all(std::slice::from_raw_parts(data, len))
+            .is_err()
+        {
+            return 0;
+        }
+        relay.remaining -= len as u64;
+        len
+    }
+    let Some(url) = entity.url.to_str().ok() else {
+        return RandomRead::Sequential;
+    };
+    let Some(tag) = CString::new(format!("If-Range: {}", entity.tag)).ok() else {
+        return RandomRead::Sequential;
+    };
+    let Some(range) = CString::new(format!("{start}-{end}")).ok() else {
+        return RandomRead::Sequential;
+    };
+    let headers_list =
+        CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
+    let Ok(curl) = Curl::new(url) else {
+        return RandomRead::Sequential;
+    };
+    if headers_list.0.is_null() {
+        return RandomRead::Sequential;
+    }
+    let mut relay = Relay {
+        entity,
+        stream,
+        response,
+        stop,
+        seek_generation,
+        generation,
+        expected: (start, end, entity.length),
+        remaining: end - start + 1,
+        status: 0,
+        length: None,
+        range: None,
+        tag_matches: None,
+        invalid: false,
+        committed: false,
+        refused_range: false,
+    };
+    let ptr = (&mut relay as *mut Relay<'_>).cast::<c_void>();
+    curl.long(52, 0); // The exact effective URL was already proven by the original GET.
+    curl.long(43, 0);
+    curl.long(19, 1);
+    curl.long(20, 15);
+    let setup = unsafe {
+        curl_easy_setopt(curl.0, 10007, range.as_ptr())
+            | curl_easy_setopt(curl.0, 10023, headers_list.0)
+            | curl_easy_setopt(
+                curl.0,
+                20079,
+                headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+            )
+            | curl_easy_setopt(curl.0, 10029, ptr)
+            | curl_easy_setopt(
+                curl.0,
+                20011,
+                write as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+            )
+            | curl_easy_setopt(curl.0, 10001, ptr)
+            | curl_easy_setopt(
+                curl.0,
+                20219,
+                progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+            )
+            | curl_easy_setopt(curl.0, 10057, ptr)
+    };
+    if setup != 0 {
+        return RandomRead::Sequential;
+    }
+    let _result = curl.perform();
+    if !relay.current() || relay.committed {
+        return RandomRead::Finished;
+    }
+    if relay.refused_range {
+        known_unsupported.store(true, Ordering::Release);
+        return RandomRead::Sequential;
+    }
+    // Returning an honest failure here avoids silently changing the entity
+    // or restarting the original GET after a mismatched 206.
+    let _ = relay
+        .stream
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    RandomRead::Finished
+}
+
 const CACHE_READ_AHEAD: u64 = 4 * 1024 * 1024;
 
 type CacheState = (
@@ -837,6 +1084,9 @@ fn progressive_inner(
         Mutex::new((0u64, None::<u64>, false, false, 0)),
         Condvar::new(),
     ));
+    let seek_entity = Arc::new(std::sync::OnceLock::<SeekEntity>::new());
+    let seek_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let range_unsupported = Arc::new(AtomicBool::new(false));
     let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     struct Writer {
         file: std::fs::File,
@@ -852,37 +1102,11 @@ fn progressive_inner(
         resume_from: Option<u64>,
         original_tag: Option<String>,
         original_url: Option<CString>,
+        seek_entity: Arc<std::sync::OnceLock<SeekEntity>>,
         handle: usize,
         last_activity: std::time::Instant,
         stalled: bool,
         ready: bool,
-    }
-
-    fn strong_tag(s: &str) -> bool {
-        s.len() >= 2
-            && s.len() <= 1024
-            && s.starts_with('"')
-            && s.ends_with('"')
-            && s.as_bytes()[1..s.len() - 1]
-                .iter()
-                .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b))
-    }
-
-    fn response_range(s: &str) -> Option<(u64, u64, u64)> {
-        let (scheme, value) = s.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("bytes") {
-            return None;
-        }
-        let (interval, total) = value.split_once('/')?;
-        let (start, end) = interval.split_once('-')?;
-        let number = |v: &str| {
-            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-                None
-            } else {
-                v.parse::<u64>().ok()
-            }
-        };
-        Some((number(start)?, number(end)?, number(total)?))
     }
 
     unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
@@ -1003,6 +1227,13 @@ fn progressive_inner(
                 }
                 w.original_tag = w.response_tag.take();
                 w.original_url = Some(url.to_owned());
+                if let Some((tag, length)) = w.original_tag.as_ref().zip(w.length) {
+                    let _ = w.seek_entity.set(SeekEntity {
+                        url: url.to_owned(),
+                        tag: tag.clone(),
+                        length,
+                    });
+                }
                 w.started = true;
                 state.1 = w.length;
             }
@@ -1060,6 +1291,7 @@ fn progressive_inner(
         resume_from: None,
         original_tag: None,
         original_url: None,
+        seek_entity: Arc::clone(&seek_entity),
         handle: 0,
         last_activity: std::time::Instant::now(),
         stalled: false,
@@ -1180,6 +1412,9 @@ fn progressive_inner(
             let path = path.clone();
             let stop = cancel.clone();
             let reader_lease = lease.clone();
+            let seek_entity = Arc::clone(&seek_entity);
+            let seek_generation = Arc::clone(&seek_generation);
+            let range_unsupported = Arc::clone(&range_unsupported);
             std::thread::spawn(move || {
                 let _lease = reader_lease;
                 let _slot = slot;
@@ -1238,6 +1473,7 @@ fn progressive_inner(
                     let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;
                 }
+                let contiguous = s.0;
                 drop(s);
                 let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
                 let bounds = match (range, total) {
@@ -1284,6 +1520,35 @@ fn progressive_inner(
                     response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
                 }
                 response.push_str("\r\n");
+                if partial && !head {
+                    // Revoke earlier random seeks even if this seek hits
+                    // the existing contiguous cache and needs no request.
+                    let generation = seek_generation
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                    if start > contiguous.saturating_add(256 * 1024)
+                        && !range_unsupported.load(Ordering::Acquire)
+                    {
+                        if let Some((entity, end)) = seek_entity.get().zip(end) {
+                            if matches!(
+                                relay_random_range(
+                                    entity,
+                                    start,
+                                    end,
+                                    &mut stream,
+                                    &response,
+                                    &stop,
+                                    &seek_generation,
+                                    generation,
+                                    &range_unsupported
+                                ),
+                                RandomRead::Finished
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                }
                 if stream.write_all(response.as_bytes()).is_err() || head || total == Some(0) {
                     return;
                 }

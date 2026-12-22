@@ -2,8 +2,10 @@ mod cuda_gl;
 mod native;
 mod native_bridge;
 mod playback;
+mod seek_control;
 mod transport;
 use playback::{Bitmaps, Frames, Playback, Snapshot};
+use seek_control::SeekControl;
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
@@ -60,14 +62,18 @@ enum Work {
     Open(String, bool, u64),
     Command(String, String, String, Option<u64>),
     Loaded(u64),
+    SeekWake,
     Stop,
 }
 struct Frontend {
     frames: Frames,
     bitmaps: Bitmaps,
     present_revision: Arc<AtomicU64>,
+    presented_revision: Arc<AtomicU64>,
+    visible_renderer: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
+    seeks: Arc<SeekControl>,
     force_rgba: Arc<AtomicBool>,
     tx: Sender<Work>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -97,7 +103,13 @@ pub extern "C" fn my_new() -> *mut c_void {
     let out_bitmaps = bitmaps.clone();
     let present_revision = Arc::new(AtomicU64::new(0));
     let out_present_revision = present_revision.clone();
+    let presented_revision = Arc::new(AtomicU64::new(0));
+    let visible_renderer = Arc::new(AtomicBool::new(false));
+    let out_presented_revision = presented_revision.clone();
+    let out_visible_renderer = visible_renderer.clone();
     let revision = Arc::new(AtomicU64::new(0));
+    let seeks = Arc::new(SeekControl::default());
+    let out_seeks = seeks.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let out_shutdown = shutdown.clone();
     let force_rgba = Arc::new(AtomicBool::new(false));
@@ -116,6 +128,8 @@ pub extern "C" fn my_new() -> *mut c_void {
                 out_present_revision,
                 out_revision,
                 out_rgba,
+                out_presented_revision,
+                out_visible_renderer,
             ),
             adapter: None,
             status: String::new(),
@@ -125,6 +139,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             loaded_subs: Default::default(),
             loaded_path: String::new(),
         };
+        p.engine.use_seek_control(out_seeks.clone());
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
         let mut display_activity = p.engine.display_activity();
         while !out_shutdown.load(Ordering::Acquire) {
@@ -152,12 +167,27 @@ pub extern "C" fn my_new() -> *mut c_void {
                         false
                     }
                 }
+                Ok(Work::SeekWake) => true,
                 Ok(Work::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => false,
             };
             poll_player(&mut p);
-            if let Err(e) = p.engine.pump() {
-                p.engine.playback_error(e);
+            let sought = if p.engine.has_media() || p.adapter.is_none() {
+                if let Some(request) = out_seeks.take(p.engine.source_epoch()) {
+                    let _interrupt = out_seeks.enable_io();
+                    p.engine.apply_seek(request);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            {
+                let _interrupt = out_seeks.enable_io();
+                if let Err(e) = p.engine.pump() {
+                    p.engine.playback_error(e);
+                }
             }
             if let Some(waker) = display_waker.as_mut() {
                 let latest = p.engine.display_activity();
@@ -178,7 +208,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 p.loaded_subs.clear();
                 attach_subs(&mut p);
             }
-            if changed || last_snapshot.elapsed() >= Duration::from_millis(35) {
+            if changed || sought || last_snapshot.elapsed() >= Duration::from_millis(35) {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
                 if let Ok(mut out) = output.lock() {
                     p.engine.fill(&mut out, &p.status, source);
@@ -192,8 +222,11 @@ pub extern "C" fn my_new() -> *mut c_void {
         frames,
         bitmaps,
         present_revision,
+        presented_revision,
+        visible_renderer,
         revision,
         shutdown,
+        seeks,
         force_rgba,
         tx,
         snapshot,
@@ -202,6 +235,28 @@ pub extern "C" fn my_new() -> *mut c_void {
     }))
     .cast()
 }
+#[no_mangle]
+pub extern "C" fn my_video_expect(p: *mut c_void, visible: bool) {
+    if let Some(front) = frontend(p) {
+        front.visible_renderer.store(visible, Ordering::Release);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn my_video_presented(p: *mut c_void, epoch: u64) -> bool {
+    let Some(front) = frontend(p) else {
+        return false;
+    };
+    if epoch == 0
+        || !front.visible_renderer.load(Ordering::Acquire)
+        || front.present_revision.load(Ordering::Acquire) != epoch
+    {
+        return false;
+    }
+    front.presented_revision.store(epoch, Ordering::Release);
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn my_display_fd(p: *mut c_void) -> c_int {
     frontend(p)
@@ -238,6 +293,47 @@ pub extern "C" fn my_drop(p: *mut c_void) {
     }
 }
 #[no_mangle]
+pub extern "C" fn my_seek(player: *mut c_void, amount: *const c_char, mode: *const c_char) -> u64 {
+    let Some(front) = frontend(player) else {
+        return 0;
+    };
+    let Ok(number) = input(amount).parse::<f64>() else {
+        return 0;
+    };
+    let source = front.revision.load(Ordering::Acquire);
+    let (position, duration) = front
+        .snapshot
+        .lock()
+        .ok()
+        .filter(|s| s.revision == source)
+        .map_or((0.0, 0.0), |s| {
+            let number = |key| {
+                s.properties
+                    .get(key)
+                    .and_then(|n| n.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            (number("time-pos"), number("duration"))
+        });
+    let Some((request, wake)) =
+        front
+            .seeks
+            .offer(source, number, &input(mode), position, duration, || {
+                front.present_revision.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut bitmap) = front.bitmaps.lock() {
+                    bitmap.take();
+                }
+            })
+    else {
+        return 0;
+    };
+    if wake && front.tx.send(Work::SeekWake).is_err() {
+        front.seeks.settle(request, Err(()));
+        return 0;
+    }
+    request.ticket
+}
+#[no_mangle]
 pub extern "C" fn my_cmd(
     p: *mut c_void,
     a: *const c_char,
@@ -248,6 +344,13 @@ pub extern "C" fn my_cmd(
         return -1;
     };
     let a = input(a);
+    if a == "seek" {
+        return if my_seek(p as *const Frontend as *mut c_void, b, c) != 0 {
+            0
+        } else {
+            -1
+        };
+    }
     let epoch = if a == "stop" {
         p.present_revision.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut bitmap) = p.bitmaps.lock() {
@@ -269,6 +372,20 @@ pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
     let Ok(s) = p.snapshot.lock() else {
         return cs("").into_raw();
     };
+    if matches!(
+        key.as_str(),
+        "seek-ticket"
+            | "seek-target"
+            | "seek-pending"
+            | "seek-outcome"
+            | "seek-frame-pts"
+            | "seek-frame-epoch"
+    ) {
+        let mut properties = s.properties.clone();
+        p.seeks
+            .project(p.revision.load(Ordering::Acquire), &mut properties);
+        return cs(properties.get(&key).map_or("", String::as_str)).into_raw();
+    }
     cs(if key == "subtitle-source" {
         &s.source
     } else {
@@ -284,7 +401,10 @@ pub extern "C" fn my_snapshot(p: *mut c_void) -> *mut c_char {
     let Ok(s) = p.snapshot.lock() else {
         return cs("{}").into_raw();
     };
-    cs(&serde_json::json!({"properties":s.properties,"tracks":s.tracks,"playlist":s.playlist,"serial":s.serial}).to_string()).into_raw()
+    let mut properties = s.properties.clone();
+    p.seeks
+        .project(p.revision.load(Ordering::Acquire), &mut properties);
+    cs(&serde_json::json!({"properties":properties,"tracks":s.tracks,"playlist":s.playlist,"serial":s.serial}).to_string()).into_raw()
 }
 #[no_mangle]
 pub extern "C" fn my_free(p: *mut c_char) {

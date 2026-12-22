@@ -52,6 +52,17 @@ wait_socket "$XDG_RUNTIME_DIR/pulse/native" "$run/pipewire-pulse.log"
 wireplumber --profile=policy >"$run/wireplumber.log" 2>&1 &
 jobs="$! $jobs"
 
+# The filesystem socket can exist before the private protocol accepts clients.
+attempts=0
+until pactl -s "$PULSE_SERVER" info >/dev/null 2>&1; do
+  attempts=$((attempts+1))
+  if [ "$attempts" -gt 80 ]; then
+    echo "Private Pulse protocol did not become ready" >&2
+    cat "$run/pipewire-pulse.log" >&2
+    exit 1
+  fi
+  sleep .05
+done
 pactl -s "$PULSE_SERVER" load-module module-null-sink "sink_name=$PULSE_SINK" >/dev/null
 sink_is_safe() {
   [ "$(pactl -s "$PULSE_SERVER" list short sinks | awk '{print $2}')" = "$PULSE_SINK" ] &&

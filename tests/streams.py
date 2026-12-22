@@ -173,6 +173,75 @@ fn main() {{
         print("PASS progressive idle prefetch is bounded and tail seek advances one upstream GET")
     finally:p.terminate();p.wait();server.shutdown()
 
+    # A verified range must complete before the source supplies its
+    # intervening prefix. Returning a changed entity does not leak a byte.
+    gate=threading.Event()
+    held_range=threading.Event()
+    class RandomSeek(http.server.BaseHTTPRequestHandler):
+        requests=[]
+        payload=Prefetch.block
+        size=64*(1<<20)
+        changed=False
+        stalled_at=None
+        def log_message(self,*_):pass
+        def do_GET(self):
+            raw=self.headers.get("Range")
+            type(self).requests.append((raw,self.headers.get("If-Range")))
+            if raw is None:
+                self.send_response(200);self.send_header("Content-Length",str(self.size))
+                self.send_header("ETag",'"RandomExact"');self.end_headers()
+                try:
+                    self.wfile.write(self.payload)
+                    gate.wait(8)
+                except (BrokenPipeError,ConnectionResetError):pass
+                return
+            begin,end=map(int,raw.removeprefix("bytes=").split("-"))
+            self.send_response(206);self.send_header("Content-Length",str(end-begin+1))
+            self.send_header("Content-Range",f"bytes {begin}-{end}/{self.size}")
+            self.send_header("ETag",'"Changed"' if self.changed else '"RandomExact"')
+            self.end_headers()
+            if begin==self.stalled_at:
+                held_range.set()
+                gate.wait(8)
+            try:self.wfile.write(bytes(i%256 for i in range(begin,end+1)))
+            except (BrokenPipeError,ConnectionResetError):pass
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),RandomSeek)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    cache=tmp/"random-cache"
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdout=subprocess.PIPE,text=True)
+    try:
+        url=p.stdout.readline().strip()
+        start,end=(48*(1<<20))+37,(48*(1<<20))+292
+        req=urllib.request.Request(url,headers={"Range":f"bytes={start}-{end}"})
+        with urllib.request.urlopen(req,timeout=3) as r:
+            assert r.status==206 and r.read()==bytes(i%256 for i in range(start,end+1))
+        assert RandomSeek.requests==[(None,None),(f"bytes={start}-{end}",'"RandomExact"')]
+        assert cache.stat().st_size<=len(RandomSeek.payload)
+        print("PASS far precise range seek skips 48 MiB of undelivered prefix and writes none to spool")
+        RandomSeek.changed=True
+        try:
+            urllib.request.urlopen(req,timeout=3).read()
+        except urllib.error.HTTPError as error:
+            assert error.code==502 and not error.read()
+        else:raise AssertionError("random seek relayed changed representation")
+        print("PASS far range seek rejects changed representation before downstream headers")
+        RandomSeek.changed=False
+        RandomSeek.stalled_at=start
+        old=urllib.request.urlopen(req,timeout=4)
+        try:
+            assert held_range.wait(2)
+            rewind=urllib.request.Request(url,headers={"Range":"bytes=0-63"})
+            with urllib.request.urlopen(rewind,timeout=3) as response:
+                assert response.status==206 and response.read()==RandomSeek.payload[:64]
+            import http.client
+            try:old.read()
+            except http.client.IncompleteRead as error:assert not error.partial
+            else:raise AssertionError("superseded seek stayed mounted")
+            print("PASS rewind replaces a stalled far seek without waiting on the old origin request")
+        finally:old.close()
+
+    finally:gate.set();p.terminate();p.wait();server.shutdown()
+
 with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
     import select
     tmp=Path(d)

@@ -1,6 +1,7 @@
 use crate::native::{
     open_decoder, AtempoPcm, AudioPcm, AudioSink, SubtitleBitmap, SubtitleDecoder,
 };
+use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
 use serde_json::{json, Value};
 use std::{
@@ -9,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub struct PresentedFrame {
@@ -61,6 +62,7 @@ pub struct Snapshot {
     pub tracks: Vec<Value>,
     pub playlist: Vec<Value>,
     pub serial: u64,
+    pub revision: u64,
 }
 
 struct Video {
@@ -68,6 +70,7 @@ struct Video {
     time_base: f64,
     decoder: ffmpeg::decoder::Video,
     backend: &'static str,
+    attached_picture: bool,
     next: Option<(ffmpeg::frame::Video, f64)>,
     rate: f64,
     next_pts: f64,
@@ -140,6 +143,8 @@ struct File {
     external_subtitle: Option<External<Subtitle>>,
     tracks: Vec<Value>,
     pending: Option<ffmpeg::Packet>,
+    deferred_audio: VecDeque<ffmpeg::Packet>,
+    deferred_audio_bytes: usize,
     eof: bool,
     title: String,
 }
@@ -162,6 +167,7 @@ fn open_input(
     direct: bool,
     revision: &Arc<AtomicU64>,
     epoch: u64,
+    seek: &Arc<SeekControl>,
 ) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
     let mut options = ffmpeg::Dictionary::new();
     if direct || path.starts_with("https://") || path.starts_with("http://") {
@@ -177,11 +183,25 @@ fn open_input(
         }
     }
     let revision = Arc::clone(revision);
+    let seek = Arc::clone(seek);
     ffmpeg::format::input_with_interrupt_and_dictionary(
         path,
-        move || revision.load(Ordering::Relaxed) != epoch,
+        move || revision.load(Ordering::Acquire) != epoch || seek.interrupted(epoch),
         options,
     )
+}
+
+/// The interrupt may leave FFmpeg's AVIO read side marked EOF/EXIT. A
+/// subsequent *explicit* seek rebuilds the parser/codec timeline; do not
+/// clear other transport errors or continue an arbitrary half-read frame.
+fn clear_interrupted_io(input: &mut ffmpeg::format::context::Input) {
+    unsafe {
+        let io = (*input.as_mut_ptr()).pb;
+        if !io.is_null() && (*io).error == i32::from(ffmpeg::Error::Exit) {
+            (*io).error = 0;
+            (*io).eof_reached = 0;
+        }
+    }
 }
 
 impl Video {
@@ -193,6 +213,9 @@ impl Video {
             time_base: f64::from(stream.time_base()),
             decoder,
             backend,
+            attached_picture: stream
+                .disposition()
+                .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC),
             next: None,
             next_pts: 0.0,
             sealed: false,
@@ -754,6 +777,17 @@ impl AudioClockProbe {
     }
 }
 
+const PRESENT_PREROLL_MAX: Duration = Duration::from_millis(750);
+const PRESENT_PREVIEW_LEAD: f64 = 0.060;
+const PREROLL_PACKET_COUNT: usize = 32;
+const PREROLL_PACKET_BYTES: usize = 512 * 1024;
+
+struct PresentationPreroll {
+    epoch: u64,
+    since: Instant,
+    submitted: bool,
+}
+
 pub struct Playback {
     file: Option<File>,
     list: Vec<Entry>,
@@ -763,6 +797,15 @@ pub struct Playback {
     shown_bitmap: u64,
     present_revision: Arc<AtomicU64>,
     present_epoch: u64,
+    presented_revision: Arc<AtomicU64>,
+    visible_renderer: Arc<AtomicBool>,
+    seek_control: Arc<SeekControl>,
+    active_seek: Option<SeekRequest>,
+    paused_target_ready: bool,
+    preroll: Option<PresentationPreroll>,
+    preroll_result: &'static str,
+    preroll_wait_ms: f64,
+
     controls: HashMap<String, String>,
     external_id: usize,
     pub serial: u64,
@@ -798,6 +841,8 @@ impl Playback {
         present_revision: Arc<AtomicU64>,
         revision: Arc<AtomicU64>,
         force_rgba: Arc<AtomicBool>,
+        presented_revision: Arc<AtomicU64>,
+        visible_renderer: Arc<AtomicBool>,
     ) -> Self {
         let headless = std::env::var_os("MYVID_HEADLESS_TEST").is_some();
         let isolated = std::env::var("MYVID_ISOLATED_TEST").as_deref() == Ok("1")
@@ -828,6 +873,14 @@ impl Playback {
             shown_bitmap: 0,
             present_revision,
             present_epoch: 0,
+            presented_revision,
+            visible_renderer,
+            seek_control: Arc::new(SeekControl::default()),
+            active_seek: None,
+            paused_target_ready: false,
+            preroll: None,
+            preroll_result: "bypassed",
+            preroll_wait_ms: 0.0,
             controls,
             external_id: 1_000_000,
             serial: 0,
@@ -862,6 +915,8 @@ impl Playback {
         }
     }
     pub fn stop(&mut self) {
+        self.active_seek = None;
+        self.paused_target_ready = false;
         self.invalidate_presented();
         if let Some(file) = self.file.as_mut() {
             if let Some(video) = file.video.as_mut() {
@@ -962,6 +1017,7 @@ impl Playback {
                 self.floor = 0.0;
                 self.anchor = (Instant::now(), 0.0);
                 self.serial = self.serial.wrapping_add(1);
+                self.begin_preroll();
                 let external = self.list[index]
                     .external
                     .iter()
@@ -993,7 +1049,13 @@ impl Playback {
     fn open(&self, index: usize) -> Result<File, ffmpeg::Error> {
         ffmpeg::init()?;
         let entry = &self.list[index];
-        let input = open_input(&entry.path, entry.direct, &self.revision, self.epoch)?;
+        let input = open_input(
+            &entry.path,
+            entry.direct,
+            &self.revision,
+            self.epoch,
+            &self.seek_control,
+        )?;
         let duration = (input.duration() as f64 / 1_000_000.0).max(0.0);
         let start = unsafe { (*input.as_ptr()).start_time };
         let start = if start == ffmpeg::ffi::AV_NOPTS_VALUE {
@@ -1046,6 +1108,8 @@ impl Playback {
             external_subtitle: None,
             tracks,
             pending: None,
+            deferred_audio: VecDeque::new(),
+            deferred_audio_bytes: 0,
             eof: false,
             title,
         })
@@ -1059,7 +1123,7 @@ impl Playback {
     }
     fn position(&self) -> f64 {
         let base = self.anchor.1
-            + if self.paused || self.ended {
+            + if self.paused || self.ended || self.preroll.is_some() || self.active_seek.is_some() {
                 0.0
             } else {
                 self.anchor.0.elapsed().as_secs_f64() * self.num("speed", 1.0)
@@ -1084,8 +1148,16 @@ impl Playback {
             time.max(0.0)
         };
         let abs = ((at + file.start) * 1_000_000.0) as i64;
+        clear_interrupted_io(&mut file.input);
         file.input.seek(abs, ..abs.saturating_add(1))?;
         self.seek_count = self.seek_count.saturating_add(1);
+        self.paused_target_ready = false;
+        // The primary demuxer accepted a new timeline. Neither old GPU
+        // surfaces nor subtitles may escape while an alternate track seeks.
+        self.invalidate_presented();
+        self.subtitle.clear();
+        self.publish_bitmap(None);
+        let file = self.file.as_mut().ok_or(ffmpeg::Error::StreamNotFound)?;
         if let Some(v) = file.video.as_mut() {
             v.decoder.flush();
             v.next = None;
@@ -1097,8 +1169,15 @@ impl Playback {
             a.reset()?;
         }
         if let Some(a) = file.external_audio.as_mut() {
+            clear_interrupted_io(&mut a.input);
             if a.input.seek((at * 1_000_000.0) as i64, ..).is_err() {
-                if let Ok(input) = open_input(&a.path, false, &self.revision, self.epoch) {
+                if let Ok(input) = open_input(
+                    &a.path,
+                    false,
+                    &self.revision,
+                    self.epoch,
+                    &self.seek_control,
+                ) {
                     a.input = input;
                 }
             }
@@ -1110,8 +1189,15 @@ impl Playback {
             s.reset();
         }
         if let Some(s) = file.external_subtitle.as_mut() {
+            clear_interrupted_io(&mut s.input);
             if s.input.seek((at * 1_000_000.0) as i64, ..).is_err() {
-                if let Ok(input) = open_input(&s.path, false, &self.revision, self.epoch) {
+                if let Ok(input) = open_input(
+                    &s.path,
+                    false,
+                    &self.revision,
+                    self.epoch,
+                    &self.seek_control,
+                ) {
                     s.input = input;
                 }
             }
@@ -1119,13 +1205,13 @@ impl Playback {
             s.end = false;
         }
         file.pending = None;
+        file.deferred_audio.clear();
+        file.deferred_audio_bytes = 0;
         file.eof = false;
         self.ended = false;
         self.anchor = (Instant::now(), at);
         self.floor = at;
-        self.subtitle.clear();
-        self.publish_bitmap(None);
-        self.invalidate_presented();
+        self.begin_preroll();
         Ok(())
     }
     fn select(&mut self, key: &str, id: &str) -> Result<(), ffmpeg::Error> {
@@ -1166,7 +1252,13 @@ impl Playback {
                 .iter()
                 .find(|x| x.id == n && x.kind == kind)
             {
-                let input = open_input(&ext.path, false, &self.revision, self.epoch)?;
+                let input = open_input(
+                    &ext.path,
+                    false,
+                    &self.revision,
+                    self.epoch,
+                    &self.seek_control,
+                )?;
                 let stream = input
                     .streams()
                     .best(kind)
@@ -1256,7 +1348,7 @@ impl Playback {
             }
             return Ok(());
         }
-        let input = open_input(path, false, &self.revision, self.epoch)?;
+        let input = open_input(path, false, &self.revision, self.epoch, &self.seek_control)?;
         let stream = input
             .streams()
             .best(kind)
@@ -1341,12 +1433,22 @@ impl Playback {
                         let now = self.position();
                         if !pause && self.ended {
                             self.seek(0.0)?;
-                        } else if !pause && now > 0.0 {
-                            // Re-prime at the frozen instant; queued pre-pause Pulse
-                            // samples were discarded, not allowed to play under Pause.
-                            let _ = self.seek(now);
+                        } else if !pause
+                            && now > 0.0
+                            && !self.paused_target_ready
+                            && self.active_seek.is_none()
+                        {
+                            // A normal pause flushed its Pulse queue; replay from the
+                            // frozen PTS where the source permits it. Unseekable input
+                            // still resumes from a fresh wall anchor, never the pause gap.
+                            if self.seek(now).is_err() {
+                                self.anchor = (Instant::now(), now);
+                            }
                         } else {
                             self.anchor = (Instant::now(), now);
+                        }
+                        if !pause {
+                            self.paused_target_ready = false;
                         }
                         self.paused = pause;
                         if pause {
@@ -1410,10 +1512,67 @@ impl Playback {
         }
         Ok(())
     }
+    pub fn use_seek_control(&mut self, seek_control: Arc<SeekControl>) {
+        self.seek_control = seek_control;
+    }
+    pub fn has_media(&self) -> bool {
+        self.file.is_some()
+    }
+    pub fn source_epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn apply_seek(&mut self, request: SeekRequest) {
+        if request.source != self.epoch || self.seek_control.newer_than(request) {
+            return;
+        }
+        self.active_seek = None;
+        let Some(file) = self.file.as_ref() else {
+            self.seek_control.settle(request, Err(()));
+            return;
+        };
+        let Some(target) = request.at(file.duration) else {
+            self.seek_control.settle(request, Err(()));
+            return;
+        };
+        let seekable_video = file
+            .video
+            .as_ref()
+            .is_some_and(|video| !video.attached_picture);
+        match self.seek(target) {
+            Ok(()) if !self.seek_control.newer_than(request) => {
+                self.status.clear();
+                if seekable_video {
+                    self.active_seek = Some(request);
+                } else {
+                    self.seek_control
+                        .settle(request, Ok((None, self.present_epoch)));
+                }
+            }
+            Ok(()) => {}
+            Err(_) if self.seek_control.newer_than(request) => {}
+            Err(e) => {
+                // A refused seek must not leave an old preview generation
+                // active. Let the original timeline produce fresh frames.
+                self.invalidate_presented();
+                self.status = format!("Cannot seek: {e}");
+                self.seek_control.settle(request, Err(()));
+            }
+        }
+    }
     pub fn pump(&mut self) -> Result<(), ffmpeg::Error> {
-        if self.revision.load(Ordering::Relaxed) != self.epoch || self.ended {
+        if self.revision.load(Ordering::Acquire) != self.epoch
+            || self.ended
+            || self.seek_control.waiting(self.epoch)
+        {
             return Ok(());
         }
+        // A successful GL upload is not yet visible. The exact Qt swap
+        // releases the frozen clock before the first Pulse write.
+        if self.check_preroll() {
+            return Ok(());
+        }
+        let seeking = self.active_seek;
+        let warming = self.preroll.is_some() || seeking.is_some();
         let position = self.position();
         let speed = self.num("speed", 1.0);
         let pitch = self
@@ -1430,14 +1589,19 @@ impl Playback {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
-        if self.paused {
+        if self.paused && !warming {
             return Ok(());
         }
         let viewport = file
             .video
             .as_ref()
             .map_or((0, 0), |v| (v.decoder.width(), v.decoder.height()));
-        for _ in 0..24 {
+        let mut release_preroll = None;
+        let mut seek_result = None;
+        for _ in 0..if seeking.is_some() { 128 } else { 24 } {
+            if self.seek_control.waiting(self.epoch) {
+                return Ok(());
+            }
             let mut activity = false;
             if let Some(v) = file.video.as_mut() {
                 let before = Instant::now();
@@ -1454,6 +1618,48 @@ impl Playback {
                         self.gpu_frames = self.gpu_frames.saturating_add(1);
                     }
                     activity = true;
+                }
+                if warming {
+                    if let Some((_, pts)) = v
+                        .next
+                        .as_ref()
+                        .filter(|(_, pts)| *pts + 0.0001 >= self.floor)
+                    {
+                        if seeking.is_none() && *pts > position + PRESENT_PREVIEW_LEAD {
+                            // A real audio intro/large video edit offset still starts normally.
+                            release_preroll = Some("video-offset");
+                            break;
+                        }
+                        if self.present_revision.load(Ordering::Acquire) == self.present_epoch
+                            && self.revision.load(Ordering::Relaxed) == self.epoch
+                        {
+                            if let Ok(mut out) = self.frames.lock() {
+                                let (frame, pts) = v.next.take().unwrap();
+                                if let Some(evicted) = out.submit(PresentedFrame {
+                                    epoch: self.present_epoch,
+                                    pts,
+                                    frame,
+                                }) {
+                                    self.overwritten_frames.at(evicted);
+                                }
+                                if let Some(preroll) = self.preroll.as_mut() {
+                                    preroll.submitted = true;
+                                }
+                                if seeking.is_some() {
+                                    seek_result = Some(Ok(pts));
+                                }
+                            }
+                        }
+                        // One exact candidate only, even if the renderer is slow to register.
+                        break;
+                    }
+                    if v.drained {
+                        release_preroll = Some("no-video-frame");
+                        if seeking.is_some() {
+                            seek_result = Some(Err(()));
+                        }
+                        break;
+                    }
                 }
                 if v.next
                     .as_ref()
@@ -1495,60 +1701,92 @@ impl Playback {
                     }
                 }
             }
-            if let Some(a) = file.audio.as_mut() {
-                activity |= a.receive(file.start, speed, pitch, gain, self.floor)?;
-                if let Some((played, decoded)) = a.write(
-                    !self.silent,
-                    position - audio_delay,
-                    0.055,
-                    speed,
-                    self.audio_clock_probe.enabled,
-                )? {
-                    self.audio_frames += played;
-                    self.decoded_audio_frames += decoded;
-                    activity = true;
+            if !warming {
+                if let Some(a) = file.audio.as_mut() {
+                    activity |= a.receive(file.start, speed, pitch, gain, self.floor)?;
+                    if let Some((played, decoded)) = a.write(
+                        !self.silent,
+                        position - audio_delay,
+                        0.055,
+                        speed,
+                        self.audio_clock_probe.enabled,
+                    )? {
+                        self.audio_frames += played;
+                        self.decoded_audio_frames += decoded;
+                        activity = true;
+                    }
                 }
-            }
-            if let Some(a) = file.external_audio.as_mut() {
-                activity |= a.track.receive(0.0, speed, pitch, gain, self.floor)?;
-                if let Some((played, decoded)) = a.track.write(
-                    !self.silent,
-                    position - audio_delay,
-                    0.055,
-                    speed,
-                    self.audio_clock_probe.enabled,
-                )? {
-                    self.audio_frames += played;
-                    self.decoded_audio_frames += decoded;
-                    activity = true;
-                }
-                if a.end {
-                    a.track.finish_packets()?;
-                }
-                if !a.end && a.track.next.is_none() {
-                    if a.pending.is_none() {
-                        let mut packet = ffmpeg::Packet::empty();
-                        match packet.read(&mut a.input) {
-                            Ok(()) => {
-                                if packet.stream() == a.track.stream {
-                                    a.pending = Some(packet);
+                if let Some(a) = file.external_audio.as_mut() {
+                    activity |= a.track.receive(0.0, speed, pitch, gain, self.floor)?;
+                    if let Some((played, decoded)) = a.track.write(
+                        !self.silent,
+                        position - audio_delay,
+                        0.055,
+                        speed,
+                        self.audio_clock_probe.enabled,
+                    )? {
+                        self.audio_frames += played;
+                        self.decoded_audio_frames += decoded;
+                        activity = true;
+                    }
+                    if a.end {
+                        a.track.finish_packets()?;
+                    }
+                    if !a.end && a.track.next.is_none() {
+                        if a.pending.is_none() {
+                            let mut packet = ffmpeg::Packet::empty();
+                            match packet.read(&mut a.input) {
+                                Ok(()) => {
+                                    if packet.stream() == a.track.stream {
+                                        a.pending = Some(packet);
+                                    }
+                                    activity = true;
                                 }
-                                activity = true;
+                                Err(ffmpeg::Error::Eof) => {
+                                    a.end = true;
+                                }
+                                Err(e) if decoder_empty(e) => {}
+                                Err(e) => return Err(e),
                             }
-                            Err(ffmpeg::Error::Eof) => {
-                                a.end = true;
+                        }
+                        if let Some(packet) = a.pending.take() {
+                            match a.track.decoder.send_packet(&packet) {
+                                Ok(()) => activity = true,
+                                Err(e) if decoder_empty(e) => a.pending = Some(packet),
+                                Err(e) => return Err(e),
                             }
-                            Err(e) if decoder_empty(e) => {}
-                            Err(e) => return Err(e),
                         }
                     }
-                    if let Some(packet) = a.pending.take() {
-                        match a.track.decoder.send_packet(&packet) {
-                            Ok(()) => activity = true,
-                            Err(e) if decoder_empty(e) => a.pending = Some(packet),
-                            Err(e) => return Err(e),
+                }
+                // Earlier interleaved packets were parked without decoding
+                // or contacting Pulse. Their original order precedes the next
+                // packet from the demuxer.
+                if let Some(packet) = file.deferred_audio.pop_front() {
+                    let bytes = packet.size();
+                    if let Some(audio) = file.audio.as_mut().filter(|a| a.stream == packet.stream())
+                    {
+                        if audio.next.is_some() {
+                            file.deferred_audio.push_front(packet);
+                        } else {
+                            match audio.decoder.send_packet(&packet) {
+                                Ok(()) => {
+                                    file.deferred_audio_bytes -= bytes;
+                                    activity = true;
+                                }
+                                Err(e) if decoder_empty(e) => {
+                                    file.deferred_audio.push_front(packet)
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
+                    } else {
+                        file.deferred_audio_bytes -= bytes;
+                        activity = true;
                     }
+                    if activity {
+                        continue;
+                    }
+                    break;
                 }
             }
             if let Some(s) = file.external_subtitle.as_mut() {
@@ -1589,12 +1827,56 @@ impl Playback {
                 if let Some(v) = file.video.as_mut() {
                     v.finish_packets()?;
                 }
-                if let Some(a) = file.audio.as_mut() {
-                    a.finish_packets()?;
+                if !warming {
+                    if let Some(a) = file.audio.as_mut() {
+                        a.finish_packets()?;
+                    }
                 }
             }
             if let Some(packet) = file.pending.take() {
                 let stream = packet.stream();
+                if warming {
+                    if let Some(audio) = file.audio.as_ref().filter(|a| a.stream == stream) {
+                        if seeking.is_some() {
+                            // No wall pacing or PCM processing before the requested PTS.
+                            let end = packet
+                                .pts()
+                                .or(packet.dts())
+                                .filter(|_| packet.duration() > 0)
+                                .map(|start| {
+                                    start.saturating_add(packet.duration()) as f64 * audio.time_base
+                                        - file.start
+                                });
+                            if end.is_some_and(|end| end <= self.floor) {
+                                continue;
+                            }
+                            // Keep at most the nearest bounded audio packets if an unusually
+                            // sparse video or missing audio timestamps precedes the target.
+                            while file.deferred_audio.len() >= PREROLL_PACKET_COUNT
+                                || file.deferred_audio_bytes.saturating_add(packet.size())
+                                    > PREROLL_PACKET_BYTES
+                            {
+                                let Some(old) = file.deferred_audio.pop_front() else {
+                                    break;
+                                };
+                                file.deferred_audio_bytes -= old.size();
+                            }
+                            if packet.size() > PREROLL_PACKET_BYTES {
+                                continue;
+                            }
+                        } else if file.deferred_audio.len() >= PREROLL_PACKET_COUNT
+                            || file.deferred_audio_bytes.saturating_add(packet.size())
+                                > PREROLL_PACKET_BYTES
+                        {
+                            file.pending = Some(packet);
+                            release_preroll = Some("audio-buffer-limit");
+                            break;
+                        }
+                        file.deferred_audio_bytes += packet.size();
+                        file.deferred_audio.push_back(packet);
+                        continue;
+                    }
+                }
                 let blocked = if let Some(v) = file.video.as_mut().filter(|v| v.stream == stream) {
                     if v.next.is_some() {
                         true
@@ -1692,6 +1974,28 @@ impl Playback {
                 }
             }
         }
+        if let (Some(request), Some(result)) = (seeking, seek_result) {
+            if !self.seek_control.newer_than(request) {
+                self.active_seek = None;
+                match result {
+                    Ok(pts) => {
+                        self.floor = self.floor.max(pts);
+                        self.anchor = (Instant::now(), pts);
+                        self.paused_target_ready = self.paused;
+                        self.seek_control
+                            .settle(request, Ok((Some(pts), self.present_epoch)));
+                    }
+                    Err(()) => {
+                        self.anchor.0 = Instant::now();
+                        self.status = "The target contains no decodable video frame".into();
+                        self.seek_control.settle(request, Err(()));
+                    }
+                }
+            }
+        }
+        if let Some(reason) = release_preroll {
+            self.release_preroll(reason);
+        }
         Ok(())
     }
     // Frame/cue publication and terminal invalidation share one wake
@@ -1712,7 +2016,60 @@ impl Playback {
             }
         }
     }
+    fn begin_preroll(&mut self) {
+        self.preroll_result = "bypassed";
+        self.preroll_wait_ms = 0.0;
+        if !self.headless
+            && self.visible_renderer.load(Ordering::Acquire)
+            && self.file.as_ref().is_some_and(|file| {
+                file.video
+                    .as_ref()
+                    .is_some_and(|video| !video.attached_picture)
+            })
+        {
+            self.preroll = Some(PresentationPreroll {
+                epoch: self.present_epoch,
+                since: Instant::now(),
+                submitted: false,
+            });
+            self.preroll_result = "pending";
+        }
+    }
+    fn release_preroll(&mut self, result: &'static str) {
+        if let Some(preroll) = self.preroll.take() {
+            self.preroll_wait_ms = preroll.since.elapsed().as_secs_f64() * 1000.0;
+            self.preroll_result = result;
+            self.anchor.0 = Instant::now();
+        }
+    }
+    /// True only while one exact candidate is awaiting a real swap.
+    fn check_preroll(&mut self) -> bool {
+        let Some(preroll) = self.preroll.as_ref() else {
+            return false;
+        };
+        let outcome = if self.present_revision.load(Ordering::Acquire) != preroll.epoch {
+            Some("superseded")
+        } else if preroll.submitted
+            && self.presented_revision.load(Ordering::Acquire) == preroll.epoch
+        {
+            Some("presented")
+        } else if !self.visible_renderer.load(Ordering::Acquire) {
+            Some("not-visible")
+        } else if preroll.since.elapsed() >= PRESENT_PREROLL_MAX {
+            Some("timeout")
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            self.release_preroll(outcome);
+            false
+        } else {
+            preroll.submitted
+        }
+    }
+
     fn invalidate_presented(&mut self) {
+        self.preroll = None;
         self.present_epoch = self
             .present_revision
             .fetch_add(1, Ordering::AcqRel)
@@ -1722,15 +2079,23 @@ impl Playback {
         }
     }
     pub fn pump_interval(&self) -> u64 {
-        if self.file.is_some() && !self.paused {
+        if self.active_seek.is_some() {
+            return 1;
+        }
+        if self.file.is_some() && (!self.paused || self.preroll.is_some()) {
             5
         } else {
             20
         }
     }
     pub fn playback_error(&mut self, e: ffmpeg::Error) {
-        if self.revision.load(Ordering::Relaxed) != self.epoch {
+        if self.revision.load(Ordering::Acquire) != self.epoch
+            || self.seek_control.waiting(self.epoch)
+        {
             return;
+        }
+        if let Some(request) = self.active_seek.take() {
+            self.seek_control.settle(request, Err(()));
         }
         self.status = format!("Playback failed: {e}");
         self.anchor = (Instant::now(), self.position());
@@ -1764,6 +2129,11 @@ impl Playback {
             } else {
                 "-1".into()
             },
+        );
+        p.insert("present-preroll".into(), self.preroll_result.into());
+        p.insert(
+            "present-preroll-wait-ms".into(),
+            self.preroll_wait_ms.to_string(),
         );
         p.insert("time-pos".into(), self.position().to_string());
         p.insert("decoded-video-frames".into(), self.frame_id.to_string());
@@ -1872,6 +2242,7 @@ impl Playback {
     }
     pub fn fill(&self, out: &mut Snapshot, status: &str, source: &str) {
         out.serial = self.serial;
+        out.revision = self.epoch;
         out.source = source.to_owned();
         out.status = if status.is_empty() {
             self.status.clone()
@@ -1889,5 +2260,75 @@ impl Playback {
             .iter()
             .map(|e| json!({"filename":e.path,"title":e.name}))
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod presentation_preroll_tests {
+    use super::*;
+
+    #[test]
+    fn stale_swap_cannot_unfreeze_a_new_generation() {
+        let wanted = Arc::new(AtomicU64::new(43));
+        let shown = Arc::new(AtomicU64::new(42));
+        let pane = Arc::new(AtomicBool::new(true));
+        let mut player = Playback::new(
+            Default::default(),
+            Default::default(),
+            wanted,
+            Default::default(),
+            Default::default(),
+            shown.clone(),
+            pane,
+        );
+        player.present_epoch = 43;
+        player.paused = false;
+        player.anchor = (Instant::now() - Duration::from_millis(120), 3.25);
+        player.preroll = Some(PresentationPreroll {
+            epoch: 43,
+            since: Instant::now() - Duration::from_millis(120),
+            submitted: true,
+        });
+
+        assert!(player.check_preroll());
+        assert_eq!(player.position(), 3.25);
+        shown.store(43, Ordering::Release);
+        assert!(!player.check_preroll());
+        assert_eq!(player.preroll_result, "presented");
+        assert!(player.preroll_wait_ms >= 120.0);
+        assert!((3.25..3.35).contains(&player.position()));
+    }
+
+    #[test]
+    fn timeout_and_hidden_renderer_release_without_faking_a_swap() {
+        let wanted = Arc::new(AtomicU64::new(43));
+        let shown = Arc::new(AtomicU64::new(0));
+        let pane = Arc::new(AtomicBool::new(true));
+        let mut player = Playback::new(
+            Default::default(),
+            Default::default(),
+            wanted,
+            Default::default(),
+            Default::default(),
+            shown.clone(),
+            pane.clone(),
+        );
+        player.preroll = Some(PresentationPreroll {
+            epoch: 43,
+            since: Instant::now() - PRESENT_PREROLL_MAX,
+            submitted: true,
+        });
+        assert!(!player.check_preroll());
+        assert_eq!(player.preroll_result, "timeout");
+        assert_eq!(shown.load(Ordering::Acquire), 0);
+        pane.store(false, Ordering::Release);
+        player.preroll = Some(PresentationPreroll {
+            epoch: 43,
+            since: Instant::now(),
+            submitted: false,
+        });
+        assert!(!player.check_preroll());
+        assert_eq!(player.preroll_result, "not-visible");
+        assert_eq!(shown.load(Ordering::Acquire), 0);
     }
 }

@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Time real paused seeks on long-GOP video using the private Qt display."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import resource
+import statistics
+import subprocess
+import tempfile
+
+from performance import FORMATS, ROOT, SCRATCH, checksum, isolated_environment
+
+PREFIX = "MYVID_SEEK_JSON "
+
+
+def fixture(folder, case, reuse):
+    codec, pix, _ = FORMATS[case]
+    path = folder / f"{case}.mp4" if reuse is None else reuse / f"{case}.mp4"
+    if reuse is None:
+        encoder = (["-c:v", "libx264", "-preset", "fast", "-x264-params",
+                    "keyint=360:min-keyint=360:scenecut=0:open-gop=0"]
+                   if codec == "h264" else
+                   ["-c:v", "libx265", "-preset", "fast", "-x265-params",
+                    "keyint=360:min-keyint=360:scenecut=0:open-gop=0:pools=2:frame-threads=2:log-level=error"])
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-n", "-filter_threads", "2",
+            "-f", "lavfi", "-i", f"testsrc2=size=1920x1080:rate=60,format={pix}",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-map", "0:v:0", "-map", "1:a:0", "-t", "12", *encoder,
+            "-threads", "2", "-pix_fmt", pix, "-c:a", "aac", "-movflags", "+faststart", str(path),
+        ], check=True)
+    path = path.resolve(strict=True)
+    if not path.is_relative_to(reuse or folder):
+        raise RuntimeError("Fixture escaped its private scratch cohort")
+    probe = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-show_packets",
+        "-show_entries", "stream=codec_name,pix_fmt,width,height,avg_frame_rate:packet=pts_time,flags",
+        "-of", "json", str(path)], text=True))
+    video, packets = probe["streams"][0], probe["packets"]
+    keyframes = sorted(float(p["pts_time"]) for p in packets if "K" in p["flags"])
+    expected = (codec, pix, 1920, 1080, "60/1", 720, [0.0, 6.0])
+    got = (*(video[k] for k in ("codec_name", "pix_fmt", "width", "height", "avg_frame_rate")),
+           len(packets), keyframes)
+    if got != expected:
+        raise RuntimeError(f"Wrong long-GOP fixture: {got!r} != {expected!r}")
+    return path, {"sha256": checksum(path), "keyframes": keyframes}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--binary", type=Path, default=ROOT / "build/myvid")
+    p.add_argument("--expect-sha256")
+    p.add_argument("--backend", choices=["software", "cuda"], default="software")
+    p.add_argument("--format", action="append", choices=FORMATS)
+    p.add_argument("--fixtures-from", type=Path)
+    p.add_argument("--fixtures-only", action="store_true")
+    p.add_argument("--max-p95-ms", type=float, default=300.0)
+    args = p.parse_args()
+    if args.max_p95_ms <= 0:
+        p.error("--max-p95-ms must be positive")
+    if args.fixtures_from:
+        args.fixtures_from = args.fixtures_from.resolve(strict=True)
+        if not args.fixtures_from.is_dir() or not args.fixtures_from.is_relative_to(SCRATCH.resolve()):
+            p.error("--fixtures-from must stay inside .tmp")
+    if not args.fixtures_only:
+        env = isolated_environment()
+        env.pop("MYVID_PERF_TEST", None)
+        env.pop("MYVID_HEADLESS_TEST", None)
+        env.update(MYVID_SEEK_TEST="1", MYVID_HWDEC=args.backend)
+        binary = args.binary.resolve(strict=True)
+        digest = checksum(binary)
+        if args.expect_sha256 and digest != args.expect_sha256.lower():
+            p.error("Binary does not match requested SHA-256")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    SCRATCH.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix="seek-", dir=SCRATCH))
+    print("Seek artifacts:", folder, flush=True)
+    results = {"runs": {}}
+    if not args.fixtures_only:
+        results.update(binary=str(binary), sha256=digest, backend=args.backend)
+    failed = False
+    for case in args.format or FORMATS:
+        path, proof = fixture(folder, case, args.fixtures_from)
+        if args.fixtures_only:
+            print(case, proof, flush=True)
+            results["runs"][case] = proof
+            continue
+        log = folder / f"{case}.log"
+        with log.open("wb") as out:
+            try:
+                proc = subprocess.run([str(binary), "--self-test", str(path)], env=env,
+                                      stdout=out, stderr=subprocess.STDOUT, timeout=45)
+                status = proc.returncode
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+        records = [json.loads(line[len(PREFIX):]) for line in log.read_text(errors="replace").splitlines()
+                   if line.startswith(PREFIX)]
+        seeks = [r for r in records if r["kind"] in {"paused", "scrub"}]
+        latency = sorted(r["ms"] for r in seeks)
+        issues = []
+        if status != 0 or not records or records[-1] != {"kind": "complete"}:
+            issues.append("missing successful production completion")
+        if len(seeks) != 6 or sum(r["kind"] == "scrub" for r in seeks) != 1:
+            issues.append("missing five paused seeks and one coalesced scrub")
+        for r in seeks:
+            if (r["epoch"] <= r["previous_epoch"] or not 0 <= r["ms"] <= 10000
+                    or abs(r["pts"] - r["target"]) > 1.0 / 60 + 0.002
+                    or r["backend"] != args.backend):
+                issues.append(f"incorrect displayed seek result: {r}")
+        p95 = latency[math.ceil(len(latency) * .95) - 1] if latency else None
+        if p95 is None or p95 > args.max_p95_ms:
+            issues.append(f"p95 exceeds {args.max_p95_ms:g} ms")
+        if checksum(binary) != digest:
+            issues.append("production binary changed during test")
+        result = dict(proof, status=status, records=records, issues=issues,
+                      p50_ms=statistics.median(latency) if latency else None, p95_ms=p95)
+        results["runs"][case] = result
+        print(json.dumps({case: result}), flush=True)
+        failed |= bool(issues)
+    (folder / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
