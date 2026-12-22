@@ -51,10 +51,12 @@ static qint64 myvidPerfMonotonicNs(){
   std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 static QString take(char* p){QString s=QString::fromUtf8(p);my_free(p);return s;}
-static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx){
+static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false){
  auto program=std::make_unique<QOpenGLShaderProgram>();
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
- if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,source(":/native_video.frag"))||!program->link()){qWarning()<<program->log();return {};}return program;
+ auto frag=source(":/native_video.frag");
+ if(neutral&&!frag.isEmpty())frag.insert(frag.indexOf('\n')+1,"#define MYVID_NEUTRAL_COLOR 1\n");
+ if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!program->link()){qWarning()<<program->log();return {};}return program;
 }
 struct MeasuredStage {
  quint64 count=0, nanos=0, longest=0, overFrame=0;
@@ -245,7 +247,9 @@ class Video:public QOpenGLWidget{
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
  qint64 lastSwapSteadyNs=0;
  GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
- std::unique_ptr<QOpenGLShaderProgram> presentation;
+ std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
+ bool presentationNeutral=false,adjustedAttempted=false,adjustmentsDirty=true;
+ int activeAdjustments=0;
  QOpenGLVertexArrayObject presentationVao; QHash<QByteArray,int> adjustments;
  QMetaObject::Connection aboutToDestroy;
  uint64_t uniquePaints=0,zeroCopyPaints=0,pendingSwapEpoch=0; qint64 firstPaintNs=0;
@@ -292,7 +296,8 @@ class Video:public QOpenGLWidget{
   videoTick.stop();
   if(!context()||(!renderer.renderer&&!presentation))return;
   makeCurrent();renderer.cleanup(context()->extraFunctions());
-  presentationVao.destroy();presentation.reset();doneCurrent();
+  presentationVao.destroy();adjustedPresentation.reset();presentation.reset();
+  presentationNeutral=false;adjustedAttempted=false;adjustmentsDirty=true;doneCurrent();
  }
 public:
  Video(void* handle,QWidget* parent):QOpenGLWidget(parent),player(handle){
@@ -381,16 +386,26 @@ public:
  qint64 presentedSteadyNs()const{return lastSwapSteadyNs;}
  uint64_t staleSeekPaints()const{return rejectedSeekSwaps;}
 
+ bool colorAdjustmentsUnavailable()const{return activeAdjustments&&presentationNeutral&&adjustedAttempted&&!adjustedPresentation;}
  void resetAmbient(){renderer.resetHistory=true;renderer.dirty=true;update();}
  void clearVideo(){pendingSwapEpoch=0;renderer.clearFrame=true;requestPaint();}
- void setAdjustment(const QByteArray& key,int value){adjustments[key]=value;update();}
+ void setAdjustment(const QByteArray& key,int value){
+  const int old=adjustments.value(key);
+  if(old==value)return;
+  activeAdjustments+=int(value!=0)-int(old!=0);
+  if(value)adjustments.insert(key,value);else adjustments.remove(key);
+  adjustmentsDirty=true;update();
+ }
  void setAmbient(bool on){if(renderer.ambient!=on){renderer.ambient=on;renderer.dirty=true;update();}}
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;update();}}
  void blurPopup(QRect r){if(renderer.popupRegion!=r){renderer.popupRegion=r;renderer.dirty=true;update();}}
  void blurStrip(int h){if(renderer.strip!=h){renderer.strip=h;renderer.dirty=true;update();}}
  void initializeGL()override{
   aboutToDestroy=connect(context(),&QOpenGLContext::aboutToBeDestroyed,this,[this]{releaseGl();},Qt::DirectConnection);
-  presentation=fusedProgram(context());if(presentation)presentationVao.create();
+  presentation=fusedProgram(context(),true);
+  presentationNeutral=bool(presentation);
+  if(!presentation)presentation=fusedProgram(context());
+  if(presentation)presentationVao.create();
   renderer.renderer=my_video_renderer_new(player,!context()->isOpenGLES()||context()->hasExtension("GL_EXT_texture_norm16"));
   refreshWatchdog();
   if(nativePending())requestPaint();
@@ -416,21 +431,36 @@ public:
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
    auto history=renderer.history.get();bind(3,history?history->texture():0);
-   presentation->bind();renderer.bindVideo(*presentation,gl);
-   presentation->setUniformValue("historyPass",0);presentation->setUniformValue("preserveMargins",0);
-   presentation->setUniformValue("backdrop",3);presentation->setUniformValue("videoRect",rect);
-   presentation->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
-   if(renderer.subtitleId){
-    bind(4,renderer.subtitleTexture);presentation->setUniformValue("bitmapSubtitle",4);
-    presentation->setUniformValue("subtitleRect",renderer.subtitleRect);
+   if(activeAdjustments&&presentationNeutral&&!adjustedAttempted){
+    adjustedAttempted=true;
+    adjustedPresentation=fusedProgram(context());
+    if(!adjustedPresentation)qWarning()<<"MyVid: color adjustments unavailable; showing the unadjusted video";
    }
-   presentation->setUniformValue("overlayRect",region(renderer.popupRegion));presentation->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
-   presentation->setUniformValue("targetPixels",QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
-   presentation->setUniformValue("overlayRadiusPx",float(8.0*devicePixelRatioF()));
-   presentation->setUniformValue("outputQuantization",outputQuantization);
-   presentation->setUniformValue("backdropTexel",QVector2D(history?1.f/history->width():1.f/w,history?1.f/history->height():1.f/h));
-   presentation->setUniformValue("brightness",adjustments.value("brightness")/100.f);presentation->setUniformValue("contrast",1.f+adjustments.value("contrast")/100.f);presentation->setUniformValue("saturation",1.f+adjustments.value("saturation")/100.f);presentation->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));presentation->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));presentation->setUniformValue("ambientStrength",renderer.ambient&&history?0.8f:0.f);presentation->setUniformValue("overlayStrength",history?1.f:0.f);
-   presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();presentation->release();gl->glActiveTexture(GL_TEXTURE0);
+   auto* drawProgram=activeAdjustments&&adjustedPresentation?adjustedPresentation.get():presentation.get();
+   const bool drawsAdjustments=!presentationNeutral||drawProgram==adjustedPresentation.get();
+   drawProgram->bind();renderer.bindVideo(*drawProgram,gl);
+   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("preserveMargins",0);
+   drawProgram->setUniformValue("backdrop",3);drawProgram->setUniformValue("videoRect",rect);
+   drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
+   if(renderer.subtitleId){
+    bind(4,renderer.subtitleTexture);drawProgram->setUniformValue("bitmapSubtitle",4);
+    drawProgram->setUniformValue("subtitleRect",renderer.subtitleRect);
+   }
+   drawProgram->setUniformValue("overlayRect",region(renderer.popupRegion));drawProgram->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
+   drawProgram->setUniformValue("targetPixels",QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   drawProgram->setUniformValue("overlayRadiusPx",float(8.0*devicePixelRatioF()));
+   drawProgram->setUniformValue("outputQuantization",outputQuantization);
+   drawProgram->setUniformValue("backdropTexel",QVector2D(history?1.f/history->width():1.f/w,history?1.f/history->height():1.f/h));
+   if(drawsAdjustments&&adjustmentsDirty){
+    drawProgram->setUniformValue("brightness",adjustments.value("brightness")/100.f);
+    drawProgram->setUniformValue("contrast",1.f+adjustments.value("contrast")/100.f);
+    drawProgram->setUniformValue("saturation",1.f+adjustments.value("saturation")/100.f);
+    drawProgram->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));
+    drawProgram->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));
+    adjustmentsDirty=false;
+   }
+   drawProgram->setUniformValue("ambientStrength",renderer.ambient&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",history?1.f:0.f);
+   presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    if(advanced){
     pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;
     ++uniquePaints;
@@ -1013,10 +1043,15 @@ class Window:public QMainWindow{
   else if(cacheMode=="direct")cacheText="No MyVid RAM cache for this source";
   else if(cacheMode=="zip-temp")cacheText=tr("Playing from one temporary extracted ZIP member");
   seek->setCacheHint(cacheText);
-  if(status->toolTip()!=cacheText)status->setToolTip(cacheText);
+  const auto colorWarning=video&&video->colorAdjustmentsUnavailable()?
+      tr("Color adjustments unavailable; showing unadjusted video"):QString();
+  auto statusTip=colorWarning;
+  if(!cacheText.isEmpty())statusTip+=statusTip.isEmpty()?cacheText:"\n"+cacheText;
+  if(status->toolTip()!=statusTip)status->setToolTip(statusTip);
   if(!volumeIntent.isValid()||volumeIntent.elapsed()>300){QSignalBlocker b(volume);volume->setValue(int(get("volume").toDouble()));volume->setToolTip(QString("Volume: %1%").arg(volume->value()));}
   const auto state=msg.isEmpty()?(get("archive-crc-pending")=="yes"?tr("ZIP preview · CRC pending"):
       scrubTicket?QString("Previewing…"):requestedSeekTicket?QString("Seeking…"):
+      !colorWarning.isEmpty()?colorWarning:
       get("hwdec-current")+"  "+QString::number(speedTenths/10.0,'f',1)+"x"):msg;
   if(status->text()!=state)status->setText(state);
   if(mediaBus)mediaBus->publish();

@@ -36,6 +36,9 @@ in vec2 uv;
 out vec4 color;
 
 vec3 adjusted(vec3 c) {
+#ifdef MYVID_NEUTRAL_COLOR
+    return clamp(c,0.0,1.0);
+#else
     c = (c - 0.5) * contrast + 0.5 + brightness;
     const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
     c = mix(vec3(dot(c,luma)), c, saturation);
@@ -43,6 +46,7 @@ vec3 adjusted(vec3 c) {
     vec3 axis = vec3(0.577350269);
     c = c*cos(hue) + cross(axis,c)*sin(hue) + axis*dot(axis,c)*(1.0-cos(hue));
     return pow(clamp(c,0.0,1.0), vec3(1.0/max(gammaValue,0.01)));
+#endif
 }
 vec3 sourceVideo(vec2 p) {
     if(flipVideo!=0)p.y=1.0-p.y;
