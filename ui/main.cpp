@@ -49,8 +49,8 @@ public:
   if(consumerFence){auto state=gl->glClientWaitSync(consumerFence,0,0);if(state==GL_TIMEOUT_EXPIRED){ctx->doneCurrent();QTimer::singleShot(2,this,[this]{request();});return;}gl->glDeleteSync(consumerFence);consumerFence=nullptr;}
   if(fence){auto state=gl->glClientWaitSync(fence,0,0);if(state==GL_TIMEOUT_EXPIRED){ctx->doneCurrent();QTimer::singleShot(2,this,[this]{request();});return;}gl->glDeleteSync(fence);fence=nullptr;}
   if(!render)initializeRenderer();
+  // Subtitles are composited by the renderer: keep the target at physical display resolution.
   QSize renderSize=target;
-  if(source.isValid()&&aspect>0){double fittedW=qMin(double(target.width()),target.height()*aspect),fittedH=qMin(double(target.height()),target.width()/aspect);double scale=qMin(1.0,qMax(source.width()/fittedW,source.height()/fittedH));renderSize=QSize(qMax(1,qRound(target.width()*scale)),qMax(1,qRound(target.height()*scale)));}
   if(!frame||frame->size()!=renderSize)frame=std::make_unique<QOpenGLFramebufferObject>(renderSize);
   if(frame->isValid()){frame->bind();drawFrame();fence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();}
   ctx->doneCurrent();lock.unlock();if(ready)ready();
@@ -80,10 +80,14 @@ void main(){
  vec2 q=mode==1||mode==2?vec2(0.5,p.y):vec2(p.x,0.5);
  if(mode==0||mode==5)q=p;
  vec3 c=texture(image,mix(texel*0.5,extent-texel*0.5,q)).rgb;
- if(mode!=0&&mode!=5)c*=0.42*(1.0-smoothstep(0.0,1.0,t));
+ if(mode!=0&&mode!=5){
+  // Continuous falloff over the entire margin, with zero slope at both ends.
+  float falloff=1.0-smoothstep(0.0,1.0,t);
+  c*=falloff*falloff;
+ }
  // Stable screen-space noise, one output quantization step peak-to-peak.
  float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
- color=vec4(clamp(c+(mode==5?0.0:noise/255.0),0.0,1.0),opacity);
+ color=vec4(clamp(c+(mode==5?0.0:noise*1.5/255.0),0.0,1.0),opacity);
 }
 )")&&effect->link();
   if(!ok){fprintf(stderr,"shader %s\n",qPrintable(effect->log()));effect.reset();}else vao.create();
@@ -131,7 +135,7 @@ void main(){
    if(gpuPending[slot]){GLuint ready=0;gl->glGetQueryObjectuiv(gpuQueries[slot],available,&ready);if(ready){GLuint64 ns=0;query64(gpuQueries[slot],result,&ns);gpuPending[slot]=false;gpuTotal+=ns;if(++gpuCount==20){fprintf(stderr,"Effect GPU mean: %.2f us\n",gpuTotal/20000.0);gpuTotal=0;gpuCount=0;}}}
    if(!gpuPending[slot]){begin(elapsed,gpuQueries[slot]);issued=true;}
   }
-  float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(0.001,ambientClock.restart()/1000.0,1.0)/0.18)):1.f;if(!ambientClock.isValid())ambientClock.start();
+  float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(0.001,ambientClock.restart()/1000.0,1.0)/0.35)):1.f;if(!ambientClock.isValid())ambientClock.start();
   if(!glow){for(auto& f:history)f.reset();ambientClock.invalidate();}
   auto draw=[&](int l,int b,int r,int t,int dl,int db,int dr,int dt,int tw,int rows,int mode){
    if(dr<=dl||dt<=db)return;
@@ -142,7 +146,7 @@ void main(){
    GLuint texture=blur->texture();int texW=sw,texH=th;
    if(mode>=1&&mode<=4){
     auto& old=history[mode-1];bool fresh=!old||old->size()!=QSize(tw,rows);
-    if(fresh)old=std::make_unique<QOpenGLFramebufferObject>(QSize(tw,rows));
+    if(fresh){QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);old=std::make_unique<QOpenGLFramebufferObject>(QSize(tw,rows),fmt);if(!old->isValid())old=std::make_unique<QOpenGLFramebufferObject>(QSize(tw,rows));}
     if(old->isValid()){
      gl->glBindFramebuffer(GL_FRAMEBUFFER,old->handle());gl->glViewport(0,0,tw,rows);
      gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glDisable(GL_RASTERIZER_DISCARD);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
@@ -166,10 +170,9 @@ void main(){
    gl->glBindTexture(GL_TEXTURE_2D,0);
   };
   if(glow){
-   int radius=qMax(1,qMin(int(360*pixelScale),qMin(vw,vh)*2/3));
    int band=qMax(1,qMin(vw,vh)/12);
-   int gx=qMin(x,radius),gy=qMin(y,radius),gr=qMin(w-x-vw,radius),gt=qMin(h-y-vh,radius);
-   int sx=qMin(sw,8),sy=qMin(th,8);
+   int gx=x,gy=y,gr=w-x-vw,gt=h-y-vh;
+   int sx=qMin(sw,16),sy=qMin(th,16);
    draw(x,y,x+band,y+vh,x-gx,y,x,y+vh,1,sy,1);
    draw(x+vw-band,y,x+vw,y+vh,x+vw,y,x+vw+gr,y+vh,1,sy,2);
    draw(x,y,x+vw,y+band,x,y-gy,x+vw,y,sx,1,3);
