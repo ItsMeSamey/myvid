@@ -86,6 +86,9 @@ struct Video {
     decoder: ffmpeg::decoder::Video,
     backend: &'static str,
     attached_picture: bool,
+    progressive_avc1: bool,
+    nonref_prefix_open: bool,
+    nonref_decoder_active: bool,
     hw_memory: Option<HwMemoryProfile>,
     corruption: VideoCorruption,
     next: Option<(ffmpeg::frame::Video, f64)>,
@@ -154,6 +157,7 @@ struct File {
     duration: f64,
     start: f64,
     regular_local: bool,
+    regular_local_mov: bool,
     video: Option<Video>,
     audio: Option<Audio>,
     subtitle: Option<Subtitle>,
@@ -277,18 +281,40 @@ fn clear_interrupted_io(input: &mut ffmpeg::format::context::Input) {
     }
 }
 
+/// AVDiscard applies to a whole decoder. Only enter NONREF on a freshly
+/// flushed progressive AVC timeline; once we see any packet that could
+/// cover the target (including reordered, malformed or unknown timing),
+/// return to the normal decoder and never re-enter for this demux seek.
+fn avc_packet_is_wholly_early(packet: &ffmpeg::Packet, cutoff_ticks: i64) -> bool {
+    !packet.is_corrupt() && packet.duration() > 0
+        && packet.pts().zip(packet.dts()).is_some_and(|(pts, dts)| {
+            pts.max(dts).checked_add(packet.duration()).is_some_and(|end| end < cutoff_ticks)
+        })
+}
+
 impl Video {
     fn new(stream: ffmpeg::Stream, hw: &str) -> Result<Self, ffmpeg::Error> {
         let rate = f64::from(stream.avg_frame_rate());
         let attached_picture = stream.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC);
+        let params = stream.parameters();
+        let progressive_avc1 = unsafe {
+            let spec = &*params.as_ptr();
+            params.id() == ffmpeg::codec::Id::H264
+                && spec.codec_tag == u32::from_le_bytes(*b"avc1")
+                && spec.field_order == ffmpeg::ffi::AVFieldOrder::AV_FIELD_PROGRESSIVE
+                && spec.format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+        };
         let (decoder, backend) =
-            open_decoder_for_rate(stream.parameters(), hw, if attached_picture { 0.0 } else { rate })?;
+            open_decoder_for_rate(params, hw, if attached_picture { 0.0 } else { rate })?;
         Ok(Self {
             stream: stream.index(),
             time_base: f64::from(stream.time_base()),
             decoder,
             backend,
             attached_picture,
+            progressive_avc1,
+            nonref_prefix_open: false,
+            nonref_decoder_active: false,
             hw_memory: HwMemoryProfile::from_env(),
             corruption: VideoCorruption::default(),
             next: None,
@@ -302,6 +328,35 @@ impl Video {
             },
         })
     }
+    fn prepare_nonref(&mut self, packet: &ffmpeg::Packet, cutoff: Option<i64>) -> bool {
+        if !self.nonref_prefix_open {
+            return false;
+        }
+        if !cutoff.is_some_and(|ticks| avc_packet_is_wholly_early(packet, ticks)) {
+            self.end_nonref_prefix();
+            return false;
+        }
+        if !self.nonref_decoder_active {
+            // Hardware H.264 uses one codec worker. Never change skip mode
+            // with asynchronously scheduled FFmpeg frame-decoder workers.
+            unsafe {
+                (*self.decoder.as_mut_ptr()).skip_frame = ffmpeg::ffi::AVDiscard::AVDISCARD_NONREF;
+            }
+            self.nonref_decoder_active = true;
+        }
+        true
+    }
+
+    fn end_nonref_prefix(&mut self) {
+        self.nonref_prefix_open = false;
+        if self.nonref_decoder_active {
+            unsafe {
+                (*self.decoder.as_mut_ptr()).skip_frame = ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT;
+            }
+            self.nonref_decoder_active = false;
+        }
+    }
+
     fn receive(&mut self, start: f64) -> Result<bool, ffmpeg::Error> {
         if self.next.is_some() || self.drained {
             return Ok(false);
@@ -337,6 +392,7 @@ impl Video {
     }
 
     fn finish_packets(&mut self) -> Result<(), ffmpeg::Error> {
+        self.end_nonref_prefix();
         if !self.sealed {
             self.sealed = decoder_end(self.decoder.send_eof())?;
         }
@@ -951,6 +1007,7 @@ pub struct Playback {
     gpu_frames: u64,
     seek_count: u64,
     seek_forward_reused: u64,
+    seek_nonref_prefix_packets: u64,
     video_packets: u64,
     preroll_frames: u64,
     late_frames: Loss,
@@ -1039,6 +1096,7 @@ impl Playback {
             gpu_frames: 0,
             seek_count: 0,
             seek_forward_reused: 0,
+            seek_nonref_prefix_packets: 0,
             video_packets: 0,
             preroll_frames: 0,
             late_frames: Loss::default(),
@@ -1198,6 +1256,7 @@ impl Playback {
                 self.gpu_frames = 0;
                 self.seek_count = 0;
                 self.seek_forward_reused = 0;
+                self.seek_nonref_prefix_packets = 0;
                 self.network_pause_interrupts = 0;
                 self.video_packets = 0;
                 self.preroll_frames = 0;
@@ -1318,12 +1377,16 @@ impl Playback {
             })
             .collect();
         tracks.extend(entry.external.iter().map(|e| e.info.clone()));
+        let regular_local = !entry.direct
+            && std::fs::metadata(&*entry.row.path).is_ok_and(|m| m.is_file());
+        let regular_local_mov =
+            regular_local && input.format().name().split(',').any(|format| format == "mov");
         Ok(File {
             input,
             duration,
             start,
-            regular_local: !entry.direct
-                && std::fs::metadata(&*entry.row.path).is_ok_and(|m| m.is_file()),
+            regular_local,
+            regular_local_mov,
             video,
             audio,
             subtitle,
@@ -1409,6 +1472,8 @@ impl Playback {
         self.publish_bitmap(None);
         let file = self.file.as_mut().ok_or(ffmpeg::Error::StreamNotFound)?;
         if let Some(v) = file.video.as_mut() {
+            v.end_nonref_prefix();
+            v.nonref_prefix_open = !preview && v.progressive_avc1;
             v.decoder.flush();
             v.corruption.consecutive = 0;
             v.next = None;
@@ -1939,6 +2004,19 @@ impl Playback {
             .video
             .as_ref()
             .map_or((0, 0), |v| (v.decoder.width(), v.decoder.height()));
+        let nonref_cut = seeking.filter(|r| !r.preview)
+            .filter(|_| file.regular_local_mov
+                && file.external_audio.is_none() && file.external_subtitle.is_none())
+            .and_then(|_| file.video.as_ref())
+            .and_then(|v| {
+                let cuda = v.backend == "cuda" && self.gpu_frames != 0;
+                #[cfg(test)]
+                let cuda = cuda || std::env::var_os("MYVID_TEST_AVC_NONREF_CPU").is_some();
+                (v.nonref_prefix_open && v.progressive_avc1 && cuda
+                    && decoder_worker_count(&v.decoder) == 1
+                    && v.time_base.is_finite() && v.time_base > 0.0)
+                    .then(|| ((self.floor + file.start - 0.250) / v.time_base).floor() as i64)
+            });
         let mut release_preroll = None;
         let mut seek_result = None;
         for _ in 0..if seeking.is_some() { 128 } else { 24 } {
@@ -1996,6 +2074,7 @@ impl Playback {
                                     preroll.submitted = true;
                                 }
                                 if seeking.is_some() {
+                                    v.end_nonref_prefix();
                                     // Even if a newer ticket races this submission,
                                     // the candidate frame has already left the decoder.
                                     self.retargetable_demux = false;
@@ -2256,12 +2335,17 @@ impl Playback {
                     if v.next.is_some() {
                         true
                     } else {
+                        let nonref = v.prepare_nonref(&packet, nonref_cut);
                         let before = Instant::now();
                         let result = v.decoder.send_packet(&packet);
                         self.send_time.record(before);
                         match result {
                             Ok(()) => {
                                 self.video_packets = self.video_packets.saturating_add(1);
+                                if nonref {
+                                    self.seek_nonref_prefix_packets =
+                                        self.seek_nonref_prefix_packets.saturating_add(1);
+                                }
                                 false
                             }
                             Err(e) if decoder_empty(e) => true,
@@ -2542,6 +2626,7 @@ impl Playback {
         p.insert("seek-count".into(), self.seek_count.to_string());
         if self.buffer_diagnostics {
             p.insert("seek-forward-reused".into(), self.seek_forward_reused.to_string());
+            p.insert("seek-nonref-prefix-packets".into(), self.seek_nonref_prefix_packets.to_string());
         }
         p.insert("network-pause-interrupts".into(), self.network_pause_interrupts.to_string());
         let probe = &self.audio_clock_probe;
@@ -2788,5 +2873,38 @@ mod video_corruption_tests {
             corruption.discarded,
             u64::from(MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS) + 1
         );
+    }
+}
+
+
+#[cfg(test)]
+mod nonref_timestamp_tests {
+    use super::*;
+    #[test]
+    fn nonref_prefix_refuses_unknown_corrupt_and_reordered_near_target_timestamps() {
+        use ffmpeg::packet::Flags;
+        let packet = |pts, dts, duration, flags| {
+            let mut p = ffmpeg::Packet::copy(&[0]);
+            p.set_pts(pts);
+            p.set_dts(dts);
+            p.set_duration(duration);
+            p.set_flags(flags);
+            p
+        };
+        assert!(avc_packet_is_wholly_early(&packet(Some(75),Some(82),10,Flags::empty()),100));
+        assert!(avc_packet_is_wholly_early(&packet(Some(60),Some(40),12,Flags::KEY),100));
+        for (pts, dts, duration, flags) in [
+            (Some(80), None, 10, Flags::empty()),
+            (None, Some(80), 10, Flags::empty()),
+            (Some(85), Some(91), 10, Flags::empty()),
+            (Some(91), Some(20), 10, Flags::empty()),
+            (Some(90), Some(20), 10, Flags::empty()),
+            (Some(25), Some(20), -1, Flags::empty()),
+            (Some(25), Some(20), 0, Flags::empty()),
+            (Some(i64::MAX), Some(20), 10, Flags::empty()),
+            (Some(25), Some(20), 10, Flags::CORRUPT),
+        ] {
+            assert!(!avc_packet_is_wholly_early(&packet(pts,dts,duration,flags),100));
+        }
     }
 }
