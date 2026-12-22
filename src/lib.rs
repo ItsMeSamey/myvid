@@ -8,8 +8,7 @@ mod transport;
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     ptr,
     sync::{
         mpsc::{self, Receiver, Sender},
@@ -64,16 +63,11 @@ fn prop(h: Handle, k: &str) -> String {
     }
 }
 struct Adapter {
-    child: Option<Child>,
     rx: Receiver<String>,
     temp: std::path::PathBuf,
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         let _ = std::fs::remove_dir_all(&self.temp);
     }
 }
@@ -276,20 +270,6 @@ fn archive(s: &str) -> bool {
 pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
     let _ = frontend(p).tx.send(Work::Open(input(raw), forward));
 }
-fn runtime_script() -> std::path::PathBuf {
-    if let Some(path) = std::env::var_os("MYVID_STREAM_SCRIPT") {
-        return path.into();
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(prefix) = exe.parent().and_then(|p| p.parent()) {
-            let path = prefix.join("share/myvid/stream.ts");
-            if path.is_file() {
-                return path;
-            }
-        }
-    }
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("stream.ts")
-}
 fn cache_root() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("MYVID_CACHE_DIR") {
         return path.into();
@@ -334,7 +314,6 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         }
         return;
     }
-    let script = runtime_script();
     let temp = cache_root().join(format!(
         "stream-{}-{}",
         std::process::id(),
@@ -347,20 +326,52 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         p.status = e.to_string();
         return;
     }
-    if urls
-        .iter()
-        .all(|s| !s.starts_with("http://") && !s.starts_with("https://"))
     {
         let (tx, rx) = mpsc::channel();
         let root = temp.clone();
         thread::spawn(move || {
             for (i, url) in urls.iter().enumerate() {
-                if !archive(url) {
+                let remote = url.starts_with("http://") || url.starts_with("https://");
+                let manifest = matches!(
+                    url.split(['?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "m3u8" | "mpd"
+                );
+                let (ranges, remote_zip) = if remote && !manifest {
+                    transport::remote_info(url)
+                } else {
+                    (true, false)
+                };
+                let zip = archive(url) || remote_zip;
+                if !zip && (!remote || manifest || (!forward && ranges)) {
                     let _ = tx
                         .send(serde_json::json!({"url":url,"name":url,"direct":true}).to_string());
                     continue;
                 }
-                match transport::extract(std::path::Path::new(url), &root.join(i.to_string()), 0) {
+                let local = if remote {
+                    let path = root.join(format!(
+                        "download-{i}.{}",
+                        if zip { "zip" } else { "media" }
+                    ));
+                    if let Err(e) = transport::download(url, &path) {
+                        let _ = tx.send(serde_json::json!({"error":e}).to_string());
+                        continue;
+                    }
+                    path
+                } else {
+                    std::path::PathBuf::from(url)
+                };
+                if !zip {
+                    let _ = tx.send(serde_json::json!({"url":local,"name":url}).to_string());
+                    continue;
+                }
+                match transport::extract(&local, &root.join(i.to_string()), 0) {
                     Ok(entries) => {
                         let is_sub = |n: &str| {
                             matches!(
@@ -400,59 +411,12 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                 }
             }
         });
-        p.adapter = Some(Adapter {
-            child: None,
-            rx,
-            temp,
-        });
+        p.adapter = Some(Adapter { rx, temp });
         p.status = "Opening archive...".into();
         return;
     }
-    let bun = std::env::var_os("MYVID_BUN")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".bun/bin/bun")
-        });
-    let mut cmd = Command::new(
-        if std::env::var_os("MYVID_BUN").is_some()
-            || !std::path::Path::new("/usr/bin/bun").is_file() && bun.is_file()
-        {
-            bun
-        } else {
-            "bun".into()
-        },
-    );
-    cmd.env("TMPDIR", &temp)
-        .arg(script)
-        .arg(if forward { "forward" } else { "normal" })
-        .args(&urls)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    match cmd.spawn() {
-        Ok(mut child) => {
-            let out = child.stdout.take().unwrap();
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
-            p.adapter = Some(Adapter {
-                child: Some(child),
-                rx,
-                temp,
-            });
-            p.status = "Opening stream...".into();
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(temp);
-            p.status = e.to_string()
-        }
-    }
 }
+
 fn load(p: &mut Player, url: &str, mode: &str, direct: bool) {
     if direct && (url.starts_with("http://") || url.starts_with("https://")) {
         let reconnect="reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=5,reconnect_max_retries=3";
@@ -546,15 +510,6 @@ fn poll_player(p: &mut Player) {
     }
     if done {
         p.adapter = None;
-    } else if let Some(a) = p.adapter.as_mut() {
-        if let Some(child) = a.child.as_mut() {
-            if let Ok(Some(status)) = child.try_wait() {
-                if !status.success() {
-                    p.status = format!("Stream adapter exited: {status}");
-                    p.adapter = None;
-                }
-            }
-        }
     }
 }
 #[cfg(test)]

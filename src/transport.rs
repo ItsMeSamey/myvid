@@ -127,3 +127,44 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+/// Probe headers without consuming a one-shot media response.
+pub fn remote_info(url: &str) -> (bool, bool) {
+    let output = std::process::Command::new("curl")
+        .args(["-fsIL", "--max-time", "1.5", "--", url])
+        .output();
+    let Ok(output) = output else {
+        return (false, false);
+    };
+    if !output.status.success() {
+        return (false, false);
+    }
+    let headers = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    let last = headers
+        .trim_end()
+        .rsplit("\r\n\r\n")
+        .next()
+        .unwrap_or(&headers);
+    (
+        last.lines().any(|l| l.trim() == "accept-ranges: bytes"),
+        last.contains("content-type: application/zip")
+            || last.contains("content-type: application/x-zip")
+            || last.contains(".zip\""),
+    )
+}
+/// Download to disk, never hold the media in memory. Restart failed non-range
+/// responses from byte zero. Curl is already a required system dependency.
+pub fn download(url: &str, path: &Path) -> Result<(), String> {
+    for _ in 0..3 {
+        let status = std::process::Command::new("curl")
+            .args(["-fLsS", "--connect-timeout", "10", "--output"])
+            .arg(path)
+            .args(["--", url])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            return Ok(());
+        }
+    }
+    Err("Remote download failed after three attempts".into())
+}
