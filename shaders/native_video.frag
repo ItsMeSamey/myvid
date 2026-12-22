@@ -44,7 +44,13 @@ vec3 video(vec2 p) {
 }
 vec3 softSample(vec2 p) {
     vec2 halfTexel=backdropTexel*0.5;
-    return adjusted(texture(backdrop,clamp(p,halfTexel,1.0-halfTexel)).rgb);
+    vec3 c=vec3(0);
+    // A wider separable-style nine tap kernel on the tiny history, no new buffer.
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        float weight=float((2-abs(x))*(2-abs(y)))/16.0;
+        c+=texture(backdrop,clamp(p+vec2(x,y)*backdropTexel*1.5,halfTexel,1.0-halfTexel)).rgb*weight;
+    }
+    return adjusted(c);
 }
 void main() {
     if(historyPass!=0){
