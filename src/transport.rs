@@ -294,6 +294,7 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
         file: std::fs::File,
         state: Arc<(Mutex<(u64, Option<u64>, bool, bool)>, Condvar)>,
         stop: Arc<AtomicBool>,
+        skip: u64,
     }
     unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
         let w = &mut *user.cast::<Writer>();
@@ -301,14 +302,16 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
         if w.stop.load(Ordering::Acquire) {
             return 0;
         }
+        let skip = w.skip.min(len as u64) as usize;
+        w.skip -= skip as u64;
         if w.file
-            .write_all(std::slice::from_raw_parts(data, len))
+            .write_all(std::slice::from_raw_parts(data.add(skip), len - skip))
             .is_err()
         {
             return 0;
         }
         let mut s = w.state.0.lock().unwrap();
-        s.0 += len as u64;
+        s.0 += (len - skip) as u64;
         w.state.1.notify_all();
         len
     }
@@ -332,10 +335,14 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
         w.state.1.notify_all();
         len
     }
+    unsafe extern "C" fn progress(user: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
+        (&*user.cast::<Writer>()).stop.load(Ordering::Acquire) as i32
+    }
     let mut writer = Writer {
         file,
         state: state.clone(),
         stop: stop.clone(),
+        skip: 0,
     };
     std::thread::spawn(move || {
         let result: Result<(), String> = (|| {
@@ -354,13 +361,27 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
                 );
                 curl_easy_setopt(h.0, 10029, (&mut writer as *mut Writer).cast::<c_void>());
             }
+            unsafe {
+                curl_easy_setopt(
+                    h.0,
+                    20219,
+                    progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+                );
+                curl_easy_setopt(h.0, 10057, (&mut writer as *mut Writer).cast::<c_void>());
+            }
+            h.long(43, 0);
             h.long(19, 1);
             h.long(20, 30);
-            if h.perform() == 0 {
-                Ok(())
-            } else {
-                Err("download failed".into())
+            for _ in 0..3 {
+                if writer.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                writer.skip = writer.state.0.lock().unwrap().0;
+                if h.perform() == 0 && writer.skip == 0 {
+                    return Ok(());
+                }
             }
+            Err("download failed".into())
         })();
         let mut s = writer.state.0.lock().unwrap();
         s.2 = true;

@@ -94,3 +94,18 @@ fn main() {{
         assert Slow.calls==1
         print("PASS progressive range integrity and single upstream GET")
     finally:p.terminate();p.wait();server.shutdown()
+    # Repeat with a truncated first response; readers must see no duplicate prefix.
+    class Interrupted(Slow):
+        calls=0
+        def do_GET(self):
+            type(self).calls+=1
+            self.send_response(200);self.send_header("Content-Length",str(len(data)));self.end_headers()
+            self.wfile.write(data[:131072] if self.calls==1 else data)
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Interrupted)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(tmp/"retry-cache")],stdout=subprocess.PIPE,text=True)
+    try:
+        with urllib.request.urlopen(p.stdout.readline().strip(),timeout=5) as r:assert r.read()==data
+        assert Interrupted.calls==2
+        print("PASS progressive restart without duplicate bytes")
+    finally:p.terminate();p.wait();server.shutdown()
