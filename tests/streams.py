@@ -22,7 +22,6 @@ class Origin(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.send_response(200)
         self.send_header("Accept-Ranges", "none")
-        self.send_header("Content-Length", str(len(PAYLOAD)))
         self.end_headers()
     def do_GET(self):
         self.send_response(200)
@@ -98,3 +97,41 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
     finally:
         stop(p)
         server.shutdown()
+
+# A finite origin that cannot resume: first GET dies, second starts at zero.
+with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
+    tmp=Path(d)
+    with zipfile.ZipFile(tmp/"inner.zip","w",zipfile.ZIP_STORED) as z:
+        z.writestr("episode2.mkv",PAYLOAD)
+    with zipfile.ZipFile(tmp/"multi.zip","w",zipfile.ZIP_STORED) as z:
+        z.writestr("episode1.mkv",PAYLOAD[:65536])
+        z.write(tmp/"inner.zip","nested.zip")
+    data=(tmp/"multi.zip").read_bytes()
+    class Broken(http.server.BaseHTTPRequestHandler):
+        calls=0
+        def log_message(self,*_):pass
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Type","application/zip")
+            self.send_header("Content-Length",str(len(data)))
+            self.send_header("Accept-Ranges","none")
+            self.end_headers()
+        def do_GET(self):
+            Broken.calls+=1
+            assert not self.headers.get("Range")
+            self.do_HEAD()
+            try:
+                self.wfile.write(data[:100000] if Broken.calls==1 else data)
+                self.wfile.flush()
+                if Broken.calls==1:self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Broken)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    p=adapter(tmp,f"http://127.0.0.1:{server.server_port}/download")
+    try:
+        assert read(next_url(p))==PAYLOAD[:65536]
+        assert read(next_url(p))==PAYLOAD
+        assert Broken.calls==2,Broken.calls
+        print("PASS extensionless remote ZIP, multiple entries, nested ZIP and restart recovery")
+    finally:
+        stop(p);server.shutdown()

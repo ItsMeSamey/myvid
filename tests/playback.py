@@ -21,8 +21,8 @@ if os.environ.get("MYVID_VISIBLE_TEST") != "1":
 else:
     ENV.setdefault("QT_QPA_PLATFORM","wayland")
 
-def run(source):
-    result=subprocess.run([os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/myvid")),"--self-test",str(source)],env=ENV,
+def run(source, count=None):
+    result=subprocess.run([os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/myvid")),"--self-test",str(source)],env={**ENV,**({"MYVID_TEST_PLAYLIST_COUNT":str(count)} if count else {})},
                           capture_output=True,text=True,timeout=25)
     print(result.stderr.strip(),flush=True)
     assert result.returncode==0,(source,result.returncode,result.stderr)
@@ -41,7 +41,8 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
         z.write(tmp/"clip.srt","clip.en.srt")
     with zipfile.ZipFile(tmp/"outer.zip","w",zipfile.ZIP_STORED) as z:
         z.write(tmp/"inner.zip","nested/inner.zip")
-    run(tmp/"outer.zip")
+        z.write(tmp/"embedded.mkv","second.mkv")
+    run(tmp/"outer.zip",2)
     data=(tmp/"embedded.mkv").read_bytes()
     requests=[]
     reconnect_offsets=[]

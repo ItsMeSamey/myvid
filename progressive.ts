@@ -12,27 +12,41 @@ export async function progressive(source:string,name:string,size:number){
  const controller=new AbortController();
  const ahead=32*1024*1024;
  async function produce(){
+  for(let attempt=0;attempt<4&&!closed;attempt++){
   try{
    const response=await fetch(source,{signal:controller.signal});
    if(!response.ok||!response.body)throw Error("Archive entry download failed");
    const reader=response.body.getReader();
+   let replay=0;
+   const compare=Buffer.allocUnsafe(65536);
    try{
     while(!closed){
      const chunk=await reader.read();if(chunk.done)break;
      let offset=0;
+     // A non-resumable origin may restart at byte zero. Verify its prefix
+     // against the existing disk cache before appending any new bytes.
+     while(replay<available&&offset<chunk.value.length){
+      const n=Math.min(compare.length,available-replay,chunk.value.length-offset);
+      const got=await file.read(compare,0,n,replay);
+      if(got.bytesRead!==n||!compare.subarray(0,n).equals(Buffer.from(chunk.value.buffer,chunk.value.byteOffset+offset,n)))throw Error("Origin changed during retry");
+      replay+=n;offset+=n;
+     }
      while(offset<chunk.value.length&&!closed){
       const slow=available-demand>=ahead;
       const n=Math.min(chunk.value.length-offset,slow?256:65536);
       const result=await file.write(chunk.value,offset,n,available);
       if(result.bytesWritten<=0)throw Error("Cache write failed");
-      offset+=result.bytesWritten;available+=result.bytesWritten;
+      offset+=result.bytesWritten;available+=result.bytesWritten;replay+=result.bytesWritten;
       if(available>size)throw Error("Archive entry exceeds declared size");
       if(slow)await Bun.sleep(250);
      }
     }
    }finally{reader.releaseLock()}
    if(!closed&&available!==size)throw Error("Archive entry ended early");
-  }catch(e){if(!closed)error=e}finally{done=true}
+   done=true;return;
+  }catch(e){if(closed)break;if(String(e).includes("Origin changed")||attempt===3){error=e;break}await Bun.sleep(250*(attempt+1));}
+  }
+  done=true;
  }
  const server=createServer(async(req,res)=>{
   try{

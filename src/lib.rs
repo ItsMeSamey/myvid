@@ -343,6 +343,15 @@ pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
                     p.names.insert(url.into(), name.into());
                 }
                 load(p, url, mode, v["direct"].as_bool().unwrap_or(false));
+                if let Some(name) = v["name"].as_str() {
+                    let index = prop(p.h, "playlist-count").parse::<usize>().unwrap_or(0);
+                    if index > 0 {
+                        command(
+                            p.h,
+                            &["set", &format!("playlist/{}/title", index - 1), name],
+                        );
+                    }
+                }
                 p.pending.push(url.into());
                 p.status.clear();
             } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {

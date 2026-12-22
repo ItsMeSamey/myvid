@@ -24,27 +24,35 @@ async function local(path:string):Promise<string>{
  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));servers.push(server);
  return `http://127.0.0.1:${(server.address() as any).port}/${encodeURIComponent(basename(path))}`;
 }
-async function forwardOnly(source:string):Promise<boolean>{
+async function inspect(source:string){
  try{
   const r=await fetch(source,{method:"HEAD",redirect:"follow",signal:AbortSignal.timeout(5000)});
-  return r.ok && (r.headers.get("accept-ranges")?.toLowerCase()==="none"||(!r.headers.has("accept-ranges")&&!r.headers.has("content-length")));
- }catch{return false}
+  const length=Number(r.headers.get("content-length"));
+  const disposition=r.headers.get("content-disposition")??"";
+  const archive=/application\/(?:zip|x-zip-compressed)/i.test(r.headers.get("content-type")??"")||/\.zip["; ]*$/i.test(disposition);
+  return {forward:r.ok&&r.headers.get("accept-ranges")?.toLowerCase()!=="bytes",size:r.ok&&Number.isSafeInteger(length)&&length>0?length:0,archive};
+ }catch{return {forward:false,size:0,archive:false}}
 }
 async function resolve(source:string,name=source,depth=0){
  if(depth>8)throw Error("Archive nesting exceeds 8 levels");
- if(zip(name)){
-  const url=new URL(/^https?:\/\//i.test(source)?source:await local(source));
-  const running=await startAutoZipServer({archiveUrl:url,archiveName:name,host:"127.0.0.1",port:0});servers.push(running.server);
+ const remote=/^https?:\/\//i.test(source);
+ const info=remote&&depth===0?await inspect(source):{forward:false,size:0,archive:false};
+ if(zip(name)||info.archive){
+  let url=new URL(remote?source:await local(source));
+  if(remote&&info.size&&(forward||info.forward)){
+   const cache=await progressive(source,name,info.size);servers.push(cache.server);url=new URL(cache.url);
+  }
+  const running=await startAutoZipServer({archiveUrl:url,archiveName:info.archive&&!zip(name)?"source.zip":name,host:"127.0.0.1",port:0});servers.push(running.server);
   const seen=new Set<string>(), paired=new Set<string>(), playable=new Map<string,string>();
   const isSub=(n:string)=>/\.(srt|ass|ssa|vtt)$/i.test(n);
   const stem=(n:string)=>n.replace(/\.[^.]+$/,"").toLowerCase();
   async function scan(){
-   for(const f of running.files){
+   for(const f of [...running.files].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}))){
     if(seen.has(f.url))continue;
     const needsSeek=/\.(mp4|mov|m4v|m4a)$/i.test(f.name);
     if(needsSeek&&running.streaming&&!f.complete)continue;
     seen.add(f.url);
-    if(zip(f.name))await resolve(f.url,f.name,depth+1);
+    if(zip(f.name)){try{await resolve(f.url,f.name,depth+1)}catch(e){emit({error:String(e)})}}
     else if(media(f.name)&&!isSub(f.name)){
      let url=f.url;
      if(needsSeek&&!running.streaming&&f.method===8&&f.size!==null&&f.size>0){
@@ -61,7 +69,10 @@ async function resolve(source:string,name=source,depth=0){
   }
   if(running.streaming){let done=false;let failure:unknown;running.done.then(()=>done=true,e=>{failure=e;done=true});while(!done){await scan();await Bun.sleep(150)}if(failure)throw failure}
   await scan();
- }else if(/^https?:\/\//i.test(source)&&! /\.(m3u8|mpd)(?:[?#]|$)/i.test(source) && (forward||await forwardOnly(source))){
+ }else if(remote&&! /\.(m3u8|mpd)(?:[?#]|$)/i.test(source) && (forward||info.forward)){
+  if(info.size){
+   const cache=await progressive(source,name,info.size);servers.push(cache.server);emit({url:cache.url,name:source});return;
+  }
   const running=await startRestreamServer({sourceUrl:new URL(source),host:"127.0.0.1",port:0,idleBytesPerSecond:1024,idleTickMs:250});servers.push(running.server);emit({url:running.localUrl,name:source});
  }else emit({url:source,name:source,direct:true});
 }
