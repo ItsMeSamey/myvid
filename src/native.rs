@@ -75,3 +75,62 @@ pub fn open_decoder(
         "software",
     ))
 }
+
+/// Convert decoded audio to packed stereo float PCM at the output sample rate.
+/// The resampler is retained across frames and the output allocation is reused.
+pub struct AudioPcm {
+    resampler: ffmpeg::software::resampling::Context,
+    output: Vec<u8>,
+}
+
+impl AudioPcm {
+    pub fn new(decoder: &ffmpeg::decoder::Audio) -> Result<Self, ffmpeg::Error> {
+        let mut layout = decoder.channel_layout();
+        if layout.is_empty() {
+            layout = ffmpeg::ChannelLayout::default(i32::from(decoder.channels()));
+        }
+        Ok(Self {
+            resampler: ffmpeg::software::resampling::Context::get(
+                decoder.format(),
+                layout,
+                decoder.rate(),
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+                ffmpeg::ChannelLayout::STEREO,
+                48000,
+            )?,
+            output: Vec::new(),
+        })
+    }
+
+    pub fn convert(&mut self, frame: &ffmpeg::frame::Audio) -> Result<&[u8], ffmpeg::Error> {
+        unsafe {
+            self.convert_raw(
+                (*frame.as_ptr()).extended_data.cast(),
+                frame.samples() as i32,
+            )
+        }
+    }
+
+    pub fn drain(&mut self) -> Result<&[u8], ffmpeg::Error> {
+        unsafe { self.convert_raw(std::ptr::null_mut(), 0) }
+    }
+
+    unsafe fn convert_raw(
+        &mut self,
+        input: *mut *const u8,
+        samples: i32,
+    ) -> Result<&[u8], ffmpeg::Error> {
+        let context = self.resampler.as_mut_ptr();
+        let required = ffmpeg::ffi::swr_get_out_samples(context, samples);
+        if required < 0 {
+            return Err(ffmpeg::Error::from(required));
+        }
+        self.output.resize(required as usize * 8, 0);
+        let mut output = self.output.as_mut_ptr();
+        let count = ffmpeg::ffi::swr_convert(context, &mut output, required, input, samples);
+        if count < 0 {
+            return Err(ffmpeg::Error::from(count));
+        }
+        Ok(&self.output[..count as usize * 8])
+    }
+}

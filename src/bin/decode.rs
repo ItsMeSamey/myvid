@@ -2,7 +2,7 @@ use ffmpeg_next as ffmpeg;
 use std::time::Instant;
 #[path = "../native.rs"]
 mod native;
-use native::open_decoder;
+use native::{open_decoder, AudioPcm};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;
@@ -32,6 +32,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })
         .transpose()?;
+    let mut pcm = audio.as_ref().map(|(_, d)| AudioPcm::new(d)).transpose()?;
+    let mut pcm_bytes = 0usize;
     let mut audio_frame = ffmpeg::util::frame::Audio::empty();
     let mut audio_samples = 0usize;
     let mut audio_rate = 0u32;
@@ -41,6 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(()) => {
                     audio_samples += audio_frame.samples();
                     audio_rate = audio_frame.rate();
+                    if let Some(pcm) = pcm.as_mut() {
+                        pcm_bytes += pcm.convert(&audio_frame)?.len();
+                    }
                     unsafe {
                         ffmpeg::ffi::av_frame_unref(audio_frame.as_mut_ptr());
                     }
@@ -104,7 +109,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audio_decoder.send_eof()?;
         receive_audio(audio_decoder)?;
     }
-    println!("audio_samples={audio_samples} audio_rate={audio_rate}");
+    if let Some(pcm) = pcm.as_mut() {
+        loop {
+            let bytes = pcm.drain()?.len();
+            if bytes == 0 {
+                break;
+            }
+            pcm_bytes += bytes;
+        }
+    }
+    println!("audio_samples={audio_samples} audio_rate={audio_rate} pcm_bytes={pcm_bytes}");
     println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
     if backend != "software" && gpu_frames != count {
         return Err("hardware decode did not produce GPU frames".into());

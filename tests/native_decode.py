@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
     for hardware in (False, True) if os.getenv("MYVID_TEST_CUDA") == "1" else (False,):
         result = subprocess.check_output([str(binary), str(clip)] + (["--cuda"] if hardware else ["--software"]), text=True)
         print(result.strip())
-        assert "audio_samples=96000 audio_rate=48000" in result
+        assert "audio_samples=96000 audio_rate=48000 pcm_bytes=768000" in result
         assert "frames=60 " in result and f"gpu_frames={60 if hardware else 0} " in result
         assert "first_pts=Some(0)" in result and "last_pts=Some(30208)" in result
     auto = subprocess.check_output([str(binary), str(clip)], text=True)
