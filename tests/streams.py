@@ -135,3 +135,26 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
         print("PASS extensionless remote ZIP, multiple entries, nested ZIP and restart recovery")
     finally:
         stop(p);server.shutdown()
+
+# HEAD is not universally supported. Do not consume a one-shot GET as a probe.
+with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
+    class NoHead(Origin):
+        calls=0
+        def do_HEAD(self):
+            self.send_error(405)
+        def do_GET(self):
+            NoHead.calls+=1
+            super().do_GET()
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),NoHead)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    origin=f"http://127.0.0.1:{server.server_port}/video.mkv"
+    p=adapter(Path(d),origin)
+    try:
+        url=next_url(p)
+        assert url!=origin
+        assert NoHead.calls==0
+        assert read(url)==PAYLOAD
+        assert NoHead.calls==1
+        print("PASS HEAD rejected: automatic forward-only fallback, no probe GET")
+    finally:
+        stop(p);server.shutdown()

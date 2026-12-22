@@ -26,12 +26,12 @@ async function local(path:string):Promise<string>{
 }
 async function inspect(source:string){
  try{
-  const r=await fetch(source,{method:"HEAD",redirect:"follow",signal:AbortSignal.timeout(5000)});
+  const r=await fetch(source,{method:"HEAD",redirect:"follow",headers:{"accept-encoding":"identity"},signal:AbortSignal.timeout(5000)});
   const length=Number(r.headers.get("content-length"));
   const disposition=r.headers.get("content-disposition")??"";
   const archive=/application\/(?:zip|x-zip-compressed)/i.test(r.headers.get("content-type")??"")||/\.zip["; ]*$/i.test(disposition);
-  return {forward:r.ok&&r.headers.get("accept-ranges")?.toLowerCase()!=="bytes",size:r.ok&&Number.isSafeInteger(length)&&length>0?length:0,archive};
- }catch{return {forward:false,size:0,archive:false}}
+  return {forward:!r.ok||r.headers.get("accept-ranges")?.trim().toLowerCase()!=="bytes",size:r.ok&&Number.isSafeInteger(length)&&length>0?length:0,archive};
+ }catch{return {forward:true,size:0,archive:false}}
 }
 async function resolve(source:string,name=source,depth=0){
  if(depth>8)throw Error("Archive nesting exceeds 8 levels");
