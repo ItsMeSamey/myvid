@@ -1,3 +1,4 @@
+mod adapter_notices;
 mod cuda_gl;
 mod native;
 mod native_bridge;
@@ -15,7 +16,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, SyncSender},
         Arc, Mutex,
     },
     thread,
@@ -466,47 +467,95 @@ fn archive_subtitle(name: &str) -> bool {
     )
 }
 
+struct ArchiveItem {
+    order: usize,
+    path: std::path::PathBuf,
+}
+
 #[derive(Default)]
 struct ArchiveEntries {
-    media: Vec<(String, std::path::PathBuf)>,
-    subtitles: Vec<(String, std::path::PathBuf)>,
+    media: std::collections::BTreeMap<String, Vec<ArchiveItem>>,
+    subtitles: std::collections::BTreeMap<String, Vec<ArchiveItem>>,
+    seen: usize,
+    links: usize,
 }
 impl ArchiveEntries {
     fn publish(
         &mut self,
         name: &str,
         path: &std::path::Path,
-        tx: &Sender<String>,
+        tx: &SyncSender<String>,
+        cancelled: &AtomicBool,
     ) -> Result<(), String> {
-        let send = |value: Value| {
-            tx.send(value.to_string())
-                .map_err(|_| "Archive was superseded".to_owned())
-        };
+        // A pathological archive can make thousands of stems overlap. Preserve
+        // normal dotted language-suffix matches without quadratic fanout.
+        const MAX_SUBTITLE_LINKS: usize = 8192;
+        let send = |value: Value| adapter_notices::send(tx, cancelled, value.to_string());
+        if self.links == MAX_SUBTITLE_LINKS {
+            return if archive_subtitle(name) {
+                Ok(())
+            } else {
+                send(serde_json::json!({"url":path,"name":name}))
+            };
+        }
         let lower = name.to_ascii_lowercase();
+        let links = &mut self.links;
+        let mut link = |media: &std::path::Path, sub: &std::path::Path| {
+            if *links == MAX_SUBTITLE_LINKS {
+                return Ok(false);
+            }
+            send(serde_json::json!({"media":media,"sub":sub}))?;
+            *links += 1;
+            if *links == MAX_SUBTITLE_LINKS {
+                send(
+                    serde_json::json!({"error":"Archive subtitle match limit reached; additional links will be skipped"}),
+                )?;
+            }
+            Ok::<_, String>(true)
+        };
+        let item = ArchiveItem {
+            order: self.seen,
+            path: path.to_owned(),
+        };
+        self.seen += 1;
         if archive_subtitle(name) {
-            for (stem, media) in &self.media {
-                if lower
-                    .strip_prefix(stem)
-                    .is_some_and(|tail| tail.starts_with('.'))
-                {
-                    send(serde_json::json!({"media":media,"sub":path}))?;
+            let mut candidates = Vec::new();
+            for (dot, _) in lower.rmatch_indices('.') {
+                if let Some(media) = self.media.get(&lower[..dot]) {
+                    candidates.extend(media);
                 }
             }
-            self.subtitles.push((lower, path.to_owned()));
+            candidates.sort_unstable_by_key(|item| item.order);
+            for media in candidates {
+                if !link(&media.path, path)? {
+                    break;
+                }
+            }
+            self.subtitles.entry(lower).or_default().push(item);
         } else {
             send(serde_json::json!({"url":path,"name":name}))?;
             let stem = lower
                 .rsplit_once('.')
                 .map_or(lower.as_str(), |(stem, _)| stem);
-            for (sub, subtitle) in &self.subtitles {
-                if sub
-                    .strip_prefix(stem)
-                    .is_some_and(|tail| tail.starts_with('.'))
-                {
-                    send(serde_json::json!({"media":path,"sub":subtitle}))?;
+            let prefix = format!("{stem}.");
+            use std::ops::Bound::{Included, Unbounded};
+            let mut candidates = Vec::new();
+            for (name, subtitles) in self
+                .subtitles
+                .range::<str, _>((Included(prefix.as_str()), Unbounded))
+            {
+                if !name.starts_with(&prefix) {
+                    break;
+                }
+                candidates.extend(subtitles);
+            }
+            candidates.sort_unstable_by_key(|item| item.order);
+            for sub in candidates {
+                if !link(path, &sub.path)? {
+                    break;
                 }
             }
-            self.media.push((stem.to_owned(), path.to_owned()));
+            self.media.entry(stem.to_owned()).or_default().push(item);
         }
         Ok(())
     }
@@ -559,7 +608,7 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         return;
     }
     {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(16);
         let temp = Arc::new(TempLease(temp));
         let directory = temp.clone();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -568,6 +617,7 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         let cancel = cancelled.clone();
         thread::spawn(move || {
             let root = &directory.0;
+            let send = |value: Value| adapter_notices::send(&tx, &cancel, value.to_string());
             for (i, url) in urls.iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {
                     break;
@@ -582,8 +632,7 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                 };
                 let zip = named_zip || remote_zip;
                 if !zip && (!remote || manifest || (!forward && ranges)) {
-                    let _ = tx
-                        .send(serde_json::json!({"url":url,"name":url,"direct":true}).to_string());
+                    let _ = send(serde_json::json!({"url":url,"name":url,"direct":true}));
                     continue;
                 }
                 if remote && !zip {
@@ -593,15 +642,14 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                         directory.clone(),
                     ) {
                         Ok(stream) => {
-                            let _ = tx
-                                .send(serde_json::json!({"url":stream.url,"name":url}).to_string());
+                            let _ = send(serde_json::json!({"url":stream.url,"name":url}));
                             let mut active = active.lock().unwrap();
                             if !cancel.load(Ordering::Acquire) {
                                 active.push(stream);
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(serde_json::json!({"error":e}).to_string());
+                            let _ = send(serde_json::json!({"error":e}));
                         }
                     }
                     continue;
@@ -617,26 +665,23 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                         &extract_root,
                         &cancel,
                         16 * 1024 * 1024 * 1024,
-                        |name, path| published.publish(name, path, &tx),
+                        |name, path| published.publish(name, path, &tx, &cancel),
                     )
                     .map(|_| ())
                 } else {
-                    transport::extract_cancelled(
+                    transport::extract_local_streaming(
                         std::path::Path::new(url),
                         &extract_root,
                         0,
                         &cancel,
+                        16 * 1024 * 1024 * 1024,
+                        |name, path| published.publish(name, path, &tx, &cancel),
                     )
-                    .and_then(|entries| {
-                        for (name, path) in entries {
-                            published.publish(&name, &path, &tx)?;
-                        }
-                        Ok(())
-                    })
+                    .map(|_| ())
                 };
                 if let Err(e) = opened {
                     if !cancel.load(Ordering::Acquire) {
-                        let _ = tx.send(serde_json::json!({"error":e}).to_string());
+                        let _ = send(serde_json::json!({"error":e}));
                     }
                 }
             }

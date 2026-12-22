@@ -41,21 +41,53 @@ pub fn extract(path: &Path, dir: &Path, depth: u8) -> Result<Vec<(String, PathBu
     extract_cancelled(path, dir, depth, &std::sync::atomic::AtomicBool::new(false))
 }
 
+const ZIP_ENTRIES: u32 = 8192;
+const ZIP_NAME_BYTES: usize = 4096;
+const ZIP_WIRE_OVERHEAD: u64 = 64 * 1024 * 1024;
+
+struct ZipBudget {
+    bytes: u64,
+    entries: u32,
+}
+
+impl ZipBudget {
+    fn new(bytes: u64) -> Self {
+        Self {
+            bytes,
+            entries: ZIP_ENTRIES,
+        }
+    }
+}
+
 pub fn extract_cancelled(
     path: &Path,
     dir: &Path,
     depth: u8,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    let mut remaining = u64::MAX;
+    let mut entries =
+        extract_local_streaming(path, dir, depth, cancelled, u64::MAX, |_, _| Ok(()))?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+/// Publish validated entries in archive order, without waiting for later entries.
+pub fn extract_local_streaming(
+    path: &Path,
+    dir: &Path,
+    depth: u8,
+    cancelled: &std::sync::atomic::AtomicBool,
+    max_extracted_bytes: u64,
+    mut on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
     extract_file(
         path,
         dir,
         depth,
         cancelled,
-        &mut remaining,
+        &mut ZipBudget::new(max_extracted_bytes),
         &mut [0; IO_BLOCK],
-        &mut |_, _| Ok(()),
+        &mut on_entry,
     )
 }
 
@@ -64,7 +96,7 @@ fn extract_file(
     dir: &Path,
     depth: u8,
     cancelled: &std::sync::atomic::AtomicBool,
-    remaining: &mut u64,
+    budget: &mut ZipBudget,
     buffer: &mut [u8; IO_BLOCK],
     on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
@@ -80,7 +112,7 @@ fn extract_file(
     if unsafe { archive_read_open_filename(a.0, name.as_ptr(), IO_BLOCK) } != 0 {
         return Err("cannot open ZIP".into());
     }
-    extract_entries(&a, dir, depth, cancelled, remaining, buffer, on_entry)
+    extract_entries(&a, dir, depth, cancelled, budget, buffer, on_entry)
 }
 
 fn new_archive() -> Result<Archive, String> {
@@ -99,7 +131,7 @@ fn extract_entries(
     dir: &Path,
     depth: u8,
     cancelled: &std::sync::atomic::AtomicBool,
-    remaining: &mut u64,
+    budget: &mut ZipBudget,
     buffer: &mut [u8; IO_BLOCK],
     on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
@@ -119,6 +151,10 @@ fn extract_entries(
         if status != 0 {
             return Err("invalid ZIP header".into());
         }
+        budget.entries = budget
+            .entries
+            .checked_sub(1)
+            .ok_or("ZIP entry count exceeds limit")?;
         if unsafe { archive_entry_filetype(entry) } != 0o100000 {
             continue;
         }
@@ -126,10 +162,15 @@ fn extract_entries(
         if raw.is_null() {
             continue;
         }
-        let name = unsafe { CStr::from_ptr(raw) }
-            .to_string_lossy()
-            .into_owned();
-        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let raw = unsafe { CStr::from_ptr(raw) };
+        if raw.to_bytes().len() > ZIP_NAME_BYTES {
+            return Err("ZIP entry name exceeds limit".into());
+        }
+        let name = raw.to_string_lossy();
+        let Some((_, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let ext = ext.to_ascii_lowercase();
         if !matches!(
             ext.as_str(),
             "zip"
@@ -158,7 +199,11 @@ fn extract_entries(
         }
         index += 1;
         let target = dir.join(format!("{index}.{ext}"));
-        let mut file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| e.to_string())?;
         let written = (|| loop {
             if cancelled.load(Ordering::Acquire) {
                 return Err("ZIP extraction cancelled".into());
@@ -170,10 +215,10 @@ fn extract_entries(
             if n < 0 {
                 return Err("ZIP extraction failed".into());
             }
-            if n as u64 > *remaining {
+            if n as u64 > budget.bytes {
                 return Err("ZIP extraction disk budget exhausted".into());
             }
-            *remaining -= n as u64;
+            budget.bytes -= n as u64;
             file.write_all(&buffer[..n as usize])
                 .map_err(|e| e.to_string())?;
         })();
@@ -182,25 +227,33 @@ fn extract_entries(
             let _ = std::fs::remove_file(&target);
             return Err(error);
         }
+        if cancelled.load(Ordering::Acquire) {
+            let _ = std::fs::remove_file(&target);
+            return Err("ZIP extraction cancelled".into());
+        }
         if ext == "zip" {
-            result.extend(extract_file(
+            let inner = extract_file(
                 &target,
                 &dir.join(format!("nested-{index}")),
                 depth + 1,
                 cancelled,
-                remaining,
+                budget,
                 buffer,
                 on_entry,
-            )?);
-            std::fs::remove_file(target).ok();
+            );
+            let _ = std::fs::remove_file(&target);
+            result.extend(inner?);
         } else {
-            on_entry(&name, &target)?;
-            result.push((name, target));
+            if let Err(error) = on_entry(&name, &target) {
+                let _ = std::fs::remove_file(&target);
+                return Err(error);
+            }
+            result.push((name.into_owned(), target));
         }
     }
-    result.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(result)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +649,7 @@ pub fn extract_remote_streaming(
         cancel: &'a AtomicBool,
         stop: &'a AtomicBool,
         status: u16,
+        wire_left: u64,
     }
     impl Source<'_> {
         fn stopped(&self) -> bool {
@@ -643,6 +697,10 @@ pub fn extract_remote_streaming(
         if source.status != 200 || count > 65_536 || count == 0 {
             return 0;
         }
+        let Some(left) = source.wire_left.checked_sub(count as u64) else {
+            return 0;
+        };
+        source.wire_left = left;
         for chunk in std::slice::from_raw_parts(data, count).chunks(IO_BLOCK) {
             let mut block = loop {
                 if source.stopped() {
@@ -704,6 +762,7 @@ pub fn extract_remote_streaming(
             cancel: cancelled,
             stop: &stop,
             status: 0,
+            wire_left: max_extracted_bytes.saturating_add(ZIP_WIRE_OVERHEAD),
         };
         let worker = scope.spawn(move || {
             let h = Curl::new(url)?;
@@ -742,7 +801,7 @@ pub fn extract_remote_streaming(
             cancel: cancelled,
             buffer: None,
         };
-        let mut remaining = max_extracted_bytes;
+        let mut budget = ZipBudget::new(max_extracted_bytes);
         let result = (|| {
             let archive = new_archive()?;
             if unsafe {
@@ -762,7 +821,7 @@ pub fn extract_remote_streaming(
                 dir,
                 0,
                 cancelled,
-                &mut remaining,
+                &mut budget,
                 &mut [0; IO_BLOCK],
                 &mut on_entry,
             )

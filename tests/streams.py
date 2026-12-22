@@ -22,7 +22,7 @@ fn main() {{
   transport::download(&args[1],&root.join("remote.zip")).unwrap();
  }}
  let path=if args[1].starts_with("http"){{root.join("remote.zip")}}else{{args[1].clone().into()}};
- for (name,path) in transport::extract(&path,&root.join("out"),0).unwrap(){{println!("{{name}}\\t{{}}",path.display());}}
+ for (name,path) in transport::extract(&path,&root.join(if args[1].starts_with("http"){{"remote-out"}}else{{"local-out"}}),0).unwrap(){{println!("{{name}}\\t{{}}",path.display());}}
 }}''')
     binary=tmp/"transport"
     subprocess.run(["rustc","--edition=2021",str(harness),"-o",str(binary)],check=True)
@@ -273,10 +273,21 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
 fn main() {{
  let args:Vec<_>=std::env::args().collect();
  let cancel=std::sync::atomic::AtomicBool::new(false);
- match transport::extract_remote_streaming(&args[1],std::path::Path::new(&args[2]),&cancel,args[3].parse().unwrap(),|name,path|{{
-  println!("{{name}}\t{{}}",path.display());
-  Ok(())
- }}) {{
+ let announce=|name:&str,path:&std::path::Path|{{
+    println!("{{name}}\t{{}}",path.display());
+    if args.get(4).is_some_and(|value|value=="cancel") {{
+        cancel.store(true,std::sync::atomic::Ordering::Release);
+    }}
+    Ok(())
+ }};
+ let dir=std::path::Path::new(&args[2]);
+ let limit=args[3].parse().unwrap();
+ let opened=if args[1].starts_with("http") {{
+    transport::extract_remote_streaming(&args[1],dir,&cancel,limit,announce)
+ }} else {{
+    transport::extract_local_streaming(std::path::Path::new(&args[1]),dir,0,&cancel,limit,announce)
+ }};
+ match opened {{
   Ok(result)=>println!("done {{}}",result.len()),
   Err(error)=>{{eprintln!("{{error}}");std::process::exit(2);}}
  }}
@@ -293,16 +304,32 @@ fn main() {{
     pristine=data
     class StreamZip(http.server.BaseHTTPRequestHandler):
         calls=0
+        unknown=False
+        protocol_version="HTTP/1.1"
         def log_message(self,*_):pass
         def do_GET(self):
             type(self).calls+=1
-            self.send_response(200);self.send_header("Content-Length",str(len(data)));self.end_headers()
+            self.send_response(200)
+            if self.unknown:self.send_header("Transfer-Encoding","chunked")
+            else:self.send_header("Content-Length",str(len(data)))
+            self.end_headers()
             cutoff=len(first)+1024
+            def send(block):
+                if self.unknown:self.wfile.write(f"{len(block):x}\r\n".encode()+block+b"\r\n")
+                else:self.wfile.write(block)
+                self.wfile.flush()
             try:
-                self.wfile.write(data[:cutoff]);self.wfile.flush()
-                if gate.wait(5):self.wfile.write(data[cutoff:])
+                send(data[:cutoff])
+                if gate.wait(5):
+                    send(data[cutoff:])
+                    if self.unknown:self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError,ConnectionResetError):pass
-    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),StreamZip)
+    class ZipServer(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            import sys
+            if not isinstance(sys.exception(), (ConnectionResetError,BrokenPipeError)):
+                super().handle_error(request, client_address)
+    server=ZipServer(("127.0.0.1",0),StreamZip)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     origin=f"http://127.0.0.1:{server.server_port}/remote.zip"
     p=subprocess.Popen([str(binary),origin,str(tmp/"out"),str(1<<20)],stdout=subprocess.PIPE,text=True)
@@ -325,6 +352,61 @@ fn main() {{
         bad=subprocess.run([str(binary),origin,str(tmp/"corrupt"),str(1<<20)],capture_output=True,text=True,timeout=5)
         assert bad.returncode==2 and not bad.stdout and not list((tmp/"corrupt").iterdir())
         print("PASS native remote ZIP corrupt CRC is rejected before entry publication")
+
+        later_corrupt=bytearray(pristine)
+        later_corrupt[later_corrupt.index(second)+10] ^= 1
+        local=tmp/"local-later-corrupt.zip"
+        local.write_bytes(later_corrupt)
+        partial=subprocess.run([str(binary),str(local),str(tmp/"local-partial"),str(1<<20)],
+                               capture_output=True,text=True,timeout=5)
+        assert partial.returncode==2 and len(partial.stdout.splitlines())==1
+        first_name,first_path=partial.stdout.strip().split("\t")
+        assert first_name=="first.mkv" and Path(first_path).read_bytes()==first
+        assert len(list((tmp/"local-partial").iterdir()))==1
+        print("PASS local ZIP publishes first verified entry without waiting for a corrupt later entry")
+
+        data=pristine
+        StreamZip.unknown=True
+        gate.clear()
+        unknown=subprocess.Popen([str(binary),origin,str(tmp/"unknown"),str(1<<20)],
+                                 stdout=subprocess.PIPE,text=True)
+        try:
+            assert select.select([unknown.stdout],[],[],4)[0],"unknown ZIP waited for EOF"
+            name,path=unknown.stdout.readline().strip().split("\t")
+            assert name=="first.mkv" and Path(path).read_bytes()==first
+            gate.set()
+            rest=unknown.communicate(timeout=5)[0].splitlines()
+            assert unknown.returncode==0 and rest[-1]=="done 2"
+        finally:
+            gate.set()
+            if unknown.poll() is None:unknown.terminate();unknown.wait()
+        print("PASS unknown-length chunked ZIP publishes verified entry before upstream EOF")
+
+        local_cancel=subprocess.run([str(binary),str(tmp/"parts.zip"),str(tmp/"local-cancel"),
+                                     str(1<<20),"cancel"],capture_output=True,text=True,timeout=5)
+        assert local_cancel.returncode==2 and len(local_cancel.stdout.splitlines())==1
+        assert len(list((tmp/"local-cancel").iterdir()))==1
+        print("PASS archive cancellation publishes no later entries and preserves the verified first entry")
+
+        malicious=tmp/"traversal.zip"
+        with zipfile.ZipFile(malicious,"w") as z:
+            z.writestr("../escape.mkv",first)
+        sandbox=tmp/"sandbox"
+        traversal=subprocess.run([str(binary),str(malicious),str(sandbox),str(1<<20)],
+                                 capture_output=True,text=True,timeout=5)
+        assert traversal.returncode==0 and not (tmp/"escape.mkv").exists()
+        assert (sandbox/"1.mkv").read_bytes()==first
+        print("PASS archive traversal-like names never become output paths")
+
+        too_many=tmp/"too-many.zip"
+        with zipfile.ZipFile(too_many,"w") as z:
+            for i in range(8193):z.writestr(f"{i}.ignored",b"")
+        many=subprocess.run([str(binary),str(too_many),str(tmp/"too-many"),str(1<<20)],
+                            capture_output=True,text=True,timeout=5)
+        assert many.returncode==2 and "entry count exceeds limit" in many.stderr
+        print("PASS archive metadata count includes skipped entries")
+
+
     finally:
         gate.set()
         if p.poll() is None:p.terminate();p.wait()
