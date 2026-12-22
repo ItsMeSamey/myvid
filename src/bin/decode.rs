@@ -1,18 +1,80 @@
 use ffmpeg_next as ffmpeg;
 
-// FFmpeg owns the device reference after assignment to the codec context.
-unsafe extern "C" fn choose_cuda(
-    _: *mut ffmpeg::ffi::AVCodecContext,
-    mut formats: *const ffmpeg::ffi::AVPixelFormat,
-) -> ffmpeg::ffi::AVPixelFormat {
-    use ffmpeg::ffi::AVPixelFormat::*;
-    while *formats != AV_PIX_FMT_NONE {
-        if *formats == AV_PIX_FMT_CUDA {
-            return *formats;
+use ffmpeg::ffi::*;
+use std::time::Instant;
+
+unsafe extern "C" fn choose_hardware(
+    ctx: *mut AVCodecContext,
+    mut formats: *const AVPixelFormat,
+) -> AVPixelFormat {
+    let device = (*(*ctx).hw_device_ctx).data.cast::<AVHWDeviceContext>();
+    let wanted = match (*device).type_ {
+        AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => AVPixelFormat::AV_PIX_FMT_CUDA,
+        AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => AVPixelFormat::AV_PIX_FMT_VAAPI,
+        _ => return AVPixelFormat::AV_PIX_FMT_NONE,
+    };
+    while *formats != AVPixelFormat::AV_PIX_FMT_NONE {
+        if *formats == wanted {
+            return wanted;
         }
         formats = formats.add(1);
     }
-    AV_PIX_FMT_NONE
+    AVPixelFormat::AV_PIX_FMT_NONE
+}
+
+fn open_decoder(
+    params: ffmpeg::codec::Parameters,
+    mode: &str,
+) -> Result<(ffmpeg::decoder::Video, &'static str), ffmpeg::Error> {
+    let codec = ffmpeg::decoder::find(params.id()).ok_or(ffmpeg::Error::DecoderNotFound)?;
+    for (kind, name) in [
+        (AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA, "cuda"),
+        (AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, "vaapi"),
+    ] {
+        if mode != "auto" && mode != name {
+            continue;
+        }
+        unsafe {
+            let mut i = 0;
+            let supported = loop {
+                let config = avcodec_get_hw_config(codec.as_ptr(), i);
+                if config.is_null() {
+                    break false;
+                }
+                if (*config).device_type == kind
+                    && (*config).methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32 != 0
+                {
+                    break true;
+                }
+                i += 1;
+            };
+            if !supported {
+                continue;
+            }
+            let mut device = std::ptr::null_mut();
+            if av_hwdevice_ctx_create(&mut device, kind, std::ptr::null(), std::ptr::null_mut(), 0)
+                < 0
+            {
+                continue;
+            }
+            let mut context = ffmpeg::codec::context::Context::from_parameters(params.clone())?;
+            (*context.as_mut_ptr()).hw_device_ctx = device;
+            (*context.as_mut_ptr()).get_format = Some(choose_hardware);
+            (*context.as_mut_ptr()).extra_hw_frames = 0;
+            if let Ok(decoder) = context.decoder().open_as(codec).and_then(|d| d.video()) {
+                return Ok((decoder, name));
+            }
+        }
+    }
+    if mode != "auto" && mode != "software" {
+        return Err(ffmpeg::Error::DecoderNotFound);
+    }
+    Ok((
+        ffmpeg::codec::context::Context::from_parameters(params)?
+            .decoder()
+            .video()?,
+        "software",
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,28 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("no video stream")?;
     let index = stream.index();
     let time_base = stream.time_base();
-    let hardware = std::env::args().any(|a| a == "--cuda");
-    let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
-    if hardware {
-        use ffmpeg::ffi::*;
-        unsafe {
-            let mut device = std::ptr::null_mut();
-            let result = av_hwdevice_ctx_create(
-                &mut device,
-                AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                0,
-            );
-            if result < 0 {
-                return Err(ffmpeg::Error::from(result).into());
-            }
-            (*context.as_mut_ptr()).hw_device_ctx = device;
-            (*context.as_mut_ptr()).get_format = Some(choose_cuda);
-            (*context.as_mut_ptr()).extra_hw_frames = 0;
-        }
+    let mode = std::env::args().nth(2).unwrap_or_else(|| "--auto".into());
+    let mode = mode.strip_prefix("--").ok_or("invalid mode")?;
+    if !matches!(mode, "auto" | "cuda" | "vaapi" | "software") {
+        return Err("invalid mode".into());
     }
-    let mut decoder = context.decoder().video()?;
+    let (mut decoder, backend) = open_decoder(stream.parameters(), mode)?;
+    let start = Instant::now();
     let mut frame = ffmpeg::util::frame::Video::empty();
     let mut count = 0;
     let mut gpu_frames = 0;
@@ -57,7 +104,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match decoder.receive_frame(&mut frame) {
                 Ok(()) => {
                     count += 1;
-                    if frame.format() == ffmpeg::format::Pixel::CUDA {
+                    if matches!(
+                        frame.format(),
+                        ffmpeg::format::Pixel::CUDA | ffmpeg::format::Pixel::VAAPI
+                    ) {
                         gpu_frames += 1;
                     }
                     // Consume one frame at a time; release the reference immediately.
@@ -85,8 +135,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     decoder.send_eof()?;
     receive(&mut decoder)?;
-    println!("frames={count} gpu_frames={gpu_frames} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", decoder.width(), decoder.height());
-    if hardware && gpu_frames != count {
+    println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
+    if backend != "software" && gpu_frames != count {
         return Err("hardware decode did not produce GPU frames".into());
     }
     if count == 0 {

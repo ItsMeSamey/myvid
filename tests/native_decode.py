@@ -13,8 +13,13 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
                     "-c:v", "libx264", str(clip)], check=True)
     binary = root / "target/release/myvid-decode"
     for hardware in (False, True) if os.getenv("MYVID_TEST_CUDA") == "1" else (False,):
-        result = subprocess.check_output([str(binary), str(clip)] + (["--cuda"] if hardware else []), text=True)
+        result = subprocess.check_output([str(binary), str(clip)] + (["--cuda"] if hardware else ["--software"]), text=True)
         print(result.strip())
         assert "frames=60 " in result and f"gpu_frames={60 if hardware else 0} " in result
         assert "first_pts=Some(0)" in result and "last_pts=Some(30208)" in result
+    auto = subprocess.check_output([str(binary), str(clip)], text=True)
+    print(auto.strip())
+    assert "frames=60 " in auto
+    if os.getenv("MYVID_TEST_CUDA") == "1":
+        assert "backend=cuda" in auto and "gpu_frames=60 " in auto
     assert "libmpv" not in subprocess.check_output(["ldd", str(binary)], text=True)
