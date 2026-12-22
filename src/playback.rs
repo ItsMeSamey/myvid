@@ -1,3 +1,4 @@
+use crate::snapshot::{List, PlaylistRow, Snapshot};
 use crate::native::{
     open_decoder, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
@@ -57,17 +58,6 @@ impl FrameQueue {
     }
 }
 pub type Frames = Arc<Mutex<FrameQueue>>;
-
-#[derive(Default)]
-pub struct Snapshot {
-    pub status: String,
-    pub source: String,
-    pub properties: HashMap<String, String>,
-    pub tracks: Vec<Value>,
-    pub playlist: Vec<Value>,
-    pub serial: u64,
-    pub revision: u64,
-}
 
 const MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS: u8 = 32;
 
@@ -168,7 +158,7 @@ struct File {
     subtitle: Option<Subtitle>,
     external_audio: Option<External<Audio>>,
     external_subtitle: Option<External<Subtitle>>,
-    tracks: Vec<Value>,
+    tracks: List<Value>,
     pending: Option<ffmpeg::Packet>,
     deferred_audio: VecDeque<(ffmpeg::Packet, usize)>,
     deferred_audio_bytes: usize,
@@ -183,8 +173,7 @@ struct ExternalTrack {
     selected: bool,
 }
 struct Entry {
-    name: String,
-    path: String,
+    row: PlaylistRow,
     direct: bool,
     external: Vec<ExternalTrack>,
 }
@@ -878,6 +867,8 @@ struct PresentationPreroll {
 pub struct Playback {
     file: Option<File>,
     list: Vec<Entry>,
+    playlist: List<PlaylistRow>,
+    empty_tracks: List<Value>,
     index: usize,
     pub frames: Frames,
     bitmaps: Bitmaps,
@@ -961,6 +952,8 @@ impl Playback {
         Self {
             file: None,
             list: vec![],
+            playlist: List::default(),
+            empty_tracks: List::default(),
             index: 0,
             frames,
             bitmaps,
@@ -1043,14 +1036,20 @@ impl Playback {
         self.epoch = epoch;
     }
     pub fn add(&mut self, path: &str, name: &str, append: bool, direct: bool) {
-        if !append {
+        let row = PlaylistRow {
+            name: name.into(),
+            path: path.into(),
+        };
+        if append {
+            self.playlist.push(row.clone());
+        } else {
             self.stop();
             self.list.clear();
             self.index = 0;
+            self.playlist.replace_with(row.clone());
         }
         self.list.push(Entry {
-            name: name.into(),
-            path: path.into(),
+            row,
             direct,
             external: vec![],
         });
@@ -1132,7 +1131,7 @@ impl Playback {
                     );
                 }
                 if self.list[index].external.is_empty() {
-                    let path = self.list[index].path.clone();
+                    let path = self.list[index].row.path.clone();
                     let candidates = local_caption_paths(&path);
                     for path in candidates {
                         let select = self.controls.get("sid").is_none_or(|s| s == "no");
@@ -1147,7 +1146,7 @@ impl Playback {
         ffmpeg::init()?;
         let entry = &self.list[index];
         let input = open_input(
-            &entry.path,
+            &entry.row.path,
             entry.direct,
             &self.revision,
             self.epoch,
@@ -1180,10 +1179,10 @@ impl Playback {
             .get("title")
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                std::path::Path::new(&entry.name)
+                std::path::Path::new(&*entry.row.name)
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or(&entry.name)
+                    .unwrap_or(&entry.row.name)
                     .to_owned()
             });
         let mut tracks: Vec<Value> = input
@@ -1203,7 +1202,7 @@ impl Playback {
             subtitle,
             external_audio: None,
             external_subtitle: None,
-            tracks,
+            tracks: tracks.into(),
             pending: None,
             deferred_audio: VecDeque::new(),
             deferred_audio_bytes: 0,
@@ -2307,7 +2306,7 @@ impl Playback {
         if self.file.is_some() {
             self.list
                 .get(self.index)
-                .map(|e| e.path.clone())
+                .map(|e| e.row.path.to_string())
                 .unwrap_or_default()
         } else {
             String::new()
@@ -2469,26 +2468,23 @@ impl Playback {
         }
         p
     }
-    pub fn fill(&self, out: &mut Snapshot, status: &str, source: &str) {
-        out.serial = self.serial;
-        out.revision = self.epoch;
-        out.source = source.to_owned();
-        out.status = if status.is_empty() {
-            self.status.clone()
-        } else {
-            status.to_owned()
-        };
-        out.properties = self.properties();
-        out.tracks = self
-            .file
-            .as_ref()
-            .map(|f| f.tracks.clone())
-            .unwrap_or_default();
-        out.playlist = self
-            .list
-            .iter()
-            .map(|e| json!({"filename":e.path,"title":e.name}))
-            .collect();
+    pub fn snapshot(&self, status: &str, source: &str) -> Snapshot {
+        Snapshot {
+            serial: self.serial,
+            revision: self.epoch,
+            source: source.to_owned(),
+            status: if status.is_empty() {
+                self.status.clone()
+            } else {
+                status.to_owned()
+            },
+            properties: self.properties(),
+            tracks: self
+                .file
+                .as_ref()
+                .map_or_else(|| self.empty_tracks.clone(), |f| f.tracks.clone()),
+            playlist: self.playlist.clone(),
+        }
     }
 }
 

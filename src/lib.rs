@@ -4,8 +4,10 @@ mod native;
 mod native_bridge;
 mod playback;
 mod seek_control;
+mod snapshot;
 mod transport;
-use playback::{Bitmaps, Frames, Playback, Snapshot};
+use playback::{Bitmaps, Frames, Playback};
+use snapshot::Snapshot;
 use seek_control::SeekControl;
 use serde_json::Value;
 use std::{
@@ -211,9 +213,12 @@ pub extern "C" fn my_new() -> *mut c_void {
             }
             if changed || sought || last_snapshot.elapsed() >= Duration::from_millis(35) {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
-                if let Ok(mut out) = output.lock() {
-                    p.engine.fill(&mut out, &p.status, source);
-                }
+                let next = p.engine.snapshot(&p.status, source);
+                let retired = output
+                    .lock()
+                    .ok()
+                    .map(|mut out| std::mem::replace(&mut *out, next));
+                drop(retired);
                 last_snapshot = Instant::now();
             }
         }
@@ -394,19 +399,36 @@ pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
     })
     .into_raw()
 }
-#[no_mangle]
-pub extern "C" fn my_snapshot(p: *mut c_void) -> *mut c_char {
+fn snapshot_json(p: *mut c_void, known: Option<[u64; 2]>) -> *mut c_char {
     let Some(p) = frontend(p) else {
         return cs("{}").into_raw();
     };
-    let Ok(s) = p.snapshot.lock() else {
+    let Some(mut snapshot) = p.snapshot.lock().ok().map(|s| s.clone()) else {
         return cs("{}").into_raw();
     };
-    let mut properties = s.properties.clone();
+    // Hold the lock for the immutable Arc acquisition and small property
+    // clone only, never while serializing a playlist or track list.
     p.seeks
-        .project(p.revision.load(Ordering::Acquire), &mut properties);
-    cs(&serde_json::json!({"properties":properties,"tracks":s.tracks,"playlist":s.playlist,"serial":s.serial}).to_string()).into_raw()
+        .project(p.revision.load(Ordering::Acquire), &mut snapshot.properties);
+    CString::new(snapshot.encode(known))
+        .expect("JSON escapes interior NUL")
+        .into_raw()
 }
+
+#[no_mangle]
+pub extern "C" fn my_snapshot(p: *mut c_void) -> *mut c_char {
+    snapshot_json(p, None)
+}
+
+#[no_mangle]
+pub extern "C" fn my_snapshot_delta(
+    p: *mut c_void,
+    known_tracks: u64,
+    known_playlist: u64,
+) -> *mut c_char {
+    snapshot_json(p, Some([known_tracks, known_playlist]))
+}
+
 #[no_mangle]
 pub extern "C" fn my_free(p: *mut c_char) {
     if !p.is_null() {

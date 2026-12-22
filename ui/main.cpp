@@ -25,7 +25,7 @@
 #endif
 extern "C" {
 void* my_new(); void my_drop(void*);
-char* my_snapshot(void*);
+char* my_snapshot_delta(void*,uint64_t,uint64_t);
 void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t);
 uint64_t my_seek(void*,const char*,const char*);
 int my_display_fd(void*); void my_display_drain(void*);
@@ -497,6 +497,7 @@ class Window:public QMainWindow{
 
  QHash<QByteArray,QString> properties;
  QJsonArray tracksSnapshot,playlistSnapshot;
+ uint64_t tracksRevision=0,playlistRevision=0;
  quint64 loadedSerial=0;
  QString get(const char* k){if(QByteArray(k)=="art-url")return artPath;
   QByteArray key(k);
@@ -845,12 +846,20 @@ class Window:public QMainWindow{
  }
  static QString stamp(double t){int n=qMax(0,int(t));return n>=3600?QString("%1:%2:%3").arg(n/3600).arg(n/60%60,2,10,QChar('0')).arg(n%60,2,10,QChar('0')):QString("%1:%2").arg(n/60).arg(n%60,2,10,QChar('0'));}
  void tick(){
-  const auto snapshot=QJsonDocument::fromJson(take(my_snapshot(p)).toUtf8()).object();
+  auto* snapshotBytes=my_snapshot_delta(p,tracksRevision,playlistRevision);
+  const auto snapshot=snapshotBytes?QJsonDocument::fromJson(
+      QByteArray::fromRawData(snapshotBytes,qsizetype(std::strlen(snapshotBytes)))).object():QJsonObject{};
+  my_free(snapshotBytes);
   if(!snapshot.isEmpty()){
    const auto values=snapshot.value("properties").toObject();
    properties.clear();
    for(auto it=values.begin();it!=values.end();++it)properties[it.key().toUtf8()]=it.value().toString();
-   tracksSnapshot=snapshot.value("tracks").toArray();playlistSnapshot=snapshot.value("playlist").toArray();
+   if(auto tracks=snapshot.value("tracks");tracks.isArray()){
+    tracksSnapshot=tracks.toArray();tracksRevision=uint64_t(snapshot.value("tracks_revision").toInteger());
+   }
+   if(auto list=snapshot.value("playlist");list.isArray()){
+    playlistSnapshot=list.toArray();playlistRevision=uint64_t(snapshot.value("playlist_revision").toInteger());
+   }
    const auto serial=quint64(snapshot.value("serial").toInteger());
    if(serial&&serial!=loadedSerial){stopScrub(false);loadedSerial=serial;reveal();my_loaded(p);if(video)video->resetAmbient();setSubtitleDelay(0);setAudioDelay(0);cmd("set","sub-scale",QString::number(subtitleScale));lastSubPos=-1;positionBar();}
   }

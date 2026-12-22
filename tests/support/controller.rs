@@ -1091,3 +1091,54 @@ fn hidden_full_video_queue_reaches_eof_and_restore_accepts_an_exact_frame() {
     assert_eq!(prop(&held, "time-pos"), prop(&exact, "time-pos"));
     assert_eq!(prop(&held, "playback-eof"), "no");
 }
+
+#[test]
+fn snapshot_delta_round_trips_live_playlist_clear_and_reopen() {
+    secure_test_audio();
+    let fixtures = Fixtures::new();
+    let first = fixtures.clip("snapshot-first.mp4", "64x48");
+    let second = fixtures.clip("snapshot-second.mp4", "96x64");
+    let subtitle = fixtures.0.join("append-sub.srt");
+    std::fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:01,000\nfixture\n").unwrap();
+    let player = Player::new();
+    let read = |known: [u64; 2]| {
+        let raw = super::my_snapshot_delta(player.0, known[0], known[1]);
+        assert!(!raw.is_null());
+        let value = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(raw) }.to_bytes());
+        my_free(raw);
+        value.unwrap()
+    };
+    let tokens = |v: &Value| [
+        v["tracks_revision"].as_u64().unwrap(),
+        v["playlist_revision"].as_u64().unwrap(),
+    ];
+    let initial = read([0, 0]);
+    assert_eq!(initial["tracks"], serde_json::json!([]));
+    assert_eq!(initial["playlist"], serde_json::json!([]));
+    player.open(first.to_str().unwrap());
+    let full = player.wait("first snapshot", |s| s["tracks"].as_array().unwrap().len() == 2);
+    let loaded = read(tokens(&initial));
+    assert_eq!(loaded["tracks"], full["tracks"]);
+    assert_eq!(loaded["playlist"], full["playlist"]);
+    let no_change = read(tokens(&loaded));
+    assert!(no_change.get("tracks").is_none());
+    assert!(no_change.get("playlist").is_none());
+    player.command("sub-add", subtitle.to_str().unwrap(), "auto");
+    player.wait("new external track", |s| s["tracks"].as_array().unwrap().len() == 3);
+    let external = read(tokens(&loaded));
+    assert_eq!(external["tracks"][2]["external"], true);
+    assert!(external.get("playlist").is_none());
+    player.command("stop", "", "");
+    player.wait("stopped tracks empty", |s| s["tracks"].as_array().unwrap().is_empty());
+    let stopped = read(tokens(&external));
+    assert_eq!(stopped["tracks"], serde_json::json!([]));
+    assert!(stopped.get("playlist").is_none());
+    player.open(second.to_str().unwrap());
+    let full = player.wait("reopened source", |s| {
+        s["playlist"][0]["filename"] == second.to_str().unwrap()
+            && s["tracks"].as_array().unwrap().len() == 2
+    });
+    let reopened = read(tokens(&stopped));
+    assert_eq!(reopened["tracks"], full["tracks"]);
+    assert_eq!(reopened["playlist"], full["playlist"]);
+}
