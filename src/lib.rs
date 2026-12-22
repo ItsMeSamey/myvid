@@ -4,6 +4,7 @@ mod cuda_gl;
 mod native;
 #[cfg(feature = "native-decoder")]
 mod native_bridge;
+mod transport;
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
@@ -63,14 +64,16 @@ fn prop(h: Handle, k: &str) -> String {
     }
 }
 struct Adapter {
-    child: Child,
+    child: Option<Child>,
     rx: Receiver<String>,
     temp: std::path::PathBuf,
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = std::fs::remove_dir_all(&self.temp);
     }
 }
@@ -344,6 +347,67 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         p.status = e.to_string();
         return;
     }
+    if urls
+        .iter()
+        .all(|s| !s.starts_with("http://") && !s.starts_with("https://"))
+    {
+        let (tx, rx) = mpsc::channel();
+        let root = temp.clone();
+        thread::spawn(move || {
+            for (i, url) in urls.iter().enumerate() {
+                if !archive(url) {
+                    let _ = tx
+                        .send(serde_json::json!({"url":url,"name":url,"direct":true}).to_string());
+                    continue;
+                }
+                match transport::extract(std::path::Path::new(url), &root.join(i.to_string()), 0) {
+                    Ok(entries) => {
+                        let is_sub = |n: &str| {
+                            matches!(
+                                n.rsplit('.')
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .as_str(),
+                                "srt" | "ass" | "ssa" | "vtt"
+                            )
+                        };
+                        for (name, path) in &entries {
+                            if is_sub(name) {
+                                continue;
+                            }
+                            let _ =
+                                tx.send(serde_json::json!({"url":path,"name":name}).to_string());
+                            let stem = name
+                                .rsplit_once('.')
+                                .map(|x| x.0)
+                                .unwrap_or(name)
+                                .to_lowercase();
+                            for (sub, subpath) in &entries {
+                                if is_sub(sub)
+                                    && sub.to_lowercase().starts_with(&(stem.clone() + "."))
+                                {
+                                    let _ = tx.send(
+                                        serde_json::json!({"media":path,"sub":subpath}).to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(serde_json::json!({"error":e}).to_string());
+                    }
+                }
+            }
+        });
+        p.adapter = Some(Adapter {
+            child: None,
+            rx,
+            temp,
+        });
+        p.status = "Opening archive...".into();
+        return;
+    }
     let bun = std::env::var_os("MYVID_BUN")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -376,7 +440,11 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                     }
                 }
             });
-            p.adapter = Some(Adapter { child, rx, temp });
+            p.adapter = Some(Adapter {
+                child: Some(child),
+                rx,
+                temp,
+            });
             p.status = "Opening stream...".into();
         }
         Err(e) => {
@@ -479,10 +547,12 @@ fn poll_player(p: &mut Player) {
     if done {
         p.adapter = None;
     } else if let Some(a) = p.adapter.as_mut() {
-        if let Ok(Some(status)) = a.child.try_wait() {
-            if !status.success() {
-                p.status = format!("Stream adapter exited: {status}");
-                p.adapter = None;
+        if let Some(child) = a.child.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    p.status = format!("Stream adapter exited: {status}");
+                    p.adapter = None;
+                }
             }
         }
     }
