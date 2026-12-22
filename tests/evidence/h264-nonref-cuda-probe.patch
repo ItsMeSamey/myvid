@@ -1,0 +1,63 @@
+--- a/src/playback.rs
++++ b/src/playback.rs
+@@ -1010,0 +1011 @@
++    ab_nonref_enabled: bool,
+@@ -1099,0 +1101 @@
++            ab_nonref_enabled: !isolated || std::env::var_os("MYVID_AB_NO_AVC_NONREF").is_none(),
+@@ -2007 +2009 @@
+-        let nonref_cut = seeking.filter(|r| !r.preview)
++        let nonref_cut = seeking.filter(|r| !r.preview && self.ab_nonref_enabled)
+--- a/src/native_bridge.rs
++++ b/src/native_bridge.rs
+@@ -201,0 +202,2 @@
++    nv12_quality_log: bool,
++    quality_epoch: u64,
+@@ -228,0 +231,3 @@
++        nv12_quality_log: std::env::var("MYVID_ISOLATED_TEST").as_deref() == Ok("1")
++            && std::env::var_os("MYVID_AB_AVC_GPU_PIXELS").is_some(),
++        quality_epoch: 0,
+@@ -232,0 +238,34 @@
++    /// Only in this off-tree quality artifact. Transfer once per observed
++    /// epoch after the native CUDA upload; never in the timed A/B runs.
++    fn probe_nv12(&mut self, frame: &crate::playback::PresentedFrame) {
++        if !self.nv12_quality_log || self.quality_epoch == frame.epoch {
++            return;
++        }
++        self.quality_epoch = frame.epoch;
++        let mut cpu = ffmpeg::frame::Video::empty();
++        let transferred = unsafe {
++            ffmpeg::ffi::av_hwframe_transfer_data(cpu.as_mut_ptr(), frame.frame.as_ptr(), 0)
++        };
++        if transferred < 0 || cpu.format() != ffmpeg::format::Pixel::NV12
++            || cpu.width() == 0 || cpu.height() == 0 || cpu.width() % 2 != 0 || cpu.height() % 2 != 0
++        {
++            eprintln!("MYVID_GPU_PIXELS_ERROR epoch={} rc={} format={:?}", frame.epoch,transferred,cpu.format());
++            return;
++        }
++        let (w,h)=(cpu.width() as usize,cpu.height() as usize);
++        let mut hash=0xcbf29ce484222325u64;
++        for (plane, height) in [(0,h),(1,h/2)] {
++            let stride=cpu.stride(plane);
++            if stride<w || cpu.data(plane).len() < stride*height {
++                eprintln!("MYVID_GPU_PIXELS_ERROR epoch={} truncated layout",frame.epoch);
++                return;
++            }
++            for row in cpu.data(plane).chunks(stride).take(height) {
++                for &byte in &row[..w] {
++                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
++                }
++            }
++        }
++        eprintln!("MYVID_GPU_PIXELS {} {:.9} {:016x}", frame.epoch, frame.pts, hash);
++    }
++
+@@ -623,0 +663 @@
++        r.probe_nv12(&frame);
+--- a/ui/main.cpp
++++ b/ui/main.cpp
+@@ -1245 +1245,4 @@
+-      {"ms",double(presented-requested)/1000000.0},{"backend",get("hwdec-current")}});
++      {"ms",double(presented-requested)/1000000.0},{"backend",get("hwdec-current")},
++      {"decoded_outputs",get("decoded-video-frames").toLongLong()},
++      {"video_packets",get("video-packets").toLongLong()},
++      {"nonref_prefix_packets",get("seek-nonref-prefix-packets").toLongLong()}});

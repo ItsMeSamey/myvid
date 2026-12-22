@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "nonref_oracle.rs"]
+mod nonref_oracle;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn secure_test_audio() {

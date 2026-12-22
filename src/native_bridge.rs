@@ -201,6 +201,33 @@ pub struct PlaybackRenderer {
     norm16: bool,
 }
 
+#[cfg(test)]
+impl PlaybackRenderer {
+    /// Fingerprint visible 8-bit Y, U, and V samples without row padding.
+    pub(crate) fn visible_yuv_fingerprint(&self) -> Option<u64> {
+        let frame = &self.current.as_ref()?.frame;
+        if frame.format() != ffmpeg::format::Pixel::YUV420P {
+            return None;
+        }
+        let mut digest = 0xcbf29ce484222325u64;
+        for plane in 0..3 {
+            let width = frame.plane_width(plane) as usize;
+            let height = frame.plane_height(plane) as usize;
+            let stride = frame.stride(plane);
+            if stride < width || stride == 0 {
+                return None;
+            }
+            let bytes = frame.data(plane).get(..stride.checked_mul(height)?)?;
+            for row in bytes.chunks_exact(stride) {
+                for &byte in &row[..width] {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        Some(digest)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn my_video_renderer_new(
     player: *mut c_void,
