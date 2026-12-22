@@ -30,6 +30,7 @@ char* my_snapshot_delta(void*,uint64_t,uint64_t);
 void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t);
 uint64_t my_seek(void*,const char*,const char*);
 int my_display_fd(void*); void my_display_drain(void*);
+int my_idle_ui_fd(void*); void my_idle_ui_drain(void*);
 struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift,dma_buf; };
 void* my_video_renderer_new(void*,bool);
 int my_video_next(void*,NativeFrameInfo*);
@@ -561,6 +562,7 @@ class Window:public QMainWindow{
 
  QHash<QByteArray,QString> properties;
  QJsonArray tracksSnapshot,playlistSnapshot;
+ QSocketNotifier* idleUiEvents=nullptr;
  QPointer<QListWidget> queueList;
  uint64_t tracksRevision=0,playlistRevision=0;
  quint64 loadedSerial=0;
@@ -1094,6 +1096,12 @@ class Window:public QMainWindow{
       get("hwdec-current")+"  "+QString::number(speedTenths/10.0,'f',1)+"x"):msg;
   if(status->text()!=state)status->setText(state);
   if(mediaBus)mediaBus->publish();
+  // During media/seek/adapter work, keep the established UI cadence.
+  // A positively dormant backend wakes this separate notifier on change.
+  if(idleUiEvents){
+   const bool dormant=get("ui-dormant")=="yes"&&!requestedSeekTicket&&!seeking;
+   if(dormant)timer.stop();else if(!timer.isActive())timer.start(50);
+  }
  }
 
 public:
@@ -1128,7 +1136,12 @@ public:
   });
   connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
   if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){auto prefs=QSettings("myvid","myvid");audioSpeed=qBound(1,prefs.value("audioSpeed",10).toInt(),100);videoSpeed=qBound(1,prefs.value("videoSpeed",10).toInt(),100);if(qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))audioSpeed=videoSpeed=10;speedTenths=videoSpeed;subtitlePosition=qBound(0,prefs.value("subtitlePosition",100).toInt(),100);subtitleScale=qBound(0.25,prefs.value("subtitleScale",0.85).toDouble(),4.0);}cmd("set","sub-scale",QString::number(subtitleScale));setupMenus();videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
-  speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{if(qAbs(get("speed").toDouble()-speedTenths/10.0)>0.01){cmd("set","speed",QString::number(speedTenths/10.0,'f',1));if(--speedRetries>0)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.insert(k,{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});timer.start(50);videoHost->setFocus();
+  speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{if(qAbs(get("speed").toDouble()-speedTenths/10.0)>0.01){cmd("set","speed",QString::number(speedTenths/10.0,'f',1));if(--speedRetries>0)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.insert(k,{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});
+  if(const auto fd=my_idle_ui_fd(p);fd>=0){
+   idleUiEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
+   connect(idleUiEvents,&QSocketNotifier::activated,this,[this]{my_idle_ui_drain(this->p);tick();});
+  }
+  timer.start(50);videoHost->setFocus();
   if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="open"){initial({b});return;}if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);});
  }
  ~Window()override{if(video)video->retire();}
@@ -1365,7 +1378,50 @@ public:
   });
   timer->start(20);
  }
+ void idleWakeSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||
+     qEnvironmentVariable("PULSE_SINK")!="myvid_null"||!idleUiEvents){
+   QCoreApplication::exit(74);return;
+  }
+  auto* check=new QTimer(this);
+  connect(check,&QTimer::timeout,this,[this,check,file,step=0,
+      start=myvidPerfMonotonicNs(),seekTicket=uint64_t{},opened=quint64{}]() mutable {
+   auto finish=[check](int code){check->stop();QCoreApplication::exit(code);};
+   if(myvidPerfMonotonicNs()-start>9'000'000'000LL){
+    fprintf(stderr,"IDLE-WAKE timeout step=%d timer=%d idle=%s path=%s\n",
+      step,timer.isActive(),qPrintable(get("ui-dormant")),qPrintable(get("path")));
+    finish(75);return;
+   }
+   if(step==0&&get("ui-dormant")=="yes"&&!timer.isActive()){
+    changeVolume(3);step++;return;
+   }
+   if(step==1&&get("volume").toDouble()==3&&!timer.isActive()){
+    open(file);step++;return;
+   }
+   if(step==2&&get("path")==file&&timer.isActive()&&loadedSerial&&
+       get("decoded-video-frames").toULongLong()>1){
+    opened=loadedSerial;togglePause();step++;return;
+   }
+   if(step==3&&get("pause")=="yes"){
+    seekTicket=cmd("seek","0.75","absolute+exact");if(!seekTicket){finish(76);return;}
+    step++;return;
+   }
+   if(step==4&&get("seek-ticket").toULongLong()==seekTicket&&get("seek-outcome")=="presented"){
+    cmd("stop");step++;return;
+   }
+   if(step==5&&get("ui-dormant")=="yes"&&!timer.isActive()&&
+       get("path").isEmpty()&&tracksSnapshot.isEmpty()){
+    open(file);step++;return;
+   }
+   if(step==6&&get("path")==file&&timer.isActive()&&loadedSerial>opened){
+    fprintf(stderr,"IDLE-WAKE PASS volume, open, exact seek, stop, reopen\n");
+    finish(0);
+   }
+  });
+  check->start(8);
+ }
  void selftest(const QString& file,qint64 processStartedNs){
+  if(qEnvironmentVariableIsSet("MYVID_IDLE_WAKE_TEST")){idleWakeSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_MEMORY_TEST")){memoryCleanupSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_SEEK_TEST")){seekSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_PERF_TEST")){performanceSelftest(file,processStartedNs);return;}

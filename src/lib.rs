@@ -87,25 +87,42 @@ struct Frontend {
     snapshot: Arc<Mutex<Snapshot>>,
     worker: Option<thread::JoinHandle<()>>,
     display_events: Option<UnixStream>,
+    idle_ui_events: Option<UnixStream>,
 }
 fn frontend<'a>(p: *mut c_void) -> Option<&'a Frontend> {
     unsafe { p.cast::<Frontend>().as_ref() }
 }
+fn readiness_pair() -> (Option<UnixStream>, Option<UnixStream>) {
+    UnixStream::pair()
+        .ok()
+        .filter(|(reader, writer)| {
+            reader.set_nonblocking(true).is_ok() && writer.set_nonblocking(true).is_ok()
+        })
+        .map_or((None, None), |(reader, writer)| {
+            (Some(reader), Some(writer))
+        })
+}
+
+fn signal_readiness(writer: &mut UnixStream) {
+    // A full nonblocking socket is already readable by its notifier.
+    if writer
+        .write(&[1])
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+    {
+        let _ = writer.write(&[1]);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn my_new() -> *mut c_void {
     let (tx, rx) = mpsc::channel();
     let (display_events, mut display_waker) = if std::env::var_os("MYVID_HEADLESS_TEST").is_none() {
-        UnixStream::pair()
-            .ok()
-            .filter(|(reader, writer)| {
-                reader.set_nonblocking(true).is_ok() && writer.set_nonblocking(true).is_ok()
-            })
-            .map_or((None, None), |(reader, writer)| {
-                (Some(reader), Some(writer))
-            })
+        readiness_pair()
     } else {
         (None, None)
     };
+    // This readiness belongs to Window, not to the optionally hidden Video.
+    let (idle_ui_events, mut idle_ui_waker) = readiness_pair();
     let frames: Frames = Default::default();
     let bitmaps: Bitmaps = Default::default();
     let out_bitmaps = bitmaps.clone();
@@ -237,13 +254,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 let latest = p.engine.display_activity();
                 if latest != display_activity {
                     display_activity = latest;
-                    // A full nonblocking readiness socket is already readable.
-                    if waker
-                        .write(&[1])
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
-                    {
-                        let _ = waker.write(&[1]);
-                    }
+                    signal_readiness(waker);
                 }
             }
             let path = p.engine.subtitle_path();
@@ -258,6 +269,9 @@ pub extern "C" fn my_new() -> *mut c_void {
             {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
                 let mut next = p.engine.snapshot(&p.status, source);
+                if dormant_after {
+                    next.properties.insert("ui-dormant".into(), "yes".into());
+                }
                 p.cache_view.update(
                     next.revision,
                     next.serial,
@@ -270,6 +284,11 @@ pub extern "C" fn my_new() -> *mut c_void {
                     .ok()
                     .map(|mut out| std::mem::replace(&mut *out, next));
                 drop(retired);
+                if dormant_before || dormant_after {
+                    if let Some(waker) = idle_ui_waker.as_mut() {
+                        signal_readiness(waker);
+                    }
+                }
                 last_snapshot = Instant::now();
             }
         }
@@ -289,6 +308,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         snapshot,
         worker: Some(worker),
         display_events,
+        idle_ui_events,
     }))
     .cast()
 }
@@ -322,7 +342,20 @@ pub extern "C" fn my_display_fd(p: *mut c_void) -> c_int {
 }
 #[no_mangle]
 pub extern "C" fn my_display_drain(p: *mut c_void) {
-    let Some(mut reader) = frontend(p).and_then(|front| front.display_events.as_ref()) else {
+    drain_readiness(frontend(p).and_then(|front| front.display_events.as_ref()));
+}
+#[no_mangle]
+pub extern "C" fn my_idle_ui_fd(p: *mut c_void) -> c_int {
+    frontend(p)
+        .and_then(|front| front.idle_ui_events.as_ref())
+        .map_or(-1, AsRawFd::as_raw_fd)
+}
+#[no_mangle]
+pub extern "C" fn my_idle_ui_drain(p: *mut c_void) {
+    drain_readiness(frontend(p).and_then(|front| front.idle_ui_events.as_ref()));
+}
+fn drain_readiness(reader: Option<&UnixStream>) {
+    let Some(mut reader) = reader else {
         return;
     };
     let mut pending = [0; 256];
