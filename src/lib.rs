@@ -89,7 +89,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         ("hwdec", "auto-safe"),
         ("gpu-hwdec-interop", "auto"),
         ("audio-pitch-correction", "yes"),
-        ("volume-max", "100"),
+        ("volume-max", "200"),
         ("cache", "auto"),
         ("demuxer-max-bytes", "32MiB"),
         ("demuxer-max-back-bytes", "8MiB"),
