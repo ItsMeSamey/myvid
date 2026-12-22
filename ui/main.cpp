@@ -115,8 +115,11 @@ void main(){
   int sw=qMax(qMax(1,(int(popupRegion.width()*pixelScale)+47)/48),(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
   int bh=glow?qMin(384,qMin(vh,source.height())):0;
   int th=qMax(qMax(1,(int(popupRegion.height()*pixelScale)+47)/48),(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
+  // Hard bound independent of monitor size: 128x32 RGBA8 = 16 KiB.
+  sw=qBound(1,sw,128);th=qBound(1,th,32);
   QSize tiny(sw,th);
-  if(!blur||blur->size()!=tiny)blur=std::make_unique<QOpenGLFramebufferObject>(tiny);
+  if(!blur||blur->width()<sw||blur->height()<th){QSize allocation(qMax(sw,blur?blur->width():0),qMax(th,blur?blur->height():0));blur=std::make_unique<QOpenGLFramebufferObject>(allocation);}
+  sw=blur->width();th=blur->height();
   if(!blur->isValid())return;
   auto gl=context()->extraFunctions();
   if(!effect)return;
@@ -184,12 +187,12 @@ void main(){
    if(!r.isEmpty())draw(r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),qMin(sw,qMax(1,(r.width()+47)/48)),qMin(th,qMax(1,(r.height()+47)/48)),0);
   }
   if(sh){
-   int rows=qMax(1,(qMin(sh,source.isValid()?source.height():sh)+47)/48);
+   int rows=qMin(th,qMax(1,(qMin(sh,source.isValid()?source.height():sh)+47)/48));
    draw(0,0,w,sh,0,0,w,sh,sw,rows,0);
   }
   if(issued){end(elapsed);gpuPending[gpuIndex]=true;gpuIndex=(gpuIndex+1)%4;}
   gl->glViewport(0,0,w,h);
-  if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==20){fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d\n",total/20000.0,sw,th);count=0;total=0;}}
+  if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==20){int bytes=sw*th*4;for(auto& f:history)if(f)bytes+=f->width()*f->height()*8;fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d, effect texture payload <= %d bytes\n",total/20000.0,sw,th,bytes);count=0;total=0;}}
   gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
  }
 };
