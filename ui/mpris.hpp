@@ -1,0 +1,50 @@
+#pragma once
+#include <QtDBus>
+#include <functional>
+class MediaBus : public QDBusVirtualObject {
+public:
+ using Read=std::function<QString(const char*)>;
+ using Command=std::function<void(const char*,QString,QString)>;
+ Read read; Command command; std::function<void()> raise,quit;
+ QDBusConnection bus=QDBusConnection::sessionBus();
+ QString service="org.mpris.MediaPlayer2.myvid.instance"+QString::number(QCoreApplication::applicationPid());
+ QVariantMap previous;
+ MediaBus(Read r,Command c,std::function<void()> a,std::function<void()> q,QObject* parent):QDBusVirtualObject(parent),read(r),command(c),raise(a),quit(q){
+  bus.registerVirtualObject("/org/mpris/MediaPlayer2",this);bus.registerService(service);
+ }
+ ~MediaBus(){bus.unregisterService(service);bus.unregisterObject("/org/mpris/MediaPlayer2");}
+ QString introspect(const QString&)const override{return QStringLiteral(R"(
+ <interface name="org.mpris.MediaPlayer2">
+ <method name="Raise"/><method name="Quit"/>
+ <property name="Identity" type="s" access="read"/><property name="DesktopEntry" type="s" access="read"/>
+ <property name="CanRaise" type="b" access="read"/><property name="CanQuit" type="b" access="read"/>
+ <property name="HasTrackList" type="b" access="read"/><property name="SupportedUriSchemes" type="as" access="read"/><property name="SupportedMimeTypes" type="as" access="read"/>
+ </interface><interface name="org.mpris.MediaPlayer2.Player">
+ <method name="Play"/><method name="Pause"/><method name="PlayPause"/><method name="Stop"/><method name="Next"/><method name="Previous"/>
+ <method name="Seek"><arg type="x" direction="in"/></method><method name="SetPosition"><arg type="o" direction="in"/><arg type="x" direction="in"/></method><method name="OpenUri"><arg type="s" direction="in"/></method>
+ <property name="PlaybackStatus" type="s" access="read"/><property name="Metadata" type="a{sv}" access="read"/><property name="Position" type="x" access="read"/>
+ <property name="Rate" type="d" access="readwrite"/><property name="Volume" type="d" access="readwrite"/><property name="MinimumRate" type="d" access="read"/><property name="MaximumRate" type="d" access="read"/>
+ <property name="CanControl" type="b" access="read"/><property name="CanPlay" type="b" access="read"/><property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/><property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/>
+ </interface>)");}
+ QVariantMap values(QString iface)const{
+  if(iface=="org.mpris.MediaPlayer2")return {{"Identity","MyVid"},{"DesktopEntry","myvid"},{"CanRaise",true},{"CanQuit",true},{"HasTrackList",false},{"SupportedUriSchemes",QStringList{"file","http","https"}},{"SupportedMimeTypes",QStringList{"video/mp4","video/x-matroska","audio/mpeg"}}};
+  if(iface!="org.mpris.MediaPlayer2.Player")return {};
+  bool active=!read("path").isEmpty()&&read("idle-active")!="yes";
+  QVariantMap meta;
+  if(active)meta={{"mpris:trackid",QVariant::fromValue(QDBusObjectPath("/org/mpris/MediaPlayer2/track/"+QString::number(qHash(read("path")))))},{"xesam:title",read("media-title")},{"mpris:length",qlonglong(read("duration").toDouble()*1000000)}};
+  return {{"PlaybackStatus",!active?"Stopped":read("pause")=="yes"?"Paused":"Playing"},{"Metadata",meta},{"Position",qlonglong(read("time-pos").toDouble()*1000000)},{"Rate",read("speed").toDouble()},{"Volume",read("volume").toDouble()/100},{"MinimumRate",0.1},{"MaximumRate",10.0},{"CanControl",true},{"CanPlay",active},{"CanPause",active},{"CanSeek",active&&read("duration").toDouble()>0},{"CanGoNext",read("playlist-count").toInt()>1},{"CanGoPrevious",read("playlist-count").toInt()>1}};
+ }
+ void publish(){auto now=values("org.mpris.MediaPlayer2.Player");now.remove("Position");QVariantMap changed;for(auto i=now.begin();i!=now.end();++i)if(previous.value(i.key())!=i.value())changed.insert(i.key(),i.value());if(changed.isEmpty())return;previous=now;auto signal=QDBusMessage::createSignal("/org/mpris/MediaPlayer2","org.freedesktop.DBus.Properties","PropertiesChanged");signal<<QString("org.mpris.MediaPlayer2.Player")<<changed<<QStringList{};bus.send(signal);}
+ bool handleMessage(const QDBusMessage& m,const QDBusConnection& c)override{
+  auto a=m.arguments();auto method=m.member();auto iface=m.interface();
+  if(iface=="org.freedesktop.DBus.Properties"){
+   if(method=="GetAll"&&a.size()==1){c.send(m.createReply(QVariant::fromValue(values(a[0].toString()))));return true;}
+   if(method=="Get"&&a.size()==2){auto v=values(a[0].toString());if(v.contains(a[1].toString())){c.send(m.createReply(QVariant::fromValue(QDBusVariant(v.value(a[1].toString())))));return true;}}
+   if(method=="Set"&&a.size()==3&&a[0].toString()=="org.mpris.MediaPlayer2.Player"){auto key=a[1].toString();auto n=qvariant_cast<QDBusVariant>(a[2]).variant().toDouble();if(key=="Rate"||key=="Volume"){command("set",key=="Rate"?"speed":"volume",QString::number(key=="Rate"?qBound(0.1,n,10.0):qBound(0.0,n*100,200.0)));c.send(m.createReply());return true;}}
+  }else if(iface=="org.mpris.MediaPlayer2"){if(method=="Raise")raise();else if(method=="Quit")quit();else return false;c.send(m.createReply());return true;}
+  else if(iface=="org.mpris.MediaPlayer2.Player"){
+   if(method=="Play")command("set","pause","no");else if(method=="Pause")command("set","pause","yes");else if(method=="PlayPause")command("cycle","pause",{});else if(method=="Stop")command("stop",{},{});else if(method=="Next")command("playlist-next","force",{});else if(method=="Previous")command("playlist-prev","force",{});else if(method=="Seek"&&a.size()==1)command("seek",QString::number(a[0].toLongLong()/1000000.0),"relative");else if(method=="SetPosition"&&a.size()==2)command("seek",QString::number(a[1].toLongLong()/1000000.0),"absolute");else if(method=="OpenUri"&&a.size()==1)command("open",a[0].toString(),{});else return false;c.send(m.createReply());return true;
+  }
+  c.send(m.createErrorReply(QDBusError::UnknownMethod,"Unsupported operation"));return true;
+ }
+};

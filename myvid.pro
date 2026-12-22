@@ -1,4 +1,4 @@
-QT += widgets openglwidgets concurrent
+QT += widgets openglwidgets concurrent dbus
 CONFIG += c++17 release
 CONFIG -= debug
 TEMPLATE = app
