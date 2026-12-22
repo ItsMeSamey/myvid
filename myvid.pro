@@ -3,6 +3,8 @@ CONFIG += c++17 release
 CONFIG -= debug
 TEMPLATE = app
 TARGET = myvid
+isEmpty(MYVID_BUILD_VERSION): MYVID_BUILD_VERSION = dev
+DEFINES += MYVID_BUILD_VERSION=\\\"$$MYVID_BUILD_VERSION\\\"
 SOURCES += ui/main.cpp
 LIBS += -L$$PWD/target/release -lmyvid -larchive -lcurl -lavformat -lavcodec -lavutil -lswresample -lswscale -lavfilter -lpulse-simple -lGL -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyvid.a

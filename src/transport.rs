@@ -33,6 +33,10 @@ impl Drop for Archive {
         }
     }
 }
+// Application-owned transfer blocks; libcurl and libarchive own their internal buffers.
+const IO_BLOCK: usize = 16 * 1024;
+const ZIP_BLOCKS: usize = 2;
+
 pub fn extract(path: &Path, dir: &Path, depth: u8) -> Result<Vec<(String, PathBuf)>, String> {
     extract_cancelled(path, dir, depth, &std::sync::atomic::AtomicBool::new(false))
 }
@@ -44,9 +48,15 @@ pub fn extract_cancelled(
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let mut remaining = u64::MAX;
-    extract_file(path, dir, depth, cancelled, &mut remaining, &mut |_, _| {
-        Ok(())
-    })
+    extract_file(
+        path,
+        dir,
+        depth,
+        cancelled,
+        &mut remaining,
+        &mut [0; IO_BLOCK],
+        &mut |_, _| Ok(()),
+    )
 }
 
 fn extract_file(
@@ -55,6 +65,7 @@ fn extract_file(
     depth: u8,
     cancelled: &std::sync::atomic::AtomicBool,
     remaining: &mut u64,
+    buffer: &mut [u8; IO_BLOCK],
     on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::sync::atomic::Ordering;
@@ -66,10 +77,10 @@ fn extract_file(
     }
     let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     let a = new_archive()?;
-    if unsafe { archive_read_open_filename(a.0, name.as_ptr(), 65536) } != 0 {
+    if unsafe { archive_read_open_filename(a.0, name.as_ptr(), IO_BLOCK) } != 0 {
         return Err("cannot open ZIP".into());
     }
-    extract_entries(&a, dir, depth, cancelled, remaining, on_entry)
+    extract_entries(&a, dir, depth, cancelled, remaining, buffer, on_entry)
 }
 
 fn new_archive() -> Result<Archive, String> {
@@ -89,13 +100,13 @@ fn extract_entries(
     depth: u8,
     cancelled: &std::sync::atomic::AtomicBool,
     remaining: &mut u64,
+    buffer: &mut [u8; IO_BLOCK],
     on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::sync::atomic::Ordering;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     let mut index = 0;
-    let mut buffer = [0u8; 65536];
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err("ZIP extraction cancelled".into());
@@ -178,6 +189,7 @@ fn extract_entries(
                 depth + 1,
                 cancelled,
                 remaining,
+                buffer,
                 on_entry,
             )?);
             std::fs::remove_file(target).ok();
@@ -358,6 +370,18 @@ extern "C" {
     fn curl_easy_init() -> *mut c_void;
     fn curl_easy_setopt(h: *mut c_void, option: i32, ...) -> i32;
     fn curl_easy_perform(h: *mut c_void) -> i32;
+    fn curl_multi_init() -> *mut c_void;
+    fn curl_multi_add_handle(multi: *mut c_void, easy: *mut c_void) -> i32;
+    fn curl_multi_remove_handle(multi: *mut c_void, easy: *mut c_void) -> i32;
+    fn curl_multi_cleanup(multi: *mut c_void) -> i32;
+    fn curl_multi_perform(multi: *mut c_void, running: *mut i32) -> i32;
+    fn curl_multi_poll(
+        multi: *mut c_void,
+        extra: *mut c_void,
+        extra_count: std::ffi::c_uint,
+        timeout_ms: i32,
+        events: *mut i32,
+    ) -> i32;
     fn curl_easy_getinfo(h: *mut c_void, info: i32, ...) -> i32;
     fn curl_easy_cleanup(h: *mut c_void);
     fn curl_slist_append(list: *mut c_void, value: *const c_char) -> *mut c_void;
@@ -561,12 +585,14 @@ pub fn extract_remote_streaming(
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
-            mpsc::{self, Receiver, SyncSender, TrySendError},
+            mpsc::{self, Receiver, SyncSender},
         },
         time::Duration,
     };
+    type Block = Box<[u8; IO_BLOCK]>;
     struct Source<'a> {
-        tx: SyncSender<Vec<u8>>,
+        tx: SyncSender<(Block, usize)>,
+        free: Receiver<Block>,
         cancel: &'a AtomicBool,
         stop: &'a AtomicBool,
         status: u16,
@@ -577,9 +603,10 @@ pub fn extract_remote_streaming(
         }
     }
     struct Sink<'a> {
-        rx: Receiver<Vec<u8>>,
+        rx: Receiver<(Block, usize)>,
+        free: SyncSender<Block>,
         cancel: &'a AtomicBool,
-        buffer: Vec<u8>,
+        buffer: Option<Block>,
     }
 
     unsafe extern "C" fn headers(
@@ -616,19 +643,25 @@ pub fn extract_remote_streaming(
         if source.status != 200 || count > 65_536 || count == 0 {
             return 0;
         }
-        let mut chunk = std::slice::from_raw_parts(data, count).to_vec();
-        while !source.stopped() {
-            match source.tx.try_send(chunk) {
-                Ok(()) => return count,
-                Err(TrySendError::Full(unsent)) => {
-                    chunk = unsent;
-                    std::thread::sleep(Duration::from_millis(5));
+        for chunk in std::slice::from_raw_parts(data, count).chunks(IO_BLOCK) {
+            let mut block = loop {
+                if source.stopped() {
+                    return 0;
                 }
-                Err(TrySendError::Disconnected(_)) => break,
+                match source.free.recv_timeout(Duration::from_millis(100)) {
+                    Ok(block) => break block,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
+                }
+            };
+            block[..chunk.len()].copy_from_slice(chunk);
+            if source.tx.send((block, chunk.len())).is_err() {
+                return 0;
             }
         }
-        0
+        count
     }
+
     unsafe extern "C" fn progress(user: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
         (&*user.cast::<Source<'_>>()).stopped() as i32
     }
@@ -638,15 +671,18 @@ pub fn extract_remote_streaming(
         out: *mut *const c_void,
     ) -> isize {
         let sink = &mut *user.cast::<Sink<'_>>();
+        if let Some(block) = sink.buffer.take() {
+            let _ = sink.free.send(block);
+        }
         loop {
             if sink.cancel.load(Ordering::Acquire) {
                 return -1;
             }
             match sink.rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(chunk) => {
-                    sink.buffer = chunk;
-                    *out = sink.buffer.as_ptr().cast();
-                    return sink.buffer.len() as isize;
+                Ok((block, len)) => {
+                    *out = block.as_ptr().cast();
+                    sink.buffer = Some(block);
+                    return len as isize;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
@@ -655,9 +691,16 @@ pub fn extract_remote_streaming(
     }
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel(8);
+        // A block is either free, being filled, queued, or lent to libarchive.
+        // Both queues can hold the whole pool, so returning a block cannot block.
+        let (tx, rx) = mpsc::sync_channel(ZIP_BLOCKS);
+        let (return_block, free) = mpsc::sync_channel(ZIP_BLOCKS);
+        for _ in 0..ZIP_BLOCKS {
+            return_block.send(Box::new([0; IO_BLOCK])).unwrap();
+        }
         let mut source = Source {
             tx,
+            free,
             cancel: cancelled,
             stop: &stop,
             status: 0,
@@ -695,8 +738,9 @@ pub fn extract_remote_streaming(
         });
         let mut sink = Sink {
             rx,
+            free: return_block,
             cancel: cancelled,
-            buffer: Vec::new(),
+            buffer: None,
         };
         let mut remaining = max_extracted_bytes;
         let result = (|| {
@@ -713,13 +757,27 @@ pub fn extract_remote_streaming(
             {
                 return Err("cannot open streamed ZIP".into());
             }
-            extract_entries(&archive, dir, 0, cancelled, &mut remaining, &mut on_entry)
+            extract_entries(
+                &archive,
+                dir,
+                0,
+                cancelled,
+                &mut remaining,
+                &mut [0; IO_BLOCK],
+                &mut on_entry,
+            )
         })();
         if result.is_ok() {
             // ZIP reading can finish at the central directory before HTTP EOF.
+            if let Some(block) = sink.buffer.take() {
+                let _ = sink.free.send(block);
+            }
             while !cancelled.load(Ordering::Acquire) {
                 match sink.rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Ok((block, _)) => {
+                        let _ = sink.free.send(block);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -1022,7 +1080,30 @@ fn relay_random_range(
     if setup != 0 {
         return RandomRead::Sequential;
     }
-    let _result = curl.perform();
+    // Unlike easy_perform's idle progress callbacks, this also observes
+    // supersession within one short poll when the origin sends nothing.
+    let multi = unsafe { curl_multi_init() };
+    if multi.is_null() {
+        return RandomRead::Sequential;
+    }
+    unsafe {
+        if curl_multi_add_handle(multi, curl.0) != 0 {
+            curl_multi_cleanup(multi);
+            return RandomRead::Sequential;
+        }
+        let mut running = 0;
+        while !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation
+        {
+            if curl_multi_perform(multi, &mut running) != 0
+                || running == 0
+                || curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut()) != 0
+            {
+                break;
+            }
+        }
+        curl_multi_remove_handle(multi, curl.0);
+        curl_multi_cleanup(multi);
+    }
     if !relay.current() || relay.committed {
         return RandomRead::Finished;
     }
@@ -1087,6 +1168,7 @@ fn progressive_inner(
     let seek_entity = Arc::new(std::sync::OnceLock::<SeekEntity>::new());
     let seek_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let range_unsupported = Arc::new(AtomicBool::new(false));
+    let relay_slot = Arc::new(Mutex::new(()));
     let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     struct Writer {
         file: std::fs::File,
@@ -1415,15 +1497,16 @@ fn progressive_inner(
             let seek_entity = Arc::clone(&seek_entity);
             let seek_generation = Arc::clone(&seek_generation);
             let range_unsupported = Arc::clone(&range_unsupported);
+            let relay_slot = Arc::clone(&relay_slot);
             std::thread::spawn(move || {
                 let _lease = reader_lease;
                 let _slot = slot;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let mut request = Vec::new();
+                let mut request_bytes = Vec::new();
                 let mut buffer = [0u8; 1024];
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while request.len() < 16384
+                while request_bytes.len() < 16384
                     && !stop.load(Ordering::Acquire)
                     && std::time::Instant::now() < deadline
                 {
@@ -1433,12 +1516,15 @@ fn progressive_inner(
                     if n == 0 {
                         return;
                     }
-                    request.extend_from_slice(&buffer[..n]);
-                    if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    if request_bytes.len() + n > 16384 {
+                        return;
+                    }
+                    request_bytes.extend_from_slice(&buffer[..n]);
+                    if request_bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
                         break;
                     }
                 }
-                let Ok(request) = std::str::from_utf8(&request) else {
+                let Ok(request) = std::str::from_utf8(&request_bytes) else {
                     return;
                 };
                 let Some((headers, _)) = request.split_once("\r\n\r\n") else {
@@ -1457,6 +1543,7 @@ fn progressive_inner(
                     .find(|(name, _)| name.eq_ignore_ascii_case("range"))
                     .map(|(_, v)| v.trim());
                 let range = raw_range.map(parse_range).transpose();
+                drop(request_bytes);
                 let mut s = state.0.lock().unwrap();
                 while s.1.is_none() && s.0 == 0 && !s.2 && !stop.load(Ordering::Acquire) {
                     s = state
@@ -1530,20 +1617,41 @@ fn progressive_inner(
                         && !range_unsupported.load(Ordering::Acquire)
                     {
                         if let Some((entity, end)) = seek_entity.get().zip(end) {
-                            if matches!(
-                                relay_random_range(
-                                    entity,
-                                    start,
-                                    end,
-                                    &mut stream,
-                                    &response,
-                                    &stop,
-                                    &seek_generation,
-                                    generation,
-                                    &range_unsupported
-                                ),
-                                RandomRead::Finished
-                            ) {
+                            // Only the newest generation can acquire the relay.
+                            // Never stack multiple foreign transfer buffers while an
+                            // older origin is still acknowledging cancellation.
+                            let _relay = loop {
+                                if stop.load(Ordering::Acquire)
+                                    || seek_generation.load(Ordering::Acquire) != generation
+                                {
+                                    return;
+                                }
+                                if let Ok(slot) = relay_slot.try_lock() {
+                                    break slot;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            };
+                            if stop.load(Ordering::Acquire)
+                                || seek_generation.load(Ordering::Acquire) != generation
+                            {
+                                return;
+                            }
+                            if !range_unsupported.load(Ordering::Acquire)
+                                && matches!(
+                                    relay_random_range(
+                                        entity,
+                                        start,
+                                        end,
+                                        &mut stream,
+                                        &response,
+                                        &stop,
+                                        &seek_generation,
+                                        generation,
+                                        &range_unsupported
+                                    ),
+                                    RandomRead::Finished
+                                )
+                            {
                                 return;
                             }
                         }
@@ -1559,7 +1667,7 @@ fn progressive_inner(
                     return;
                 }
                 let mut pos = start;
-                let mut buf = [0u8; 65536];
+                let mut buf = [0u8; IO_BLOCK];
                 while !stop.load(Ordering::Acquire) && end.is_none_or(|e| pos <= e) {
                     let mut s = state.0.lock().unwrap();
                     if pos > s.4 {

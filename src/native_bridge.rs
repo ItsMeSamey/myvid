@@ -1,3 +1,6 @@
+#[path = "native_bridge/cpu_planes.rs"]
+mod cpu_planes;
+
 use crate::cuda_gl::CudaGl;
 use crate::native::{open_decoder, CudaPlanes};
 use ffmpeg_next as ffmpeg;
@@ -157,6 +160,8 @@ pub struct PlaybackFrameInfo {
     pub kr: f32,
     pub kb: f32,
     pub epoch: u64,
+    pub layout: u32,
+    pub shift: u32,
 }
 
 fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
@@ -191,11 +196,16 @@ pub struct PlaybackRenderer {
     registered: Option<crate::cuda_gl::Registered>,
     textures: [u32; 2],
     context: *mut c_void,
-    software: bool,
+    cpu_upload: Option<cpu_planes::Upload>,
+    retry_transfer: bool,
+    norm16: bool,
 }
 
 #[no_mangle]
-pub extern "C" fn my_video_renderer_new(player: *mut c_void) -> *mut PlaybackRenderer {
+pub extern "C" fn my_video_renderer_new(
+    player: *mut c_void,
+    norm16: bool,
+) -> *mut PlaybackRenderer {
     let Some(front) = crate::frontend(player) else {
         return std::ptr::null_mut();
     };
@@ -213,17 +223,20 @@ pub extern "C" fn my_video_renderer_new(player: *mut c_void) -> *mut PlaybackRen
         registered: None,
         textures: [0; 2],
         context: std::ptr::null_mut(),
-        software: false,
+        cpu_upload: None,
+        retry_transfer: false,
+        norm16,
     }))
 }
 
 impl PlaybackRenderer {
-    fn prepare_rgba(&mut self) -> Result<(), ffmpeg::Error> {
-        let current = &self
-            .current
-            .as_ref()
-            .ok_or(ffmpeg::Error::InvalidData)?
-            .frame;
+    fn clear_transfer(&mut self) {
+        unsafe { ffmpeg::ffi::av_frame_unref(self.transferred.as_mut_ptr()) }
+    }
+
+    fn prepare_cpu(&mut self) -> Result<PlaybackFrameInfo, ffmpeg::Error> {
+        let native = self.current.as_ref().ok_or(ffmpeg::Error::InvalidData)?;
+        let current = &native.frame;
         let source = if matches!(
             current.format(),
             ffmpeg::format::Pixel::CUDA | ffmpeg::format::Pixel::VAAPI
@@ -238,12 +251,68 @@ impl PlaybackRenderer {
                 if rc < 0 {
                     return Err(ffmpeg::Error::from(rc));
                 }
-                ffmpeg::ffi::av_frame_copy_props(self.transferred.as_mut_ptr(), current.as_ptr());
+                let rc = ffmpeg::ffi::av_frame_copy_props(
+                    self.transferred.as_mut_ptr(),
+                    current.as_ptr(),
+                );
+                if rc < 0 {
+                    return Err(ffmpeg::Error::from(rc));
+                }
             }
             &self.transferred
         } else {
             current
         };
+        let yuv = frame_matrix(source).zip(cpu_planes::Upload::yuv(source, self.norm16));
+        let (upload, kr, kb) = if let Some(((kr, kb, _), upload)) = yuv {
+            // Common software/transfer formats never own a second CPU frame.
+            // Release cached RGB fallback backing when switching away from it.
+            if self.scale.take().is_some() {
+                unsafe {
+                    ffmpeg::ffi::av_frame_unref(self.rgba.as_mut_ptr());
+                }
+            }
+            self.scale_color = None;
+            (upload, kr, kb)
+        } else {
+            Self::prepare_rgba(
+                source,
+                &mut self.rgba,
+                &mut self.scale,
+                &mut self.scale_color,
+            )?;
+            (
+                cpu_planes::Upload::rgba(&self.rgba).ok_or(ffmpeg::Error::InvalidData)?,
+                0.0,
+                0.0,
+            )
+        };
+        let info = PlaybackFrameInfo {
+            width: current.width(),
+            height: current.height(),
+            ten_bit: u32::from(upload.ten_bit),
+            pts: native.pts,
+            context: std::ptr::null_mut(),
+            software: 1,
+            full_range: u32::from(
+                upload.jpeg_range || source.color_range() == ffmpeg::color::Range::JPEG,
+            ),
+            kr,
+            kb,
+            epoch: native.epoch,
+            layout: upload.layout,
+            shift: upload.shift,
+        };
+        self.cpu_upload = Some(upload);
+        Ok(info)
+    }
+
+    fn prepare_rgba(
+        source: &ffmpeg::frame::Video,
+        rgba: &mut ffmpeg::frame::Video,
+        cached_scale: &mut Option<ffmpeg::software::scaling::Context>,
+        scale_color: &mut Option<(i32, i32)>,
+    ) -> Result<(), ffmpeg::Error> {
         let mode = ffmpeg::format::Pixel::RGBA;
         let color = frame_matrix(source).map(|(_, _, sws)| {
             (
@@ -251,19 +320,19 @@ impl PlaybackRenderer {
                 i32::from(source.color_range() == ffmpeg::color::Range::JPEG),
             )
         });
-        let scale = self.scale.take();
-        self.scale = Some(match scale {
+        let scale = cached_scale.take();
+        *cached_scale = Some(match scale {
             Some(mut context)
                 if context.input().format == source.format()
                     && context.input().width == source.width()
                     && context.input().height == source.height()
-                    && (color.is_some() || self.scale_color.is_none()) =>
+                    && (color.is_some() || scale_color.is_none()) =>
             {
                 context
             }
             _ => {
-                self.rgba = ffmpeg::frame::Video::empty();
-                self.scale_color = None;
+                *rgba = ffmpeg::frame::Video::empty();
+                *scale_color = None;
                 ffmpeg::software::scaling::Context::get(
                     source.format(),
                     source.width(),
@@ -275,8 +344,8 @@ impl PlaybackRenderer {
                 )?
             }
         });
-        let scaler = self.scale.as_mut().unwrap();
-        if let Some((sws, full)) = color.filter(|_| self.scale_color != color) {
+        let scaler = cached_scale.as_mut().unwrap();
+        if let Some((sws, full)) = color.filter(|_| *scale_color != color) {
             // Configure the reused converter only on an actual metadata change.
             unsafe {
                 let coefficients = ffmpeg::ffi::sws_getCoefficients(sws);
@@ -291,9 +360,9 @@ impl PlaybackRenderer {
                     1 << 16,
                 );
             }
-            self.scale_color = color;
+            *scale_color = color;
         }
-        scaler.run(source, &mut self.rgba)
+        scaler.run(source, rgba)
     }
 }
 
@@ -316,6 +385,9 @@ pub unsafe extern "C" fn my_video_pending(renderer: *const PlaybackRenderer) -> 
     let Some(renderer) = renderer.as_ref() else {
         return false;
     };
+    if renderer.retry_transfer {
+        return true;
+    }
     if renderer
         .frames
         .try_lock()
@@ -341,14 +413,17 @@ pub unsafe extern "C" fn my_video_next(
     let (Some(renderer), Some(info)) = (renderer.as_mut(), info.as_mut()) else {
         return -1;
     };
-    let Some(frame) = renderer
-        .frames
-        .lock()
-        .ok()
-        .and_then(|mut frames| frames.take())
-    else {
-        return 0;
+    let frame = if std::mem::take(&mut renderer.retry_transfer) {
+        renderer.current.take()
+    } else {
+        renderer
+            .frames
+            .lock()
+            .ok()
+            .and_then(|mut frames| frames.take())
     };
+    let Some(frame) = frame else { return 0 };
+    renderer.cpu_upload = None;
     if frame.epoch
         != renderer
             .present_revision
@@ -365,47 +440,45 @@ pub unsafe extern "C" fn my_video_next(
         if let Some((p, (kr, kb, _))) =
             CudaPlanes::from_frame(&current.frame).zip(frame_matrix(&current.frame))
         {
-            renderer.software = false;
-            *info = PlaybackFrameInfo {
-                width: p.width,
-                height: p.height,
-                ten_bit: u32::from(p.ten_bit),
-                pts: current.pts,
-                context: p.context,
-                software: 0,
-                full_range: u32::from(current.frame.color_range() == ffmpeg::color::Range::JPEG),
-                kr,
-                kb,
-                epoch: current.epoch,
-            };
-            return 1;
+            if !p.ten_bit || renderer.norm16 {
+                *info = PlaybackFrameInfo {
+                    width: p.width,
+                    height: p.height,
+                    ten_bit: u32::from(p.ten_bit),
+                    pts: current.pts,
+                    context: p.context,
+                    software: 0,
+                    full_range: u32::from(
+                        current.frame.color_range() == ffmpeg::color::Range::JPEG,
+                    ),
+                    kr,
+                    kb,
+                    epoch: current.epoch,
+                    layout: 1,
+                    shift: if p.ten_bit { 6 } else { 0 },
+                };
+                return 1;
+            }
         }
     }
-    renderer.software = true;
-    let pts = current.pts;
-    let epoch = current.epoch;
-    if renderer.prepare_rgba().is_err() {
-        return -1;
+    match renderer.prepare_cpu() {
+        Ok(frame_info) => {
+            *info = frame_info;
+            1
+        }
+        Err(_) => {
+            renderer.current.take();
+            renderer.clear_transfer();
+            -1
+        }
     }
-    *info = PlaybackFrameInfo {
-        width: renderer.rgba.width(),
-        height: renderer.rgba.height(),
-        ten_bit: 0,
-        pts,
-        context: std::ptr::null_mut(),
-        software: 1,
-        full_range: 1,
-        kr: 0.0,
-        kb: 0.0,
-        epoch,
-    };
-    1
 }
 
 #[link(name = "GL")]
 extern "C" {
     fn glGetIntegerv(parameter: u32, value: *mut i32);
     fn glBindTexture(target: u32, texture: u32);
+    fn glBindBuffer(target: u32, buffer: u32);
     fn glPixelStorei(name: u32, value: i32);
     fn glTexSubImage2D(
         target: u32,
@@ -420,69 +493,104 @@ extern "C" {
     );
 }
 
+unsafe fn upload_cpu(upload: cpu_planes::Upload, textures: [u32; 3]) -> Result<(), i32> {
+    if upload
+        .planes
+        .iter()
+        .zip(textures)
+        .any(|(p, texture)| p.is_some() && texture == 0)
+    {
+        return Err(-1);
+    }
+    const TEXTURE_2D: u32 = 0x0de1;
+    const BINDING_2D: u32 = 0x8069;
+    const UNPACK_BUFFER: u32 = 0x88ec;
+    const UNPACK_BINDING: u32 = 0x88ef;
+    const ROW_LENGTH: u32 = 0x0cf2;
+    const ALIGNMENT: u32 = 0x0cf5;
+    const SKIP_ROWS: u32 = 0x0cf3;
+    const SKIP_PIXELS: u32 = 0x0cf4;
+    let keys = [
+        BINDING_2D,
+        UNPACK_BINDING,
+        ROW_LENGTH,
+        ALIGNMENT,
+        SKIP_ROWS,
+        SKIP_PIXELS,
+    ];
+    let mut old = [0; 6];
+    for (&key, value) in keys.iter().zip(&mut old) {
+        glGetIntegerv(key, value);
+    }
+    glBindBuffer(UNPACK_BUFFER, 0);
+    glPixelStorei(ALIGNMENT, 1);
+    glPixelStorei(SKIP_ROWS, 0);
+    glPixelStorei(SKIP_PIXELS, 0);
+    for (plane, texture) in upload.planes.into_iter().zip(textures) {
+        let Some(plane) = plane else { continue };
+        glBindTexture(TEXTURE_2D, texture);
+        glPixelStorei(ROW_LENGTH, plane.row_pixels);
+        glTexSubImage2D(
+            TEXTURE_2D,
+            0,
+            0,
+            0,
+            plane.width,
+            plane.height,
+            plane.format,
+            plane.kind,
+            plane.data.cast(),
+        );
+    }
+    for (&key, &value) in keys[2..].iter().zip(&old[2..]) {
+        glPixelStorei(key, value);
+    }
+    glBindBuffer(UNPACK_BUFFER, old[1] as u32);
+    glBindTexture(TEXTURE_2D, old[0] as u32);
+    Ok(())
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn my_video_upload(renderer: *mut PlaybackRenderer, y: u32, uv: u32) -> i32 {
+pub unsafe extern "C" fn my_video_upload(
+    renderer: *mut PlaybackRenderer,
+    y: u32,
+    uv: u32,
+    v: u32,
+) -> i32 {
     let Some(r) = renderer.as_mut() else {
         return -1;
     };
-    let Some(epoch) = r.current.as_ref().map(|frame| frame.epoch) else {
+    // The local owner pins the original decoder surface, only through the
+    // synchronous client upload or CUDA copy/unmap, not through the next paint.
+    let Some(frame) = r.current.take() else {
         return -1;
     };
+    let cpu = r.cpu_upload.take();
+    let epoch = frame.epoch;
     if y == 0
         || epoch
             != r.present_revision
                 .load(std::sync::atomic::Ordering::Acquire)
     {
+        r.clear_transfer();
         return -1;
     }
-    if r.software {
+    if let Some(cpu) = cpu {
         r.registered = None;
         r.textures = [0; 2];
-        let Ok(width) = i32::try_from(r.rgba.width()) else {
-            return -1;
-        };
-        let Ok(height) = i32::try_from(r.rgba.height()) else {
-            return -1;
-        };
-        let stride = r.rgba.stride(0);
-        if width <= 0 || height <= 0 || stride % 4 != 0 || stride / 4 > i32::MAX as usize {
-            return -1;
-        }
-        let (mut bound, mut row, mut align) = (0, 0, 0);
-        glGetIntegerv(0x8069, &mut bound);
-        glGetIntegerv(0x0cf2, &mut row);
-        glGetIntegerv(0x0cf5, &mut align);
-        glBindTexture(0x0de1, y);
-        glPixelStorei(0x0cf5, 1);
-        glPixelStorei(0x0cf2, (stride / 4) as i32);
-        glTexSubImage2D(
-            0x0de1,
-            0,
-            0,
-            0,
-            width,
-            height,
-            0x1908,
-            0x1401,
-            r.rgba.data(0).as_ptr().cast(),
-        );
-        glPixelStorei(0x0cf2, row);
-        glPixelStorei(0x0cf5, align);
-        glBindTexture(0x0de1, bound as u32);
-        return if epoch
-            == r.present_revision
-                .load(std::sync::atomic::Ordering::Acquire)
+        let result = upload_cpu(cpu, [y, uv, v]);
+        r.clear_transfer();
+        return if result.is_ok()
+            && epoch
+                == r.present_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
         {
             0
         } else {
             -1
         };
     }
-    let Some(planes) = r
-        .current
-        .as_ref()
-        .and_then(|f| CudaPlanes::from_frame(&f.frame))
-    else {
+    let Some(planes) = CudaPlanes::from_frame(&frame.frame) else {
         return -1;
     };
     let result = (|| -> Result<(), i32> {
@@ -495,18 +603,24 @@ pub unsafe extern "C" fn my_video_upload(renderer: *mut PlaybackRenderer, y: u32
         }
         r.registered.as_mut().ok_or(-1)?.upload(&planes)
     })();
+    let current = epoch
+        == r.present_revision
+            .load(std::sync::atomic::Ordering::Acquire);
     if let Err(error) = result {
         r.registered = None;
         r.rgba_fallback
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if current {
+            // Exactly one transfer retry of the same retained frame also
+            // makes a hardware interop failure recoverable on paused seek.
+            r.current = Some(frame);
+            r.retry_transfer = true;
+        }
         return if error == 0 { -1 } else { error };
     }
-    // An explicit seek may supersede this surface while the driver was
-    // uploading it. Never acknowledge that superseded texture to Qt.
-    if epoch
-        == r.present_revision
-            .load(std::sync::atomic::Ordering::Acquire)
-    {
+    // The device pin belongs to the registration; the exact AVFrame drops
+    // here even if a seek superseded it during this completed GPU upload.
+    if current {
         0
     } else {
         -1

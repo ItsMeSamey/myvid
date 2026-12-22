@@ -240,6 +240,29 @@ fn main() {{
             print("PASS rewind replaces a stalled far seek without waiting on the old origin request")
         finally:old.close()
 
+        # The preceding origin is still idle. Relay replacement must not wait
+        # for it or populate the skipped prefix to serve the new position.
+        held_range.clear()
+        old=urllib.request.urlopen(req,timeout=4)
+        try:
+            assert held_range.wait(2)
+            new_start=start+(1<<20)
+            new_end=new_start+255
+            newest=urllib.request.Request(url,headers={"Range":f"bytes={new_start}-{new_end}"})
+            begin=time.monotonic()
+            with urllib.request.urlopen(newest,timeout=2) as response:
+                assert response.status==206
+                assert response.read()==bytes(i%256 for i in range(new_start,new_end+1))
+            elapsed=time.monotonic()-begin
+            try:old.read()
+            except http.client.IncompleteRead as error:assert not error.partial
+            else:raise AssertionError("superseded far relay was retained")
+            assert len([r for r,_ in RandomSeek.requests if r is None])==1
+            assert cache.stat().st_size<=len(RandomSeek.payload)
+            print(f"PASS far-to-far replacement retires idle relay and returns new exact bytes in {elapsed*1000:.0f} ms")
+        finally:old.close()
+
+
     finally:gate.set();p.terminate();p.wait();server.shutdown()
 
 with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:

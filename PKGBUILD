@@ -1,6 +1,6 @@
 pkgname=myvid
 pkgver=0.1.0
-pkgrel=20
+pkgrel=21
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -13,13 +13,14 @@ options=(!debug !strip)
 build() {
   cd "$startdir"
   rm -f build/main.o build/qrc_myvid.o
-  MYVID_PORTABLE=1 ./build.sh
+  MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
 }
 check() {
   cd "$startdir"
   mkdir -p "$startdir/.tmp"
   TMPDIR="$startdir/.tmp" cargo test --locked
   bash packaging/check-linkage.sh build/myvid
+  test "$(build/myvid --version)" = "$pkgname $pkgver-$pkgrel"
   python tests/native_decode.py
   python tests/streams.py
   tests/controller.sh
@@ -28,6 +29,7 @@ check() {
 package() {
   cd "$startdir"
   bash packaging/check-linkage.sh build/myvid
+  test "$(build/myvid --version)" = "$pkgname $pkgver-$pkgrel" || return 1
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"
   install -Dm644 packaging/myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"

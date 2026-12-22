@@ -30,6 +30,7 @@ pub struct Request {
     pub ticket: u64,
     pub source: u64,
     pub target: Target,
+    pub preview: bool,
 }
 impl Request {
     pub fn at(self, duration: f64) -> Option<f64> {
@@ -40,6 +41,7 @@ impl Request {
 enum Outcome {
     Working,
     Presented(Option<f64>, u64),
+    Preview(f64, u64),
     Failed,
 }
 struct Latest {
@@ -102,6 +104,7 @@ impl SeekControl {
             ticket,
             source,
             target,
+            preview: mode == "absolute-percent+preview",
         };
         let signal = !state.wake;
         state.wake = true;
@@ -150,6 +153,8 @@ impl SeekControl {
                 s.request.ticket == request.ticket && s.request.source == request.source
             }) {
                 latest.outcome = match actual {
+                    Ok((Some(pts), epoch)) if request.preview => Outcome::Preview(pts, epoch),
+                    Ok(_) if request.preview => Outcome::Failed,
                     Ok((pts, epoch)) => Outcome::Presented(pts, epoch),
                     Err(()) => Outcome::Failed,
                 };
@@ -179,6 +184,11 @@ impl SeekControl {
                     props.insert("seek-frame-pts".into(), pts.to_string());
                 }
                 ("no", "presented")
+            }
+            Outcome::Preview(pts, epoch) => {
+                props.insert("seek-frame-epoch".into(), epoch.to_string());
+                props.insert("seek-frame-pts".into(), pts.to_string());
+                ("no", "preview")
             }
             Outcome::Failed => ("no", "failed"),
         };

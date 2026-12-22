@@ -63,15 +63,46 @@ pub fn open_decoder(
             }
             let mut context = ffmpeg::codec::context::Context::from_parameters(params.clone())?;
             let mut device = std::ptr::null_mut();
-            if av_hwdevice_ctx_create(&mut device, kind, std::ptr::null(), std::ptr::null_mut(), 0)
-                < 0
-            {
+            // Retain the CUDA device's primary context instead of making a
+            // private driver context per decoder. FFmpeg frames and GL
+            // registrations independently retain the exact device reference;
+            // no global strong reference keeps CUDA or VAAPI warm after close.
+            let cuda = kind == AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA;
+            let primary = if cuda {
+                AV_CUDA_USE_PRIMARY_CONTEXT as i32
+            } else {
+                0
+            };
+            let mut status = av_hwdevice_ctx_create(
+                &mut device,
+                kind,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                primary,
+            );
+            if status < 0 && cuda {
+                // A host can have an active primary context with conflicting
+                // flags. Preserve working decoding on such hosts.
+                status = av_hwdevice_ctx_create(
+                    &mut device,
+                    kind,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                );
+            }
+            if status < 0 {
                 continue;
             }
 
-            (*context.as_mut_ptr()).hw_device_ctx = device;
-            (*context.as_mut_ptr()).get_format = Some(choose_hardware);
-            (*context.as_mut_ptr()).extra_hw_frames = 0;
+            let context_ptr = context.as_mut_ptr();
+            (*context_ptr).hw_device_ctx = device;
+            (*context_ptr).get_format = Some(choose_hardware);
+            // Do not add one surface per FFmpeg frame worker to the codec's
+            // required reference/reorder pool. Software-only decoding below
+            // still uses its existing FFmpeg defaults.
+            (*context_ptr).thread_count = 1;
+            (*context_ptr).extra_hw_frames = 0;
             if let Ok(decoder) = context.decoder().open_as(codec).and_then(|d| d.video()) {
                 return Ok((decoder, name));
             }
@@ -86,6 +117,100 @@ pub fn open_decoder(
             .video()?,
         "software",
     ))
+}
+
+/// Opt-in first-frame/format-change snapshot. The private decoder pool and
+/// the consumer's exported frame pool are separate on NVDEC.
+pub struct HwMemoryProfile {
+    previous: Option<HwMemorySignature>,
+}
+
+#[derive(PartialEq, Eq)]
+struct HwMemorySignature {
+    device: usize,
+    decode: [i32; 3],
+    output: [i32; 3],
+    format: AVPixelFormat,
+    strides: [i32; 2],
+}
+
+impl HwMemoryProfile {
+    pub fn from_env() -> Option<Self> {
+        (std::env::var("MYVID_HW_MEMORY_PROFILE").as_deref() == Ok("1"))
+            .then_some(Self { previous: None })
+    }
+
+    pub fn observe(&mut self, decoder: &ffmpeg::decoder::Video, frame: &ffmpeg::frame::Video) {
+        unsafe {
+            fn shape(frames: Option<&AVHWFramesContext>) -> [i32; 3] {
+                frames.map_or([0; 3], |f| [f.width, f.height, f.initial_pool_size])
+            }
+            unsafe fn pool(buffer: &AVBufferRef) -> Option<&AVHWFramesContext> {
+                buffer.data.cast::<AVHWFramesContext>().as_ref()
+            }
+            let f = &*frame.as_ptr();
+            let Some(output) = f.hw_frames_ctx.as_ref().and_then(|b| pool(b)) else {
+                return;
+            };
+            let codec = &*decoder.as_ptr();
+            let Some(device) = output.device_ctx.as_ref() else {
+                return;
+            };
+            let cuda = device.type_ == AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA;
+            let device_handle = if cuda && !device.hwctx.is_null() {
+                // AVCUDADeviceContext's first public field is cuda_ctx,
+                // the same handle used by the CUDA/GL push/pop guard.
+                *device.hwctx.cast::<usize>()
+            } else {
+                output.device_ctx as usize
+            };
+            let signature = HwMemorySignature {
+                device: device_handle,
+                decode: shape(codec.hw_frames_ctx.as_ref().and_then(|b| pool(b))),
+                output: shape(Some(output)),
+                format: output.sw_format,
+                strides: [f.linesize[0], f.linesize[1]],
+            };
+            if self.previous.as_ref() == Some(&signature) {
+                return;
+            }
+            use std::hash::{BuildHasher, RandomState};
+            static IDS: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+            let token = IDS.get_or_init(RandomState::new).hash_one(device_handle);
+            let fmt = av_get_pix_fmt_name(output.sw_format);
+            let fmt = if fmt.is_null() {
+                "unknown".into()
+            } else {
+                std::ffi::CStr::from_ptr(fmt).to_string_lossy()
+            };
+            let refs = if f.buf[0].is_null() {
+                0
+            } else {
+                av_buffer_get_ref_count(f.buf[0])
+            };
+            let kind = if cuda { "cuda" } else { "vaapi" };
+            // Pitch times visible rows is a raster lower bound, not a
+            // driver allocation size. VAAPI frame lines may not be exposed.
+            let raster_floor = if signature.strides[0] > 0
+                && signature.strides[1] > 0
+                && matches!(
+                    output.sw_format,
+                    AVPixelFormat::AV_PIX_FMT_NV12 | AVPixelFormat::AV_PIX_FMT_P010LE
+                ) {
+                signature.strides[0] as u64 * u64::from(frame.height())
+                    + signature.strides[1] as u64 * u64::from(frame.height().div_ceil(2))
+            } else {
+                0
+            };
+            eprintln!(
+                "Hardware memory: backend={kind} device={token:016x} coded={}x{} visible={}x{} format={fmt} decoder_pool_w_h_surfaces={:?} export_pool_w_h_surfaces={:?} pitch={:?} raster_floor_bytes={raster_floor} codec_refs_hint={} reorder_hint={} threads={} thread_type={} extra_hw_frames={} output_buffer_refs={refs} decoder_next_frames=1",
+                codec.coded_width, codec.coded_height, frame.width(), frame.height(),
+                signature.decode, signature.output, signature.strides, codec.refs,
+                codec.has_b_frames, codec.thread_count, codec.active_thread_type, codec.extra_hw_frames,
+            );
+            self.previous = Some(signature);
+        }
+    }
 }
 
 pub const AUDIO_OUTPUT_RATE: u32 = 48_000;
@@ -187,6 +312,14 @@ impl AudioPcm {
 
     pub fn drain(&mut self) -> Result<&[u8], ffmpeg::Error> {
         unsafe { self.convert_raw(std::ptr::null_mut(), 0) }
+    }
+
+    pub(crate) fn buffered(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
+        self.output.get(range)
+    }
+
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        self.output.capacity()
     }
 
     unsafe fn convert_raw(

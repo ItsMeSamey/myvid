@@ -33,10 +33,14 @@ protected:
 };
 
 class Timeline final : public QSlider {
- int cached=0; double duration=0;
+ int cached=0; double duration=0;bool previewing=false;
 public:
  explicit Timeline(QWidget* parent=nullptr):QSlider(Qt::Horizontal,parent){setRange(0,10000);setFixedHeight(20);setMouseTracking(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);}
  void setDuration(double n){duration=n;}
+ void setPreviewing(bool value){
+  if(previewing==value)return;previewing=value;
+  setAccessibleDescription(value?QString("Scrub preview; release to seek"):QString());update();
+ }
  void setCached(int n){n=qBound(0,n,maximum());if(cached!=n){cached=n;update();}}
 protected:
  int at(int x)const{return qBound(0,qRound((x-7.0)*maximum()/qMax(1,width()-14)),maximum());}
@@ -49,6 +53,13 @@ protected:
   p.setBrush(palette().color(QPalette::Mid));p.drawRoundedRect(QRectF(7,y-2,w,4),2,2);
   p.setBrush(palette().color(QPalette::Midlight));p.drawRoundedRect(QRectF(7,y-2,x(cached)-7,4),2,2);
   p.setBrush(palette().color(QPalette::Highlight));p.drawRoundedRect(QRectF(7,y-2,x(sliderPosition())-7,4),2,2);
-  p.drawEllipse(QPointF(x(sliderPosition()),y),underMouse()||isSliderDown()?6:4,underMouse()||isSliderDown()?6:4);
+  const auto center=QPointF(x(sliderPosition()),y);
+  if(previewing){
+   p.setPen(QPen(palette().color(QPalette::Highlight),2));p.setBrush(palette().color(QPalette::Window));
+   p.drawEllipse(center,5,5);
+  }else{
+   const auto radius=underMouse()||isSliderDown()?6:4;
+   p.drawEllipse(center,radius,radius);
+  }
  }
 };

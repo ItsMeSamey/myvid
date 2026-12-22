@@ -431,7 +431,7 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
             unsafe { my_video_renderer_drop(self.0) };
         }
     }
-    let renderer = Renderer(my_video_renderer_new(player.0));
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
     assert!(!renderer.0.is_null());
     let next_video = || {
         let mut frame = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
@@ -503,6 +503,37 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
         seek_latency.as_secs_f64() * 1_000.0,
         count(&landed_state, "seek-count")
     );
+    player.command("set", "pause", "yes");
+    player.wait("paused for approximate drag", |state| prop(state, "pause") == "yes");
+    let preview_start = Instant::now();
+    player.command("seek", "75", "absolute-percent+preview");
+    let preview = player.wait("a keyframe preview", |state| prop(state, "seek-outcome") == "preview");
+    let preview_ticket = count(&preview, "seek-ticket");
+    let preview_epoch = count(&preview, "seek-frame-epoch");
+    let keyframe = next_video().expect("preview must deliver an actual frame");
+    assert!((9.95..10.05).contains(&keyframe), "real keyframe PTS {keyframe}");
+    assert!(preview_epoch > 0);
+    if std::env::var("MYVID_TEST_PRESENT_QUEUE").as_deref() == Ok("1")
+        && std::env::var("MYVID_HW_MEMORY_PROFILE").as_deref() == Ok("1")
+    {
+        assert_eq!(count(&preview, "video-present-queue-limit"), 1);
+        assert!(count(&preview, "video-present-queued") <= 1);
+    }
+    assert!((13.49..13.55).contains(&prop(&preview, "seek-target").parse().unwrap()));
+    assert_eq!(prop(&preview, "pause"), "yes");
+
+    player.command("seek", "75", "absolute-percent+exact");
+    let exact = player.wait("a separate accurate release", |state| {
+        prop(state, "seek-outcome") == "presented" && count(state, "seek-ticket") > preview_ticket
+    });
+    let release_frame = next_video().expect("exact release must deliver an actual frame");
+    assert!((13.49..13.56).contains(&release_frame), "real exact frame PTS {release_frame}");
+    assert!(count(&exact, "seek-frame-epoch") > preview_epoch);
+    assert_eq!(count(&exact, "seek-count"), count(&preview, "seek-count"),
+        "same-target release should decode forward from the preview, not repeat the demux seek");
+    eprintln!("drag preview at {keyframe:.3}s, exact release at {release_frame:.3}s, both in {:.1}ms",
+        preview_start.elapsed().as_secs_f64() * 1_000.0);
+
 }
 
 /// A range origin which deliberately stops the first nonzero GET reached by

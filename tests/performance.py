@@ -40,6 +40,7 @@ def args_for_run():
     p.add_argument("--min-presented-ratio", type=float, default=0.95,
                    help="Fail if fewer than this fraction of input frames paint. Default: 0.95.")
     p.add_argument("--require-vram", action="store_true", help="Require positive per-PID NVIDIA samples on CUDA.")
+    p.add_argument("--memory-profile", action="store_true", help="Report decoded hardware surface/pool diagnostics and sampled working memory.")
     args = p.parse_args()
     match = re.fullmatch(r"([1-9][0-9]{1,3})x([1-9][0-9]{1,3})", args.size)
     if not match:
@@ -119,9 +120,9 @@ def process_sample(pid):
     base = Path(f"/proc/{pid}")
     try:
         tail = (base / "stat").read_text().rsplit(")", 1)[1].split()
-        rss = dict(re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", (base / "status").read_text(), re.M))
+        rss = dict(re.findall(r"^(VmRSS|VmHWM|VmSwap):\s+(\d+) kB$", (base / "status").read_text(), re.M))
         # The tail starts at state (field 3); utime/stime are fields 14/15.
-        return int(tail[11]) + int(tail[12]), int(rss.get("VmRSS", 0)), int(rss.get("VmHWM", 0))
+        return int(tail[11]) + int(tail[12]), int(rss.get("VmRSS", 0)), int(rss.get("VmHWM", 0)), int(rss.get("VmSwap", 0))
     except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError, ValueError):
         return None
 
@@ -152,13 +153,29 @@ def terminate(process):
             process.wait()
 
 
+def installed_player_active():
+    # Explicitly avoid competing with a running installed player's real GPU
+    # work. An executable replaced by pacman still counts until it exits.
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if os.readlink(proc / "exe").removesuffix(" (deleted)") == "/usr/bin/myvid":
+                return True
+        except (OSError, PermissionError):
+            pass
+    return False
+
+
 def one_run(binary, clip, backend, args, env, logstem):
+    if installed_player_active():
+        raise RuntimeError("Benchmark deferred while installed MyVid is running")
     out = logstem.with_suffix(".log")
     gpu = logstem.with_suffix(".nvidia-pmon")
     gpu_log = logstem.with_suffix(".nvidia-error")
     monitor = None
     start = time.monotonic()
-    best_ticks = best_rss = best_hwm = proc_samples = 0
+    best_ticks = best_rss = best_hwm = best_swap = proc_samples = 0
     with out.open("wb") as logs, gpu_log.open("wb") as gpu_errors:
         if shutil.which("nvidia-smi"):
             monitor = subprocess.Popen(["nvidia-smi", "pmon", "-s", "m", "-d", "1",
@@ -169,15 +186,17 @@ def one_run(binary, clip, backend, args, env, logstem):
             start = time.monotonic()
             run = subprocess.Popen([str(binary), "--self-test", str(clip)],
                                    env={**env, "MYVID_PERF_TEST": "1", "MYVID_HWDEC": backend,
-                                        "MYVID_TEST_NO_PREFS": "1", "MYVID_QUIET_TEST": "1"},
+                                        "MYVID_TEST_NO_PREFS": "1", "MYVID_QUIET_TEST": "1",
+                                        **({"MYVID_HW_MEMORY_PROFILE":"1"} if args.memory_profile else {})},
                                    stdout=logs, stderr=subprocess.STDOUT)
             deadline = start + args.seconds + 18
             while True:
                 if (sample := process_sample(run.pid)) is not None:
-                    ticks, rss, hwm = sample
+                    ticks, rss, hwm, swap = sample
                     best_ticks = max(best_ticks, ticks)
                     best_rss = max(best_rss, rss)
                     best_hwm = max(best_hwm, hwm)
+                    best_swap = max(best_swap, swap)
                     proc_samples += 1
                 if (status := run.poll()) is not None:
                     break
@@ -230,7 +249,10 @@ def one_run(binary, clip, backend, args, env, logstem):
         "process_cpu_s_sampled": round(best_ticks / CLOCK_TICKS, 3) if proc_samples else None,
         "process_cpu_pct_sampled": round(100 * best_ticks / CLOCK_TICKS / elapsed, 2) if proc_samples else None,
         "rss_peak_kib_sampled": best_rss if proc_samples else None,
-        "rss_high_water_kib_sampled": best_hwm if proc_samples else None, "proc_samples": proc_samples,
+        "rss_high_water_kib_sampled": best_hwm if proc_samples else None,
+        "swap_peak_kib_sampled": best_swap if proc_samples else None, "proc_samples": proc_samples,
+        "hardware_memory": [line.removeprefix("Hardware memory: ") for line in text.splitlines()
+                            if line.startswith("Hardware memory: ")] if args.memory_profile else None,
         "nvidia_process_fb_mib": vram or None, "unpresented_decoded": metrics["decoded"] - metrics["presented"],
         "log": out.name,
     }
@@ -238,6 +260,8 @@ def one_run(binary, clip, backend, args, env, logstem):
 
 def main():
     args = args_for_run()
+    if installed_player_active():
+        raise RuntimeError("Benchmark deferred while installed MyVid is running")
     env = isolated_environment()
     # Keep crash evidence in stderr, not system-wide core dumps.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

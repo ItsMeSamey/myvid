@@ -57,6 +57,8 @@ def main():
     p.add_argument("--format", action="append", choices=FORMATS)
     p.add_argument("--fixtures-from", type=Path)
     p.add_argument("--fixtures-only", action="store_true")
+    p.add_argument("--compositor-minimize", action="store_true",
+                   help="Require actual compositor minimize; default covers explicit hide/show.")
     p.add_argument("--max-p95-ms", type=float, default=300.0)
     args = p.parse_args()
     if args.max_p95_ms <= 0:
@@ -69,7 +71,10 @@ def main():
         env = isolated_environment()
         env.pop("MYVID_PERF_TEST", None)
         env.pop("MYVID_HEADLESS_TEST", None)
+        env.pop("MYVID_SEEK_COMPOSITOR_MINIMIZE", None)
         env.update(MYVID_SEEK_TEST="1", MYVID_HWDEC=args.backend)
+        if args.compositor_minimize:
+            env["MYVID_SEEK_COMPOSITOR_MINIMIZE"] = "1"
         binary = args.binary.resolve(strict=True)
         digest = checksum(binary)
         if args.expect_sha256 and digest != args.expect_sha256.lower():
@@ -101,7 +106,8 @@ def main():
         seeks = [r for r in records if r["kind"] in {"paused", "scrub"}]
         latency = sorted(r["ms"] for r in seeks)
         issues = []
-        if status != 0 or not records or records[-1] != {"kind": "complete"}:
+        completion = {"kind": "complete", "lifecycle": "minimize" if args.compositor_minimize else "hide-show"}
+        if status != 0 or not records or records[-1] != completion:
             issues.append("missing successful production completion")
         if len(seeks) != 6 or sum(r["kind"] == "scrub" for r in seeks) != 1:
             issues.append("missing five paused seeks and one coalesced scrub")

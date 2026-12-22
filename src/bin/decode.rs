@@ -6,7 +6,7 @@ mod cuda_gl;
 mod egl_test;
 #[path = "../native.rs"]
 mod native;
-use native::{open_decoder, AudioPcm, AudioSink, CudaPlanes, PlaybackClock};
+use native::{open_decoder, AudioPcm, AudioSink, CudaPlanes, HwMemoryProfile, PlaybackClock};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;
@@ -81,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let start = Instant::now();
     let mut frame = ffmpeg::util::frame::Video::empty();
+    let mut hw_memory = HwMemoryProfile::from_env();
     let mut count = 0;
     let mut gpu_frames = 0;
     let mut cuda_planes = 0;
@@ -106,6 +107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match decoder.receive_frame(&mut frame) {
                 Ok(()) => {
                     count += 1;
+                    if let Some(profile) = &mut hw_memory {
+                        profile.observe(decoder, &frame);
+                    }
                     if let Some(p) = CudaPlanes::from_frame(&frame) {
                         let bytes = if p.ten_bit { 2 } else { 1 };
                         if p.y == 0
