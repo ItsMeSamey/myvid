@@ -12,6 +12,11 @@ uniform vec3 yuvOffset;
 uniform vec3 yuvScale;
 uniform vec4 videoRect; // normalized destination x,y,width,height
 uniform vec4 overlayRect;
+uniform vec4 stripRect;
+uniform vec4 sourceRect;
+uniform int historyPass;
+uniform int preserveMargins;
+uniform float historyAlpha;
 uniform vec2 backdropTexel;
 uniform float brightness;
 uniform float contrast;
@@ -33,7 +38,7 @@ vec3 adjusted(vec3 c) {
     return pow(clamp(c,0.0,1.0), vec3(1.0/max(gammaValue,0.01)));
 }
 vec3 video(vec2 p) {
-    if(pixelLayout==0) return adjusted(texture(rgbFrame,p).rgb);
+    if(pixelLayout==0) return adjusted(texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb);
     vec2 chroma = pixelLayout==1 ? texture(planeUV,p).rg : vec2(texture(planeUV,p).r,texture(planeV,p).r);
     return adjusted(yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale));
 }
@@ -42,6 +47,14 @@ vec3 softSample(vec2 p) {
     return texture(backdrop,clamp(p,halfTexel,1.0-halfTexel)).rgb;
 }
 void main() {
+    if(historyPass!=0){
+        vec3 sum=vec3(0);
+        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+            vec2 p=clamp(uv+vec2(x,y)*backdropTexel*0.4,vec2(0),vec2(1));
+            sum+=texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb;
+        }
+        color=vec4(sum/9.0,historyAlpha);return;
+    }
     vec2 p=(uv-videoRect.xy)/videoRect.zw;
     vec2 edge=clamp(p,0.0,1.0);
     bool inside=all(equal(p,edge));
@@ -52,9 +65,11 @@ void main() {
         vec2 distance=abs(p-edge)*videoRect.zw/margin;
         float falloff=1.0-smoothstep(0.0,1.0,max(distance.x,distance.y));
         c=softSample(edge)*ambientStrength*falloff*falloff;
+        if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
     }
     vec2 o=(uv-overlayRect.xy)/max(overlayRect.zw,vec2(0.00001));
-    if(overlayStrength>0.0 && all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1))))
+    vec2 st=(uv-stripRect.xy)/max(stripRect.zw,vec2(0.00001));
+    if(overlayStrength>0.0 && ((all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1)))) || (all(greaterThanEqual(st,vec2(0))) && all(lessThanEqual(st,vec2(1))))))
         c=mix(c,softSample(edge),overlayStrength);
     float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
     color=vec4(clamp(c+noise/255.0,0.0,1.0),1.0);

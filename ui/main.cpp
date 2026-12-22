@@ -30,9 +30,14 @@ char* my_sub_search(const char*,const char*,const char*,const char*,const char*,
 char* my_sub_download(const char*); char* my_sub_configure(const char*,const char*,const char*);
 }
 static QString take(char* p){QString s=QString::fromUtf8(p);my_free(p);return s;}
+static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx){
+ auto program=std::make_unique<QOpenGLShaderProgram>();
+ auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
+ if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,source(":/native_video.frag"))||!program->link()){qWarning()<<program->log();return {};}return program;
+}
 class RenderWorker:public QObject{
 public:
- mpv_handle* h; mpv_render_context* render=nullptr;  std::unique_ptr<QOpenGLFramebufferObject> blur; std::unique_ptr<QOpenGLFramebufferObject> history[4]; QElapsedTimer ambientClock; bool resetHistory=false; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; GLuint gpuQueries[4]{}; int gpuIndex=0,gpuCount=0; quint64 gpuTotal=0; bool gpuPending[4]{}; QRect popupRegion; int strip=0; bool ambient=true; bool separateText=false; QSize source; double aspect=0;
+ mpv_handle* h; mpv_render_context* render=nullptr;  std::unique_ptr<QOpenGLFramebufferObject> history; QElapsedTimer ambientClock; bool resetHistory=false; std::unique_ptr<QOpenGLShaderProgram> effect; QOpenGLVertexArrayObject vao; QRect popupRegion; int strip=0; bool ambient=true; bool separateText=false; QSize source; double aspect=0;
 
  QOpenGLContext* ctx=nullptr;QOffscreenSurface* surface=nullptr;std::unique_ptr<QOpenGLFramebufferObject> frame;
  std::atomic_bool pending{false};std::atomic_bool stopped{false};std::mutex mutex;GLsync fence=nullptr,consumerFence=nullptr;double dpr=1;QSize target;std::function<void()> ready;
@@ -51,153 +56,48 @@ public:
   if(!render)initializeRenderer();
   // Subtitles are composited by the renderer: keep the target at physical display resolution.
   QSize renderSize=target;
-  if(separateText&&source.isValid()&&aspect>0){double fittedW=qMin(double(target.width()),target.height()*aspect),fittedH=qMin(double(target.height()),target.width()/aspect);double scale=qMin(1.0,qMax(source.width()/fittedW,source.height()/fittedH));renderSize=QSize(qMax(1,qRound(target.width()*scale)),qMax(1,qRound(target.height()*scale)));}
+  if(separateText&&source.isValid()&&aspect>0){double fittedW=qMin(double(target.width()),target.height()*aspect),fittedH=qMin(double(target.height()),target.width()/aspect);double scale=qMin(1.0,qMin(source.width()/fittedW,source.height()/fittedH));renderSize=QSize(qMax(1,qRound(fittedW*scale)),qMax(1,qRound(fittedH*scale)));}
   if(!frame||frame->size()!=renderSize)frame=std::make_unique<QOpenGLFramebufferObject>(renderSize);
   if(frame->isValid()){frame->bind();drawFrame();fence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();}
   ctx->doneCurrent();lock.unlock();if(ready)ready();
  }
- void cleanup(){stopped=true;if(ctx&&ctx->makeCurrent(surface)){auto gl=ctx->extraFunctions();if(fence)gl->glDeleteSync(fence);if(consumerFence)gl->glDeleteSync(consumerFence);frame.reset();blur.reset();for(auto& f:history)f.reset();effect.reset();vao.destroy();if(gpuQueries[0])gl->glDeleteQueries(4,gpuQueries);if(render){mpv_render_context_set_update_callback(render,nullptr,nullptr);mpv_render_context_free(render);render=nullptr;}ctx->doneCurrent();}delete ctx;ctx=nullptr;}
+ void cleanup(){stopped=true;if(ctx&&ctx->makeCurrent(surface)){auto gl=ctx->extraFunctions();if(fence)gl->glDeleteSync(fence);if(consumerFence)gl->glDeleteSync(consumerFence);frame.reset();history.reset();effect.reset();vao.destroy();if(render){mpv_render_context_set_update_callback(render,nullptr,nullptr);mpv_render_context_free(render);render=nullptr;}ctx->doneCurrent();}delete ctx;ctx=nullptr;}
  void initializeRenderer(){
   mpv_opengl_init_params gl{proc,nullptr};
   mpv_render_param params[]={{MPV_RENDER_PARAM_API_TYPE,(void*)MPV_RENDER_API_TYPE_OPENGL},{MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,&gl},{MPV_RENDER_PARAM_INVALID,nullptr}};
   if(mpv_render_context_create(&render,h,params)<0){qWarning("Cannot initialize mpv OpenGL renderer");return;}
   mpv_render_context_set_update_callback(render,updated,this);
-  effect=std::make_unique<QOpenGLShaderProgram>();
-  QByteArray version=context()->isOpenGLES()?"#version 300 es\nprecision highp float;\nprecision highp int;\n":"#version 330\n";
-  bool ok=effect->addShaderFromSourceCode(QOpenGLShader::Vertex,version+R"(
-out vec2 uv;
-void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.0-1.0,0,1);}
-)")&&effect->addShaderFromSourceCode(QOpenGLShader::Fragment,version+R"(
-uniform sampler2D image;
-uniform vec2 extent;
-uniform vec2 texel;
-uniform int mode;
-uniform float opacity;
-in vec2 uv;
-out vec4 color;
-void main(){
- vec2 p=clamp(uv,0.0,1.0);
- float t=mode==1?1.0-p.x:mode==2?p.x:mode==3?1.0-p.y:p.y;
- vec2 q=mode==1||mode==2?vec2(0.5,p.y):vec2(p.x,0.5);
- if(mode==0||mode==5)q=p;
- vec3 c=texture(image,mix(texel*0.5,extent-texel*0.5,q)).rgb;
- if(mode!=0&&mode!=5){
-  // Continuous falloff over the entire margin, with zero slope at both ends.
-  float falloff=1.0-smoothstep(0.0,1.0,t);
-  c*=falloff*falloff;
- }
- // Stable screen-space noise, one output quantization step peak-to-peak.
- float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
- color=vec4(clamp(c+(mode==5?0.0:noise*1.5/255.0),0.0,1.0),opacity);
-}
-)")&&effect->link();
-  if(!ok){fprintf(stderr,"shader %s\n",qPrintable(effect->log()));effect.reset();}else vao.create();
+  effect=fusedProgram(ctx);if(effect)vao.create();
  }
  void drawFrame(){
   if(!render){auto f=context()->functions();f->glClearColor(0,0,0,1);f->glClear(GL_COLOR_BUFFER_BIT);return;}
   mpv_opengl_fbo fbo{int(frame->handle()),frame->width(),frame->height(),0};int flip=1,block=0;
   mpv_render_param params[]={{MPV_RENDER_PARAM_OPENGL_FBO,&fbo},{MPV_RENDER_PARAM_FLIP_Y,&flip},{MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,&block},{MPV_RENDER_PARAM_INVALID,nullptr}};
   mpv_render_context_render(render,params);
-  if(resetHistory){for(auto& f:history)f.reset();ambientClock.invalidate();resetHistory=false;}
-  int w=fbo.w,h=fbo.h;
-  if(w<=0||h<=0)return;
-  double pixelScale=dpr*double(w)/qMax(1,target.width());
-  int sh=qBound(0,int(strip*pixelScale),h);
-  int vw=w,vh=h;
-  if(aspect>0&&source.isValid()){
-   if(double(w)/h>aspect)vw=qBound(1,qRound(h*aspect),w);
-   else vh=qBound(1,qRound(w/aspect),h);
-  }
+  if(resetHistory){history.reset();ambientClock.invalidate();resetHistory=false;}
+  int w=fbo.w,h=fbo.h,vw=w,vh=h;
+  if(aspect>0&&source.isValid()){if(double(w)/h>aspect)vw=qBound(1,qRound(h*aspect),w);else vh=qBound(1,qRound(w/aspect),h);}
   int x=(w-vw)/2,y=(h-vh)/2;
-  bool glow=ambient&&source.isValid()&&aspect>0&&(x>1||y>1);
-  if(!glow&&!sh&&popupRegion.isEmpty()){blur.reset();for(auto& f:history)f.reset();ambientClock.invalidate();return;}
-  // One scratch texture serves both effects, bounded by source and viewport.
-  int sw=qMax(qMax(1,(int(popupRegion.width()*pixelScale)+47)/48),(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
-  int bh=glow?qMin(384,qMin(vh,source.height())):0;
-  int th=qMax(qMax(1,(int(popupRegion.height()*pixelScale)+47)/48),(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
-  // Hard bound independent of monitor size: 128x32 RGBA8 = 16 KiB.
-  sw=qBound(1,sw,128);th=qBound(1,th,32);
-  QSize tiny(sw,th);
-  if(!blur||blur->width()<sw||blur->height()<th){QSize allocation(qMax(sw,blur?blur->width():0),qMax(th,blur?blur->height():0));blur=std::make_unique<QOpenGLFramebufferObject>(allocation);}
-  sw=blur->width();th=blur->height();
-  if(!blur->isValid())return;
-  auto gl=context()->extraFunctions();
-  if(!effect)return;
-  QElapsedTimer perf;bool measure=qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE");if(measure)perf.start();
-  using Query64=void(*)(GLuint,GLenum,GLuint64*);
-  static constexpr GLenum elapsed=0x88BF, result=0x8866, available=0x8867;
-  auto query64=measure?reinterpret_cast<Query64>(context()->getProcAddress(context()->isOpenGLES()?"glGetQueryObjectui64vEXT":"glGetQueryObjectui64v")):nullptr;
-  bool gpuMeasure=measure&&query64&&(!context()->isOpenGLES()||context()->hasExtension("GL_EXT_disjoint_timer_query"));
-  using Begin=void(*)(GLenum,GLuint);using End=void(*)(GLenum);
-  auto begin=measure?reinterpret_cast<Begin>(context()->getProcAddress(context()->isOpenGLES()?"glBeginQueryEXT":"glBeginQuery")):nullptr;
-  auto end=measure?reinterpret_cast<End>(context()->getProcAddress(context()->isOpenGLES()?"glEndQueryEXT":"glEndQuery")):nullptr;
-  gpuMeasure=gpuMeasure&&begin&&end;
-  bool issued=false;
-  if(gpuMeasure){
-   if(!gpuQueries[0])gl->glGenQueries(4,gpuQueries);
-   int slot=gpuIndex;
-   if(gpuPending[slot]){GLuint ready=0;gl->glGetQueryObjectuiv(gpuQueries[slot],available,&ready);if(ready){GLuint64 ns=0;query64(gpuQueries[slot],result,&ns);gpuPending[slot]=false;gpuTotal+=ns;if(++gpuCount==20){fprintf(stderr,"Effect GPU mean: %.2f us\n",gpuTotal/20000.0);gpuTotal=0;gpuCount=0;}}}
-   if(!gpuPending[slot]){begin(elapsed,gpuQueries[slot]);issued=true;}
-  }
+  if(!effect||(!ambient&&!strip&&popupRegion.isEmpty())){history.reset();ambientClock.invalidate();return;}
+  // Sample the video directly into one tiny temporal history; no scratch copy.
+  QSize tiny(qBound(1,(vw+47)/48,80),qBound(1,(vh+47)/48,45));
+  bool fresh=!history||history->size()!=tiny;
+  if(fresh){QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
+  if(!history->isValid())return;
+  if(fresh&&qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused history %dx%d, <= %d bytes; video %dx%d\n",tiny.width(),tiny.height(),tiny.width()*tiny.height()*8,w,h);
+  auto gl=ctx->extraFunctions();
+  gl->glBindFramebuffer(GL_FRAMEBUFFER,history->handle());gl->glViewport(0,0,tiny.width(),tiny.height());
+  gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
   float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(0.001,ambientClock.restart()/1000.0,1.0)/0.35)):1.f;if(!ambientClock.isValid())ambientClock.start();
-  if(!glow){for(auto& f:history)f.reset();ambientClock.invalidate();}
-  auto draw=[&](int l,int b,int r,int t,int dl,int db,int dr,int dt,int tw,int rows,int mode){
-   if(dr<=dl||dt<=db)return;
-   gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo.fbo);
-   gl->glReadBuffer(GL_COLOR_ATTACHMENT0);
-   gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,blur->handle());
-   gl->glBlitFramebuffer(l,b,r,t,0,0,tw,rows,GL_COLOR_BUFFER_BIT,GL_LINEAR);
-   GLuint texture=blur->texture();int texW=sw,texH=th;
-   if(mode>=1&&mode<=4){
-    auto& old=history[mode-1];bool fresh=!old||old->size()!=QSize(tw,rows);
-    if(fresh){QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);old=std::make_unique<QOpenGLFramebufferObject>(QSize(tw,rows),fmt);if(!old->isValid())old=std::make_unique<QOpenGLFramebufferObject>(QSize(tw,rows));}
-    if(old->isValid()){
-     gl->glBindFramebuffer(GL_FRAMEBUFFER,old->handle());gl->glViewport(0,0,tw,rows);
-     gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glDisable(GL_RASTERIZER_DISCARD);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-     gl->glActiveTexture(GL_TEXTURE0);gl->glBindSampler(0,0);gl->glBindTexture(GL_TEXTURE_2D,texture);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-     gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);if(fresh)gl->glDisable(GL_BLEND);
-     effect->bind();effect->setUniformValue("image",0);effect->setUniformValue("extent",QVector2D(float(tw)/sw,float(rows)/th));effect->setUniformValue("texel",QVector2D(1.f/sw,1.f/th));effect->setUniformValue("mode",5);effect->setUniformValue("opacity",fresh?1.f:alpha);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect->release();gl->glDisable(GL_BLEND);
-     texture=old->texture();texW=tw;texH=rows;
-    }
-   }
-   gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
-   gl->glViewport(dl,db,dr-dl,dt-db);
-   GLenum target=GL_COLOR_ATTACHMENT0;gl->glDrawBuffers(1,&target);
-   gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);gl->glDisable(GL_CULL_FACE);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_RASTERIZER_DISCARD);gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);
-   gl->glActiveTexture(GL_TEXTURE0);gl->glBindSampler(0,0);gl->glBindTexture(GL_TEXTURE_2D,texture);
-   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
-   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-   effect->bind();effect->setUniformValue("image",0);effect->setUniformValue("extent",QVector2D(float(tw)/texW,float(rows)/texH));effect->setUniformValue("texel",QVector2D(1.f/texW,1.f/texH));effect->setUniformValue("mode",mode);effect->setUniformValue("opacity",1.f);
-   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect->release();
-   gl->glBindTexture(GL_TEXTURE_2D,0);
-  };
-  if(glow){
-   int band=qMax(1,qMin(vw,vh)/12);
-   int gx=x,gy=y,gr=w-x-vw,gt=h-y-vh;
-   int sx=qMin(sw,16),sy=qMin(th,16);
-   draw(x,y,x+band,y+vh,x-gx,y,x,y+vh,1,sy,1);
-   draw(x+vw-band,y,x+vw,y+vh,x+vw,y,x+vw+gr,y+vh,1,sy,2);
-   draw(x,y,x+vw,y+band,x,y-gy,x+vw,y,sx,1,3);
-   draw(x,y+vh-band,x+vw,y+vh,x,y+vh,x+vw,y+vh+gt,sx,1,4);
-  }
-  if(!popupRegion.isEmpty()){
-   double d=pixelScale;QRect r(qRound(popupRegion.x()*d),qRound(popupRegion.y()*d),qRound(popupRegion.width()*d),qRound(popupRegion.height()*d));r=r.intersected(QRect(0,0,w,h));
-   if(!r.isEmpty())draw(r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),qMin(sw,qMax(1,(r.width()+47)/48)),qMin(th,qMax(1,(r.height()+47)/48)),0);
-  }
-  if(sh){
-   int rows=qMin(th,qMax(1,(qMin(sh,source.isValid()?source.height():sh)+47)/48));
-   draw(0,0,w,sh,0,0,w,sh,sw,rows,0);
-  }
-  if(issued){end(elapsed);gpuPending[gpuIndex]=true;gpuIndex=(gpuIndex+1)%4;}
-  gl->glViewport(0,0,w,h);
-  if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==20){int bytes=sw*th*4;for(auto& f:history)if(f)bytes+=f->width()*f->height()*8;fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d, effect texture payload <= %d bytes\n",total/20000.0,sw,th,bytes);count=0;total=0;}}
+  gl->glActiveTexture(GL_TEXTURE0);gl->glBindSampler(0,0);gl->glBindTexture(GL_TEXTURE_2D,frame->texture());gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+  if(fresh)gl->glDisable(GL_BLEND);else{gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);}
+  effect->bind();effect->setUniformValue("historyPass",1);effect->setUniformValue("historyAlpha",fresh?1.f:alpha);effect->setUniformValue("rgbFrame",0);effect->setUniformValue("sourceRect",QVector4D(float(x)/w,float(y)/h,float(vw)/w,float(vh)/h));effect->setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect->release();gl->glDisable(GL_BLEND);
   gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
  }
+
 };
 class Video:public QOpenGLWidget{
- mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;bool separateText=false;QSize source;double aspect=0;int strip=0;QRect popup;std::atomic_bool presentationQueued{false};bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;
+ mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;bool separateText=false;QSize source;double aspect=0;int strip=0;QRect popup;std::atomic_bool presentationQueued{false};bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;std::unique_ptr<QOpenGLShaderProgram> presentation;QOpenGLVertexArrayObject presentationVao;
  void syncState(){if(!worker)return;auto w=worker;auto size=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));auto d=devicePixelRatioF();auto a=ambient;auto separate=separateText;auto s=source;auto ar=aspect;auto st=strip;auto p=popup;QMetaObject::invokeMethod(w,[=]{w->target=size;w->dpr=d;w->ambient=a;w->separateText=separate;w->source=s;w->aspect=ar;w->strip=st;w->popupRegion=p;w->request();},Qt::QueuedConnection);}
 public:
  Video(mpv_handle* handle,QWidget* parent):QOpenGLWidget(parent),h(handle){QSurfaceFormat f;f.setDepthBufferSize(0);f.setStencilBufferSize(0);f.setSamples(0);setFormat(f);setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::PartialUpdate);}
@@ -207,8 +107,8 @@ public:
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;syncState();}}
  void blurPopup(QRect r){if(popup!=r){popup=r;syncState();}}
  void blurStrip(int h){if(strip!=h){strip=h;syncState();}}
- ~Video(){if(worker){QMetaObject::invokeMethod(worker,[w=worker]{w->cleanup();},Qt::BlockingQueuedConnection);thread.quit();thread.wait();if(readFbo){makeCurrent();context()->extraFunctions()->glDeleteFramebuffers(1,&readFbo);doneCurrent();}delete surface;}}
- void initializeGL()override{}
+ ~Video(){if(worker){QMetaObject::invokeMethod(worker,[w=worker]{w->cleanup();},Qt::BlockingQueuedConnection);thread.quit();thread.wait();if(readFbo){makeCurrent();context()->extraFunctions()->glDeleteFramebuffers(1,&readFbo);doneCurrent();}delete surface;}makeCurrent();presentation.reset();presentationVao.destroy();doneCurrent();}
+ void initializeGL()override{presentation=fusedProgram(context());if(presentation)presentationVao.create();}
  void prepare(std::function<void()> callback){
   if(initialized){callback();return;}onReady=std::move(callback);
   if(worker)return;
@@ -224,11 +124,39 @@ public:
   std::unique_lock<std::mutex> lock(worker->mutex,std::try_to_lock);if(!lock.owns_lock()){scheduleRetry();return;}
   auto gl=context()->extraFunctions();if(!worker->frame||!worker->fence){scheduleRetry();return;}
   auto state=gl->glClientWaitSync(worker->fence,0,0);if(state==GL_TIMEOUT_EXPIRED){scheduleRetry();return;}
-  // FBO names are context-local; attach the shared texture to a temporary read FBO.
-  if(!readFbo)gl->glGenFramebuffers(1,&readFbo);
-  gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,readFbo);gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,worker->frame->texture(),0);gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,defaultFramebufferObject());gl->glBlitFramebuffer(0,0,worker->frame->width(),worker->frame->height(),0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()),GL_COLOR_BUFFER_BIT,GL_LINEAR);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());
+  if(presentation){
+   int w=worker->frame->width(),h=worker->frame->height(),vw=w,vh=h;
+   if(worker->aspect>0&&worker->source.isValid()){if(double(w)/h>worker->aspect)vw=qBound(1,qRound(h*worker->aspect),w);else vh=qBound(1,qRound(w/worker->aspect),h);}
+   QVector4D srcRect(float((w-vw)/2)/w,float((h-vh)/2)/h,float(vw)/w,float(vh)/h);
+   double ar=worker->aspect>0?worker->aspect:double(w)/h;
+   double fittedW=qMin(double(width()),height()*ar),fittedH=qMin(double(height()),width()/ar);
+   QVector4D rect(float((width()-fittedW)/2/width()),float((height()-fittedH)/2/height()),float(fittedW/width()),float(fittedH/height()));
+   auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
+   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+   gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
+   auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);};
+   bind(0,worker->frame->texture());auto history=worker->history.get();bind(1,history?history->texture():worker->frame->texture());
+   presentation->bind();presentation->setUniformValue("historyPass",0);presentation->setUniformValue("preserveMargins",worker->separateText?0:1);presentation->setUniformValue("pixelLayout",0);presentation->setUniformValue("rgbFrame",0);presentation->setUniformValue("backdrop",1);presentation->setUniformValue("videoRect",rect);presentation->setUniformValue("sourceRect",srcRect);
+   presentation->setUniformValue("overlayRect",region(popup));presentation->setUniformValue("stripRect",region(QRect(0,height()-strip,width(),strip)));
+   presentation->setUniformValue("backdropTexel",QVector2D(history?1.f/history->width():1.f/w,history?1.f/history->height():1.f/h));
+   presentation->setUniformValue("brightness",0.f);presentation->setUniformValue("contrast",1.f);presentation->setUniformValue("saturation",1.f);presentation->setUniformValue("gammaValue",1.f);presentation->setUniformValue("hue",0.f);presentation->setUniformValue("ambientStrength",ambient&&history?0.8f:0.f);presentation->setUniformValue("overlayStrength",history?0.85f:0.f);
+   presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();presentation->release();gl->glActiveTexture(GL_TEXTURE0);
+  }else{
+   if(!readFbo)gl->glGenFramebuffers(1,&readFbo);
+   gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,readFbo);gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,worker->frame->texture(),0);gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,defaultFramebufferObject());gl->glBlitFramebuffer(0,0,worker->frame->width(),worker->frame->height(),0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()),GL_COLOR_BUFFER_BIT,GL_LINEAR);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());
+  }
   if(worker->consumerFence)gl->glDeleteSync(worker->consumerFence);
   worker->consumerFence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();
+ }
+ bool testPresentation(){
+  if(!presentation||!worker)return false;
+  auto img=grabFramebuffer();if(img.isNull())return false;
+  int colored=0;for(int y=img.height()/4;y<img.height()*3/4;y+=8)for(int x=img.width()/4;x<img.width()*3/4;x+=8){auto c=img.pixelColor(x,y);if(qMax(c.red(),qMax(c.green(),c.blue()))-qMin(c.red(),qMin(c.green(),c.blue()))>20)colored++;}
+  std::lock_guard<std::mutex> lock(worker->mutex);
+  bool bounded=worker->history&&worker->history->width()<=80&&worker->history->height()<=45;
+  fprintf(stderr,"Fused presentation: colored samples=%d, history bounded=%d\n",colored,bounded);
+  if(qEnvironmentVariableIsSet("MYVID_TEST_FRAME"))img.save(qEnvironmentVariable("MYVID_TEST_FRAME"));
+  return colored>10&&bounded;
  }
  void scheduleRetry(){if(!retry){retry=true;QTimer::singleShot(5,this,[this]{retry=false;update();});}}
 };
@@ -410,7 +338,8 @@ class Window:public QMainWindow{
   liveSubtitle->setMaximumWidth(qMax(1,videoHost->width()-32));liveSubtitle->adjustSize();
   int bottom=videoHost->height()-(bar->isVisible()?bar->height():0)-8;
   liveSubtitle->move(qMax(0,(videoHost->width()-liveSubtitle->width())/2),qMax(0,qRound((bottom-liveSubtitle->height())*subtitlePosition/100.0)));
-  if(!liveSubtitle->isVisible())liveSubtitle->show();liveSubtitle->raise();if(inlinePopup)inlinePopup->raise();
+  if(!liveSubtitle->isVisible())liveSubtitle->show();
+  liveSubtitle->raise();if(inlinePopup)inlinePopup->raise();
  }
  void updateSample(){
   if(!sampleSubtitle)return;
@@ -578,7 +507,7 @@ public:
     if(qEnvironmentVariableIsSet("MYVID_TEST_FILE_PANEL"))files();
     if(qEnvironmentVariableIsSet("MYVID_TEST_MENU"))contextMenu(videoHost->mapToGlobal(QPoint(300,400)));
     QTimer::singleShot(1800,this,[this,elapsed]{
-     bool externalAudio=false,externalSub=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("external").toBool()){externalAudio|=o.value("type")=="audio";externalSub|=o.value("type")=="sub";}}bool singleWindow=true;for(auto w:QApplication::topLevelWidgets())if(w!=this&&w->isVisible())singleWindow=false;bool ok=singleWindow&&(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_AUDIO")||externalAudio)&&(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_SUB")||externalSub)&&(!qEnvironmentVariableIsSet("MYVID_TEST_PLAYLIST_COUNT")||get("playlist-count").toInt()==qEnvironmentVariableIntValue("MYVID_TEST_PLAYLIST_COUNT"))&&(!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||(get("sub-ass-override")=="force"&&qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&qAbs(get("sub-delay").toDouble()-0.2)<0.001&&(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||(qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("saturation").toDouble()==15&&qAbs(get("audio-delay").toDouble()-0.25)<0.001&&get("volume").toDouble()==(qEnvironmentVariableIsSet("MYVID_QUIET_TEST")?5:200)&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
+     bool externalAudio=false,externalSub=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("external").toBool()){externalAudio|=o.value("type")=="audio";externalSub|=o.value("type")=="sub";}}bool singleWindow=true;for(auto w:QApplication::topLevelWidgets())if(w!=this&&w->isVisible())singleWindow=false;bool ok=singleWindow&&(!qEnvironmentVariableIsSet("MYVID_TEST_FRAME")||(video&&video->testPresentation()))&&(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_AUDIO")||externalAudio)&&(!qEnvironmentVariableIsSet("MYVID_TEST_EXTERNAL_SUB")||externalSub)&&(!qEnvironmentVariableIsSet("MYVID_TEST_PLAYLIST_COUNT")||get("playlist-count").toInt()==qEnvironmentVariableIntValue("MYVID_TEST_PLAYLIST_COUNT"))&&(!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||(get("sub-ass-override")=="force"&&qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&qAbs(get("sub-delay").toDouble()-0.2)<0.001&&(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||(qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("saturation").toDouble()==15&&qAbs(get("audio-delay").toDouble()-0.25)<0.001&&get("volume").toDouble()==(qEnvironmentVariableIsSet("MYVID_QUIET_TEST")?5:200)&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
      fprintf(stderr,"SELFTEST %d position=%s hwdec=%s video=%s audio=%s subtitle=%s speed=%s delay=%s saturation=%s pitch=%s\n",ok,qPrintable(get("time-pos")),qPrintable(get("hwdec-current")),qPrintable(get("video-params/w")),qPrintable(get("audio-codec")),qPrintable(get("sid")),qPrintable(get("speed")),qPrintable(get("sub-delay")),qPrintable(get("saturation")),qPrintable(get("audio-pitch-correction")));
      delete elapsed;QCoreApplication::exit(ok?0:2);
     });

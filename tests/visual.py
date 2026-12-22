@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as d:
     env.update(QT_QPA_PLATFORM="xcb", MYVID_QUIET_TEST="1",
                MYVID_TEST_NO_PREFS="1", MYVID_EFFECT_PROFILE="1",
                MYVID_UI_PROFILE="1", MYVID_TEST_POPUP=str(tmp / "popup.png"),
-               MYVID_TEST_SUB_DIALOG=str(tmp / "subtitle.png"))
+               MYVID_TEST_SUB_DIALOG=str(tmp / "subtitle.png"), MYVID_TEST_FRAME=str(tmp / "frame.png"))
     wayland = env.get("MYVID_TEST_WAYLAND") == "1"
     if wayland:
         runtime = tmp / "runtime"
@@ -49,5 +49,6 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as d:
             assert result.returncode == 0, result.returncode
             assert (tmp / "popup.png").stat().st_size > 0
             assert (tmp / "subtitle.png").stat().st_size > 0
+            assert (tmp / "frame.png").stat().st_size > 0
         finally:
             server.terminate()

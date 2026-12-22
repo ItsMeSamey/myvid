@@ -1,1 +1,1 @@
-<RCC><qresource prefix="/"><file alias="myvid.svg">myvid.svg</file></qresource></RCC>
+<RCC><qresource prefix="/"><file alias="myvid.svg">myvid.svg</file><file alias="native_video.vert">../shaders/native_video.vert</file><file alias="native_video.frag">../shaders/native_video.frag</file></qresource></RCC>
