@@ -301,3 +301,52 @@ mod clock_tests {
         assert!(clock.delay(30.0, None).abs() < 0.01);
     }
 }
+
+/// Borrow a decoded CUDA frame's device planes for GPU interop. The borrow
+/// prevents releasing the FFmpeg surface before the consumer finishes.
+pub struct CudaPlanes<'a> {
+    pub y: u64,
+    pub uv: u64,
+    pub y_pitch: usize,
+    pub uv_pitch: usize,
+    pub width: u32,
+    pub height: u32,
+    pub ten_bit: bool,
+    _frame: &'a ffmpeg::frame::Video,
+}
+impl<'a> CudaPlanes<'a> {
+    pub fn from_frame(frame: &'a ffmpeg::frame::Video) -> Option<Self> {
+        if frame.format() != ffmpeg::format::Pixel::CUDA {
+            return None;
+        }
+        unsafe {
+            let f = &*frame.as_ptr();
+            if f.hw_frames_ctx.is_null() {
+                return None;
+            }
+            let hw = &*((*f.hw_frames_ctx).data.cast::<AVHWFramesContext>());
+            let ten_bit = match hw.sw_format {
+                AVPixelFormat::AV_PIX_FMT_NV12 => false,
+                AVPixelFormat::AV_PIX_FMT_P010LE => true,
+                _ => return None,
+            };
+            if f.data[0].is_null()
+                || f.data[1].is_null()
+                || f.linesize[0] <= 0
+                || f.linesize[1] <= 0
+            {
+                return None;
+            }
+            Some(Self {
+                y: f.data[0] as usize as u64,
+                uv: f.data[1] as usize as u64,
+                y_pitch: f.linesize[0] as usize,
+                uv_pitch: f.linesize[1] as usize,
+                width: frame.width(),
+                height: frame.height(),
+                ten_bit,
+                _frame: frame,
+            })
+        }
+    }
+}

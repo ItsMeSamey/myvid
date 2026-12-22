@@ -2,7 +2,7 @@ use ffmpeg_next as ffmpeg;
 use std::time::Instant;
 #[path = "../native.rs"]
 mod native;
-use native::{open_decoder, AudioPcm, AudioSink, PlaybackClock};
+use native::{open_decoder, AudioPcm, AudioSink, CudaPlanes, PlaybackClock};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;
@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut frame = ffmpeg::util::frame::Video::empty();
     let mut count = 0;
     let mut gpu_frames = 0;
+    let mut cuda_planes = 0;
     let mut first = None;
     let mut last = None;
     let mut receive = |decoder: &mut ffmpeg::decoder::Video| -> Result<(), ffmpeg::Error> {
@@ -83,6 +84,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match decoder.receive_frame(&mut frame) {
                 Ok(()) => {
                     count += 1;
+                    if let Some(p) = CudaPlanes::from_frame(&frame) {
+                        let bytes = if p.ten_bit { 2 } else { 1 };
+                        if p.y == 0
+                            || p.uv == 0
+                            || p.y_pitch < p.width as usize * bytes
+                            || p.uv_pitch < p.width.div_ceil(2) as usize * 2 * bytes
+                            || p.height == 0
+                        {
+                            return Err(ffmpeg::Error::InvalidData);
+                        }
+                        cuda_planes += 1;
+                    }
                     if matches!(
                         frame.format(),
                         ffmpeg::format::Pixel::CUDA | ffmpeg::format::Pixel::VAAPI
@@ -154,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sink.drain().map_err(|e| format!("audio drain error {e}"))?;
     }
     println!("audio_samples={audio_samples} audio_rate={audio_rate} pcm_bytes={pcm_bytes}");
-    println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
+    println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} cuda_planes={cuda_planes} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
     if backend != "software" && gpu_frames != count {
         return Err("hardware decode did not produce GPU frames".into());
     }

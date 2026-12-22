@@ -97,11 +97,12 @@ public:
 
 };
 class Video:public QOpenGLWidget{
- mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;bool separateText=false;QSize source;double aspect=0;int strip=0;QRect popup;std::atomic_bool presentationQueued{false};bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;std::unique_ptr<QOpenGLShaderProgram> presentation;QOpenGLVertexArrayObject presentationVao;
+ mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;bool separateText=false;QSize source;double aspect=0;int strip=0;QRect popup;std::atomic_bool presentationQueued{false};bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;std::unique_ptr<QOpenGLShaderProgram> presentation;QOpenGLVertexArrayObject presentationVao;QHash<QByteArray,int> adjustments;
  void syncState(){if(!worker)return;auto w=worker;auto size=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));auto d=devicePixelRatioF();auto a=ambient;auto separate=separateText;auto s=source;auto ar=aspect;auto st=strip;auto p=popup;QMetaObject::invokeMethod(w,[=]{w->target=size;w->dpr=d;w->ambient=a;w->separateText=separate;w->source=s;w->aspect=ar;w->strip=st;w->popupRegion=p;w->request();},Qt::QueuedConnection);}
 public:
  Video(mpv_handle* handle,QWidget* parent):QOpenGLWidget(parent),h(handle){QSurfaceFormat f;f.setDepthBufferSize(0);f.setStencilBufferSize(0);f.setSamples(0);setFormat(f);setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::PartialUpdate);}
  void resetAmbient(){if(worker)QMetaObject::invokeMethod(worker,[w=worker]{w->resetHistory=true;w->request();},Qt::QueuedConnection);}
+ void setAdjustment(const QByteArray& key,int value){adjustments[key]=value;update();}
  void setSeparateText(bool on){if(separateText!=on){separateText=on;syncState();}}
  void setAmbient(bool on){if(ambient!=on){ambient=on;syncState();}}
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;syncState();}}
@@ -139,7 +140,7 @@ public:
    presentation->bind();presentation->setUniformValue("historyPass",0);presentation->setUniformValue("preserveMargins",worker->separateText?0:1);presentation->setUniformValue("pixelLayout",0);presentation->setUniformValue("rgbFrame",0);presentation->setUniformValue("backdrop",1);presentation->setUniformValue("videoRect",rect);presentation->setUniformValue("sourceRect",srcRect);
    presentation->setUniformValue("overlayRect",region(popup));presentation->setUniformValue("stripRect",region(QRect(0,height()-strip,width(),strip)));
    presentation->setUniformValue("backdropTexel",QVector2D(history?1.f/history->width():1.f/w,history?1.f/history->height():1.f/h));
-   presentation->setUniformValue("brightness",0.f);presentation->setUniformValue("contrast",1.f);presentation->setUniformValue("saturation",1.f);presentation->setUniformValue("gammaValue",1.f);presentation->setUniformValue("hue",0.f);presentation->setUniformValue("ambientStrength",ambient&&history?0.8f:0.f);presentation->setUniformValue("overlayStrength",history?0.85f:0.f);
+   presentation->setUniformValue("brightness",adjustments.value("brightness")/100.f);presentation->setUniformValue("contrast",1.f+adjustments.value("contrast")/100.f);presentation->setUniformValue("saturation",1.f+adjustments.value("saturation")/100.f);presentation->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));presentation->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));presentation->setUniformValue("ambientStrength",ambient&&history?0.8f:0.f);presentation->setUniformValue("overlayStrength",history?0.85f:0.f);
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();presentation->release();gl->glActiveTexture(GL_TEXTURE0);
   }else{
    if(!readFbo)gl->glGenFramebuffers(1,&readFbo);
@@ -222,7 +223,10 @@ class Window:public QMainWindow{
  void seekBy(int seconds){seekIntent.start();double dur=get("duration").toDouble();if(dur>0){seek->setValue(qBound(0,seek->value()+qRound(seconds/dur*10000),10000));time->setText(stamp(seek->value()*dur/10000)+" / "+stamp(dur));}cmd("seek",QString::number(seconds),"relative");}
  void toggleMute(){muteIntent.start();bool muted=get("mute")=="yes";properties["mute"]=muted?"no":"yes";mute->icon(muted?"volume":"mute");cmd("set","mute",muted?"no":"yes");}
 
- void cmd(const char* a,const QString& b={},const QString& c={}){my_cmd(p,a,b.toUtf8().constData(),c.toUtf8().constData());}
+ void cmd(const char* a,const QString& b={},const QString& c={}){
+  if(video&&QByteArray(a)=="set"&&(b=="brightness"||b=="contrast"||b=="saturation"||b=="gamma"||b=="hue")){properties[b.toUtf8()]=c;video->setAdjustment(b.toUtf8(),c.toInt());return;}
+  my_cmd(p,a,b.toUtf8().constData(),c.toUtf8().constData());
+ }
  bool handleKey(QKeyEvent* e){
   auto focus=QApplication::focusWidget();
   if(inlinePopup&&focus&&inlinePopup->isAncestorOf(focus)){

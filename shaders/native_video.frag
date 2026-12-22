@@ -44,7 +44,7 @@ vec3 video(vec2 p) {
 }
 vec3 softSample(vec2 p) {
     vec2 halfTexel=backdropTexel*0.5;
-    return texture(backdrop,clamp(p,halfTexel,1.0-halfTexel)).rgb;
+    return adjusted(texture(backdrop,clamp(p,halfTexel,1.0-halfTexel)).rgb);
 }
 void main() {
     if(historyPass!=0){
@@ -69,7 +69,7 @@ void main() {
     }
     vec2 o=(uv-overlayRect.xy)/max(overlayRect.zw,vec2(0.00001));
     vec2 st=(uv-stripRect.xy)/max(stripRect.zw,vec2(0.00001));
-    if(overlayStrength>0.0 && ((all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1)))) || (all(greaterThanEqual(st,vec2(0))) && all(lessThanEqual(st,vec2(1))))))
+    if(overlayStrength>0.0 && ((all(greaterThan(overlayRect.zw,vec2(0))) && all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1)))) || (all(greaterThan(stripRect.zw,vec2(0))) && all(greaterThanEqual(st,vec2(0))) && all(lessThanEqual(st,vec2(1))))))
         c=mix(c,softSample(edge),overlayStrength);
     float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
     color=vec4(clamp(c+noise/255.0,0.0,1.0),1.0);
