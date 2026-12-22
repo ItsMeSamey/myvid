@@ -158,3 +158,26 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
         print("PASS HEAD rejected: automatic forward-only fallback, no probe GET")
     finally:
         stop(p);server.shutdown()
+
+# Adaptive manifests must not incur a HEAD request or start a proxy.
+class Manifest(http.server.BaseHTTPRequestHandler):
+    hits=0
+    def log_message(self,*_): pass
+    def do_HEAD(self):
+        type(self).hits+=1
+        time.sleep(3)
+        self.send_response(200);self.end_headers()
+server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Manifest)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+try:
+    with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
+        for ext in ("m3u8","mpd"):
+            url=f"http://127.0.0.1:{server.server_port}/stream.{ext}"
+            start=time.monotonic();p=adapter(d,url)
+            try:
+                assert next_url(p)==url
+                elapsed=time.monotonic()-start
+                assert elapsed<1.0 and Manifest.hits==0,(elapsed,Manifest.hits)
+                print(f"PASS {ext} direct startup {elapsed*1000:.0f} ms, zero HEAD requests")
+            finally: stop(p)
+finally: server.shutdown()

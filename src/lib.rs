@@ -284,9 +284,14 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         return;
     }
     if !forward
-        && !urls
-            .iter()
-            .any(|s| archive(s) || s.starts_with("http://") || s.starts_with("https://"))
+        && !urls.iter().any(|s| {
+            archive(s)
+                || ((s.starts_with("http://") || s.starts_with("https://"))
+                    && !matches!(
+                        s.split(['?', '#']).next().unwrap_or("").rsplit('.').next(),
+                        Some("m3u8" | "mpd")
+                    ))
+        })
     {
         for (i, s) in urls.iter().enumerate() {
             command(
