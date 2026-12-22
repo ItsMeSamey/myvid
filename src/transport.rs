@@ -128,18 +128,97 @@ mod tests {
     }
 }
 
+// Direct libcurl transport. No process startup or shell argument handling.
+#[link(name = "curl")]
+extern "C" {
+    fn curl_global_init(flags: std::ffi::c_long) -> i32;
+    fn curl_easy_init() -> *mut c_void;
+    fn curl_easy_setopt(h: *mut c_void, option: i32, ...) -> i32;
+    fn curl_easy_perform(h: *mut c_void) -> i32;
+    fn curl_easy_cleanup(h: *mut c_void);
+}
+struct Curl(*mut c_void);
+impl Drop for Curl {
+    fn drop(&mut self) {
+        unsafe {
+            curl_easy_cleanup(self.0);
+        }
+    }
+}
+impl Curl {
+    fn new(url: &str) -> Result<Self, String> {
+        static INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        if *INIT.get_or_init(|| unsafe { curl_global_init(3) }) != 0 {
+            return Err("curl initialization failed".into());
+        }
+        let h = Self(unsafe { curl_easy_init() });
+        if h.0.is_null() {
+            return Err("curl allocation failed".into());
+        }
+        let url = CString::new(url).map_err(|e| e.to_string())?;
+        unsafe {
+            curl_easy_setopt(h.0, 10002, url.as_ptr());
+        }
+        h.long(52, 1);
+        h.long(45, 1);
+        h.long(78, 10);
+        h.long(99, 1);
+        Ok(h)
+    }
+    fn long(&self, opt: i32, value: std::ffi::c_long) {
+        unsafe {
+            curl_easy_setopt(self.0, opt, value);
+        }
+    }
+    fn perform(&self) -> i32 {
+        unsafe { curl_easy_perform(self.0) }
+    }
+}
+unsafe extern "C" fn header(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
+    let len = size.saturating_mul(n);
+    let out = &mut *user.cast::<Vec<u8>>();
+    if out.len() + len > 65536 {
+        return 0;
+    }
+    out.extend_from_slice(std::slice::from_raw_parts(data, len));
+    len
+}
+unsafe extern "C" fn write_file(
+    data: *const u8,
+    size: usize,
+    n: usize,
+    user: *mut c_void,
+) -> usize {
+    let len = size.saturating_mul(n);
+    if (&mut *user.cast::<std::fs::File>())
+        .write_all(std::slice::from_raw_parts(data, len))
+        .is_ok()
+    {
+        len
+    } else {
+        0
+    }
+}
 /// Probe headers without consuming a one-shot media response.
 pub fn remote_info(url: &str) -> (bool, bool) {
-    let output = std::process::Command::new("curl")
-        .args(["-fsIL", "--max-time", "1.5", "--", url])
-        .output();
-    let Ok(output) = output else {
+    let Ok(h) = Curl::new(url) else {
         return (false, false);
     };
-    if !output.status.success() {
+    let mut headers = Vec::<u8>::new();
+    h.long(44, 1);
+    h.long(155, 1500);
+    unsafe {
+        curl_easy_setopt(
+            h.0,
+            20079,
+            header as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+        );
+        curl_easy_setopt(h.0, 10029, (&mut headers as *mut Vec<u8>).cast::<c_void>());
+    }
+    if h.perform() != 0 {
         return (false, false);
     }
-    let headers = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    let headers = String::from_utf8_lossy(&headers).to_ascii_lowercase();
     let last = headers
         .trim_end()
         .rsplit("\r\n\r\n")
@@ -152,17 +231,25 @@ pub fn remote_info(url: &str) -> (bool, bool) {
             || last.contains(".zip\""),
     )
 }
-/// Download to disk, never hold the media in memory. Restart failed non-range
-/// responses from byte zero. Curl is already a required system dependency.
 pub fn download(url: &str, path: &Path) -> Result<(), String> {
+    let h = Curl::new(url)?;
+    unsafe {
+        curl_easy_setopt(
+            h.0,
+            20011,
+            write_file as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+        );
+    }
     for _ in 0..3 {
-        let status = std::process::Command::new("curl")
-            .args(["-fLsS", "--connect-timeout", "10", "--output"])
-            .arg(path)
-            .args(["--", url])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if status.success() {
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        unsafe {
+            curl_easy_setopt(
+                h.0,
+                10001,
+                (&mut file as *mut std::fs::File).cast::<c_void>(),
+            );
+        }
+        if h.perform() == 0 {
             return Ok(());
         }
     }
