@@ -65,6 +65,7 @@ enum Work {
     Open(String, bool, u64),
     Command(String, String, String, Option<u64>),
     Loaded(u64),
+    Pause { source: u64, ticket: u64, paused: bool },
     SeekWake,
     Stop,
 }
@@ -169,6 +170,16 @@ pub extern "C" fn my_new() -> *mut c_void {
                     } else {
                         false
                     }
+                }
+                Ok(Work::Pause { source, ticket, paused }) => {
+                    if out_seeks.is_latest_pause(ticket) && source == p.engine.source_epoch() {
+                        let value = if paused { "yes" } else { "no" };
+                        if let Err(e) = p.engine.command("set", "pause", value) {
+                            p.engine.status = format!("Could not resume playback: {e}");
+                        }
+                    }
+                    out_seeks.ack_pause(ticket);
+                    true
                 }
                 Ok(Work::SeekWake) => true,
                 Ok(Work::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -357,6 +368,15 @@ pub extern "C" fn my_cmd(
             -1
         };
     }
+    let b = input(b);
+    let c = input(c);
+    if a == "set" && b == "pause" {
+        let source = p.revision.load(Ordering::Acquire);
+        let queued = p.seeks.signal_pause(c == "yes", |ticket| {
+            p.tx.send(Work::Pause { source, ticket, paused: c == "yes" }).is_ok()
+        });
+        return if queued { 0 } else { -1 };
+    }
     let epoch = if a == "stop" {
         p.present_revision.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut bitmap) = p.bitmaps.lock() {
@@ -366,7 +386,7 @@ pub extern "C" fn my_cmd(
     } else {
         None
     };
-    p.tx.send(Work::Command(a, input(b), input(c), epoch))
+    p.tx.send(Work::Command(a, b, c, epoch))
         .map_or(-1, |_| 0)
 }
 #[no_mangle]
@@ -375,6 +395,9 @@ pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
         return cs("").into_raw();
     };
     let key = input(k);
+    if key == "pause-intent" {
+        return cs(p.seeks.pause_intent().map_or("", |v| if v { "yes" } else { "no" })).into_raw();
+    }
     let Ok(s) = p.snapshot.lock() else {
         return cs("").into_raw();
     };

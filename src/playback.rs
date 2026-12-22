@@ -210,9 +210,19 @@ fn open_input(
     ffmpeg::format::input_with_interrupt_and_dictionary(
         path,
         move || revision.load(Ordering::Acquire) != epoch
-            || (interrupt_for_seek && seek.interrupted(epoch)),
+            || (interrupt_for_seek && (seek.interrupted(epoch) || seek.interrupt_pause_read())),
         options,
     )
+}
+
+fn read_pack(
+    packet: &mut ffmpeg::Packet,
+    input: &mut ffmpeg::format::context::Input,
+    seek: &SeekControl,
+) -> (Result<(), ffmpeg::Error>, bool) {
+    let read = seek.begin_pause_read();
+    let result = packet.read(input);
+    (result, read.fired())
 }
 
 /// The interrupt may leave FFmpeg's AVIO read side marked EOF/EXIT. A
@@ -472,6 +482,13 @@ impl Audio {
             }
         }
     }
+    fn cork(&mut self, paused: bool) {
+        self.last_write = None;
+        if self.sink.as_mut().is_some_and(|sink| sink.cork(paused).is_err()) {
+            self.sink = None;
+        }
+    }
+
     fn drop_output(&mut self) {
         self.sink = None;
         self.reconnect_audio_at = None;
@@ -881,6 +898,8 @@ pub struct Playback {
     active_seek: Option<SeekRequest>,
     scrub_preview: Option<ScrubPreview>,
     paused_target_ready: bool,
+    pause_read_cut: Option<f64>,
+    network_pause_interrupts: u64,
     preroll: Option<PresentationPreroll>,
     preroll_result: &'static str,
     preroll_wait_ms: f64,
@@ -966,6 +985,8 @@ impl Playback {
             active_seek: None,
             scrub_preview: None,
             paused_target_ready: false,
+            pause_read_cut: None,
+            network_pause_interrupts: 0,
             preroll: None,
             preroll_result: "bypassed",
             preroll_wait_ms: 0.0,
@@ -1006,6 +1027,7 @@ impl Playback {
     pub fn stop(&mut self) {
         self.active_seek = None;
         self.scrub_preview = None;
+        self.pause_read_cut = None;
         self.paused_target_ready = false;
         self.invalidate_presented();
         if let Some(file) = self.file.as_mut() {
@@ -1074,6 +1096,7 @@ impl Playback {
                 self.frame_id = 0;
                 self.gpu_frames = 0;
                 self.seek_count = 0;
+                self.network_pause_interrupts = 0;
                 self.video_packets = 0;
                 self.preroll_frames = 0;
                 self.late_frames = Loss::default();
@@ -1271,6 +1294,7 @@ impl Playback {
         } else {
             file.input.seek(abs, ..abs.saturating_add(1))?;
         }
+        self.pause_read_cut = None;
         self.seek_count = self.seek_count.saturating_add(1);
         self.paused_target_ready = false;
         // The primary demuxer accepted a new timeline. Neither old GPU
@@ -1557,21 +1581,30 @@ impl Playback {
             "set" => match b {
                 "pause" => {
                     let pause = c == "yes";
-                    if pause != self.paused {
-                        let now = self.position();
-                        if !pause && self.ended {
-                            self.seek(0.0)?;
-                        } else if !pause
-                            && now > 0.0
-                            && !self.paused_target_ready
-                            && self.active_seek.is_none()
-                        {
-                            // A normal pause flushed its Pulse queue; replay from the
-                            // frozen PTS where the source permits it. Unseekable input
-                            // still resumes from a fresh wall anchor, never the pause gap.
-                            if self.seek(now).is_err() {
+                    if pause != self.paused || (!pause && self.pause_read_cut.is_some()) {
+                        let now = self.pause_read_cut.unwrap_or_else(|| self.position());
+                        if !pause && self.pause_read_cut.is_some() {
+                            // A cancelled demux callback may have returned a
+                            // partial packet or cached EIO/EOF. Re-establish
+                            // the last media position before resuming output.
+                            let control = Arc::clone(&self.seek_control);
+                            let resume_io = control.begin_pause_read();
+                            let request = self.active_seek;
+                            let target = request.and_then(|r| {
+                                r.at(self.file.as_ref().map_or(0.0, |f| f.duration))
+                            }).unwrap_or(now);
+                            if let Err(error) = self.seek_with_kind(target, request.is_some_and(|r| r.preview)) {
                                 self.anchor = (Instant::now(), now);
+                                self.pause_read_cut = Some(now);
+                                self.paused = true;
+                                if resume_io.fired() {
+                                    return Ok(());
+                                }
+                                return Err(error);
                             }
+                            self.status.clear();
+                        } else if !pause && self.ended {
+                            self.seek(0.0)?;
                         } else {
                             self.anchor = (Instant::now(), now);
                         }
@@ -1579,14 +1612,12 @@ impl Playback {
                             self.paused_target_ready = false;
                         }
                         self.paused = pause;
-                        if pause {
-                            if let Some(file) = self.file.as_mut() {
-                                if let Some(audio) = file.audio.as_mut() {
-                                    audio.drop_output();
-                                }
-                                if let Some(audio) = file.external_audio.as_mut() {
-                                    audio.track.drop_output();
-                                }
+                        if let Some(file) = self.file.as_mut() {
+                            if let Some(audio) = file.audio.as_mut() {
+                                audio.cork(pause);
+                            }
+                            if let Some(audio) = file.external_audio.as_mut() {
+                                audio.track.cork(pause);
                             }
                         }
                     }
@@ -1710,6 +1741,8 @@ impl Playback {
         if self.revision.load(Ordering::Acquire) != self.epoch
             || self.ended
             || self.seek_control.waiting(self.epoch)
+            || self.seek_control.pause_waiting()
+            || self.pause_read_cut.is_some()
         {
             return Ok(());
         }
@@ -1777,7 +1810,7 @@ impl Playback {
         let mut release_preroll = None;
         let mut seek_result = None;
         for _ in 0..if seeking.is_some() { 128 } else { 24 } {
-            if self.seek_control.waiting(self.epoch) {
+            if self.seek_control.waiting(self.epoch) || self.seek_control.pause_waiting() {
                 return Ok(());
             }
             let mut activity = false;
@@ -1920,7 +1953,14 @@ impl Playback {
                     if !a.end && a.track.next.is_none() {
                         if a.pending.is_none() {
                             let mut packet = ffmpeg::Packet::empty();
-                            match packet.read(&mut a.input) {
+                            let (read, interrupted) = read_pack(&mut packet, &mut a.input, &self.seek_control);
+                            if interrupted {
+                                self.pause_read_cut = Some(position);
+                                self.network_pause_interrupts = self.network_pause_interrupts.saturating_add(1);
+                                self.anchor = (Instant::now(), position);
+                                return Ok(());
+                            }
+                            match read {
                                 Ok(()) => {
                                     if packet.stream() == a.track.stream {
                                         a.pending = Some(packet);
@@ -1981,7 +2021,14 @@ impl Playback {
                         .is_none_or(|cue| cue.at < sub_position + 5.0)
                 {
                     let mut packet = ffmpeg::Packet::empty();
-                    match packet.read(&mut s.input) {
+                    let (read, interrupted) = read_pack(&mut packet, &mut s.input, &self.seek_control);
+                    if interrupted {
+                        self.pause_read_cut = Some(position);
+                        self.network_pause_interrupts = self.network_pause_interrupts.saturating_add(1);
+                        self.anchor = (Instant::now(), position);
+                        return Ok(());
+                    }
+                    match read {
                         Ok(()) => {
                             if packet.stream() == s.track.stream {
                                 s.track.feed(&packet, 0.0, viewport)?;
@@ -1995,7 +2042,14 @@ impl Playback {
             }
             if file.pending.is_none() && !file.eof {
                 let mut packet = ffmpeg::Packet::empty();
-                match packet.read(&mut file.input) {
+                let (read, interrupted) = read_pack(&mut packet, &mut file.input, &self.seek_control);
+                if interrupted {
+                    self.pause_read_cut = Some(position);
+                    self.network_pause_interrupts = self.network_pause_interrupts.saturating_add(1);
+                    self.anchor = (Instant::now(), position);
+                    return Ok(());
+                }
+                match read {
                     Ok(()) => {
                         file.pending = Some(packet);
                         activity = true;
@@ -2350,6 +2404,7 @@ impl Playback {
             );
         }
         p.insert("seek-count".into(), self.seek_count.to_string());
+        p.insert("network-pause-interrupts".into(), self.network_pause_interrupts.to_string());
         let probe = &self.audio_clock_probe;
         if probe.enabled {
             p.insert("audio-clock-samples".into(), probe.samples.to_string());

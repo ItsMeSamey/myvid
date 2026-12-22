@@ -1,6 +1,7 @@
+use std::time::{Duration, Instant};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex,
+    Mutex, OnceLock,
 };
 
 #[derive(Clone, Copy)]
@@ -52,6 +53,7 @@ struct Latest {
 struct State {
     latest: Option<Latest>,
     wake: bool,
+    pause_serial: u64,
 }
 #[derive(Default)]
 pub struct SeekControl {
@@ -60,6 +62,12 @@ pub struct SeekControl {
     source: AtomicU64,
     admitted: AtomicU64,
     io_enabled: AtomicBool,
+    pause_pending: AtomicU64,
+    pause_desired: AtomicBool,
+    pause_deadline_ns: AtomicU64,
+    pause_origin: OnceLock<Instant>,
+    pause_read: AtomicBool,
+    pause_fired: AtomicBool,
 }
 impl SeekControl {
     /// The channel contains only a wake, never a per-gesture buffer. Relative
@@ -147,6 +155,60 @@ impl SeekControl {
         self.io_enabled.store(true, Ordering::Release);
         Io(&self.io_enabled)
     }
+    pub fn signal_pause(&self, desired: bool, send: impl FnOnce(u64) -> bool) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        let Some(ticket) = state.pause_serial.checked_add(1) else { return false };
+        state.pause_serial = ticket;
+        let now = self.pause_origin.get_or_init(Instant::now).elapsed();
+        self.pause_deadline_ns.store(
+            (now + Duration::from_millis(24)).as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        self.pause_desired.store(desired, Ordering::Relaxed);
+        self.pause_pending.store(ticket, Ordering::Release);
+        if send(ticket) {
+            return true;
+        }
+        self.ack_pause(ticket);
+        false
+    }
+
+    pub fn is_latest_pause(&self, ticket: u64) -> bool {
+        ticket != 0 && self.pause_pending.load(Ordering::Acquire) == ticket
+    }
+
+    pub fn ack_pause(&self, ticket: u64) -> bool {
+        self.pause_pending.compare_exchange(ticket, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn pause_intent(&self) -> Option<bool> {
+        self.pause_waiting().then(|| self.pause_desired.load(Ordering::Relaxed))
+    }
+
+    pub fn pause_waiting(&self) -> bool {
+        self.pause_pending.load(Ordering::Acquire) != 0
+    }
+
+    pub fn begin_pause_read(&self) -> PauseRead<'_> {
+        self.pause_fired.store(false, Ordering::Release);
+        self.pause_read.store(true, Ordering::Release);
+        PauseRead(self)
+    }
+
+    pub fn interrupt_pause_read(&self) -> bool {
+        if self.pause_read.load(Ordering::Acquire)
+            && self.pause_intent() == Some(true)
+            && self.pause_origin.get().is_some_and(|start| {
+                start.elapsed().as_nanos() >= u128::from(self.pause_deadline_ns.load(Ordering::Relaxed))
+            })
+        {
+            self.pause_fired.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn settle(&self, request: Request, actual: Result<(Option<f64>, u64), ()>) {
         if let Ok(mut state) = self.state.lock() {
             if let Some(latest) = state.latest.as_mut().filter(|s| {
@@ -200,5 +262,17 @@ pub struct Io<'a>(&'a AtomicBool);
 impl Drop for Io<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+pub struct PauseRead<'a>(&'a SeekControl);
+impl PauseRead<'_> {
+    pub fn fired(&self) -> bool {
+        self.0.pause_fired.load(Ordering::Acquire)
+    }
+}
+impl Drop for PauseRead<'_> {
+    fn drop(&mut self) {
+        self.0.pause_read.store(false, Ordering::Release);
     }
 }

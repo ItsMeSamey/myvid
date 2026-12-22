@@ -1,0 +1,414 @@
+use super::{count, prop, secure_test_audio, Fixtures, Player, TIMEOUT};
+use crate::{
+    my_video_expect, my_video_presented,
+    native_bridge::{
+        my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
+        PlaybackRenderer,
+    },
+};
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Loopback HTTP with a reproducible body stall after valid fast-start MP4
+/// metadata and an initial playable prefix, never a HEAD/open stall.
+struct Origin {
+    url: String,
+    blocked: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    gets: Arc<AtomicUsize>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Origin {
+    fn new(bytes: Vec<u8>, cutoff: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/stall.mp4", listener.local_addr().unwrap());
+        let blocked = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let worker = {
+            let (blocked, released, stop, gets) = (
+                blocked.clone(),
+                released.clone(),
+                stop.clone(),
+                gets.clone(),
+            );
+            let bytes = Arc::new(bytes);
+            thread::spawn(move || {
+                thread::scope(|scope| {
+                    while !stop.load(Ordering::Acquire) {
+                        let stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(4));
+                                continue;
+                            }
+                            Err(_) => break,
+                        };
+                        let (blocked, released, stop, gets, bytes) = (
+                            blocked.clone(),
+                            released.clone(),
+                            stop.clone(),
+                            gets.clone(),
+                            bytes.clone(),
+                        );
+                        scope.spawn(move || {
+                            let _ = Self::serve(
+                                stream, &bytes, cutoff, &blocked, &released, &stop, &gets,
+                            );
+                        });
+                    }
+                });
+            })
+        };
+        Self {
+            url,
+            blocked,
+            released,
+            stop,
+            gets,
+            worker: Some(worker),
+        }
+    }
+
+    fn serve(
+        mut socket: TcpStream,
+        bytes: &[u8],
+        cutoff: usize,
+        blocked: &AtomicBool,
+        released: &AtomicBool,
+        stop: &AtomicBool,
+        gets: &AtomicUsize,
+    ) -> std::io::Result<()> {
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = BufReader::new(&mut socket);
+        let mut first = String::new();
+        reader.read_line(&mut first)?;
+        let mut range = None;
+        for _ in 0..64 {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.trim().split_once(':') {
+                if name.eq_ignore_ascii_case("range") {
+                    range = value
+                        .trim()
+                        .strip_prefix("bytes=")
+                        .and_then(|v| v.split_once('-'))
+                        .and_then(|(a, b)| {
+                            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()))
+                        });
+                }
+            }
+        }
+        drop(reader);
+        let head = first.starts_with("HEAD ");
+        if !head && !first.starts_with("GET ") {
+            return Ok(());
+        }
+        let (start, end) = range.map_or((0, bytes.len() - 1), |(a, b)| {
+            (a, b.unwrap_or(bytes.len() - 1).min(bytes.len() - 1))
+        });
+        if start > end {
+            write!(socket, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", bytes.len())?;
+            return Ok(());
+        }
+        write!(socket, "HTTP/1.1 {}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"network-pause-fixture\"\r\nConnection: close\r\n",
+               if range.is_some() {"206 Partial Content"} else {"200 OK"}, end-start+1)?;
+        if range.is_some() {
+            write!(
+                socket,
+                "Content-Range: bytes {start}-{end}/{}\r\n",
+                bytes.len()
+            )?;
+        }
+        write!(socket, "\r\n")?;
+        if head {
+            return Ok(());
+        }
+        gets.fetch_add(1, Ordering::Relaxed);
+        let ready_end = cutoff.max(start).min(end + 1);
+        socket.write_all(&bytes[start..ready_end])?;
+        if ready_end <= end && !released.load(Ordering::Acquire) {
+            blocked.store(true, Ordering::Release);
+            while !released.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if !stop.load(Ordering::Acquire) {
+            socket.write_all(&bytes[ready_end..=end])?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
+}
+
+struct Renderer(*mut PlaybackRenderer);
+impl Renderer {
+    fn take(&self, player: &Player) -> Option<f64> {
+        let mut frame = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+        let status = unsafe { my_video_next(self.0, frame.as_mut_ptr()) };
+        assert!(status >= 0, "CPU frame conversion must not fail");
+        (status == 1)
+            .then(|| {
+                let frame = unsafe { frame.assume_init() };
+                assert_eq!(frame.software, 1);
+                (frame.pts, frame.epoch)
+            })
+            .filter(|(_, epoch)| my_video_presented(player.0, *epoch))
+            .map(|(pts, _)| pts)
+    }
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe { my_video_renderer_drop(self.0) }
+    }
+}
+
+#[test]
+#[ignore = "requires the private software-only controller fixture"]
+fn pause_resume_during_origin_stall() {
+    if std::env::var_os("MYVID_NETWORK_FRAME_CHILD").is_none() {
+        secure_test_audio();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller_tests::network_origin::pause_resume_during_origin_stall",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_remove("MYVID_HEADLESS_TEST")
+            .env("MYVID_HWDEC", "software")
+            .env("MYVID_NETWORK_FRAME_CHILD", "1")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+    let fixture = Fixtures::new();
+    let path = fixture.0.join("network-pause.mp4");
+    fixture.ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=30",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000",
+        "-t",
+        "9",
+        "-threads",
+        "1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-g",
+        "30",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        path.to_str().unwrap(),
+    ]);
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,pos",
+            "-of",
+            "json",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let meta: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let packet = meta["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|packet| packet["pts_time"].as_str().unwrap().parse::<f64>().unwrap() >= 3.0)
+        .unwrap();
+    let cutoff = packet["pos"].as_str().unwrap().parse::<usize>().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(cutoff > 200_000 && cutoff < bytes.len());
+    let origin = Origin::new(bytes, cutoff);
+    let player = Player::new();
+    player.command("set", "hwdec", "no");
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
+    assert!(!renderer.0.is_null());
+    my_video_expect(player.0, true);
+    player.open(&origin.url);
+    let mut last = 0.0f64;
+    let mut progress = Instant::now();
+    let until = progress + TIMEOUT + Duration::from_secs(2);
+    loop {
+        if let Some(pts) = renderer.take(&player) {
+            last = last.max(pts);
+            progress = Instant::now();
+        }
+        if last >= 2.65
+            && origin.blocked.load(Ordering::Acquire)
+            && progress.elapsed() >= Duration::from_millis(180)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "fixture never played to its held origin gate, last={last}, blocked={}, state={}",
+            origin.blocked.load(Ordering::Acquire),
+            player.snapshot()
+        );
+        thread::sleep(Duration::from_millis(6));
+    }
+
+    let requested = Instant::now();
+    player.command("set", "pause", "yes");
+    let paused = loop {
+        let state = player.snapshot();
+        if prop(&state, "pause") == "yes" {
+            break state;
+        }
+        assert!(
+            requested.elapsed() < Duration::from_millis(900),
+            "pause actor was starved by the held network body, last real PTS={last}: {state}"
+        );
+        thread::sleep(Duration::from_millis(6));
+    };
+    let pause_latency = requested.elapsed();
+    assert!(
+        count(&paused, "network-pause-interrupts") >= 1,
+        "no in-flight libav interrupt: {paused}"
+    );
+    let paused_position = prop(&paused, "time-pos").parse::<f64>().unwrap();
+    assert!(
+        (last - 0.35..last + 0.24).contains(&paused_position),
+        "pause must use the stall clock {last}, {paused}"
+    );
+    thread::sleep(Duration::from_millis(420));
+    let still_paused = player.snapshot();
+    assert_eq!(prop(&still_paused, "pause"), "yes");
+    assert_eq!(prop(&still_paused, "time-pos"), prop(&paused, "time-pos"));
+    assert!(!origin.released.load(Ordering::Acquire));
+    assert!(count(&still_paused, "played-audio-frames") > 40_000);
+    origin.released.store(true, Ordering::Release);
+    player.command("set", "pause", "no");
+
+    let mut first_after = None;
+    let start = Instant::now();
+    let advancing = loop {
+        if let Some(pts) = renderer
+            .take(&player)
+            .filter(|pts| *pts >= paused_position - 0.04)
+        {
+            let first = *first_after.get_or_insert(pts);
+            assert!(
+                first <= paused_position + 0.24,
+                "resume jumped over buffered timeline: {first} vs {paused_position}"
+            );
+            if pts > paused_position + 0.27 {
+                break pts;
+            }
+        }
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "video never advanced after opening the origin: {}",
+            player.snapshot()
+        );
+        thread::sleep(Duration::from_millis(6));
+    };
+    assert_eq!(prop(&player.snapshot(), "hwdec-current"), "software");
+    eprintln!("Origin stalled at {cutoff} bytes with {last:.3}s rendered; pause={paused_position:.3}s in {:.1}ms; resume first={:.3}s, advancing={advancing:.3}s; HTTP GETs={}",
+              pause_latency.as_secs_f64() * 1000.0, first_after.unwrap(), origin.gets.load(Ordering::Relaxed));
+
+    player.wait("responsive origin playing past the stalled segment", |_| {
+        renderer.take(&player).is_some_and(|pts| pts >= 3.65)
+    });
+    let before = player.snapshot();
+    player.command("set", "pause", "yes");
+    let normal = player.wait("ordinary pause while origin remains responsive", |state| {
+        prop(state, "pause") == "yes"
+    });
+    let normal_position = prop(&normal, "time-pos").parse::<f64>().unwrap();
+    assert_eq!(count(&normal, "seek-count"), count(&before, "seek-count"));
+    assert_eq!(
+        count(&normal, "network-pause-interrupts"),
+        count(&before, "network-pause-interrupts")
+    );
+    player.command("set", "pause", "no");
+    let mut fresh = 0;
+    let resume_started = Instant::now();
+    while fresh < 5 {
+        if renderer
+            .take(&player)
+            .is_some_and(|pts| pts > normal_position + 0.025)
+        {
+            fresh += 1;
+        }
+        assert!(
+            resume_started.elapsed() < TIMEOUT,
+            "ordinary resume did not produce five new video frames: {}",
+            player.snapshot()
+        );
+        thread::sleep(Duration::from_millis(6));
+    }
+    let resumed = player.snapshot();
+    assert_eq!(prop(&resumed, "pause"), "no");
+    assert_eq!(count(&resumed, "seek-count"), count(&before, "seek-count"));
+    assert_eq!(
+        count(&resumed, "network-pause-interrupts"),
+        count(&before, "network-pause-interrupts")
+    );
+    eprintln!("Responsive-origin pause/resume delivered {fresh} fresh CPU frames without extra seek or AVIO interruption");
+    let rapid_start = Instant::now();
+    let before_rapid = resumed;
+    let before_position = prop(&before_rapid, "time-pos").parse::<f64>().unwrap();
+    for _ in 0..32 {
+        player.command("set", "pause", "yes");
+        player.command("set", "pause", "no");
+    }
+    let latest_pts = std::cell::Cell::new(0.0);
+    let rapid = player.wait("latest Play after rapid Pause/Play supersession", |state| {
+        // Keep driving the actual production renderer, not just the clock.
+        if let Some(pts) = renderer.take(&player) {
+            latest_pts.set(pts);
+        }
+        prop(state, "pause") == "no" && latest_pts.get() > before_position + 0.13
+    });
+    assert!(rapid_start.elapsed() < Duration::from_secs(1), "rapid pause/play stalled");
+    assert_eq!(count(&rapid, "seek-count"), count(&before_rapid, "seek-count"));
+    assert_eq!(count(&rapid, "network-pause-interrupts"), count(&before_rapid, "network-pause-interrupts"));
+    eprintln!("32 rapid Pause/Play pairs left newest Play active at actual PTS {:.3}s without another seek", latest_pts.get());
+
+}

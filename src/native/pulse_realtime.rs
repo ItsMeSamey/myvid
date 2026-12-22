@@ -31,6 +31,10 @@ extern "C" {
     fn pa_stream_writable_size(stream: *const Pulse) -> usize;
     fn pa_stream_write(stream: *mut Pulse, data: *const c_void, len: usize, free: Option<unsafe extern "C" fn(*mut c_void)>, offset: i64, seek_mode: i32) -> i32;
     fn pa_stream_get_latency(stream: *mut Pulse, latency: *mut u64, negative: *mut i32) -> i32;
+    fn pa_stream_cork(stream: *mut Pulse, paused: i32,
+        callback: Option<unsafe extern "C" fn(*mut Pulse, i32, *mut c_void)>,
+        userdata: *mut c_void) -> *mut Pulse;
+    fn pa_operation_unref(op: *mut Pulse);
     fn pa_stream_unref(stream: *mut Pulse);
 }
 
@@ -113,6 +117,27 @@ impl RealtimeAudioSink {
                 }
             }
             Ok(count)
+        }
+    }
+
+    /// Preserve the exact queued PCM across a normal Pause/Play without a
+    /// demux seek. Never wait for the daemon's cork acknowledgement.
+    pub(crate) fn cork(&mut self, paused: bool) -> Result<(), ()> {
+        let Some(stream) = self.stream else { return Ok(()) };
+        unsafe {
+            let stream = stream.as_ptr();
+            match pa_stream_get_state(stream) {
+                STREAM_READY => {
+                    let op = NonNull::new(pa_stream_cork(stream, i32::from(paused), None, null_mut())).ok_or(())?;
+                    pa_operation_unref(op.as_ptr());
+                    if pa_mainloop_iterate(self.mainloop.as_ptr(), 0, null_mut()) < 0 {
+                        return Err(());
+                    }
+                    Ok(())
+                }
+                state if state >= STREAM_FAILED => Err(()),
+                _ => Ok(()),
+            }
         }
     }
 

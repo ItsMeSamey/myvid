@@ -1142,3 +1142,6 @@ fn snapshot_delta_round_trips_live_playlist_clear_and_reopen() {
     assert_eq!(reopened["tracks"], full["tracks"]);
     assert_eq!(reopened["playlist"], full["playlist"]);
 }
+
+#[path = "network_origin.rs"]
+mod network_origin;
