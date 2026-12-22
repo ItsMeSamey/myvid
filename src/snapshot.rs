@@ -45,6 +45,14 @@ impl<T: Clone> List<T> {
         Arc::make_mut(&mut self.entries).push(item);
         self.revision = next_list_revision();
     }
+    pub fn remove(&mut self, index: usize) {
+        Arc::make_mut(&mut self.entries).remove(index);
+        self.revision = next_list_revision();
+    }
+    pub fn replace_at(&mut self, index: usize, item: T) {
+        Arc::make_mut(&mut self.entries)[index] = item;
+        self.revision = next_list_revision();
+    }
     pub fn replace_with(&mut self, item: T) {
         self.entries = Arc::new(vec![item]);
         self.revision = next_list_revision();
@@ -63,6 +71,7 @@ impl<T> std::ops::Deref for List<T> {
 pub struct PlaylistRow {
     pub name: Arc<str>,
     pub path: Arc<str>,
+    pub provisional: bool,
 }
 
 #[derive(Clone, Default)]
@@ -103,6 +112,9 @@ impl Snapshot {
                 serde_json::to_writer(&mut out, &*item.path).unwrap();
                 out.extend_from_slice(b",\"title\":");
                 serde_json::to_writer(&mut out, &*item.name).unwrap();
+                if item.provisional {
+                    out.extend_from_slice(b",\"provisional\":true");
+                }
                 out.push(b'}');
             }
             out.push(b']');
@@ -129,6 +141,7 @@ mod tests {
                 .map(|i| PlaylistRow {
                     name: Arc::clone(&name),
                     path: format!("file-{i:05}.mp4").into(),
+                    provisional: false,
                 })
                 .collect::<Vec<_>>(),
         );
@@ -155,6 +168,7 @@ mod tests {
         s.playlist.push(PlaylistRow {
             name: Arc::clone(&name),
             path: "new.mp4".into(),
+            provisional: false,
         });
         assert_eq!(initial.playlist.len(), 25_000);
         assert_eq!(s.playlist.len(), 25_001);
@@ -193,6 +207,7 @@ mod tests {
         s.playlist.replace_with(PlaylistRow {
             name: "other".into(),
             path: "other.mp4".into(),
+            provisional: false,
         });
         let reopened = parsed(&s, Some(stopped_tokens));
         assert_eq!(reopened["tracks"][0]["id"], 1);

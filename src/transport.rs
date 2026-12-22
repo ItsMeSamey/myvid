@@ -24,6 +24,8 @@ extern "C" {
     fn archive_read_next_header(a: *mut c_void, e: *mut *mut c_void) -> i32;
     fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
     fn archive_entry_filetype(e: *mut c_void) -> u32;
+    fn archive_entry_size_is_set(e: *mut c_void) -> i32;
+    fn archive_entry_size(e: *mut c_void) -> i64;
     fn archive_read_data(a: *mut c_void, b: *mut c_void, n: usize) -> isize;
     fn archive_read_free(a: *mut c_void) -> i32;
 }
@@ -44,6 +46,137 @@ const ZIP_BLOCKS: usize = 2;
 
 pub fn extract(path: &Path, dir: &Path, depth: u8) -> Result<Vec<(String, PathBuf)>, String> {
     extract_cancelled(path, dir, depth, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// A temporary streaming identity is distinct from a verified extracted file.
+pub enum ZipPreviewEvent<'a> {
+    Started { name: &'a str, stream: Progressive },
+    Verified { url: &'a str, path: &'a Path },
+    Revoked { url: &'a str },
+}
+struct ZipPreview<'a> {
+    lease: std::sync::Arc<dyn Send + Sync>,
+    notify: &'a mut dyn FnMut(ZipPreviewEvent<'_>) -> Result<(), String>,
+    used: bool,
+}
+struct PreviewWriter {
+    state: Arc<CacheState>,
+    stop: Arc<AtomicBool>,
+    url: String,
+    length: u64,
+    written: u64,
+}
+impl PreviewWriter {
+    fn new(
+        file: &std::fs::File,
+        name: &str,
+        length: u64,
+        preview: &mut ZipPreview<'_>,
+    ) -> Result<Self, String> {
+        use std::sync::Condvar;
+        let hub = cache_hub()?;
+        let state = Arc::new((
+            Mutex::new(Transfer {
+                length: Some(length),
+                admitted: true,
+                ..Transfer::default()
+            }),
+            Condvar::new(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new(ByteCache::new()); // ID only; this endpoint never allocates cached payload.
+        let id = cache.id();
+        let endpoint = Arc::new(CacheEndpoint {
+            state: state.clone(),
+            stop: stop.clone(),
+            cache,
+            file: Some(file.try_clone().map_err(|e| e.to_string())?),
+            _file_lease: Some(preview.lease.clone()),
+            seek_entity: Arc::new(OnceLock::new()),
+            seek_generation: AtomicU64::new(0),
+            range_unsupported: AtomicBool::new(true),
+            relay_slot: Mutex::new(()),
+            readers: AtomicUsize::new(0),
+            begin: Mutex::new(None),
+        });
+        hub.routes
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&endpoint));
+        let url = format!("http://{}/media/{id}", hub.address);
+        (preview.notify)(ZipPreviewEvent::Started {
+            name,
+            stream: Progressive {
+                url: url.clone(),
+                endpoint,
+            },
+        })?;
+        preview.used = true;
+        Ok(Self {
+            state,
+            stop,
+            length,
+            url,
+            written: 0,
+        })
+    }
+
+    fn write(
+        &mut self,
+        file: &mut std::fs::File,
+        bytes: &[u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        use std::{sync::atomic::Ordering, time::Duration};
+        let end = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .filter(|end| *end <= self.length)
+            .ok_or("ZIP entry exceeds declared size")?;
+        let mut state = self.state.0.lock().unwrap();
+        while end > state.demand.saturating_add(CACHE_READ_AHEAD) {
+            if self.stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                return Err("ZIP preview cancelled".into());
+            }
+            state = self
+                .state
+                .1
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+        if self.stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            return Err("ZIP preview cancelled".into());
+        }
+        drop(state);
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        self.written = end;
+        // A reader must not observe a successful Content-Length body before CRC.
+        let mut state = self.state.0.lock().unwrap();
+        state.frontier = end.min(self.length - 1);
+        self.state.1.notify_all();
+        Ok(())
+    }
+
+    fn finish(&self, valid: bool) {
+        let mut state = self.state.0.lock().unwrap();
+        if valid {
+            state.frontier = self.length;
+        }
+        state.done = true;
+        state.failed = !valid;
+        self.state.1.notify_all();
+    }
+}
+impl Drop for PreviewWriter {
+    fn drop(&mut self) {
+        let mut state = self.state.0.lock().unwrap();
+        if !state.done {
+            state.done = true;
+            state.failed = true;
+            self.state.1.notify_all();
+        }
+    }
 }
 
 const ZIP_ENTRIES: u32 = 8192;
@@ -93,6 +226,7 @@ pub fn extract_local_streaming(
         &mut ZipBudget::new(max_extracted_bytes),
         &mut [0; IO_BLOCK],
         &mut on_entry,
+        None,
     )
 }
 
@@ -104,6 +238,7 @@ fn extract_file(
     budget: &mut ZipBudget,
     buffer: &mut [u8; IO_BLOCK],
     on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
+    preview: Option<&mut ZipPreview<'_>>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::sync::atomic::Ordering;
     if cancelled.load(Ordering::Acquire) {
@@ -117,7 +252,7 @@ fn extract_file(
     if unsafe { archive_read_open_filename(a.0, name.as_ptr(), IO_BLOCK) } != 0 {
         return Err("cannot open ZIP".into());
     }
-    extract_entries(&a, dir, depth, cancelled, budget, buffer, on_entry)
+    extract_entries(&a, dir, depth, cancelled, budget, buffer, on_entry, preview)
 }
 
 fn new_archive() -> Result<Archive, String> {
@@ -139,6 +274,7 @@ fn extract_entries(
     budget: &mut ZipBudget,
     buffer: &mut [u8; IO_BLOCK],
     on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
+    mut preview: Option<&mut ZipPreview<'_>>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::sync::atomic::Ordering;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -205,16 +341,43 @@ fn extract_entries(
         index += 1;
         let target = dir.join(format!("{index}.{ext}"));
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&target)
             .map_err(|e| e.to_string())?;
+        let known_len = if depth == 0
+            && matches!(ext.as_str(), "mkv" | "webm" | "mp4" | "mov" | "m4v" | "ts")
+            && unsafe { archive_entry_size_is_set(entry) } != 0
+        {
+            u64::try_from(unsafe { archive_entry_size(entry) })
+                .ok()
+                .filter(|len| *len > CACHE_READ_AHEAD && *len <= budget.bytes)
+        } else {
+            None
+        };
+        let mut writer = match known_len.zip(preview.as_deref_mut().filter(|p| !p.used)) {
+            Some((length, preview)) => match PreviewWriter::new(&file, &name, length, preview) {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
         let written = (|| loop {
             if cancelled.load(Ordering::Acquire) {
                 return Err("ZIP extraction cancelled".into());
             }
             let n = unsafe { archive_read_data(a.0, buffer.as_mut_ptr().cast(), buffer.len()) };
             if n == 0 {
+                if writer
+                    .as_ref()
+                    .is_some_and(|writer| writer.written != writer.length)
+                {
+                    return Err("ZIP entry is shorter than declared".into());
+                }
                 return Ok(());
             }
             if n < 0 {
@@ -224,19 +387,46 @@ fn extract_entries(
                 return Err("ZIP extraction disk budget exhausted".into());
             }
             budget.bytes -= n as u64;
-            file.write_all(&buffer[..n as usize])
-                .map_err(|e| e.to_string())?;
+            if let Some(writer) = &mut writer {
+                writer.write(&mut file, &buffer[..n as usize], cancelled)?;
+            } else {
+                file.write_all(&buffer[..n as usize])
+                    .map_err(|e| e.to_string())?;
+            }
         })();
         drop(file);
+        let written = written.and_then(|()| {
+            if cancelled.load(Ordering::Acquire) {
+                Err("ZIP extraction cancelled".into())
+            } else {
+                Ok(())
+            }
+        });
         if let Err(error) = written {
+            if let Some(writer) = writer {
+                writer.finish(false);
+                if let Some(preview) = preview.as_deref_mut() {
+                    let _ = (preview.notify)(ZipPreviewEvent::Revoked { url: &writer.url });
+                }
+            }
             let _ = std::fs::remove_file(&target);
             return Err(error);
         }
-        if cancelled.load(Ordering::Acquire) {
-            let _ = std::fs::remove_file(&target);
-            return Err("ZIP extraction cancelled".into());
+        if let Some(writer) = writer {
+            writer.finish(true);
+            if let Some(preview) = preview.as_deref_mut() {
+                (preview.notify)(ZipPreviewEvent::Verified {
+                    url: &writer.url,
+                    path: &target,
+                })?;
+            }
+            result.push((name.into_owned(), target));
+            continue;
         }
         if ext == "zip" {
+            if let Some(preview) = preview.as_deref_mut() {
+                preview.used = true;
+            }
             let inner = extract_file(
                 &target,
                 &dir.join(format!("nested-{index}")),
@@ -245,10 +435,16 @@ fn extract_entries(
                 budget,
                 buffer,
                 on_entry,
+                None,
             );
             let _ = std::fs::remove_file(&target);
             result.extend(inner?);
         } else {
+            if !matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt") {
+                if let Some(preview) = preview.as_deref_mut() {
+                    preview.used = true;
+                }
+            }
             if let Err(error) = on_entry(&name, &target) {
                 let _ = std::fs::remove_file(&target);
                 return Err(error);
@@ -757,7 +953,41 @@ pub fn extract_remote_streaming(
     dir: &Path,
     cancelled: &std::sync::atomic::AtomicBool,
     max_extracted_bytes: u64,
+    on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    extract_remote_inner(url, dir, cancelled, max_extracted_bytes, on_entry, None)
+}
+
+pub fn extract_remote_with_preview(
+    url: &str,
+    dir: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+    max_extracted_bytes: u64,
+    lease: std::sync::Arc<dyn Send + Sync>,
+    on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+    mut notify: impl FnMut(ZipPreviewEvent<'_>) -> Result<(), String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    extract_remote_inner(
+        url,
+        dir,
+        cancelled,
+        max_extracted_bytes,
+        on_entry,
+        Some(ZipPreview {
+            lease,
+            notify: &mut notify,
+            used: false,
+        }),
+    )
+}
+
+fn extract_remote_inner(
+    url: &str,
+    dir: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+    max_extracted_bytes: u64,
     mut on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+    mut preview: Option<ZipPreview<'_>>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::{
         sync::{
@@ -948,6 +1178,7 @@ pub fn extract_remote_streaming(
                 &mut budget,
                 &mut [0; IO_BLOCK],
                 &mut on_entry,
+                preview.as_mut(),
             )
         })();
         if result.is_ok() {
@@ -984,8 +1215,31 @@ pub struct Progressive {
     endpoint: Arc<CacheEndpoint>,
 }
 impl Progressive {
+    pub(crate) fn finish_consumed_zip_preview(&self) {
+        if self.endpoint.file.is_none() {
+            return;
+        }
+        let mut state = self.endpoint.state.0.lock().unwrap();
+        if !state.done {
+            if let Some(length) = state.length {
+                if state.demand < length {
+                    state.demand = length;
+                    self.endpoint.state.1.notify_all();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn extracted_zip(&self) -> bool {
+        self.endpoint.file.is_some()
+    }
+
     pub(crate) fn cache_stats(&self) -> Option<CacheStats> {
-        self.endpoint.cache.stats()
+        if self.endpoint.file.is_none() {
+            self.endpoint.cache.stats()
+        } else {
+            None
+        }
     }
 }
 impl Drop for Progressive {
@@ -1672,6 +1926,8 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         state,
         stop,
         cache,
+        file: None,
+        _file_lease: None,
         seek_entity,
         seek_generation: AtomicU64::new(0),
         range_unsupported: AtomicBool::new(false),
@@ -1702,12 +1958,38 @@ struct CacheEndpoint {
     state: Arc<CacheState>,
     stop: Arc<AtomicBool>,
     cache: Arc<ByteCache>,
+    file: Option<std::fs::File>,
+    _file_lease: Option<Arc<dyn Send + Sync>>,
     seek_entity: Arc<OnceLock<SeekEntity>>,
     seek_generation: AtomicU64,
     range_unsupported: AtomicBool,
     relay_slot: Mutex<()>,
     readers: AtomicUsize,
     begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+impl CacheEndpoint {
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let Some(file) = &self.file else {
+            return Ok(self.cache.read(offset, bytes));
+        };
+        use std::os::unix::fs::FileExt;
+        let state = self.state.0.lock().unwrap();
+        if state.failed {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let n = bytes
+            .len()
+            .min(state.frontier.saturating_sub(offset) as usize);
+        drop(state);
+        if n == 0 {
+            return Ok(0);
+        }
+        let actual = file.read_at(&mut bytes[..n], offset)?;
+        if actual == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(actual)
+    }
 }
 struct CacheHub {
     address: SocketAddr,
@@ -1822,6 +2104,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         range_unsupported,
         relay_slot,
         cache,
+        file,
         begin,
         ..
     } = endpoint.as_ref();
@@ -1959,13 +2242,15 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     };
     let mut pos = start;
     let mut buf = [0u8; IO_BLOCK];
-    if failed && seek_entity.get().is_none() && end.is_none_or(|e| e >= frontier) {
+    if failed
+        && (file.is_some() || seek_entity.get().is_none() && end.is_none_or(|e| e >= frontier))
+    {
         let _ = stream.write_all(
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
         return;
     }
-    if !head && total != Some(0) && cache.read(start, &mut buf[..1]) == 0 {
+    if !head && total != Some(0) && endpoint.read(start, &mut buf[..1]).unwrap_or(0) == 0 {
         let evicted = start < frontier;
         if evicted || failed || start > frontier.saturating_add(DIRECT_GAP) {
             if matches!(
@@ -1993,13 +2278,17 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     }
     while current() && end.is_none_or(|e| pos <= e) {
         let limit = end.map_or(buf.len(), |e| (e - pos + 1).min(buf.len() as u64) as usize);
-        let len = cache.read(pos, &mut buf[..limit]);
+        let Ok(len) = endpoint.read(pos, &mut buf[..limit]) else {
+            return;
+        };
         if len == 0 {
             let mut s = state.0.lock().unwrap();
             // Re-read after a new sequential publication raced the
             // first lookup; only a positively missing old byte
             // can be treated as an eviction.
-            if s.frontier > pos && cache.read(pos, &mut buf[..1]) != 0 {
+            if s.frontier > pos
+                && (file.is_some() && !s.failed || cache.read(pos, &mut buf[..1]) != 0)
+            {
                 drop(s);
                 continue;
             }
@@ -2029,7 +2318,9 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             break;
         }
         pos += len as u64;
-        cache.delivered(pos);
+        if file.is_none() {
+            cache.delivered(pos);
+        }
         let mut s = state.0.lock().unwrap();
         // Consuming a far sparse range must not make the original
         // sequential producer download all skipped bytes.

@@ -502,6 +502,7 @@ class Window:public QMainWindow{
 
  QHash<QByteArray,QString> properties;
  QJsonArray tracksSnapshot,playlistSnapshot;
+ QPointer<QListWidget> queueList;
  uint64_t tracksRevision=0,playlistRevision=0;
  quint64 loadedSerial=0;
  QString get(const char* k){if(QByteArray(k)=="art-url")return artPath;
@@ -898,11 +899,25 @@ class Window:public QMainWindow{
  void paste(){
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Open URLs"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();open(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,QCursor::pos());text->setFocus();
  }
+ void refreshQueue(){
+  if(!queueList)return;
+  queueList->clear();
+  for(const auto& entry:playlistSnapshot){
+   const auto obj=entry.toObject();
+   const auto path=obj.value("filename").toString();
+   auto title=obj.value("title").toString();
+   if(title.isEmpty())title=path;
+   if(obj.value("provisional").toBool())title+=tr(" (ZIP CRC pending)");
+   auto* row=new QListWidgetItem(title,queueList);
+   row->setData(Qt::UserRole,path);
+  }
+  queueList->setCurrentRow(get("playlist-pos").toInt());
+ }
  void queue(){
   if(inlinePopup&&inlinePopup->property("queue").toBool()){closeInline();return;}
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("queue",true);auto layout=new QVBoxLayout(pop);layout->addWidget(new QLabel("Queue"));auto list=new QListWidget;list->setMinimumSize(340,180);layout->addWidget(list);
-  for(auto entry:playlistSnapshot){auto obj=entry.toObject();auto title=obj.value("title").toString();if(title.isEmpty())title=obj.value("filename").toString();list->addItem(title);}
-  list->setCurrentRow(get("playlist-pos").toInt());connect(list,&QListWidget::itemClicked,pop,[this,list](QListWidgetItem* item){cmd("playlist-play-index",QString::number(list->row(item)));closeInline();});placePopup(pop,queueButton?queueButton->mapToGlobal(QPoint(queueButton->width()/2,0)):QCursor::pos());
+  queueList=list;refreshQueue();
+  connect(list,&QListWidget::itemClicked,pop,[this,list](QListWidgetItem* item){cmd("playlist-play-index",QString::number(list->row(item)),item->data(Qt::UserRole).toString());closeInline();});placePopup(pop,queueButton?queueButton->mapToGlobal(QPoint(queueButton->width()/2,0)):QCursor::pos());
  }
  void adjustments(){
   if(effectPopup){closeInline();return;}
@@ -948,7 +963,7 @@ class Window:public QMainWindow{
     tracksSnapshot=tracks.toArray();tracksRevision=uint64_t(snapshot.value("tracks_revision").toInteger());
    }
    if(auto list=snapshot.value("playlist");list.isArray()){
-    playlistSnapshot=list.toArray();playlistRevision=uint64_t(snapshot.value("playlist_revision").toInteger());
+    playlistSnapshot=list.toArray();playlistRevision=uint64_t(snapshot.value("playlist_revision").toInteger());refreshQueue();
    }
    const auto serial=quint64(snapshot.value("serial").toInteger());
    if(serial&&serial!=loadedSerial){stopScrub(false);loadedSerial=serial;reveal();my_loaded(p);if(video)video->resetAmbient();setSubtitleDelay(0);setAudioDelay(0);cmd("set","sub-scale",QString::number(subtitleScale));lastSubPos=-1;positionBar();}
@@ -996,10 +1011,12 @@ class Window:public QMainWindow{
    }
   }else if(cacheMode=="adaptive")cacheText="No MyVid RAM cache for this adaptive stream";
   else if(cacheMode=="direct")cacheText="No MyVid RAM cache for this source";
+  else if(cacheMode=="zip-temp")cacheText=tr("Playing from one temporary extracted ZIP member");
   seek->setCacheHint(cacheText);
   if(status->toolTip()!=cacheText)status->setToolTip(cacheText);
   if(!volumeIntent.isValid()||volumeIntent.elapsed()>300){QSignalBlocker b(volume);volume->setValue(int(get("volume").toDouble()));volume->setToolTip(QString("Volume: %1%").arg(volume->value()));}
-  const auto state=msg.isEmpty()?(scrubTicket?QString("Previewing…"):requestedSeekTicket?QString("Seeking…"):
+  const auto state=msg.isEmpty()?(get("archive-crc-pending")=="yes"?tr("ZIP preview · CRC pending"):
+      scrubTicket?QString("Previewing…"):requestedSeekTicket?QString("Seeking…"):
       get("hwdec-current")+"  "+QString::number(speedTenths/10.0,'f',1)+"x"):msg;
   if(status->text()!=state)status->setText(state);
   if(mediaBus)mediaBus->publish();

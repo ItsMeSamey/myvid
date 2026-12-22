@@ -1258,3 +1258,226 @@ fn snapshot_delta_round_trips_live_playlist_clear_and_reopen() {
 
 #[path = "network_origin.rs"]
 mod network_origin;
+
+struct HeldZip {
+    url: String,
+    release: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl HeldZip {
+    // A valid fast-start MP4 followed by a free box gives a large known ZIP
+    // member but a small deterministic playable prefix. Files and threads
+    // are private; no persistent app cache, hardware decoder or desktop.
+    fn new(fixtures: &Fixtures, clip: &Path, corrupt: bool) -> Self {
+        let source = fixtures.0.join("stored.zip");
+        let result = Command::new("python")
+            .args([
+                "-c",
+                r#"
+import struct, sys, zipfile
+clip=open(sys.argv[1],'rb').read()
+free=10*1024*1024
+with zipfile.ZipFile(sys.argv[2],'w',compression=zipfile.ZIP_STORED) as z:
+    with z.open('preview.mp4','w') as member:
+        member.write(clip+struct.pack('>I4s',free,b'free'))
+        rest=free-8
+        while rest:
+            chunk=min(rest,64*1024);member.write(bytes(chunk));rest-=chunk
+"#,
+            ])
+            .arg(clip)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(result.success());
+        let mut zip = std::fs::read(source).unwrap();
+        let split = clip.metadata().unwrap().len() as usize + (64 << 10);
+        if corrupt {
+            let last = zip.len() - 256;
+            zip[last] ^= 1;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/preview.zip", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (release, ready) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + TIMEOUT;
+            let mut origin = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => return,
+                }
+            };
+            origin
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            origin
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while request.len() < 16384 && !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                if origin.read_exact(&mut byte).is_err() {
+                    return;
+                }
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /preview.zip HTTP/"));
+            write!(
+                origin,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                zip.len()
+            )
+            .unwrap();
+            if origin.write_all(&zip[..split]).is_ok()
+                && ready.recv_timeout(TIMEOUT + Duration::from_secs(3)).is_ok()
+            {
+                let _ = origin.write_all(&zip[split..]);
+            }
+        });
+        Self {
+            url,
+            release: Some(release),
+            worker: Some(worker),
+        }
+    }
+    fn finish(&mut self) {
+        if let Some(sender) = self.release.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+impl Drop for HeldZip {
+    fn drop(&mut self) {
+        self.release.take();
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
+}
+fn zip_preview_fixture(fixtures: &Fixtures) -> PathBuf {
+    let file = fixtures.0.join("source.mp4");
+    fixtures.ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=24",
+        "-t",
+        "2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "1",
+        "-movflags",
+        "+faststart",
+        file.to_str().unwrap(),
+    ]);
+    file
+}
+
+#[test]
+#[ignore = "requires private muted audio and headless sandbox"]
+fn checked_zip_preview_decodes_before_origin_finishes_and_promotes_without_reopen() {
+    secure_test_audio();
+    let files = Fixtures::new();
+    let clip = zip_preview_fixture(&files);
+    let mut origin = HeldZip::new(&files, &clip, false);
+    let player = Player::new();
+    player.open(&origin.url);
+    let provisional = player.wait("real decoded ZIP preview while origin is withheld", |s| {
+        s["playlist"][0]["provisional"] == true
+            && prop(s, "archive-crc-pending") == "yes"
+            && count(s, "decoded-video-frames") > 2
+    });
+    let path = prop(&provisional, "path").to_owned();
+    assert!(path.starts_with("http://127.0.0.1:"));
+    origin.finish();
+    let verified = player.wait("confirmed preview without changing row source", |s| {
+        s["playlist"][0]["filename"] == path && s["playlist"][0]["provisional"].is_null()
+            && prop(s, "archive-crc-pending").is_empty()
+    });
+    assert_eq!(serial(&provisional), serial(&verified));
+    let with_cache = player.wait("ZIP-specific cache diagnostic", |s| {
+        prop(s, "cache-kind") == "zip-temp"
+    });
+    assert!(prop(&with_cache, "cache-source-valid-bytes").is_empty());
+}
+
+#[test]
+#[ignore = "requires private muted audio and headless sandbox"]
+fn bad_zip_crc_revokes_only_the_exact_preview_then_plays_next_item() {
+    secure_test_audio();
+    let files = Fixtures::new();
+    let clip = zip_preview_fixture(&files);
+    let mut origin = HeldZip::new(&files, &clip, true);
+    let player = Player::new();
+    player.open(&format!(
+        "{}
+{}",
+        origin.url,
+        clip.display()
+    ));
+    let provisional = player.wait("real decoded ZIP preview before bad final CRC", |s| {
+        s["playlist"][0]["provisional"] == true
+            && prop(s, "archive-crc-pending") == "yes"
+            && count(s, "decoded-video-frames") > 2
+    });
+    let old = prop(&provisional, "path").to_owned();
+    origin.finish();
+    let recovered = player.wait("next valid local row replaces corrupt preview", |s| {
+        prop(s, "path") == clip.to_str().unwrap() && count(s, "decoded-video-frames") > 0
+    });
+    let rows = recovered["playlist"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["filename"], clip.to_str().unwrap());
+    assert!(rows.iter().all(|row| row["filename"] != old));
+    assert!(prop(&recovered, "archive-crc-pending").is_empty());
+}
+
+#[test]
+#[ignore = "requires private muted audio and headless sandbox"]
+fn replacing_held_zip_preview_cancels_its_epoch_and_cleans_temp_member() {
+    secure_test_audio();
+    let files = Fixtures::new();
+    let clip = zip_preview_fixture(&files);
+    let mut origin = HeldZip::new(&files, &clip, false);
+    let player = Player::new();
+    player.open(&origin.url);
+    let provisional = player.wait("real held preview", |s| {
+        s["playlist"][0]["provisional"] == true
+            && prop(s, "archive-crc-pending") == "yes"
+            && count(s, "decoded-video-frames") > 2
+    });
+    let old = prop(&provisional, "path").to_owned();
+    let cache = super::cache_root();
+    assert!(cache.read_dir().unwrap().any(|entry| entry.is_ok()));
+    player.open(clip.to_str().unwrap());
+    let local = player.wait("replacement local frames", |s| {
+        prop(s, "path") == clip.to_str().unwrap() && count(s, "decoded-video-frames") > 0
+    });
+    origin.finish(); // The superseded ZIP can no longer promote even if the origin sends its tail.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "superseded preview temp directory leaked"
+        );
+        if cache.read_dir().unwrap().next().is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let current = player.snapshot();
+    assert_eq!(serial(&current), serial(&local));
+    assert_eq!(current["playlist"].as_array().unwrap().len(), 1);
+    assert_ne!(current["playlist"][0]["filename"], old);
+    assert!(prop(&current, "archive-crc-pending").is_empty());
+}

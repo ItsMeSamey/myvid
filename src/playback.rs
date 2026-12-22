@@ -1101,9 +1101,18 @@ impl Playback {
         self.epoch = epoch;
     }
     pub fn add(&mut self, path: &str, name: &str, append: bool, direct: bool) {
+        self.add_entry(path, name, append, direct, false);
+    }
+
+    pub(crate) fn add_archive_preview(&mut self, path: &str, name: &str, append: bool) {
+        self.add_entry(path, name, append, false, true);
+    }
+
+    fn add_entry(&mut self, path: &str, name: &str, append: bool, direct: bool, provisional: bool) {
         let row = PlaylistRow {
             name: name.into(),
             path: path.into(),
+            provisional,
         };
         if append {
             self.playlist.push(row.clone());
@@ -1122,6 +1131,55 @@ impl Playback {
             self.load_index(0);
         }
     }
+    pub(crate) fn source_current(&self) -> bool {
+        self.revision.load(Ordering::Acquire) == self.epoch
+    }
+
+    pub(crate) fn drained_archive_preview(&self) -> Option<&str> {
+        if !self.ended || !self.source_current() {
+            return None;
+        }
+        self.list
+            .get(self.index)
+            .filter(|item| item.row.provisional)
+            .map(|item| &*item.row.path)
+    }
+
+    pub(crate) fn promote_archive_preview(&mut self, path: &str) {
+        if let Some((i, item)) = self
+            .list
+            .iter_mut()
+            .enumerate()
+            .find(|(_, item)| item.row.provisional && &*item.row.path == path)
+        {
+            item.row.provisional = false;
+            self.playlist.replace_at(i, item.row.clone());
+        }
+    }
+
+    pub(crate) fn revoke_archive_preview(&mut self, path: &str, follow: bool) {
+        let Some(removed) = self
+            .list
+            .iter()
+            .position(|item| item.row.provisional && &*item.row.path == path)
+        else {
+            return;
+        };
+        let was_active = self.index == removed;
+        if was_active {
+            self.stop();
+        }
+        self.list.remove(removed);
+        self.playlist.remove(removed);
+        if was_active && follow && removed < self.list.len() && self.source_current() {
+            self.load_index(removed);
+        } else if removed < self.index {
+            self.index -= 1;
+        } else if was_active {
+            self.index = removed.min(self.list.len().saturating_sub(1));
+        }
+    }
+
     pub fn load_index(&mut self, index: usize) {
         if index >= self.list.len() {
             return;
@@ -1585,8 +1643,16 @@ impl Playback {
                 }
             }
             "playlist-play-index" => {
-                if let Ok(i) = b.parse() {
-                    self.load_index(i)
+                if let Ok(i) = b.parse::<usize>() {
+                    // A CRC failure may remove a visible index before the
+                    // queued click arrives. Do not select a different row.
+                    if self
+                        .list
+                        .get(i)
+                        .is_some_and(|entry| c.is_empty() || &*entry.row.path == c)
+                    {
+                        self.load_index(i);
+                    }
                 }
             }
             "seek" => {
@@ -2541,6 +2607,15 @@ impl Playback {
             self.decoded_audio_frames.to_string(),
         );
         p.insert("path".into(), self.subtitle_path());
+        if self.file.is_some()
+            && self.source_current()
+            && self
+                .list
+                .get(self.index)
+                .is_some_and(|item| item.row.provisional)
+        {
+            p.insert("archive-crc-pending".into(), "yes".into());
+        }
         if let Some(f) = self.file.as_ref() {
             p.insert("duration".into(), f.duration.to_string());
             p.insert("media-title".into(), f.title.clone());

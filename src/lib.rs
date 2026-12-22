@@ -42,6 +42,7 @@ impl Drop for TempLease {
 }
 struct Adapter {
     streams: std::sync::Arc<std::sync::Mutex<Vec<transport::Progressive>>>,
+    epoch: u64,
     rx: Receiver<String>,
     _temp: Arc<TempLease>,
     cancelled: Arc<AtomicBool>,
@@ -57,6 +58,7 @@ struct Player {
     adapter: Option<Adapter>,
     status: String,
     pending: Vec<String>,
+    provisional: std::collections::HashMap<String, u64>,
     names: std::collections::HashMap<String, String>,
     subtitles: std::collections::HashMap<String, Vec<String>>,
     loaded_subs: std::collections::HashSet<String>,
@@ -140,6 +142,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             adapter: None,
             status: String::new(),
             pending: vec![],
+            provisional: Default::default(),
             names: Default::default(),
             subtitles: Default::default(),
             loaded_subs: Default::default(),
@@ -159,7 +162,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 Ok(Work::Command(a, b, c, epoch)) => {
                     if let Some(epoch) = epoch {
                         p.engine.set_epoch(epoch);
-                        p.adapter = None;
+                        retire_adapter(&mut p);
                     }
                     if let Err(e) = p.engine.command(&a, &b, &c) {
                         p.engine.status = format!("Playback command failed: {e}");
@@ -204,6 +207,17 @@ pub extern "C" fn my_new() -> *mut c_void {
                 let _interrupt = out_seeks.enable_io();
                 if let Err(e) = p.engine.pump() {
                     p.engine.playback_error(e);
+                }
+            }
+            // Demuxers may legitimately finish without consuming trailing padding.
+            // This grants only extraction demand, never verification authority.
+            if let Some(path) = p.engine.drained_archive_preview() {
+                if let Some(adapter) = &p.adapter {
+                    if let Ok(streams) = adapter.streams.try_lock() {
+                        if let Some(stream) = streams.iter().find(|stream| stream.url == path) {
+                            stream.finish_consumed_zip_preview();
+                        }
+                    }
                 }
             }
             if let Some(waker) = display_waker.as_mut() {
@@ -542,6 +556,17 @@ impl ArchiveEntries {
         tx: &SyncSender<String>,
         cancelled: &AtomicBool,
     ) -> Result<(), String> {
+        self.publish_identity(name, path, tx, cancelled, None)
+    }
+
+    fn publish_identity(
+        &mut self,
+        name: &str,
+        path: &std::path::Path,
+        tx: &SyncSender<String>,
+        cancelled: &AtomicBool,
+        preview: Option<u64>,
+    ) -> Result<(), String> {
         // A pathological archive can make thousands of stems overlap. Preserve
         // normal dotted language-suffix matches without quadratic fanout.
         const MAX_SUBTITLE_LINKS: usize = 8192;
@@ -550,7 +575,7 @@ impl ArchiveEntries {
             return if archive_subtitle(name) {
                 Ok(())
             } else {
-                send(serde_json::json!({"url":path,"name":name}))
+                send(serde_json::json!({"url":path,"name":name,"zip-preview":preview}))
             };
         }
         let lower = name.to_ascii_lowercase();
@@ -588,7 +613,7 @@ impl ArchiveEntries {
             }
             self.subtitles.entry(lower).or_default().push(item);
         } else {
-            send(serde_json::json!({"url":path,"name":name}))?;
+            send(serde_json::json!({"url":path,"name":name,"zip-preview":preview}))?;
             let stem = lower
                 .rsplit_once('.')
                 .map_or(lower.as_str(), |(stem, _)| stem);
@@ -616,9 +641,38 @@ impl ArchiveEntries {
     }
 }
 
+fn revoke_preview(p: &mut Player, url: &str, epoch: u64, follow: bool) -> bool {
+    if p.provisional.get(url) != Some(&epoch) {
+        return false;
+    }
+    p.provisional.remove(url);
+    p.pending.retain(|entry| entry != url);
+    p.names.remove(url);
+    p.subtitles.remove(url);
+    if p.loaded_path == url {
+        p.loaded_subs.clear();
+    }
+    p.engine.revoke_archive_preview(url, follow);
+    true
+}
+
+fn retire_adapter(p: &mut Player) {
+    if let Some(adapter) = p.adapter.take() {
+        drop(adapter);
+    }
+    while let Some((url, epoch)) = p
+        .provisional
+        .iter()
+        .next()
+        .map(|(url, &epoch)| (url.clone(), epoch))
+    {
+        revoke_preview(p, &url, epoch, false);
+    }
+}
+
 fn open_player(p: &mut Player, raw: &str, _forward: bool) {
     p.engine.stop();
-    p.adapter = None;
+    retire_adapter(p);
     p.pending.clear();
     p.names.clear();
     p.subtitles.clear();
@@ -658,6 +712,7 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
     ));
     {
         let (tx, rx) = mpsc::sync_channel(adapter_notices::BATCH);
+        let epoch = p.engine.source_epoch();
         let temp = Arc::new(TempLease(temp));
         let directory = temp.clone();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -699,39 +754,79 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
                     }
                     continue;
                 }
-                let mut published = ArchiveEntries::default();
+                let published = std::cell::RefCell::new(ArchiveEntries::default());
+                let revoked = std::cell::Cell::new(false);
                 let extract_root = root.join(i.to_string());
-                let opened = if remote {
-                    // Stream completed entries in archive order. Match an
-                    // associated subtitle in either arrival order. A failed
-                    // tail cannot replay the HTTP object or an earlier entry.
+                let announce = |name: &str, path: &std::path::Path| {
+                    published.borrow_mut().publish(name, path, &tx, &cancel)
+                };
+                const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+                let opened = if remote && i == 0 {
+                    // Only the archive that can start immediately may throttle
+                    // extraction on active playback. Later queued URLs stay CRC-first.
+                    transport::extract_remote_with_preview(
+                        url,
+                        &extract_root,
+                        &cancel,
+                        ARCHIVE_BYTES,
+                        directory.clone(),
+                        announce,
+                        |event| {
+                            use transport::ZipPreviewEvent::*;
+                            match event {
+                                Started { name, stream } => {
+                                    published.borrow_mut().publish_identity(
+                                        name,
+                                        std::path::Path::new(&stream.url),
+                                        &tx,
+                                        &cancel,
+                                        Some(epoch),
+                                    )?;
+                                    let mut streams = active.lock().unwrap();
+                                    if cancel.load(Ordering::Acquire) {
+                                        return Err("Archive was superseded".into());
+                                    }
+                                    streams.push(stream);
+                                    Ok(())
+                                }
+                                Verified { url, .. } => {
+                                    send(serde_json::json!({"zip-verified":url,"epoch":epoch}))
+                                }
+                                Revoked { url } => {
+                                    active.lock().unwrap().retain(|stream| stream.url != url);
+                                    revoked.set(true);
+                                    send(serde_json::json!({"zip-revoked":url,"epoch":epoch}))
+                                }
+                            }
+                        },
+                    )
+                } else if remote {
                     transport::extract_remote_streaming(
                         url,
                         &extract_root,
                         &cancel,
-                        16 * 1024 * 1024 * 1024,
-                        |name, path| published.publish(name, path, &tx, &cancel),
+                        ARCHIVE_BYTES,
+                        announce,
                     )
-                    .map(|_| ())
                 } else {
                     transport::extract_local_streaming(
                         std::path::Path::new(url),
                         &extract_root,
                         0,
                         &cancel,
-                        16 * 1024 * 1024 * 1024,
-                        |name, path| published.publish(name, path, &tx, &cancel),
+                        ARCHIVE_BYTES,
+                        announce,
                     )
-                    .map(|_| ())
                 };
                 if let Err(e) = opened {
-                    if !cancel.load(Ordering::Acquire) {
+                    if !cancel.load(Ordering::Acquire) && !revoked.get() {
                         let _ = send(serde_json::json!({"error":e}));
                     }
                 }
             }
         });
         p.adapter = Some(Adapter {
+            epoch,
             rx,
             _temp: temp,
             streams,
@@ -776,6 +871,13 @@ pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
     .into_raw()
 }
 fn poll_player(p: &mut Player) {
+    let Some(epoch) = p.adapter.as_ref().map(|adapter| adapter.epoch) else {
+        return;
+    };
+    if p.engine.source_epoch() != epoch || !p.engine.source_current() {
+        retire_adapter(p);
+        return;
+    }
     let mut done = false;
     let messages: Vec<_> = p
         .adapter
@@ -783,18 +885,40 @@ fn poll_player(p: &mut Player) {
         .map(|a| a.rx.try_iter().take(adapter_notices::BATCH).collect())
         .unwrap_or_default();
     for line in messages {
+        if !p.engine.source_current() {
+            retire_adapter(p);
+            return;
+        }
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             if let Some(url) = v["url"].as_str() {
                 let name = v["name"].as_str().unwrap_or(url);
+                if let Some(candidate_epoch) = v["zip-preview"].as_u64() {
+                    if candidate_epoch != epoch || p.pending.iter().any(|item| item == url) {
+                        continue;
+                    }
+                    p.provisional.insert(url.into(), epoch);
+                    p.engine
+                        .add_archive_preview(url, name, !p.pending.is_empty());
+                } else {
+                    p.engine.add(
+                        url,
+                        name,
+                        !p.pending.is_empty(),
+                        v["direct"].as_bool().unwrap_or(false),
+                    );
+                }
                 p.names.insert(url.into(), name.into());
-                p.engine.add(
-                    url,
-                    name,
-                    !p.pending.is_empty(),
-                    v["direct"].as_bool().unwrap_or(false),
-                );
                 p.pending.push(url.into());
                 p.status.clear();
+            } else if let Some(url) = v["zip-verified"].as_str() {
+                if v["epoch"].as_u64() == Some(epoch) && p.provisional.get(url) == Some(&epoch) {
+                    p.provisional.remove(url);
+                    p.engine.promote_archive_preview(url);
+                }
+            } else if let Some(url) = v["zip-revoked"].as_str() {
+                if v["epoch"].as_u64() == Some(epoch) && revoke_preview(p, url, epoch, true) {
+                    p.status = "ZIP member failed verification; preview stopped".into();
+                }
             } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {
                 p.subtitles
                     .entry(media.into())
@@ -809,7 +933,7 @@ fn poll_player(p: &mut Player) {
         }
     }
     if done {
-        p.adapter = None;
+        retire_adapter(p);
     }
 }
 #[cfg(test)]

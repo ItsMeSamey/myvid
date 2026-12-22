@@ -18,6 +18,7 @@ enum View {
     None,
     Direct,
     Adaptive,
+    ExtractedZip,
     Ram(Option<CacheStats>),
 }
 
@@ -48,7 +49,11 @@ impl CacheView {
             if let Some(streams) = streams {
                 if let Ok(streams) = streams.try_lock() {
                     self.view = if let Some(stream) = streams.iter().find(|s| s.url == path) {
-                        View::Ram(stream.cache_stats())
+                        if stream.extracted_zip() {
+                            View::ExtractedZip
+                        } else {
+                            View::Ram(stream.cache_stats())
+                        }
                     } else if http && is_adaptive_manifest(path) {
                         View::Adaptive
                     } else if http {
@@ -77,6 +82,7 @@ impl View {
             Self::None => return,
             Self::Direct => "direct",
             Self::Adaptive => "adaptive",
+            Self::ExtractedZip => "zip-temp",
             Self::Ram(_) => "ram",
         };
         out.insert("cache-kind".into(), label.into());
