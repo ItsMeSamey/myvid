@@ -1,34 +1,24 @@
-#[cfg(feature = "native-decoder")]
 mod cuda_gl;
-#[cfg(feature = "native-decoder")]
 mod native;
-#[cfg(feature = "native-decoder")]
 mod native_bridge;
+mod playback;
 mod transport;
+use playback::{Bitmaps, Frames, Playback, Snapshot};
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
     process::{Command, Stdio},
     ptr,
     sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-type Handle = *mut c_void;
-#[link(name = "mpv")]
-extern "C" {
-    fn mpv_create() -> Handle;
-    fn mpv_initialize(h: Handle) -> c_int;
-    fn mpv_set_option_string(h: Handle, k: *const c_char, v: *const c_char) -> c_int;
-    fn mpv_command_async(h: Handle, id: u64, args: *const *const c_char) -> c_int;
-    fn mpv_command(h: Handle, args: *const *const c_char) -> c_int;
-    fn mpv_get_property_string(h: Handle, k: *const c_char) -> *mut c_char;
-    fn mpv_free(p: *mut c_void);
-    fn mpv_terminate_destroy(h: Handle);
-}
 fn cs(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap()
 }
@@ -38,43 +28,26 @@ fn input(p: *const c_char) -> String {
     }
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
-fn opt(h: Handle, k: &str, v: &str) {
-    unsafe {
-        mpv_set_option_string(h, cs(k).as_ptr(), cs(v).as_ptr());
-    }
-}
-fn command(h: Handle, args: &[&str]) -> i32 {
-    let a: Vec<_> = args.iter().map(|s| cs(s)).collect();
-    let p: Vec<_> = a
-        .iter()
-        .map(|s| s.as_ptr())
-        .chain(std::iter::once(ptr::null()))
-        .collect();
-    unsafe { mpv_command(h, p.as_ptr()) }
-}
-fn prop(h: Handle, k: &str) -> String {
-    unsafe {
-        let p = mpv_get_property_string(h, cs(k).as_ptr());
-        let s = input(p);
-        if !p.is_null() {
-            mpv_free(p.cast())
-        }
-        s
+struct TempLease(std::path::PathBuf);
+impl Drop for TempLease {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 struct Adapter {
     streams: std::sync::Arc<std::sync::Mutex<Vec<transport::Progressive>>>,
     rx: Receiver<String>,
-    temp: std::path::PathBuf,
+    _temp: Arc<TempLease>,
+    cancelled: Arc<AtomicBool>,
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         self.streams.lock().unwrap().clear();
-        let _ = std::fs::remove_dir_all(&self.temp);
     }
 }
 struct Player {
-    h: Handle,
+    engine: Playback,
     adapter: Option<Adapter>,
     status: String,
     pending: Vec<String>,
@@ -84,160 +57,234 @@ struct Player {
     loaded_path: String,
 }
 enum Work {
-    Open(String, bool),
-    Loaded,
+    Open(String, bool, u64),
+    Command(String, String, String, Option<u64>),
+    Loaded(u64),
     Stop,
 }
 struct Frontend {
-    h: Handle,
+    frames: Frames,
+    bitmaps: Bitmaps,
+    present_revision: Arc<AtomicU64>,
+    revision: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    force_rgba: Arc<AtomicBool>,
     tx: Sender<Work>,
-    snapshot: Arc<Mutex<(String, String)>>,
+    snapshot: Arc<Mutex<Snapshot>>,
     worker: Option<thread::JoinHandle<()>>,
+    display_events: Option<UnixStream>,
 }
-fn frontend<'a>(p: *mut c_void) -> &'a Frontend {
-    unsafe { &*p.cast::<Frontend>() }
+fn frontend<'a>(p: *mut c_void) -> Option<&'a Frontend> {
+    unsafe { p.cast::<Frontend>().as_ref() }
 }
-// The worker owns all mutable stream state. libmpv handles are thread-safe.
-unsafe impl Send for Player {}
-
 #[no_mangle]
 pub extern "C" fn my_new() -> *mut c_void {
-    let h = unsafe { mpv_create() };
-    if h.is_null() {
-        return ptr::null_mut();
-    }
-    for (k, v) in [
-        ("config", "no"),
-        ("vo", "libmpv"),
-        ("hwdec", "auto-safe"),
-        ("gpu-hwdec-interop", "auto"),
-        ("audio-pitch-correction", "yes"),
-        ("volume-max", "200"),
-        ("cache", "auto"),
-        ("demuxer-max-bytes", "32MiB"),
-        ("demuxer-max-back-bytes", "8MiB"),
-        ("demuxer-readahead-secs", "12"),
-        ("vd-lavc-threads", "2"),
-        ("hwdec-extra-frames", "2"),
-        ("sub-auto", "fuzzy"),
-        ("keep-open", "yes"),
-        ("idle", "yes"),
-        ("terminal", "no"),
-        ("ytdl", "no"),
-        ("scale", "bilinear"),
-        ("dscale", "bilinear"),
-        ("cscale", "bilinear"),
-    ] {
-        opt(h, k, v);
-    }
-    if std::env::var_os("MYVID_QUIET_TEST").is_some() {
-        opt(h, "volume", "5");
-        opt(h, "ao", "null");
-    }
-    if std::env::var_os("MYVID_HEADLESS_TEST").is_some() {
-        opt(h, "vo", "null");
-        opt(h, "ao", "null");
-        opt(h, "hwdec", "no");
-    }
-    if let Ok(hwdec) = std::env::var("MYVID_HWDEC") {
-        opt(h, "hwdec", &hwdec);
-    }
-    if unsafe { mpv_initialize(h) } < 0 {
-        unsafe { mpv_terminate_destroy(h) };
-        return ptr::null_mut();
-    }
-    let mut state = Player {
-        h,
-        adapter: None,
-        status: String::new(),
-        pending: vec![],
-        names: Default::default(),
-        subtitles: Default::default(),
-        loaded_subs: Default::default(),
-        loaded_path: String::new(),
-    };
     let (tx, rx) = mpsc::channel();
-    let snapshot = Arc::new(Mutex::new((String::new(), String::new())));
-    let output = snapshot.clone();
+    let (display_events, mut display_waker) = if std::env::var_os("MYVID_HEADLESS_TEST").is_none() {
+        UnixStream::pair()
+            .ok()
+            .filter(|(reader, writer)| {
+                reader.set_nonblocking(true).is_ok() && writer.set_nonblocking(true).is_ok()
+            })
+            .map_or((None, None), |(reader, writer)| {
+                (Some(reader), Some(writer))
+            })
+    } else {
+        (None, None)
+    };
+    let frames: Frames = Default::default();
+    let bitmaps: Bitmaps = Default::default();
+    let out_bitmaps = bitmaps.clone();
+    let present_revision = Arc::new(AtomicU64::new(0));
+    let out_present_revision = present_revision.clone();
+    let revision = Arc::new(AtomicU64::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let out_shutdown = shutdown.clone();
+    let force_rgba = Arc::new(AtomicBool::new(false));
+    let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+    let (out_frames, out_revision, out_rgba, output) = (
+        frames.clone(),
+        revision.clone(),
+        force_rgba.clone(),
+        snapshot.clone(),
+    );
     let worker = thread::spawn(move || {
-        loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(Work::Open(raw, forward)) => open_player(&mut state, &raw, forward),
-                Ok(Work::Loaded) => loaded_player(&mut state),
+        let mut p = Player {
+            engine: Playback::new(
+                out_frames,
+                out_bitmaps,
+                out_present_revision,
+                out_revision,
+                out_rgba,
+            ),
+            adapter: None,
+            status: String::new(),
+            pending: vec![],
+            names: Default::default(),
+            subtitles: Default::default(),
+            loaded_subs: Default::default(),
+            loaded_path: String::new(),
+        };
+        let mut last_snapshot = Instant::now() - Duration::from_secs(1);
+        let mut display_activity = p.engine.display_activity();
+        while !out_shutdown.load(Ordering::Acquire) {
+            let changed = match rx.recv_timeout(Duration::from_millis(p.engine.pump_interval())) {
+                Ok(Work::Open(raw, forward, epoch)) => {
+                    p.engine.set_epoch(epoch);
+                    open_player(&mut p, &raw, forward);
+                    true
+                }
+                Ok(Work::Command(a, b, c, epoch)) => {
+                    if let Some(epoch) = epoch {
+                        p.engine.set_epoch(epoch);
+                        p.adapter = None;
+                    }
+                    if let Err(e) = p.engine.command(&a, &b, &c) {
+                        p.engine.status = format!("Playback command failed: {e}");
+                    }
+                    true
+                }
+                Ok(Work::Loaded(serial)) => {
+                    if serial == p.engine.serial {
+                        attach_subs(&mut p);
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Ok(Work::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+            };
+            poll_player(&mut p);
+            if let Err(e) = p.engine.pump() {
+                p.engine.playback_error(e);
             }
-            poll_player(&mut state);
-            let source = state
-                .names
-                .get(&state.loaded_path)
-                .unwrap_or(&state.loaded_path)
-                .clone();
-            if let Ok(mut out) = output.lock() {
-                *out = (state.status.clone(), source);
+            if let Some(waker) = display_waker.as_mut() {
+                let latest = p.engine.display_activity();
+                if latest != display_activity {
+                    display_activity = latest;
+                    // A full nonblocking readiness socket is already readable.
+                    if waker
+                        .write(&[1])
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+                    {
+                        let _ = waker.write(&[1]);
+                    }
+                }
+            }
+            let path = p.engine.subtitle_path();
+            if path != p.loaded_path {
+                p.loaded_path = path;
+                p.loaded_subs.clear();
+                attach_subs(&mut p);
+            }
+            if changed || last_snapshot.elapsed() >= Duration::from_millis(35) {
+                let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
+                if let Ok(mut out) = output.lock() {
+                    p.engine.fill(&mut out, &p.status, source);
+                }
+                last_snapshot = Instant::now();
             }
         }
-        drop(state);
+        p.engine.stop();
     });
     Box::into_raw(Box::new(Frontend {
-        h,
+        frames,
+        bitmaps,
+        present_revision,
+        revision,
+        shutdown,
+        force_rgba,
         tx,
         snapshot,
         worker: Some(worker),
+        display_events,
     }))
     .cast()
 }
 #[no_mangle]
-pub extern "C" fn my_handle(p: *mut c_void) -> Handle {
-    frontend(p).h
+pub extern "C" fn my_display_fd(p: *mut c_void) -> c_int {
+    frontend(p)
+        .and_then(|front| front.display_events.as_ref())
+        .map_or(-1, AsRawFd::as_raw_fd)
+}
+#[no_mangle]
+pub extern "C" fn my_display_drain(p: *mut c_void) {
+    let Some(mut reader) = frontend(p).and_then(|front| front.display_events.as_ref()) else {
+        return;
+    };
+    let mut pending = [0; 256];
+    // Returning on a short read also bounds dispatcher work during a flood;
+    // unread bytes remain visible to the Qt level-triggered notifier.
+    for _ in 0..4 {
+        if !reader.read(&mut pending).is_ok_and(|n| n == pending.len()) {
+            break;
+        }
+    }
 }
 #[no_mangle]
 pub extern "C" fn my_drop(p: *mut c_void) {
     if !p.is_null() {
         let mut p = unsafe { Box::from_raw(p.cast::<Frontend>()) };
+        p.shutdown.store(true, Ordering::Release);
+        p.revision.fetch_add(1, Ordering::AcqRel);
+        p.present_revision.fetch_add(1, Ordering::AcqRel);
         let _ = p.tx.send(Work::Stop);
+        // FFmpeg/CUDA teardown must complete before process-library unload.
+        // The source interrupt is already visible to any blocked demuxer.
         if let Some(worker) = p.worker.take() {
             let _ = worker.join();
         }
-        unsafe {
-            mpv_terminate_destroy(p.h);
-        }
     }
 }
-
 #[no_mangle]
 pub extern "C" fn my_cmd(
     p: *mut c_void,
     a: *const c_char,
     b: *const c_char,
     c: *const c_char,
-) -> i32 {
+) -> c_int {
+    let Some(p) = frontend(p) else {
+        return -1;
+    };
     let a = input(a);
-    let b = input(b);
-    let c = input(c);
-    let mut args = vec![a.as_str()];
-    if !b.is_empty() {
-        args.push(&b)
-    }
-    if !c.is_empty() {
-        args.push(&c)
-    }
-    let a: Vec<_> = args.iter().map(|s| cs(s)).collect();
-    let ptrs: Vec<_> = a
-        .iter()
-        .map(|s| s.as_ptr())
-        .chain(std::iter::once(ptr::null()))
-        .collect();
-    unsafe { mpv_command_async(frontend(p).h, 0, ptrs.as_ptr()) }
+    let epoch = if a == "stop" {
+        p.present_revision.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut bitmap) = p.bitmaps.lock() {
+            bitmap.take();
+        }
+        Some(p.revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
+    } else {
+        None
+    };
+    p.tx.send(Work::Command(a, input(b), input(c), epoch))
+        .map_or(-1, |_| 0)
 }
 #[no_mangle]
 pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
-    let p = frontend(p);
-    let k = input(k);
-    if k == "subtitle-source" {
-        return cs(&p.snapshot.lock().unwrap().1).into_raw();
-    }
-    cs(&prop(p.h, &k)).into_raw()
+    let Some(p) = frontend(p) else {
+        return cs("").into_raw();
+    };
+    let key = input(k);
+    let Ok(s) = p.snapshot.lock() else {
+        return cs("").into_raw();
+    };
+    cs(if key == "subtitle-source" {
+        &s.source
+    } else {
+        s.properties.get(&key).map_or("", String::as_str)
+    })
+    .into_raw()
+}
+#[no_mangle]
+pub extern "C" fn my_snapshot(p: *mut c_void) -> *mut c_char {
+    let Some(p) = frontend(p) else {
+        return cs("{}").into_raw();
+    };
+    let Ok(s) = p.snapshot.lock() else {
+        return cs("{}").into_raw();
+    };
+    cs(&serde_json::json!({"properties":s.properties,"tracks":s.tracks,"playlist":s.playlist,"serial":s.serial}).to_string()).into_raw()
 }
 #[no_mangle]
 pub extern "C" fn my_free(p: *mut c_char) {
@@ -270,7 +317,14 @@ fn archive(s: &str) -> bool {
 }
 #[no_mangle]
 pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
-    let _ = frontend(p).tx.send(Work::Open(input(raw), forward));
+    if let Some(p) = frontend(p) {
+        p.present_revision.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut bitmap) = p.bitmaps.lock() {
+            bitmap.take();
+        }
+        let epoch = p.revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let _ = p.tx.send(Work::Open(input(raw), forward, epoch));
+    }
 }
 fn cache_root() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("MYVID_CACHE_DIR") {
@@ -281,8 +335,65 @@ fn cache_root() -> std::path::PathBuf {
     }
     std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/myvid")
 }
+fn archive_subtitle(name: &str) -> bool {
+    matches!(
+        name.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "srt" | "ass" | "ssa" | "vtt"
+    )
+}
+
+#[derive(Default)]
+struct ArchiveEntries {
+    media: Vec<(String, std::path::PathBuf)>,
+    subtitles: Vec<(String, std::path::PathBuf)>,
+}
+impl ArchiveEntries {
+    fn publish(
+        &mut self,
+        name: &str,
+        path: &std::path::Path,
+        tx: &Sender<String>,
+    ) -> Result<(), String> {
+        let send = |value: Value| {
+            tx.send(value.to_string())
+                .map_err(|_| "Archive was superseded".to_owned())
+        };
+        let lower = name.to_ascii_lowercase();
+        if archive_subtitle(name) {
+            for (stem, media) in &self.media {
+                if lower
+                    .strip_prefix(stem)
+                    .is_some_and(|tail| tail.starts_with('.'))
+                {
+                    send(serde_json::json!({"media":media,"sub":path}))?;
+                }
+            }
+            self.subtitles.push((lower, path.to_owned()));
+        } else {
+            send(serde_json::json!({"url":path,"name":name}))?;
+            let stem = lower
+                .rsplit_once('.')
+                .map_or(lower.as_str(), |(stem, _)| stem);
+            for (sub, subtitle) in &self.subtitles {
+                if sub
+                    .strip_prefix(stem)
+                    .is_some_and(|tail| tail.starts_with('.'))
+                {
+                    send(serde_json::json!({"media":path,"sub":subtitle}))?;
+                }
+            }
+            self.media.push((stem.to_owned(), path.to_owned()));
+        }
+        Ok(())
+    }
+}
+
 fn open_player(p: &mut Player, raw: &str, forward: bool) {
-    command(p.h, &["stop"]);
+    p.engine.stop();
     p.adapter = None;
     p.pending.clear();
     p.names.clear();
@@ -302,16 +413,15 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         && !urls.iter().any(|s| {
             archive(s)
                 || ((s.starts_with("http://") || s.starts_with("https://"))
-                    && !matches!(
-                        s.split(['?', '#']).next().unwrap_or("").rsplit('.').next(),
-                        Some("m3u8" | "mpd")
-                    ))
+                    && !transport::is_adaptive_manifest(s))
         })
     {
         for (i, s) in urls.iter().enumerate() {
-            command(
-                p.h,
-                &["loadfile", s, if i == 0 { "replace" } else { "append" }],
+            p.engine.add(
+                s,
+                s,
+                i != 0,
+                s.starts_with("http://") || s.starts_with("https://"),
             );
         }
         return;
@@ -330,43 +440,45 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
     }
     {
         let (tx, rx) = mpsc::channel();
-        let root = temp.clone();
+        let temp = Arc::new(TempLease(temp));
+        let directory = temp.clone();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let active = streams.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = cancelled.clone();
         thread::spawn(move || {
+            let root = &directory.0;
             for (i, url) in urls.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
                 let remote = url.starts_with("http://") || url.starts_with("https://");
-                let manifest = matches!(
-                    url.split(['?', '#'])
-                        .next()
-                        .unwrap_or("")
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "m3u8" | "mpd"
-                );
-                let (ranges, remote_zip) = if remote && !manifest {
+                let manifest = transport::is_adaptive_manifest(url);
+                let named_zip = archive(url);
+                let (ranges, remote_zip) = if remote && !manifest && !named_zip {
                     transport::remote_info(url)
                 } else {
                     (true, false)
                 };
-                let zip = archive(url) || remote_zip;
+                let zip = named_zip || remote_zip;
                 if !zip && (!remote || manifest || (!forward && ranges)) {
                     let _ = tx
                         .send(serde_json::json!({"url":url,"name":url,"direct":true}).to_string());
                     continue;
                 }
                 if remote && !zip {
-                    match transport::progressive(
+                    match transport::progressive_with_lease(
                         url.clone(),
                         root.join(format!("download-{i}.media")),
+                        directory.clone(),
                     ) {
                         Ok(stream) => {
                             let _ = tx
                                 .send(serde_json::json!({"url":stream.url,"name":url}).to_string());
-                            active.lock().unwrap().push(stream);
+                            let mut active = active.lock().unwrap();
+                            if !cancel.load(Ordering::Acquire) {
+                                active.push(stream);
+                            }
                         }
                         Err(e) => {
                             let _ = tx.send(serde_json::json!({"error":e}).to_string());
@@ -374,99 +486,65 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                     }
                     continue;
                 }
-                let local = if remote {
-                    let path = root.join(format!(
-                        "download-{i}.{}",
-                        if zip { "zip" } else { "media" }
-                    ));
-                    if let Err(e) = transport::download(url, &path) {
-                        let _ = tx.send(serde_json::json!({"error":e}).to_string());
-                        continue;
-                    }
-                    path
+                let mut published = ArchiveEntries::default();
+                let extract_root = root.join(i.to_string());
+                let opened = if remote {
+                    // Stream completed entries in archive order. Match an
+                    // associated subtitle in either arrival order. A failed
+                    // tail cannot replay the HTTP object or an earlier entry.
+                    transport::extract_remote_streaming(
+                        url,
+                        &extract_root,
+                        &cancel,
+                        16 * 1024 * 1024 * 1024,
+                        |name, path| published.publish(name, path, &tx),
+                    )
+                    .map(|_| ())
                 } else {
-                    std::path::PathBuf::from(url)
-                };
-                if !zip {
-                    let _ = tx.send(serde_json::json!({"url":local,"name":url}).to_string());
-                    continue;
-                }
-                match transport::extract(&local, &root.join(i.to_string()), 0) {
-                    Ok(entries) => {
-                        let is_sub = |n: &str| {
-                            matches!(
-                                n.rsplit('.')
-                                    .next()
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase()
-                                    .as_str(),
-                                "srt" | "ass" | "ssa" | "vtt"
-                            )
-                        };
-                        for (name, path) in &entries {
-                            if is_sub(name) {
-                                continue;
-                            }
-                            let _ =
-                                tx.send(serde_json::json!({"url":path,"name":name}).to_string());
-                            let stem = name
-                                .rsplit_once('.')
-                                .map(|x| x.0)
-                                .unwrap_or(name)
-                                .to_lowercase();
-                            for (sub, subpath) in &entries {
-                                if is_sub(sub)
-                                    && sub.to_lowercase().starts_with(&(stem.clone() + "."))
-                                {
-                                    let _ = tx.send(
-                                        serde_json::json!({"media":path,"sub":subpath}).to_string(),
-                                    );
-                                }
-                            }
+                    transport::extract_cancelled(
+                        std::path::Path::new(url),
+                        &extract_root,
+                        0,
+                        &cancel,
+                    )
+                    .and_then(|entries| {
+                        for (name, path) in entries {
+                            published.publish(&name, &path, &tx)?;
                         }
-                    }
-                    Err(e) => {
+                        Ok(())
+                    })
+                };
+                if let Err(e) = opened {
+                    if !cancel.load(Ordering::Acquire) {
                         let _ = tx.send(serde_json::json!({"error":e}).to_string());
                     }
                 }
             }
         });
-        p.adapter = Some(Adapter { rx, temp, streams });
-        p.status = "Opening archive...".into();
+        p.adapter = Some(Adapter {
+            rx,
+            _temp: temp,
+            streams,
+            cancelled,
+        });
+        p.status = "Opening media...".into();
         return;
     }
 }
 
-fn load(p: &mut Player, url: &str, mode: &str, direct: bool) {
-    if direct && (url.starts_with("http://") || url.starts_with("https://")) {
-        let reconnect="reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=5,reconnect_max_retries=3";
-        let options = format!("stream-lavf-o=%{}%{}", reconnect.len(), reconnect);
-        if command(p.h, &["loadfile", url, mode, "-1", &options]) < 0 {
-            command(p.h, &["loadfile", url, mode]);
-        }
-    } else {
-        command(p.h, &["loadfile", url, mode]);
-    }
-}
 fn attach_subs(p: &mut Player) {
-    let path = prop(p.h, "path");
-    if path.is_empty() || path != p.loaded_path {
+    if p.loaded_path.is_empty() {
         return;
     }
-    if let Some(subs) = p.subtitles.get(&path) {
+    if let Some(subs) = p.subtitles.get(&p.loaded_path) {
         for sub in subs {
             if !p.loaded_subs.contains(sub) {
-                let sid = prop(p.h, "sid");
-                let mode = if sid.is_empty() || sid == "no" {
-                    "select"
-                } else {
-                    "auto"
-                };
-                let rc = command(p.h, &["sub-add", sub, mode]);
-                if rc >= 0 {
+                let no_track = p.engine.properties().get("sid").is_none_or(|s| s == "no");
+                if p.engine
+                    .command("sub-add", sub, if no_track { "select" } else { "auto" })
+                    .is_ok()
+                {
                     p.loaded_subs.insert(sub.clone());
-                } else {
-                    eprintln!("Archive subtitle load failed: {rc}");
                 }
             }
         }
@@ -474,16 +552,18 @@ fn attach_subs(p: &mut Player) {
 }
 #[no_mangle]
 pub extern "C" fn my_loaded(p: *mut c_void) {
-    let _ = frontend(p).tx.send(Work::Loaded);
-}
-fn loaded_player(p: &mut Player) {
-    p.loaded_subs.clear();
-    p.loaded_path = prop(p.h, "path");
-    attach_subs(p);
+    if let Some(p) = frontend(p) {
+        if let Ok(snapshot) = p.snapshot.lock() {
+            let _ = p.tx.send(Work::Loaded(snapshot.serial));
+        }
+    }
 }
 #[no_mangle]
 pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
-    cs(&frontend(p).snapshot.lock().unwrap().0).into_raw()
+    cs(&frontend(p)
+        .and_then(|p| p.snapshot.lock().ok())
+        .map_or_else(String::new, |s| s.status.clone()))
+    .into_raw()
 }
 fn poll_player(p: &mut Player) {
     let mut done = false;
@@ -495,24 +575,14 @@ fn poll_player(p: &mut Player) {
     for line in messages {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             if let Some(url) = v["url"].as_str() {
-                let mode = if p.pending.is_empty() {
-                    "replace"
-                } else {
-                    "append"
-                };
-                if let Some(name) = v["name"].as_str() {
-                    p.names.insert(url.into(), name.into());
-                }
-                load(p, url, mode, v["direct"].as_bool().unwrap_or(false));
-                if let Some(name) = v["name"].as_str() {
-                    let index = prop(p.h, "playlist-count").parse::<usize>().unwrap_or(0);
-                    if index > 0 {
-                        command(
-                            p.h,
-                            &["set", &format!("playlist/{}/title", index - 1), name],
-                        );
-                    }
-                }
+                let name = v["name"].as_str().unwrap_or(url);
+                p.names.insert(url.into(), name.into());
+                p.engine.add(
+                    url,
+                    name,
+                    !p.pending.is_empty(),
+                    v["direct"].as_bool().unwrap_or(false),
+                );
                 p.pending.push(url.into());
                 p.status.clear();
             } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {
@@ -879,3 +949,7 @@ pub extern "C" fn my_sub_download(id: *const c_char) -> *mut c_char {
     .to_string())
     .into_raw()
 }
+
+#[cfg(test)]
+#[path = "../tests/support/controller.rs"]
+mod controller_tests;

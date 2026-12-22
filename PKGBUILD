@@ -1,14 +1,14 @@
 pkgname=myvid
 pkgver=0.1.0
-pkgrel=17
+pkgrel=19
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
 license=('custom:Unspecified')
-depends=('glibc' 'gcc-libs' 'qt6-base' 'libglvnd' 'mpv' 'libarchive' 'ffmpeg' 'curl' 'hicolor-icon-theme')
-makedepends=('rust' 'gcc' 'make' 'pkgconf')
-checkdepends=('python')
-optdepends=('mesa: OpenGL acceleration' 'nvidia-utils: NVIDIA hardware decoding' 'yt-dlp: supported video websites')
+depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base' 'libglvnd' 'libpulse' 'libarchive' 'ffmpeg' 'curl' 'hicolor-icon-theme')
+makedepends=('rust' 'gcc' 'make' 'pkgconf' 'clang' 'binutils')
+checkdepends=('python' 'pipewire' 'pipewire-pulse' 'wireplumber' 'dbus')
+optdepends=('mesa: OpenGL acceleration' 'nvidia-utils: NVIDIA hardware decoding')
 options=(!debug !strip)
 build() {
   cd "$startdir"
@@ -17,12 +17,17 @@ build() {
 }
 check() {
   cd "$startdir"
-  cargo test --locked
+  mkdir -p "$startdir/.tmp"
+  TMPDIR="$startdir/.tmp" cargo test --locked
+  bash packaging/check-linkage.sh build/myvid
+  python tests/native_decode.py
   python tests/streams.py
-  MYVID_TEST_BIN="$startdir/build/myvid" python tests/playback.py
+  tests/controller.sh
+  MYVID_TEST_BIN="$startdir/build/myvid" tests/sandbox.sh offscreen python tests/playback.py
 }
 package() {
   cd "$startdir"
+  bash packaging/check-linkage.sh build/myvid
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"
   install -Dm644 packaging/myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"

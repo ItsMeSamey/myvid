@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real Qt/libmpv player against local and HTTP fixtures."""
+"""Exercise the production Qt/native FFmpeg player against local and HTTP fixtures."""
 import http.server
 import os
 from pathlib import Path
@@ -7,25 +7,29 @@ import subprocess
 import tempfile
 import threading
 import socket
+import sys
 import re
 import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
 (ROOT/".tmp").mkdir(exist_ok=True)
-ENV={**os.environ}
-ENV.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
-ENV.setdefault("WAYLAND_DISPLAY","wayland-1")
-if os.environ.get("MYVID_VISIBLE_TEST") != "1":
-    ENV["QT_QPA_PLATFORM"]="offscreen"
-    ENV["MYVID_HEADLESS_TEST"]="1"
-else:
-    ENV.setdefault("QT_QPA_PLATFORM","wayland")
+if os.environ.get("MYVID_ISOLATED_TEST") != "1":
+    mode = "wayland" if os.environ.get("MYVID_VISIBLE_TEST") == "1" else "offscreen"
+    launcher = str(ROOT / "tests/sandbox.sh")
+    os.execv(launcher, [launcher, mode, sys.executable, *sys.argv])
+ENV = dict(os.environ)
 
-def run(source, count=None):
-    result=subprocess.run([os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/myvid")),"--self-test",str(source)],env={**ENV,**({"MYVID_TEST_PLAYLIST_COUNT":str(count)} if count else {})},
-                          capture_output=True,text=True,timeout=25)
+BINARY=Path(os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/myvid")))
+linkage=subprocess.run(["ldd",str(BINARY)],capture_output=True,text=True,check=True).stdout
+assert "libmpv" not in linkage and "not found" not in linkage,linkage
+
+def run(source, count=None, extra=None):
+    result=subprocess.run([str(BINARY),"--self-test",str(source)],
+                          env={**ENV,**({"MYVID_TEST_PLAYLIST_COUNT":str(count)} if count else {}),**(extra or {})},
+                          capture_output=True,text=True,timeout=35)
     print(result.stderr.strip(),flush=True)
     assert result.returncode==0,(source,result.returncode,result.stderr)
+    assert "SELFTEST 1" in result.stderr,(source,result.stderr)
 
 with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
     tmp=Path(d)
@@ -35,7 +39,11 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
         "-t","8","-c:v","libx264","-preset","ultrafast","-c:a","aac",str(tmp/"clip.mp4")],check=True)
     subprocess.run(["ffmpeg","-hide_banner","-loglevel","error","-y","-i",str(tmp/"clip.mp4"),
         "-i",str(tmp/"clip.srt"),"-map","0","-map","1","-c","copy","-c:s","srt",str(tmp/"embedded.mkv")],check=True)
+    subprocess.run(["ffmpeg","-hide_banner","-loglevel","error","-y","-i",str(tmp/"clip.mp4"),
+        "-vn","-c:a","copy",str(tmp/"external.mka")],check=True)
     run(tmp/"clip.mp4")
+    run(tmp/"embedded.mkv",extra={"MYVID_TEST_EXTERNAL_AUDIO":str(tmp/"external.mka"),
+                                    "MYVID_TEST_EXTERNAL_SUB":str(tmp/"clip.srt")})
     with zipfile.ZipFile(tmp/"inner.zip","w",zipfile.ZIP_DEFLATED) as z:
         z.write(tmp/"clip.mp4","clip.mp4")
         z.write(tmp/"clip.srt","clip.en.srt")
@@ -46,12 +54,19 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
     data=(tmp/"embedded.mkv").read_bytes()
     requests=[]
     reconnect_offsets=[]
+    retry_if_range=[]
+    etag='"myvid-stable-fixture-v1"'
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_): pass
         def do_HEAD(self):
             self.send_response(200)
             if self.path.startswith("/forward"):self.send_header("Accept-Ranges","none")
-            if self.path.startswith("/reconnect"):self.send_header("Accept-Ranges","bytes")
+            if self.path.startswith("/reconnect"):
+                # Some origins omit their range capability from HEAD. Force
+                # the native progressive cache, whose resumed GET is bound
+                # to the original entity's strong validator.
+                self.send_header("Accept-Ranges","none")
+                self.send_header("ETag",etag)
             self.send_header("Content-Length",str(len(data)))
             self.end_headers()
         def do_GET(self):
@@ -61,8 +76,10 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
                 start=int(match[1]) if match else 0
                 end=min(len(data)-1,int(match[2])) if match and match[2] else len(data)-1
                 reconnect_offsets.append(start)
+                if start:retry_if_range.append(self.headers.get("If-Range"))
                 self.send_response(206 if match else 200)
                 self.send_header("Accept-Ranges","bytes")
+                self.send_header("ETag",etag)
                 self.send_header("Content-Length",str(end-start+1))
                 if match:self.send_header("Content-Range",f"bytes {start}-{end}/{len(data)}")
                 self.end_headers()
@@ -90,5 +107,6 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
         print("PASS one upstream GET for forward-only playback")
         run(base+"/reconnect.mkv")
         assert any(offset>0 for offset in reconnect_offsets),reconnect_offsets
-        print("PASS reconnect resumed from a nonzero byte offset")
+        assert retry_if_range and all(value==etag for value in retry_if_range),retry_if_range
+        print("PASS reconnect resumed from a nonzero byte offset with an exact strong validator")
     finally:server.shutdown()

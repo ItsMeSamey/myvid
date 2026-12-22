@@ -6,6 +6,9 @@ uniform sampler2D planeUV;
 uniform sampler2D planeV;
 uniform sampler2D rgbFrame;
 uniform sampler2D backdrop;
+uniform sampler2D bitmapSubtitle;
+uniform int subtitleVisible;
+uniform vec4 subtitleRect; // top-left in fitted video coordinates
 uniform int flipVideo;
 uniform int pixelLayout; // 0 RGB, 1 NV12/P010, 2 planar YUV
 uniform mat3 yuvMatrix;
@@ -38,12 +41,13 @@ vec3 adjusted(vec3 c) {
     c = c*cos(hue) + cross(axis,c)*sin(hue) + axis*dot(axis,c)*(1.0-cos(hue));
     return pow(clamp(c,0.0,1.0), vec3(1.0/max(gammaValue,0.01)));
 }
-vec3 video(vec2 p) {
-    if(pixelLayout==0) return adjusted(texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb);
+vec3 sourceVideo(vec2 p) {
     if(flipVideo!=0)p.y=1.0-p.y;
+    if(pixelLayout==0) return texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb;
     vec2 chroma = pixelLayout==1 ? texture(planeUV,p).rg : vec2(texture(planeUV,p).r,texture(planeV,p).r);
-    return adjusted(yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale));
+    return yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale);
 }
+vec3 video(vec2 p) { return adjusted(sourceVideo(p)); }
 vec3 softSample(vec2 p) {
     vec2 halfTexel=backdropTexel*0.5;
     vec3 c=vec3(0);
@@ -59,7 +63,7 @@ void main() {
         vec3 sum=vec3(0);
         for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
             vec2 p=clamp(uv+vec2(x,y)*backdropTexel*0.4,vec2(0),vec2(1));
-            sum+=texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb;
+            sum+=sourceVideo(p);
         }
         color=vec4(sum/9.0,historyAlpha);return;
     }
@@ -79,6 +83,13 @@ void main() {
     vec2 st=(uv-stripRect.xy)/max(stripRect.zw,vec2(0.00001));
     if(overlayStrength>0.0 && ((all(greaterThan(overlayRect.zw,vec2(0))) && all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1)))) || (all(greaterThan(stripRect.zw,vec2(0))) && all(greaterThanEqual(st,vec2(0))) && all(lessThanEqual(st,vec2(1))))))
         c=mix(c,softSample(edge),overlayStrength);
+    if(inside && subtitleVisible!=0){
+        vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
+        if(all(greaterThanEqual(cue,vec2(0))) && all(lessThanEqual(cue,vec2(1)))){
+            vec4 sub=texture(bitmapSubtitle,cue);
+            c=mix(c,sub.rgb,sub.a);
+        }
+    }
     float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
     color=vec4(clamp(c+noise/255.0,0.0,1.0),1.0);
 }

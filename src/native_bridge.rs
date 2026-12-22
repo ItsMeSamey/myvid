@@ -125,7 +125,7 @@ pub unsafe extern "C" fn my_native_upload(v: *mut NativeVideo, y: u32, uv: u32) 
     if v.textures != [y, uv] || v.context != p.context || v.registered.is_none() {
         v.registered = None;
         let Ok(api) = CudaGl::new() else { return -2 };
-        let Ok(registered) = std::rc::Rc::new(api).register_planes(p.context, [y, uv]) else {
+        let Ok(registered) = std::rc::Rc::new(api).register_planes(&p, [y, uv]) else {
             return -3;
         };
         v.registered = Some(registered);
@@ -143,4 +143,403 @@ pub unsafe extern "C" fn my_native_release_textures(v: *mut NativeVideo) {
         v.textures = [0; 2];
         v.context = std::ptr::null_mut();
     }
+}
+
+#[repr(C)]
+pub struct PlaybackFrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub ten_bit: u32,
+    pub pts: f64,
+    pub context: *mut c_void,
+    pub software: u32,
+    pub full_range: u32,
+    pub kr: f32,
+    pub kb: f32,
+}
+
+fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
+    use ffmpeg::color::Space::*;
+    use ffmpeg::ffi::*;
+    let (kr, kb, sws) = match frame.color_space() {
+        BT709 => (0.2126, 0.0722, SWS_CS_ITU709),
+        BT470BG | SMPTE170M => (0.299, 0.114, SWS_CS_ITU601),
+        FCC => (0.30, 0.11, SWS_CS_FCC),
+        SMPTE240M => (0.212, 0.087, SWS_CS_SMPTE240M),
+        BT2020NCL => (0.2627, 0.0593, SWS_CS_BT2020),
+        Unspecified | Reserved if frame.height() <= 576 => (0.299, 0.114, SWS_CS_ITU601),
+        Unspecified | Reserved => (0.2126, 0.0722, SWS_CS_ITU709),
+        // Constant-luminance and other nonlinear matrices are not this
+        // two-coefficient shader. Leave them to FFmpeg's fallback.
+        _ => return None,
+    };
+    Some((kr, kb, sws as i32))
+}
+
+pub struct PlaybackRenderer {
+    frames: crate::playback::Frames,
+    present_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    bitmaps: crate::playback::Bitmaps,
+    bitmap: Option<std::sync::Arc<crate::playback::BitmapCue>>,
+    rgba_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    current: Option<crate::playback::PresentedFrame>,
+    transferred: ffmpeg::frame::Video,
+    rgba: ffmpeg::frame::Video,
+    scale: Option<ffmpeg::software::scaling::Context>,
+    scale_color: Option<(i32, i32)>,
+    registered: Option<crate::cuda_gl::Registered>,
+    textures: [u32; 2],
+    context: *mut c_void,
+    software: bool,
+}
+
+#[no_mangle]
+pub extern "C" fn my_video_renderer_new(player: *mut c_void) -> *mut PlaybackRenderer {
+    let Some(front) = crate::frontend(player) else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(PlaybackRenderer {
+        frames: front.frames.clone(),
+        present_revision: front.present_revision.clone(),
+        bitmaps: front.bitmaps.clone(),
+        bitmap: None,
+        rgba_fallback: front.force_rgba.clone(),
+        current: None,
+        transferred: ffmpeg::frame::Video::empty(),
+        rgba: ffmpeg::frame::Video::empty(),
+        scale: None,
+        scale_color: None,
+        registered: None,
+        textures: [0; 2],
+        context: std::ptr::null_mut(),
+        software: false,
+    }))
+}
+
+impl PlaybackRenderer {
+    fn prepare_rgba(&mut self) -> Result<(), ffmpeg::Error> {
+        let current = &self
+            .current
+            .as_ref()
+            .ok_or(ffmpeg::Error::InvalidData)?
+            .frame;
+        let source = if matches!(
+            current.format(),
+            ffmpeg::format::Pixel::CUDA | ffmpeg::format::Pixel::VAAPI
+        ) {
+            unsafe {
+                ffmpeg::ffi::av_frame_unref(self.transferred.as_mut_ptr());
+                let rc = ffmpeg::ffi::av_hwframe_transfer_data(
+                    self.transferred.as_mut_ptr(),
+                    current.as_ptr(),
+                    0,
+                );
+                if rc < 0 {
+                    return Err(ffmpeg::Error::from(rc));
+                }
+                ffmpeg::ffi::av_frame_copy_props(self.transferred.as_mut_ptr(), current.as_ptr());
+            }
+            &self.transferred
+        } else {
+            current
+        };
+        let mode = ffmpeg::format::Pixel::RGBA;
+        let color = frame_matrix(source).map(|(_, _, sws)| {
+            (
+                sws,
+                i32::from(source.color_range() == ffmpeg::color::Range::JPEG),
+            )
+        });
+        let scale = self.scale.take();
+        self.scale = Some(match scale {
+            Some(mut context)
+                if context.input().format == source.format()
+                    && context.input().width == source.width()
+                    && context.input().height == source.height()
+                    && (color.is_some() || self.scale_color.is_none()) =>
+            {
+                context
+            }
+            _ => {
+                self.rgba = ffmpeg::frame::Video::empty();
+                self.scale_color = None;
+                ffmpeg::software::scaling::Context::get(
+                    source.format(),
+                    source.width(),
+                    source.height(),
+                    mode,
+                    source.width(),
+                    source.height(),
+                    ffmpeg::software::scaling::Flags::BILINEAR,
+                )?
+            }
+        });
+        let scaler = self.scale.as_mut().unwrap();
+        if let Some((sws, full)) = color.filter(|_| self.scale_color != color) {
+            // Configure the reused converter only on an actual metadata change.
+            unsafe {
+                let coefficients = ffmpeg::ffi::sws_getCoefficients(sws);
+                let _ = ffmpeg::ffi::sws_setColorspaceDetails(
+                    scaler.as_mut_ptr(),
+                    coefficients,
+                    full,
+                    coefficients,
+                    1,
+                    0,
+                    1 << 16,
+                    1 << 16,
+                );
+            }
+            self.scale_color = color;
+        }
+        scaler.run(source, &mut self.rgba)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_pending(renderer: *const PlaybackRenderer) -> bool {
+    let Some(renderer) = renderer.as_ref() else {
+        return false;
+    };
+    if renderer
+        .frames
+        .try_lock()
+        .is_ok_and(|frame| frame.is_some())
+    {
+        return true;
+    }
+    renderer
+        .bitmaps
+        .try_lock()
+        .is_ok_and(|shown| match (&*shown, &renderer.bitmap) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+            _ => true,
+        })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_next(
+    renderer: *mut PlaybackRenderer,
+    info: *mut PlaybackFrameInfo,
+) -> i32 {
+    let (Some(renderer), Some(info)) = (renderer.as_mut(), info.as_mut()) else {
+        return -1;
+    };
+    let Some(frame) = renderer
+        .frames
+        .lock()
+        .ok()
+        .and_then(|mut frames| frames.take())
+    else {
+        return 0;
+    };
+    if frame.epoch
+        != renderer
+            .present_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return 0;
+    }
+    renderer.current = Some(frame);
+    let current = renderer.current.as_ref().unwrap();
+    if !renderer
+        .rgba_fallback
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some((p, (kr, kb, _))) =
+            CudaPlanes::from_frame(&current.frame).zip(frame_matrix(&current.frame))
+        {
+            renderer.software = false;
+            *info = PlaybackFrameInfo {
+                width: p.width,
+                height: p.height,
+                ten_bit: u32::from(p.ten_bit),
+                pts: current.pts,
+                context: p.context,
+                software: 0,
+                full_range: u32::from(current.frame.color_range() == ffmpeg::color::Range::JPEG),
+                kr,
+                kb,
+            };
+            return 1;
+        }
+    }
+    renderer.software = true;
+    let pts = current.pts;
+    if renderer.prepare_rgba().is_err() {
+        return -1;
+    }
+    *info = PlaybackFrameInfo {
+        width: renderer.rgba.width(),
+        height: renderer.rgba.height(),
+        ten_bit: 0,
+        pts,
+        context: std::ptr::null_mut(),
+        software: 1,
+        full_range: 1,
+        kr: 0.0,
+        kb: 0.0,
+    };
+    1
+}
+
+#[link(name = "GL")]
+extern "C" {
+    fn glGetIntegerv(parameter: u32, value: *mut i32);
+    fn glBindTexture(target: u32, texture: u32);
+    fn glPixelStorei(name: u32, value: i32);
+    fn glTexSubImage2D(
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        pixels: *const c_void,
+    );
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_upload(renderer: *mut PlaybackRenderer, y: u32, uv: u32) -> i32 {
+    let Some(r) = renderer.as_mut() else {
+        return -1;
+    };
+    if y == 0
+        || r.current.as_ref().is_none_or(|frame| {
+            frame.epoch
+                != r.present_revision
+                    .load(std::sync::atomic::Ordering::Acquire)
+        })
+    {
+        return -1;
+    }
+    if r.software {
+        r.registered = None;
+        r.textures = [0; 2];
+        let Ok(width) = i32::try_from(r.rgba.width()) else {
+            return -1;
+        };
+        let Ok(height) = i32::try_from(r.rgba.height()) else {
+            return -1;
+        };
+        let stride = r.rgba.stride(0);
+        if width <= 0 || height <= 0 || stride % 4 != 0 || stride / 4 > i32::MAX as usize {
+            return -1;
+        }
+        let (mut bound, mut row, mut align) = (0, 0, 0);
+        glGetIntegerv(0x8069, &mut bound);
+        glGetIntegerv(0x0cf2, &mut row);
+        glGetIntegerv(0x0cf5, &mut align);
+        glBindTexture(0x0de1, y);
+        glPixelStorei(0x0cf5, 1);
+        glPixelStorei(0x0cf2, (stride / 4) as i32);
+        glTexSubImage2D(
+            0x0de1,
+            0,
+            0,
+            0,
+            width,
+            height,
+            0x1908,
+            0x1401,
+            r.rgba.data(0).as_ptr().cast(),
+        );
+        glPixelStorei(0x0cf2, row);
+        glPixelStorei(0x0cf5, align);
+        glBindTexture(0x0de1, bound as u32);
+        return 0;
+    }
+    let Some(planes) = r
+        .current
+        .as_ref()
+        .and_then(|f| CudaPlanes::from_frame(&f.frame))
+    else {
+        return -1;
+    };
+    let result = (|| -> Result<(), i32> {
+        if r.textures != [y, uv] || r.context != planes.context || r.registered.is_none() {
+            r.registered = None;
+            let api = std::rc::Rc::new(CudaGl::new()?);
+            r.registered = Some(api.register_planes(&planes, [y, uv])?);
+            r.textures = [y, uv];
+            r.context = planes.context;
+        }
+        r.registered.as_mut().ok_or(-1)?.upload(&planes)
+    })();
+    if let Err(error) = result {
+        r.registered = None;
+        r.rgba_fallback
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return if error == 0 { -1 } else { error };
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_release_textures(renderer: *mut PlaybackRenderer) {
+    if let Some(r) = renderer.as_mut() {
+        r.registered = None;
+        r.textures = [0; 2];
+        r.context = std::ptr::null_mut();
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn my_video_renderer_drop(renderer: *mut PlaybackRenderer) {
+    if !renderer.is_null() {
+        drop(Box::from_raw(renderer));
+    }
+}
+
+#[repr(C)]
+pub struct NativeSubtitleInfo {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub rgba: *const u8,
+}
+#[no_mangle]
+pub unsafe extern "C" fn my_video_subtitle(
+    renderer: *mut PlaybackRenderer,
+    info: *mut NativeSubtitleInfo,
+) -> i32 {
+    let (Some(renderer), Some(info)) = (renderer.as_mut(), info.as_mut()) else {
+        return -1;
+    };
+    let Ok(shown) = renderer.bitmaps.lock() else {
+        return -1;
+    };
+    if let Some(cue) = shown.as_ref() {
+        if renderer
+            .bitmap
+            .as_ref()
+            .is_none_or(|current| !std::sync::Arc::ptr_eq(current, cue))
+        {
+            renderer.bitmap = Some(cue.clone());
+        }
+    } else {
+        renderer.bitmap = None;
+    }
+    drop(shown);
+    let Some(cue) = renderer.bitmap.as_ref() else {
+        return 0;
+    };
+    let [x, y, w, h] = cue.rect;
+    *info = NativeSubtitleInfo {
+        id: cue.id,
+        width: cue.width,
+        height: cue.height,
+        x,
+        y,
+        w,
+        h,
+        rgba: cue.rgba.as_ptr(),
+    };
+    1
 }

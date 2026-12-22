@@ -4,7 +4,7 @@ CONFIG -= debug
 TEMPLATE = app
 TARGET = myvid
 SOURCES += ui/main.cpp
-LIBS += -L$$PWD/target/release -lmyvid -larchive -lcurl -lmpv -ldl -lpthread -lm
+LIBS += -L$$PWD/target/release -lmyvid -larchive -lcurl -lavformat -lavcodec -lavutil -lswresample -lswscale -lavfilter -lpulse-simple -lGL -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyvid.a
 QMAKE_CXXFLAGS_RELEASE -= -O2
 QMAKE_CXXFLAGS_RELEASE += -O3 -flto
@@ -12,8 +12,3 @@ QMAKE_CXXFLAGS_RELEASE += -O3 -flto
 QMAKE_LFLAGS_RELEASE += -flto -Wl,--gc-sections
 
 RESOURCES += packaging/myvid.qrc
-
-equals(MYVID_NATIVE, 1) {
- DEFINES += MYVID_NATIVE
- LIBS += -lavformat -lavcodec -lavutil -lswresample -lpulse-simple
-}

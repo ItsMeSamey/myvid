@@ -12,9 +12,20 @@ unsafe extern "C" fn choose_hardware(
         AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => AVPixelFormat::AV_PIX_FMT_VAAPI,
         _ => return AVPixelFormat::AV_PIX_FMT_NONE,
     };
+    let fallback = formats;
     while *formats != AVPixelFormat::AV_PIX_FMT_NONE {
         if *formats == wanted {
             return wanted;
+        }
+        formats = formats.add(1);
+    }
+    // A decoder may reject hardware for a particular profile or resolution.
+    // Select an offered software format rather than failing the stream.
+    formats = fallback;
+    while *formats != AVPixelFormat::AV_PIX_FMT_NONE {
+        let desc = av_pix_fmt_desc_get(*formats);
+        if !desc.is_null() && (*desc).flags & AV_PIX_FMT_FLAG_HWACCEL as u64 == 0 {
+            return *formats;
         }
         formats = formats.add(1);
     }
@@ -77,38 +88,100 @@ pub fn open_decoder(
     ))
 }
 
-/// Convert decoded audio to packed stereo float PCM at the output sample rate.
-/// The resampler is retained across frames and the output allocation is reused.
+pub const AUDIO_OUTPUT_RATE: u32 = 48_000;
+const AUDIO_FRAME_BYTES: usize = 2 * std::mem::size_of::<f32>();
+const MAX_AUDIO_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+fn speed_rate(speed: f64) -> Result<u32, ffmpeg::Error> {
+    if !(0.25..=4.0).contains(&speed) {
+        return Err(ffmpeg::Error::InvalidData);
+    }
+    Ok((f64::from(AUDIO_OUTPUT_RATE) / speed).round() as u32)
+}
+
+/// Convert decoded audio to packed stereo float PCM at the device's rate.
+/// Playback speed changes the number of emitted samples; this changes pitch
+/// as well as tempo. The output is reused, and gain is applied in place.
 pub struct AudioPcm {
     resampler: ffmpeg::software::resampling::Context,
     output: Vec<u8>,
+    virtual_rate: u32,
+    gain: f32,
 }
 
 impl AudioPcm {
     pub fn new(decoder: &ffmpeg::decoder::Audio) -> Result<Self, ffmpeg::Error> {
-        let mut layout = decoder.channel_layout();
-        if layout.is_empty() {
-            layout = ffmpeg::ChannelLayout::default(i32::from(decoder.channels()));
+        Self::with_rate(decoder, 1.0)
+    }
+
+    pub fn with_rate(decoder: &ffmpeg::decoder::Audio, speed: f64) -> Result<Self, ffmpeg::Error> {
+        Self::configure(
+            decoder.format(),
+            decoder.channel_layout(),
+            decoder.channels(),
+            decoder.rate(),
+            speed,
+        )
+    }
+
+    /// Use decoded frame metadata when the codec reveals its layout/rate
+    /// late or switches them midstream.
+    pub fn from_frame(frame: &ffmpeg::frame::Audio, speed: f64) -> Result<Self, ffmpeg::Error> {
+        Self::configure(
+            frame.format(),
+            frame.channel_layout(),
+            frame.channels(),
+            frame.rate(),
+            speed,
+        )
+    }
+
+    fn configure(
+        format: ffmpeg::format::Sample,
+        mut layout: ffmpeg::ChannelLayout,
+        channels: u16,
+        rate: u32,
+        speed: f64,
+    ) -> Result<Self, ffmpeg::Error> {
+        if channels == 0 || rate == 0 {
+            return Err(ffmpeg::Error::InvalidData);
         }
+        if layout.is_empty() {
+            layout = ffmpeg::ChannelLayout::default(i32::from(channels));
+        }
+        let virtual_rate = speed_rate(speed)?;
         Ok(Self {
             resampler: ffmpeg::software::resampling::Context::get(
-                decoder.format(),
+                format,
                 layout,
-                decoder.rate(),
+                rate,
                 ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
                 ffmpeg::ChannelLayout::STEREO,
-                48000,
+                virtual_rate,
             )?,
             output: Vec::new(),
+            virtual_rate,
+            gain: 1.0,
         })
     }
 
+    /// Software output volume, in units where 1 is 100%.
+    pub fn set_gain(&mut self, gain: f32) {
+        self.gain = bounded_gain(gain);
+    }
+
+    pub fn media_seconds(&self, pcm_bytes: usize) -> f64 {
+        (pcm_bytes / AUDIO_FRAME_BYTES) as f64 / f64::from(self.virtual_rate)
+    }
+
     pub fn convert(&mut self, frame: &ffmpeg::frame::Audio) -> Result<&[u8], ffmpeg::Error> {
+        let samples = i32::try_from(frame.samples()).map_err(|_| ffmpeg::Error::InvalidData)?;
         unsafe {
-            self.convert_raw(
-                (*frame.as_ptr()).extended_data.cast(),
-                frame.samples() as i32,
-            )
+            let data = (*frame.as_ptr()).extended_data;
+            if samples > 0 && data.is_null() {
+                return Err(ffmpeg::Error::InvalidData);
+            }
+            self.convert_raw(data.cast(), samples)
         }
     }
 
@@ -122,17 +195,254 @@ impl AudioPcm {
         samples: i32,
     ) -> Result<&[u8], ffmpeg::Error> {
         let context = self.resampler.as_mut_ptr();
-        let required = ffmpeg::ffi::swr_get_out_samples(context, samples);
+        let required = swr_get_out_samples(context, samples);
         if required < 0 {
             return Err(ffmpeg::Error::from(required));
         }
-        self.output.resize(required as usize * 8, 0);
+        let bytes = (required as usize)
+            .checked_mul(AUDIO_FRAME_BYTES)
+            .filter(|&n| n <= MAX_AUDIO_FRAME_BYTES)
+            .ok_or(ffmpeg::Error::InvalidData)?;
+        self.output.resize(bytes, 0);
         let mut output = self.output.as_mut_ptr();
-        let count = ffmpeg::ffi::swr_convert(context, &mut output, required, input, samples);
+        let count = swr_convert(context, &mut output, required, input, samples);
         if count < 0 {
             return Err(ffmpeg::Error::from(count));
         }
-        Ok(&self.output[..count as usize * 8])
+        let output = &mut self.output[..count as usize * AUDIO_FRAME_BYTES];
+        apply_gain(output, self.gain);
+        Ok(output)
+    }
+}
+
+fn bounded_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 2.0)
+    } else {
+        0.0
+    }
+}
+
+fn apply_gain(samples: &mut [u8], gain: f32) {
+    if gain == 0.0 {
+        samples.fill(0);
+    } else if gain != 1.0 {
+        for sample in samples.chunks_exact_mut(4) {
+            let value = f32::from_ne_bytes([sample[0], sample[1], sample[2], sample[3]]);
+            let value = if value.is_finite() {
+                (gain * value).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            sample.copy_from_slice(&value.to_ne_bytes());
+        }
+    }
+}
+
+/// Pitch-preserving PCM pipeline. The graph and two AVFrame wrappers are
+/// retained across decoded packets; the output is borrowed from FFmpeg.
+/// Drop this exact stream graph instead of draining it during seek/restart.
+pub struct AtempoPcm {
+    _graph: ffmpeg::filter::Graph,
+    source: std::ptr::NonNull<AVFilterContext>,
+    sink: std::ptr::NonNull<AVFilterContext>,
+    feed: ffmpeg::frame::Audio,
+    output: ffmpeg::frame::Audio,
+    input_format: ffmpeg::format::Sample,
+    input_layout: ffmpeg::ChannelLayout,
+    input_rate: u32,
+    next_sample: i64,
+    speed: f64,
+    gain: f32,
+    finished: bool,
+}
+
+fn actual_audio_layout(frame: &ffmpeg::frame::Audio) -> ffmpeg::ChannelLayout {
+    let layout = frame.channel_layout();
+    if layout.is_empty() {
+        ffmpeg::ChannelLayout::default(i32::from(frame.channels()))
+    } else {
+        layout
+    }
+}
+
+impl AtempoPcm {
+    pub fn from_frame(frame: &ffmpeg::frame::Audio, speed: f64) -> Result<Self, ffmpeg::Error> {
+        speed_rate(speed)?;
+        let rate = frame.rate();
+        let layout = actual_audio_layout(frame);
+        let format = frame.format();
+        if rate == 0
+            || frame.channels() == 0
+            || layout.is_empty()
+            || format == ffmpeg::format::Sample::None
+        {
+            return Err(ffmpeg::Error::InvalidData);
+        }
+        let mut graph = ffmpeg::filter::Graph::new();
+        unsafe {
+            (*graph.as_mut_ptr()).nb_threads = 1;
+        }
+        let args = format!(
+            "time_base=1/{rate}:sample_rate={rate}:sample_fmt={}:channel_layout=0x{:x}",
+            format.name(),
+            layout.bits()
+        );
+        graph.add(
+            &ffmpeg::filter::find("abuffer").ok_or(ffmpeg::Error::FilterNotFound)?,
+            "in",
+            &args,
+        )?;
+        graph.add(
+            &ffmpeg::filter::find("abuffersink").ok_or(ffmpeg::Error::FilterNotFound)?,
+            "out",
+            "",
+        )?;
+        // Each stage stays inside [0.5, 2.0]; atempo can otherwise skip samples
+        // at high rates. Resample the audio to the negotiated 48 kHz first.
+        let tempo = if speed < 0.5 {
+            format!("atempo=0.5,atempo={:.9}", speed * 2.0)
+        } else if speed > 2.0 {
+            format!("atempo=2,atempo={:.9}", speed / 2.0)
+        } else {
+            format!("atempo={speed:.9}")
+        };
+        let plan = format!("aformat=sample_fmts=flt:sample_rates={AUDIO_OUTPUT_RATE}:channel_layouts=stereo,{tempo}");
+        graph.output("in", 0)?.input("out", 0)?.parse(&plan)?;
+        graph.validate()?;
+        let context = |graph: &mut ffmpeg::filter::Graph, name| -> Result<_, ffmpeg::Error> {
+            let mut filter = graph.get(name).ok_or(ffmpeg::Error::FilterNotFound)?;
+            std::ptr::NonNull::new(unsafe { filter.as_mut_ptr() })
+                .ok_or(ffmpeg::Error::FilterNotFound)
+        };
+        let source = context(&mut graph, "in")?;
+        let sink = context(&mut graph, "out")?;
+        Ok(Self {
+            _graph: graph,
+            source,
+            sink,
+            feed: ffmpeg::frame::Audio::empty(),
+            output: ffmpeg::frame::Audio::empty(),
+            input_format: format,
+            input_layout: layout,
+            input_rate: rate,
+            next_sample: 0,
+            speed,
+            gain: 1.0,
+            finished: false,
+        })
+    }
+
+    pub fn accepts(&self, frame: &ffmpeg::frame::Audio) -> bool {
+        self.input_format == frame.format()
+            && self.input_rate == frame.rate()
+            && self.input_layout == actual_audio_layout(frame)
+    }
+
+    pub fn set_gain(&mut self, gain: f32) {
+        self.gain = bounded_gain(gain);
+    }
+
+    pub fn media_seconds(&self, pcm_bytes: usize) -> f64 {
+        (pcm_bytes / AUDIO_FRAME_BYTES) as f64 * self.speed / f64::from(AUDIO_OUTPUT_RATE)
+    }
+
+    /// Feed a decoded frame by reference. The wrapper has normalized filter
+    /// sample timestamps and does not mutate the decoder's original frame.
+    pub fn push(&mut self, frame: &ffmpeg::frame::Audio) -> Result<(), ffmpeg::Error> {
+        if self.finished || !self.accepts(frame) {
+            return Err(ffmpeg::Error::InvalidData);
+        }
+        if frame.samples() == 0 {
+            return Ok(());
+        }
+        let end = self
+            .next_sample
+            .checked_add(i64::try_from(frame.samples()).map_err(|_| ffmpeg::Error::InvalidData)?)
+            .ok_or(ffmpeg::Error::InvalidData)?;
+        unsafe {
+            let feed = self.feed.as_mut_ptr();
+            av_frame_unref(feed);
+            let result = av_frame_ref(feed, frame.as_ptr());
+            if result < 0 {
+                return Err(ffmpeg::Error::from(result));
+            }
+            (*feed).pts = self.next_sample;
+            (*feed).time_base = AVRational {
+                num: 1,
+                den: self.input_rate as i32,
+            };
+            if frame.channel_layout().is_empty() {
+                let input_layout: AVChannelLayout = self.input_layout.into();
+                av_channel_layout_uninit(&mut (*feed).ch_layout);
+                let result = av_channel_layout_copy(&mut (*feed).ch_layout, &input_layout);
+                if result < 0 {
+                    return Err(ffmpeg::Error::from(result));
+                }
+            }
+            let result = av_buffersrc_add_frame_flags(self.source.as_ptr(), feed, 0);
+            if result < 0 {
+                return Err(ffmpeg::Error::from(result));
+            }
+        }
+        self.next_sample = end;
+        Ok(())
+    }
+
+    /// EOF only; callers discard the graph on seek, pause flush or track/rate changes.
+    pub fn finish(&mut self) -> Result<(), ffmpeg::Error> {
+        if self.finished {
+            return Ok(());
+        }
+        let result = unsafe { av_buffersrc_close(self.source.as_ptr(), self.next_sample, 0) };
+        if result < 0 {
+            return Err(ffmpeg::Error::from(result));
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Pull all available blocks after each push before receiving another packet.
+    pub fn pull(&mut self) -> Result<Option<&[u8]>, ffmpeg::Error> {
+        unsafe {
+            let output = self.output.as_mut_ptr();
+            av_frame_unref(output);
+            let result = av_buffersink_get_frame(self.sink.as_ptr(), output);
+            if result < 0 {
+                return match ffmpeg::Error::from(result) {
+                    ffmpeg::Error::Eof => Ok(None),
+                    ffmpeg::Error::Other { errno } if errno == ffmpeg::error::EAGAIN => Ok(None),
+                    error => Err(error),
+                };
+            }
+            let bytes = self
+                .output
+                .samples()
+                .checked_mul(AUDIO_FRAME_BYTES)
+                .filter(|&n| n != 0 && n <= MAX_AUDIO_FRAME_BYTES)
+                .ok_or(ffmpeg::Error::InvalidData)?;
+            if self.output.format()
+                != ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed)
+                || self.output.channels() != 2
+                || self.output.rate() != AUDIO_OUTPUT_RATE
+                || (*output).linesize[0] < 0
+                || bytes > (*output).linesize[0] as usize
+                || (*output).data[0].is_null()
+            {
+                return Err(ffmpeg::Error::InvalidData);
+            }
+            if self.gain != 1.0 {
+                let result = av_frame_make_writable(output);
+                if result < 0 {
+                    return Err(ffmpeg::Error::from(result));
+                }
+                apply_gain(
+                    std::slice::from_raw_parts_mut((*output).data[0], bytes),
+                    self.gain,
+                );
+            }
+            Ok(Some(std::slice::from_raw_parts((*output).data[0], bytes)))
+        }
     }
 }
 
@@ -177,6 +487,7 @@ extern "C" {
         bytes: usize,
         error: *mut i32,
     ) -> i32;
+    fn pa_simple_flush(s: *mut std::ffi::c_void, error: *mut i32) -> i32;
     fn pa_simple_drain(s: *mut std::ffi::c_void, error: *mut i32) -> i32;
     fn pa_simple_get_latency(s: *mut std::ffi::c_void, error: *mut i32) -> u64;
     fn pa_simple_free(s: *mut std::ffi::c_void);
@@ -186,7 +497,7 @@ impl AudioSink {
     pub fn new(device: Option<&std::ffi::CStr>) -> Result<Self, i32> {
         let spec = PulseSampleSpec {
             format: if cfg!(target_endian = "little") { 5 } else { 6 },
-            rate: 48000,
+            rate: AUDIO_OUTPUT_RATE,
             channels: 2,
         };
         // 80 ms target, 160 ms maximum, 10 ms request at 48 kHz stereo float.
@@ -243,6 +554,17 @@ impl AudioSink {
             Ok(latency)
         }
     }
+    /// Drop queued device samples on seek/track/rate changes, never drain old
+    /// audio into a new timeline. Call on the playback worker.
+    pub fn flush(&mut self) -> Result<(), i32> {
+        let mut error = 0;
+        if unsafe { pa_simple_flush(self.stream.as_ptr(), &mut error) } < 0 {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn drain(&mut self) -> Result<(), i32> {
         let mut error = 0;
         if unsafe { pa_simple_drain(self.stream.as_ptr(), &mut error) } < 0 {
@@ -258,34 +580,100 @@ impl Drop for AudioSink {
     }
 }
 
-/// Audio-master clock. Audio end timestamps are in media seconds; device latency
-/// is subtracted to estimate the sample currently being played.
-#[derive(Default)]
+/// Audio-master clock. Device latency is wall time, so scale it by the
+/// active media rate. A paused anchor never advances or observes new latency.
 pub struct PlaybackClock {
     audio_end: Option<f64>,
     origin: Option<(std::time::Instant, f64)>,
+    rate: f64,
+    paused: Option<f64>,
+}
+
+impl Default for PlaybackClock {
+    fn default() -> Self {
+        Self {
+            audio_end: None,
+            origin: None,
+            rate: 1.0,
+            paused: None,
+        }
+    }
 }
 
 impl PlaybackClock {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    pub fn start_at(&mut self, position: f64) {
+        let position = if position.is_finite() { position } else { 0.0 };
+        self.audio_end = None;
+        self.origin = Some((std::time::Instant::now(), position));
+        if self.paused.is_some() {
+            self.paused = Some(position);
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool, pts: f64, latency_us: Option<u64>) -> f64 {
+        let position = self.position(pts, latency_us);
+        if paused != self.paused.is_some() {
+            self.paused = paused.then_some(position);
+            self.start_at(position);
+        }
+        position
+    }
+
+    pub fn set_rate(
+        &mut self,
+        rate: f64,
+        pts: f64,
+        latency_us: Option<u64>,
+    ) -> Result<(), ffmpeg::Error> {
+        speed_rate(rate)?;
+        if rate != self.rate {
+            let position = self.position(pts, latency_us);
+            self.rate = rate;
+            self.start_at(position);
+        }
+        Ok(())
+    }
+
+    pub fn clear_audio(&mut self) {
+        self.audio_end = None;
+    }
+
     pub fn audio_written(&mut self, end: f64) {
-        if end.is_finite() {
+        if self.paused.is_none() && end.is_finite() {
             self.audio_end = Some(end);
         }
     }
+
     pub fn position(&mut self, video_pts: f64, latency_us: Option<u64>) -> f64 {
-        if let (Some(end), Some(latency)) = (self.audio_end, latency_us) {
-            return end - latency as f64 / 1_000_000.0;
+        if let Some(paused) = self.paused {
+            return paused;
         }
-        let (start, pts) = self
-            .origin
-            .get_or_insert_with(|| (std::time::Instant::now(), video_pts));
-        *pts + start.elapsed().as_secs_f64()
+        let now = std::time::Instant::now();
+        if let (Some(end), Some(latency)) = (self.audio_end, latency_us) {
+            let position = end - latency as f64 * self.rate / 1_000_000.0;
+            self.origin = Some((now, position));
+            return position;
+        }
+        let (start, pts) = self.origin.get_or_insert_with(|| {
+            (
+                now,
+                if video_pts.is_finite() {
+                    video_pts
+                } else {
+                    0.0
+                },
+            )
+        });
+        *pts + now.saturating_duration_since(*start).as_secs_f64() * self.rate
     }
+
+    /// Seconds of wall time to present media PTS at the active speed.
     pub fn delay(&mut self, pts: f64, latency_us: Option<u64>) -> f64 {
-        pts - self.position(pts, latency_us)
+        (pts - self.position(pts, latency_us)) / self.rate
     }
 }
 
@@ -307,6 +695,7 @@ mod clock_tests {
 /// prevents releasing the FFmpeg surface before the consumer finishes.
 pub struct CudaPlanes<'a> {
     pub context: *mut std::ffi::c_void,
+    pub(crate) device_ref: *mut AVBufferRef,
     pub y: u64,
     pub uv: u64,
     pub y_pitch: usize,
@@ -339,13 +728,17 @@ impl<'a> CudaPlanes<'a> {
             {
                 return None;
             }
-            let device = &*hw.device_ctx;
+            let device = hw.device_ctx.as_ref()?;
+            if hw.device_ref.is_null() || device.hwctx.is_null() {
+                return None;
+            }
             let context = *device.hwctx.cast::<*mut std::ffi::c_void>();
             if context.is_null() {
                 return None;
             }
             Some(Self {
                 context,
+                device_ref: hw.device_ref,
                 y: f.data[0] as usize as u64,
                 uv: f.data[1] as usize as u64,
                 y_pitch: f.linesize[0] as usize,
@@ -356,5 +749,448 @@ impl<'a> CudaPlanes<'a> {
                 _frame: frame,
             })
         }
+    }
+}
+
+/// One FFmpeg subtitle cue. Qt owns text layout. Bitmap codecs provide only
+/// the nontransparent source rectangle, never a display-sized overlay.
+#[derive(Debug)]
+pub struct SubtitleCue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub bitmaps: Vec<SubtitleBitmap>,
+}
+
+#[derive(Debug)]
+pub struct SubtitleBitmap {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub struct SubtitleDecoder {
+    decoder: ffmpeg::decoder::Subtitle,
+    time_base: ffmpeg::Rational,
+}
+
+struct OwnedSubtitle(ffmpeg::Subtitle);
+impl Drop for OwnedSubtitle {
+    fn drop(&mut self) {
+        unsafe {
+            avsubtitle_free(self.0.as_mut_ptr());
+        }
+    }
+}
+
+impl SubtitleDecoder {
+    pub fn new(
+        parameters: ffmpeg::codec::Parameters,
+        time_base: ffmpeg::Rational,
+    ) -> Result<Self, ffmpeg::Error> {
+        let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
+        unsafe {
+            (*context.as_mut_ptr()).pkt_timebase = time_base.into();
+        }
+        Ok(Self {
+            decoder: context.decoder().subtitle()?,
+            time_base,
+        })
+    }
+
+    pub fn flush(&mut self) {
+        self.decoder.flush();
+    }
+
+    pub fn decode(
+        &mut self,
+        packet: &ffmpeg::Packet,
+    ) -> Result<Option<SubtitleCue>, ffmpeg::Error> {
+        let mut decoded = OwnedSubtitle(ffmpeg::Subtitle::new());
+        decoded.0.set_pts(None);
+        if !self.decoder.decode(packet, &mut decoded.0)? {
+            return Ok(None);
+        }
+        let seconds = f64::from(self.time_base);
+        let Some(base) = decoded
+            .0
+            .pts()
+            .map(|pts| pts as f64 / f64::from(AV_TIME_BASE))
+            .or_else(|| {
+                packet
+                    .pts()
+                    .or_else(|| packet.dts())
+                    .map(|stamp| stamp as f64 * seconds)
+            })
+            .filter(|value| value.is_finite())
+        else {
+            return Ok(None);
+        };
+        let start = base + f64::from(decoded.0.start()) / 1000.0;
+        let duration = packet.duration() as f64 * seconds;
+        let end = if decoded.0.end() > decoded.0.start() && decoded.0.end() != u32::MAX {
+            base + f64::from(decoded.0.end()) / 1000.0
+        } else if duration.is_finite() && base + duration > start {
+            base + duration
+        } else {
+            // Some embedded text tracks omit duration; don't leave captions stuck.
+            start + 5.0
+        };
+        let (width, height) = unsafe {
+            let context = &*self.decoder.as_ptr();
+            (context.width.max(0) as u32, context.height.max(0) as u32)
+        };
+        let mut cue = SubtitleCue {
+            start,
+            end,
+            text: String::new(),
+            bitmaps: Vec::new(),
+        };
+        let mut bitmap_budget = MAX_SUBTITLE_BITMAP_BYTES;
+        for rect in decoded.0.rects().take(64) {
+            let raw = unsafe { &*rect.as_ptr() };
+            match rect {
+                ffmpeg::codec::subtitle::Rect::Text(_) if !raw.text.is_null() => {
+                    append_caption(
+                        &mut cue.text,
+                        &unsafe { std::ffi::CStr::from_ptr(raw.text) }.to_string_lossy(),
+                    );
+                }
+                ffmpeg::codec::subtitle::Rect::Ass(_) if !raw.ass.is_null() => {
+                    let ass = unsafe { std::ffi::CStr::from_ptr(raw.ass) }.to_string_lossy();
+                    if let Some(text) = ass_text(&ass) {
+                        append_caption(&mut cue.text, &text);
+                    }
+                }
+                ffmpeg::codec::subtitle::Rect::Bitmap(_) => {
+                    if let Some(bitmap) =
+                        unsafe { cropped_subtitle_bitmap(raw, width, height, bitmap_budget) }
+                    {
+                        bitmap_budget -= bitmap.rgba.len();
+                        cue.bitmaps.push(bitmap);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cue.text.trim().is_empty() && cue.bitmaps.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(cue))
+        }
+    }
+}
+
+const MAX_CAPTION_BYTES: usize = 64 * 1024;
+const MAX_SUBTITLE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+
+fn append_caption(dest: &mut String, text: &str) {
+    let text = text.trim();
+    let separator = usize::from(!dest.is_empty());
+    let left = MAX_CAPTION_BYTES.saturating_sub(dest.len() + separator);
+    if text.is_empty() || left == 0 {
+        return;
+    }
+    if separator != 0 {
+        dest.push('\n');
+    }
+    let at = text.floor_char_boundary(text.len().min(left));
+    dest.push_str(&text[..at]);
+}
+
+/// FFmpeg text decoders normally expose plain ASS event records. Keep the
+/// text and line breaks, skip style/drawing commands; Qt lays out the result.
+fn ass_text(record: &str) -> Option<String> {
+    let event = if let Some(dialogue) = record.strip_prefix("Dialogue:") {
+        dialogue.trim_start().splitn(10, ',').nth(9)?
+    } else {
+        record.splitn(9, ',').nth(8)?
+    };
+    let mut result = String::new();
+    let mut rest = &event[..event.floor_char_boundary(event.len().min(MAX_CAPTION_BYTES))];
+    let mut drawing = false;
+    while let Some(first) = rest.chars().next() {
+        if rest.starts_with("{\\") {
+            if let Some(end) = rest.find('}') {
+                for command in rest[2..end].split('\\') {
+                    if let Some(mode) = command.strip_prefix('p') {
+                        if let Some(first) = mode.as_bytes().first().filter(|b| b.is_ascii_digit())
+                        {
+                            drawing = *first != b'0';
+                        }
+                    }
+                }
+                rest = &rest[end + 1..];
+                continue;
+            }
+        }
+        if first == '\\' {
+            if let Some(code) = rest.as_bytes().get(1) {
+                let replacement = match code {
+                    b'n' | b'N' => Some('\n'),
+                    b'h' => Some('\u{00a0}'),
+                    _ => None,
+                };
+                if let Some(replacement) = replacement {
+                    if !drawing {
+                        result.push(replacement);
+                    }
+                    rest = &rest[2..];
+                    continue;
+                }
+            }
+        }
+        if !drawing {
+            result.push(first);
+        }
+        rest = &rest[first.len_utf8()..];
+    }
+    Some(result)
+}
+
+/// FFmpeg palette entries are native-endian ARGB. Copy only the bounding
+/// rectangle of nontransparent pixels; retain no FFmpeg pointer after decode.
+unsafe fn cropped_subtitle_bitmap(
+    rect: &AVSubtitleRect,
+    source_width: u32,
+    source_height: u32,
+    budget: usize,
+) -> Option<SubtitleBitmap> {
+    let width = usize::try_from(rect.w).ok()?;
+    let height = usize::try_from(rect.h).ok()?;
+    let stride = usize::try_from(rect.linesize[0]).ok()?;
+    let colors = usize::try_from(rect.nb_colors).ok()?;
+    if width == 0
+        || height == 0
+        || stride < width
+        || !(1..=256).contains(&colors)
+        || rect.data[0].is_null()
+        || rect.data[1].is_null()
+        || stride.checked_mul(height)? > MAX_SUBTITLE_BITMAP_BYTES
+    {
+        return None;
+    }
+    let indexed = std::slice::from_raw_parts(
+        rect.data[0],
+        (height - 1).checked_mul(stride)?.checked_add(width)?,
+    );
+    let palette = std::slice::from_raw_parts(rect.data[1], colors * 4);
+    let pixel = |index: u8| -> [u8; 4] {
+        let p = index as usize * 4;
+        match palette.get(p..p + 4) {
+            Some(c) => {
+                let argb = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                [
+                    (argb >> 16) as u8,
+                    (argb >> 8) as u8,
+                    argb as u8,
+                    (argb >> 24) as u8,
+                ]
+            }
+            None => [0; 4],
+        }
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
+    for y in 0..height {
+        for (x, &index) in indexed[y * stride..y * stride + width].iter().enumerate() {
+            if pixel(index)[3] != 0 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let bytes = (x1 - x0).checked_mul(y1 - y0)?.checked_mul(4)?;
+    if bytes > budget {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(bytes);
+    for y in y0..y1 {
+        for &index in &indexed[y * stride + x0..y * stride + x1] {
+            rgba.extend_from_slice(&pixel(index));
+        }
+    }
+    Some(SubtitleBitmap {
+        x: rect.x.checked_add(i32::try_from(x0).ok()?)?,
+        y: rect.y.checked_add(i32::try_from(y0).ok()?)?,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+        source_width,
+        source_height,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn atempo_changes_duration_without_changing_pitch() {
+        ffmpeg::init().unwrap();
+        let input_rate = 44_100;
+        let format = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+        let mut frame = ffmpeg::frame::Audio::new(format, 441, ffmpeg::ChannelLayout::MONO);
+        frame.set_rate(input_rate);
+        for speed in [0.25, 0.5, 2.0, 4.0] {
+            let mut pcm = AtempoPcm::from_frame(&frame, speed).unwrap();
+            let mut output = Vec::new();
+            let mut capture = |pcm: &mut AtempoPcm| {
+                while let Some(bytes) = pcm.pull().unwrap() {
+                    output.extend(bytes.chunks_exact(AUDIO_FRAME_BYTES).map(|f| {
+                        let left = f32::from_ne_bytes(f[..4].try_into().unwrap());
+                        let right = f32::from_ne_bytes(f[4..].try_into().unwrap());
+                        assert!(left.is_finite() && (left - right).abs() < 0.000_01);
+                        left
+                    }));
+                }
+            };
+            for block in 0..200 {
+                for (i, word) in frame.data_mut(0)[..441 * 4].chunks_exact_mut(4).enumerate() {
+                    let phase = (block * 441 + i) as f64 * 440.0 * std::f64::consts::TAU
+                        / f64::from(input_rate);
+                    word.copy_from_slice(&(0.4 * phase.sin() as f32).to_ne_bytes());
+                }
+                pcm.push(&frame).unwrap();
+                capture(&mut pcm);
+            }
+            pcm.finish().unwrap();
+            capture(&mut pcm);
+            let samples = output.len();
+            let media_duration = pcm.media_seconds(samples * AUDIO_FRAME_BYTES);
+            assert!(
+                (media_duration - 2.0).abs() < 0.15,
+                "speed={speed}, duration={media_duration}"
+            );
+            let steady = &output[samples / 8..samples * 7 / 8];
+            let crossings = steady
+                .windows(2)
+                .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+                .count();
+            let hz = crossings as f64 * f64::from(AUDIO_OUTPUT_RATE) / (steady.len() - 1) as f64;
+            assert!((hz - 440.0).abs() < 6.0, "speed={speed}, pitch={hz}");
+            assert!(pcm.push(&frame).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires MYVID_TEST_NV12 and MYVID_TEST_P010 two-second fixtures"]
+    fn software_decode_seek_and_pixels_at_both_depths() {
+        ffmpeg::init().unwrap();
+        for (var, format) in [
+            ("MYVID_TEST_NV12", ffmpeg::format::Pixel::YUV420P),
+            ("MYVID_TEST_P010", ffmpeg::format::Pixel::YUV420P10LE),
+        ] {
+            let mut input = ffmpeg::format::input(&std::env::var(var).unwrap()).unwrap();
+            let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+            let index = stream.index();
+            let time_base = f64::from(stream.time_base());
+            let (mut decoder, backend) = open_decoder(stream.parameters(), "software").unwrap();
+            assert_eq!(backend, "software");
+            let mut frame = ffmpeg::frame::Video::empty();
+            let mut rgba = ffmpeg::frame::Video::empty();
+            let mut scaler = None;
+            let mut next = |input: &mut ffmpeg::format::context::Input,
+                            decoder: &mut ffmpeg::decoder::Video| {
+                loop {
+                    match decoder.receive_frame(&mut frame) {
+                        Ok(()) => break,
+                        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {}
+                        Err(err) => panic!("receive {err}"),
+                    };
+                    let (_, packet) = input
+                        .packets()
+                        .find(|(stream, _)| stream.index() == index)
+                        .unwrap();
+                    decoder.send_packet(&packet).unwrap();
+                }
+                assert_eq!(frame.format(), format);
+                let scaler = scaler.get_or_insert_with(|| {
+                    ffmpeg::software::scaling::Context::get(
+                        format,
+                        frame.width(),
+                        frame.height(),
+                        ffmpeg::format::Pixel::RGBA,
+                        frame.width(),
+                        frame.height(),
+                        ffmpeg::software::scaling::Flags::BILINEAR,
+                    )
+                    .unwrap()
+                });
+                scaler.run(&frame, &mut rgba).unwrap();
+                let mut rgb =
+                    Vec::with_capacity(rgba.width() as usize * rgba.height() as usize * 4);
+                for line in rgba
+                    .data(0)
+                    .chunks_exact(rgba.stride(0))
+                    .take(rgba.height() as usize)
+                {
+                    rgb.extend_from_slice(&line[..rgba.width() as usize * 4]);
+                }
+                assert!(rgb.chunks_exact(4).all(|p| p[3] == 255));
+                assert!(rgb.chunks_exact(4).any(|p| p[0] < 35));
+                assert!(rgb.chunks_exact(4).any(|p| p[0] > 200));
+                (frame.timestamp().unwrap() as f64 * time_base, rgb)
+            };
+            let (first_pts, first) = next(&mut input, &mut decoder);
+            assert!(first_pts.abs() < 0.001);
+            input.seek(1_000_000, ..).unwrap();
+            decoder.flush();
+            loop {
+                let (pts, rgb) = next(&mut input, &mut decoder);
+                if pts >= 0.999 {
+                    assert!(pts < 1.05);
+                    assert_ne!(first, rgb);
+                    break;
+                }
+            }
+            input.seek(0, ..).unwrap();
+            decoder.flush();
+            let (again_pts, again) = next(&mut input, &mut decoder);
+            assert!(again_pts.abs() < 0.001);
+            assert_eq!(first, again);
+        }
+    }
+
+    #[test]
+    fn subtitle_crop_preserves_palette_and_canvas_coordinates() {
+        let mut rect: AVSubtitleRect = unsafe { std::mem::zeroed() };
+        let mut indices = [0_u8; 24];
+        let mut palette = [0_u32, 0x80402010, 0xff123456];
+        indices[7] = 1;
+        indices[8] = 2;
+        indices[13] = 9; // Outside the palette: transparent.
+        indices[14] = 2;
+        rect.x = -2;
+        rect.y = 20;
+        rect.w = 4;
+        rect.h = 4;
+        rect.linesize[0] = 6;
+        rect.nb_colors = palette.len() as i32;
+        rect.data[0] = indices.as_mut_ptr();
+        rect.data[1] = palette.as_mut_ptr().cast();
+        let bitmap = unsafe { cropped_subtitle_bitmap(&rect, 720, 480, 16) }.unwrap();
+        assert_eq!(
+            (bitmap.x, bitmap.y, bitmap.width, bitmap.height),
+            (-1, 21, 2, 2)
+        );
+        assert_eq!((bitmap.source_width, bitmap.source_height), (720, 480));
+        assert_eq!(
+            bitmap.rgba,
+            [0x40, 0x20, 0x10, 0x80, 0x12, 0x34, 0x56, 0xff, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0xff]
+        );
+        assert!(unsafe { cropped_subtitle_bitmap(&rect, 720, 480, 15) }.is_none());
+        assert_eq!(
+            ass_text("0,0,Default,,0,0,0,,{\\i1}Hello\\N{\\p1}discard{\\p0}world").unwrap(),
+            "Hello\nworld"
+        );
     }
 }

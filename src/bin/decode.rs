@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     })?,
                                 );
                                 registered = Some(
-                                    api.register_planes(p.context, textures.as_ref().unwrap().0)
+                                    api.register_planes(&p, textures.as_ref().unwrap().0)
                                         .map_err(|e| {
                                             eprintln!("CUDA GL register {e}");
                                             ffmpeg::Error::External

@@ -97,15 +97,143 @@ fn main() {{
     # Repeat with a truncated first response; readers must see no duplicate prefix.
     class Interrupted(Slow):
         calls=0
+        changed=False
+        requests=[]
         def do_GET(self):
             type(self).calls+=1
-            self.send_response(200);self.send_header("Content-Length",str(len(data)));self.end_headers()
-            self.wfile.write(data[:131072] if self.calls==1 else data)
+            attempt=self.calls
+            type(self).requests.append((self.headers.get("Range"),self.headers.get("If-Range")))
+            first=131072
+            self.send_response(200 if attempt==1 else 206)
+            self.send_header("Content-Length",str(len(data) if attempt==1 else len(data)-first))
+            self.send_header("ETag",'"replacement"' if attempt>1 and self.changed else '"ExactMedia"')
+            if attempt>1:self.send_header("Content-Range",f"bytes {first}-{len(data)-1}/{len(data)}")
+            self.end_headers()
+            try:self.wfile.write(data[:first] if attempt==1 else data[first:])
+            except (BrokenPipeError,ConnectionResetError):pass
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Interrupted)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(tmp/"retry-cache")],stdout=subprocess.PIPE,text=True)
     try:
         with urllib.request.urlopen(p.stdout.readline().strip(),timeout=5) as r:assert r.read()==data
         assert Interrupted.calls==2
-        print("PASS progressive restart without duplicate bytes")
+        assert Interrupted.requests==[(None,None),("bytes=131072-",'"ExactMedia"')]
+        print("PASS progressive validator-bound range resume without duplicate bytes")
     finally:p.terminate();p.wait();server.shutdown()
+    # Even a 206 with an otherwise matching interval cannot change identity.
+    class Changed(Interrupted):
+        calls=0
+        requests=[]
+        changed=True
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Changed)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    cache=tmp/"changed-cache"
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdout=subprocess.PIPE,text=True)
+    try:
+        import http.client
+        try:
+            with urllib.request.urlopen(p.stdout.readline().strip(),timeout=5) as r:r.read()
+        except (urllib.error.HTTPError,http.client.IncompleteRead):
+            assert Changed.calls==2 and cache.read_bytes()==data[:131072]
+        else:raise AssertionError("changed representation was accepted")
+        print("PASS changed strong validator cannot append to an admitted prefix")
+    finally:p.terminate();p.wait();server.shutdown()
+
+    class Prefetch(http.server.BaseHTTPRequestHandler):
+        calls=0
+        size=12*(1<<20)
+        block=bytes(range(256))*256
+        def log_message(self,*_):pass
+        def do_GET(self):
+            type(self).calls+=1
+            self.send_response(200);self.send_header("Content-Length",str(self.size));self.end_headers()
+            try:
+                for _ in range(self.size//len(self.block)):self.wfile.write(self.block)
+            except (BrokenPipeError,ConnectionResetError):pass
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Prefetch)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    cache=tmp/"prefetch-cache"
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdout=subprocess.PIPE,text=True)
+    try:
+        url=p.stdout.readline().strip()
+        limit=4*(1<<20)
+        deadline=time.monotonic()+4
+        while cache.stat().st_size<limit-65536 and time.monotonic()<deadline:time.sleep(.01)
+        idle=cache.stat().st_size
+        time.sleep(.1)
+        assert limit-65536<=idle<=limit and cache.stat().st_size==idle
+        with urllib.request.urlopen(urllib.request.Request(url,method="HEAD"),timeout=5) as r:
+            assert int(r.headers["Content-Length"])==Prefetch.size
+        assert cache.stat().st_size==idle
+        start=Prefetch.size-145
+        req=urllib.request.Request(url,headers={"Range":f"bytes={start}-"})
+        with urllib.request.urlopen(req,timeout=5) as r:
+            assert r.status==206 and r.read()==bytes(v%256 for v in range(start,Prefetch.size))
+        assert Prefetch.calls==1
+        print("PASS progressive idle prefetch is bounded and tail seek advances one upstream GET")
+    finally:p.terminate();p.wait();server.shutdown()
+
+with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
+    import select
+    tmp=Path(d)
+    harness=tmp/"stream-zip.rs"
+    harness.write_text(f'''#[path="{ROOT}/src/transport.rs"] mod transport;
+fn main() {{
+ let args:Vec<_>=std::env::args().collect();
+ let cancel=std::sync::atomic::AtomicBool::new(false);
+ match transport::extract_remote_streaming(&args[1],std::path::Path::new(&args[2]),&cancel,args[3].parse().unwrap(),|name,path|{{
+  println!("{{name}}\t{{}}",path.display());
+  Ok(())
+ }}) {{
+  Ok(result)=>println!("done {{}}",result.len()),
+  Err(error)=>{{eprintln!("{{error}}");std::process::exit(2);}}
+ }}
+}}''')
+    binary=tmp/"stream-zip"
+    subprocess.run(["rustc","--edition=2021","-Awarnings",str(harness),"-o",str(binary)],check=True)
+    first=b"first"*13107
+    second=b"second"*21977
+    with zipfile.ZipFile(tmp/"parts.zip","w") as z:
+        z.writestr("first.mkv",first)
+        z.writestr("second.mkv",second)
+    data=(tmp/"parts.zip").read_bytes()
+    gate=threading.Event()
+    pristine=data
+    class StreamZip(http.server.BaseHTTPRequestHandler):
+        calls=0
+        def log_message(self,*_):pass
+        def do_GET(self):
+            type(self).calls+=1
+            self.send_response(200);self.send_header("Content-Length",str(len(data)));self.end_headers()
+            cutoff=len(first)+1024
+            try:
+                self.wfile.write(data[:cutoff]);self.wfile.flush()
+                if gate.wait(5):self.wfile.write(data[cutoff:])
+            except (BrokenPipeError,ConnectionResetError):pass
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),StreamZip)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    origin=f"http://127.0.0.1:{server.server_port}/remote.zip"
+    p=subprocess.Popen([str(binary),origin,str(tmp/"out"),str(1<<20)],stdout=subprocess.PIPE,text=True)
+    try:
+        assert select.select([p.stdout],[],[],4)[0],"first ZIP entry waited for archive EOF"
+        name,path=p.stdout.readline().strip().split("\t")
+        assert name=="first.mkv" and Path(path).read_bytes()==first
+        gate.set()
+        rest=p.communicate(timeout=5)[0].splitlines()
+        name,path=rest[0].split("\t")
+        assert name=="second.mkv" and Path(path).read_bytes()==second
+        assert rest[1:]==["done 2"] and p.returncode==0 and StreamZip.calls==1
+        print("PASS native remote ZIP publishes a completed file before origin EOF using one GET")
+        limited=subprocess.run([str(binary),origin,str(tmp/"limited"),"1024"],capture_output=True,text=True,timeout=5)
+        assert limited.returncode==2 and not limited.stdout and not list((tmp/"limited").iterdir())
+        print("PASS native remote ZIP disk budget rejects and removes incomplete entry")
+        damaged=bytearray(pristine)
+        damaged[damaged.index(first)+10] ^= 1
+        data=bytes(damaged)
+        bad=subprocess.run([str(binary),origin,str(tmp/"corrupt"),str(1<<20)],capture_output=True,text=True,timeout=5)
+        assert bad.returncode==2 and not bad.stdout and not list((tmp/"corrupt").iterdir())
+        print("PASS native remote ZIP corrupt CRC is rejected before entry publication")
+    finally:
+        gate.set()
+        if p.poll() is None:p.terminate();p.wait()
+        server.shutdown()

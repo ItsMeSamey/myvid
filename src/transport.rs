@@ -8,6 +8,13 @@ use std::{
 extern "C" {
     fn archive_read_new() -> *mut c_void;
     fn archive_read_support_format_zip(a: *mut c_void) -> i32;
+    fn archive_read_open(
+        a: *mut c_void,
+        client: *mut c_void,
+        open: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+        read: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *const c_void) -> isize>,
+        close: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    ) -> i32;
     fn archive_read_open_filename(a: *mut c_void, p: *const c_char, b: usize) -> i32;
     fn archive_read_next_header(a: *mut c_void, e: *mut *mut c_void) -> i32;
     fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
@@ -18,31 +25,81 @@ extern "C" {
 struct Archive(*mut c_void);
 impl Drop for Archive {
     fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
         unsafe {
             archive_read_free(self.0);
         }
     }
 }
 pub fn extract(path: &Path, dir: &Path, depth: u8) -> Result<Vec<(String, PathBuf)>, String> {
+    extract_cancelled(path, dir, depth, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub fn extract_cancelled(
+    path: &Path,
+    dir: &Path,
+    depth: u8,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut remaining = u64::MAX;
+    extract_file(path, dir, depth, cancelled, &mut remaining, &mut |_, _| {
+        Ok(())
+    })
+}
+
+fn extract_file(
+    path: &Path,
+    dir: &Path,
+    depth: u8,
+    cancelled: &std::sync::atomic::AtomicBool,
+    remaining: &mut u64,
+    on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("ZIP extraction cancelled".into());
+    }
     if depth > 8 {
         return Err("ZIP nesting exceeds 8".into());
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    let a = new_archive()?;
+    if unsafe { archive_read_open_filename(a.0, name.as_ptr(), 65536) } != 0 {
+        return Err("cannot open ZIP".into());
+    }
+    extract_entries(&a, dir, depth, cancelled, remaining, on_entry)
+}
+
+fn new_archive() -> Result<Archive, String> {
     let a = Archive(unsafe { archive_read_new() });
     if a.0.is_null() {
         return Err("archive allocation failed".into());
     }
-    unsafe {
-        archive_read_support_format_zip(a.0);
-        if archive_read_open_filename(a.0, name.as_ptr(), 65536) != 0 {
-            return Err("cannot open ZIP".into());
-        }
+    if unsafe { archive_read_support_format_zip(a.0) } != 0 {
+        return Err("ZIP support unavailable".into());
     }
+    Ok(a)
+}
+
+fn extract_entries(
+    a: &Archive,
+    dir: &Path,
+    depth: u8,
+    cancelled: &std::sync::atomic::AtomicBool,
+    remaining: &mut u64,
+    on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    use std::sync::atomic::Ordering;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     let mut index = 0;
     let mut buffer = [0u8; 65536];
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("ZIP extraction cancelled".into());
+        }
         let mut entry = std::ptr::null_mut();
         let status = unsafe { archive_read_next_header(a.0, &mut entry) };
         if status == 1 {
@@ -91,26 +148,41 @@ pub fn extract(path: &Path, dir: &Path, depth: u8) -> Result<Vec<(String, PathBu
         index += 1;
         let target = dir.join(format!("{index}.{ext}"));
         let mut file = std::fs::File::create(&target).map_err(|e| e.to_string())?;
-        loop {
+        let written = (|| loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("ZIP extraction cancelled".into());
+            }
             let n = unsafe { archive_read_data(a.0, buffer.as_mut_ptr().cast(), buffer.len()) };
             if n == 0 {
-                break;
+                return Ok(());
             }
             if n < 0 {
                 return Err("ZIP extraction failed".into());
             }
+            if n as u64 > *remaining {
+                return Err("ZIP extraction disk budget exhausted".into());
+            }
+            *remaining -= n as u64;
             file.write_all(&buffer[..n as usize])
                 .map_err(|e| e.to_string())?;
-        }
+        })();
         drop(file);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&target);
+            return Err(error);
+        }
         if ext == "zip" {
-            result.extend(extract(
+            result.extend(extract_file(
                 &target,
                 &dir.join(format!("nested-{index}")),
                 depth + 1,
+                cancelled,
+                remaining,
+                on_entry,
             )?);
             std::fs::remove_file(target).ok();
         } else {
+            on_entry(&name, &target)?;
             result.push((name, target));
         }
     }
@@ -126,6 +198,157 @@ mod tests {
         assert!(extract(Path::new("/nonexistent.zip"), &dir, 0).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
+    fn loopback(body: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sample", listener.local_addr().unwrap());
+        let done = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 16_384 {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET "));
+            stream.write_all(body).unwrap();
+        });
+        (url, done)
+    }
+
+    fn local_request(url: &str, headers: &str) -> String {
+        use std::io::Read;
+        let host = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /media HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn tmp_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("myvid-transport-{}-{label}", std::process::id()))
+    }
+
+    #[test]
+    fn progressive_exact_suffix_and_malformed_range() {
+        let (source, server) = loopback(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+        );
+        let path = tmp_path("suffix");
+        let cache = progressive(source, path.clone()).unwrap();
+        let response = local_request(&cache.url, "Range: bytes=-3\r\n");
+        assert!(response.starts_with("HTTP/1.1 206"));
+        assert!(response.contains("Content-Range: bytes 7-9/10"));
+        assert!(response.ends_with("\r\n\r\n789"));
+        assert!(local_request(&cache.url, "Range: bytes=4-2\r\n").starts_with("HTTP/1.1 416"));
+        drop(cache);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn progressive_unknown_length_is_not_fake_partial() {
+        let (source, server) = loopback(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcdef");
+        let path = tmp_path("unknown");
+        let cache = progressive(source, path.clone()).unwrap();
+        let response = local_request(&cache.url, "Range: bytes=0-\r\n");
+        assert!(response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.1 206"));
+        assert!(
+            response.ends_with("\r\n\r\nabcdef")
+                || response.ends_with("\r\n6\r\nabcdef\r\n0\r\n\r\n")
+        );
+        drop(cache);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dropping_cache_wakes_waiting_reader() {
+        use std::{
+            io::Read,
+            net::{TcpListener, TcpStream},
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = listener.local_addr().unwrap();
+        let (release, server_wait) = std::sync::mpsc::channel();
+        let (wrote_header, header_ready) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut upstream, _) = listener.accept().unwrap();
+            upstream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                .unwrap();
+            wrote_header.send(()).unwrap();
+            let _ = server_wait.recv_timeout(Duration::from_secs(5));
+        });
+        let path = tmp_path("cancelled");
+        let cache = progressive(format!("http://{origin}/sample"), path.clone()).unwrap();
+        header_ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let host = cache
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let mut downstream = TcpStream::connect(host).unwrap();
+        downstream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            downstream,
+            "GET /media HTTP/1.1\r\nHost: {host}\r\nRange: bytes=99-99\r\n\r\n"
+        )
+        .unwrap();
+        let mut header = Vec::new();
+        let mut byte = [0];
+        while !header.ends_with(b"\r\n\r\n") {
+            downstream.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        assert!(header.starts_with(b"HTTP/1.1 206"));
+        drop(cache);
+        assert_eq!(downstream.read(&mut byte).unwrap(), 0);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn truncated_source_is_terminal_not_adopted() {
+        let (source, server) =
+            loopback(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n123");
+        let path = tmp_path("truncated");
+        let cache = progressive(source, path.clone()).unwrap();
+        server.join().unwrap();
+        let state = cache.wake.0.lock().unwrap();
+        let (state, _) = cache
+            .wake
+            .1
+            .wait_timeout_while(state, std::time::Duration::from_secs(3), |s| !s.2)
+            .unwrap();
+        assert_eq!(*state, (3, Some(10), true, true, 0));
+        drop(state);
+        assert!(local_request(&cache.url, "").starts_with("HTTP/1.1 502"));
+        drop(cache);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 // Direct libcurl transport. No process startup or shell argument handling.
@@ -135,8 +358,18 @@ extern "C" {
     fn curl_easy_init() -> *mut c_void;
     fn curl_easy_setopt(h: *mut c_void, option: i32, ...) -> i32;
     fn curl_easy_perform(h: *mut c_void) -> i32;
+    fn curl_easy_getinfo(h: *mut c_void, info: i32, ...) -> i32;
     fn curl_easy_cleanup(h: *mut c_void);
+    fn curl_slist_append(list: *mut c_void, value: *const c_char) -> *mut c_void;
+    fn curl_slist_free_all(list: *mut c_void);
 }
+struct CurlHeaders(*mut c_void);
+impl Drop for CurlHeaders {
+    fn drop(&mut self) {
+        unsafe { curl_slist_free_all(self.0) }
+    }
+}
+
 struct Curl(*mut c_void);
 impl Drop for Curl {
     fn drop(&mut self) {
@@ -157,8 +390,17 @@ impl Curl {
         }
         let url = CString::new(url).map_err(|e| e.to_string())?;
         unsafe {
-            curl_easy_setopt(h.0, 10002, url.as_ptr());
+            // Initial and redirected targets are HTTP(S); a remote response
+            // must never select a local-file or another transport scheme.
+            let protocols = c"http,https";
+            if curl_easy_setopt(h.0, 10002, url.as_ptr()) != 0
+                || curl_easy_setopt(h.0, 10318, protocols.as_ptr()) != 0
+                || curl_easy_setopt(h.0, 10319, protocols.as_ptr()) != 0
+            {
+                return Err("curl rejected HTTP transport options".into());
+            }
         }
+        h.long(265, 1); // Do not interpret proxy CONNECT headers as the GET entity.
         h.long(52, 1);
         h.long(45, 1);
         h.long(78, 10);
@@ -199,8 +441,18 @@ unsafe extern "C" fn write_file(
         0
     }
 }
+pub fn is_adaptive_manifest(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("m3u8") || extension.eq_ignore_ascii_case("mpd")
+    })
+}
+
 /// Probe headers without consuming a one-shot media response.
 pub fn remote_info(url: &str) -> (bool, bool) {
+    if is_adaptive_manifest(url) {
+        return (true, false);
+    }
     let Ok(h) = Curl::new(url) else {
         return (false, false);
     };
@@ -232,16 +484,49 @@ pub fn remote_info(url: &str) -> (bool, bool) {
     )
 }
 pub fn download(url: &str, path: &Path) -> Result<(), String> {
+    download_cancelled(url, path, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub fn download_cancelled(
+    url: &str,
+    path: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    unsafe extern "C" fn progress(user: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
+        (&*user.cast::<AtomicBool>()).load(Ordering::Acquire) as i32
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Remote download cancelled".into());
+    }
     let h = Curl::new(url)?;
+    h.long(43, 0);
+    h.long(19, 1);
+    h.long(20, 30);
     unsafe {
         curl_easy_setopt(
             h.0,
             20011,
             write_file as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
         );
+        curl_easy_setopt(
+            h.0,
+            20219,
+            progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+        );
+        curl_easy_setopt(
+            h.0,
+            10057,
+            (cancelled as *const AtomicBool).cast::<c_void>(),
+        );
     }
+    let mut opened = false;
     for _ in 0..3 {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        opened = true;
         unsafe {
             curl_easy_setopt(
                 h.0,
@@ -249,11 +534,207 @@ pub fn download(url: &str, path: &Path) -> Result<(), String> {
                 (&mut file as *mut std::fs::File).cast::<c_void>(),
             );
         }
-        if h.perform() == 0 {
+        if h.perform() == 0 && !cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
     }
-    Err("Remote download failed after three attempts".into())
+    if opened {
+        std::fs::remove_file(path).ok();
+    }
+    Err(if cancelled.load(Ordering::Acquire) {
+        "Remote download cancelled"
+    } else {
+        "Remote download failed after three attempts"
+    }
+    .into())
+}
+
+/// Stream a remote ZIP directly into libarchive. Only completed entries are
+/// announced; the final result additionally requires successful HTTP EOF.
+pub fn extract_remote_streaming(
+    url: &str,
+    dir: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+    max_extracted_bytes: u64,
+    mut on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc::{self, Receiver, SyncSender, TrySendError},
+        },
+        time::Duration,
+    };
+    struct Source<'a> {
+        tx: SyncSender<Vec<u8>>,
+        cancel: &'a AtomicBool,
+        stop: &'a AtomicBool,
+        status: u16,
+    }
+    impl Source<'_> {
+        fn stopped(&self) -> bool {
+            self.stop.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire)
+        }
+    }
+    struct Sink<'a> {
+        rx: Receiver<Vec<u8>>,
+        cancel: &'a AtomicBool,
+        buffer: Vec<u8>,
+    }
+
+    unsafe extern "C" fn headers(
+        data: *const u8,
+        size: usize,
+        n: usize,
+        user: *mut c_void,
+    ) -> usize {
+        let source = &mut *user.cast::<Source<'_>>();
+        let count = size.saturating_mul(n);
+        let line = std::slice::from_raw_parts(data, count);
+        if line
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http/"))
+        {
+            source.status = std::str::from_utf8(line)
+                .ok()
+                .and_then(|line| line.split_ascii_whitespace().nth(1)?.parse().ok())
+                .unwrap_or(0);
+        }
+        count
+    }
+    unsafe extern "C" fn output(
+        data: *const u8,
+        size: usize,
+        n: usize,
+        user: *mut c_void,
+    ) -> usize {
+        let source = &mut *user.cast::<Source<'_>>();
+        let count = size.saturating_mul(n);
+        if (300..400).contains(&source.status) {
+            return count;
+        }
+        if source.status != 200 || count > 65_536 || count == 0 {
+            return 0;
+        }
+        let mut chunk = std::slice::from_raw_parts(data, count).to_vec();
+        while !source.stopped() {
+            match source.tx.try_send(chunk) {
+                Ok(()) => return count,
+                Err(TrySendError::Full(unsent)) => {
+                    chunk = unsent;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+        0
+    }
+    unsafe extern "C" fn progress(user: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
+        (&*user.cast::<Source<'_>>()).stopped() as i32
+    }
+    unsafe extern "C" fn input(
+        _: *mut c_void,
+        user: *mut c_void,
+        out: *mut *const c_void,
+    ) -> isize {
+        let sink = &mut *user.cast::<Sink<'_>>();
+        loop {
+            if sink.cancel.load(Ordering::Acquire) {
+                return -1;
+            }
+            match sink.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(chunk) => {
+                    sink.buffer = chunk;
+                    *out = sink.buffer.as_ptr().cast();
+                    return sink.buffer.len() as isize;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
+            }
+        }
+    }
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut source = Source {
+            tx,
+            cancel: cancelled,
+            stop: &stop,
+            status: 0,
+        };
+        let worker = scope.spawn(move || {
+            let h = Curl::new(url)?;
+            h.long(43, 0);
+            h.long(19, 1);
+            h.long(20, 30);
+            let user = (&mut source as *mut Source<'_>).cast::<c_void>();
+            unsafe {
+                curl_easy_setopt(
+                    h.0,
+                    20011,
+                    output as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                );
+                curl_easy_setopt(h.0, 10001, user);
+                curl_easy_setopt(
+                    h.0,
+                    20079,
+                    headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                );
+                curl_easy_setopt(h.0, 10029, user);
+                curl_easy_setopt(
+                    h.0,
+                    20219,
+                    progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+                );
+                curl_easy_setopt(h.0, 10057, user);
+            }
+            if h.perform() != 0 || source.status != 200 || source.stopped() {
+                return Err("Remote ZIP transfer did not complete".into());
+            }
+            Ok::<(), String>(())
+        });
+        let mut sink = Sink {
+            rx,
+            cancel: cancelled,
+            buffer: Vec::new(),
+        };
+        let mut remaining = max_extracted_bytes;
+        let result = (|| {
+            let archive = new_archive()?;
+            if unsafe {
+                archive_read_open(
+                    archive.0,
+                    (&mut sink as *mut Sink<'_>).cast(),
+                    None,
+                    Some(input),
+                    None,
+                )
+            } != 0
+            {
+                return Err("cannot open streamed ZIP".into());
+            }
+            extract_entries(&archive, dir, 0, cancelled, &mut remaining, &mut on_entry)
+        })();
+        if result.is_ok() {
+            // ZIP reading can finish at the central directory before HTTP EOF.
+            while !cancelled.load(Ordering::Acquire) {
+                match sink.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        if result.is_err() || cancelled.load(Ordering::Acquire) {
+            stop.store(true, Ordering::Release);
+        }
+        drop(sink);
+        let transfer = worker
+            .join()
+            .map_err(|_| "Remote ZIP transfer worker failed")?;
+        let entries = result?;
+        transfer?;
+        Ok(entries)
+    })
 }
 
 /// Disk-backed HTTP cache. Readers can seek ahead and wait for the requested
@@ -261,13 +742,80 @@ pub fn download(url: &str, path: &Path) -> Result<(), String> {
 pub struct Progressive {
     pub url: String,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<CacheState>,
 }
 impl Drop for Progressive {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.wake.1.notify_all();
     }
 }
+#[derive(Clone, Copy)]
+enum ByteRange {
+    From(u64, Option<u64>),
+    Suffix(u64),
+}
+impl ByteRange {
+    fn resolve(self, total: u64) -> Option<(u64, Option<u64>)> {
+        let last = total.checked_sub(1)?;
+        match self {
+            Self::From(start, end) if start <= last => {
+                Some((start, Some(end.unwrap_or(last).min(last))))
+            }
+            Self::Suffix(length) if length > 0 => Some((total.saturating_sub(length), Some(last))),
+            _ => None,
+        }
+    }
+}
+
+fn parse_range(raw: &str) -> Result<ByteRange, ()> {
+    let (unit, value) = raw.split_once('=').ok_or(())?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(());
+    }
+    let (a, b) = value.split_once('-').ok_or(())?;
+    let number = |s: &str| -> Result<u64, ()> {
+        if s.is_empty() || !s.bytes().all(|v| v.is_ascii_digit()) {
+            return Err(());
+        }
+        s.parse().map_err(|_| ())
+    };
+    if a.is_empty() {
+        return Ok(ByteRange::Suffix(number(b)?));
+    }
+    let start = number(a)?;
+    let end = if b.is_empty() { None } else { Some(number(b)?) };
+    if end.is_some_and(|e| e < start) {
+        return Err(());
+    }
+    Ok(ByteRange::From(start, end))
+}
+
+const CACHE_READ_AHEAD: u64 = 4 * 1024 * 1024;
+
+type CacheState = (
+    // downloaded, known length, complete, failed, highest requested cursor
+    std::sync::Mutex<(u64, Option<u64>, bool, bool, u64)>,
+    std::sync::Condvar,
+);
+
 pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String> {
+    progressive_inner(source, path, None)
+}
+
+pub fn progressive_with_lease(
+    source: String,
+    path: PathBuf,
+    lease: std::sync::Arc<dyn Send + Sync>,
+) -> Result<Progressive, String> {
+    progressive_inner(source, path, Some(lease))
+}
+
+fn progressive_inner(
+    source: String,
+    path: PathBuf,
+    lease: Option<std::sync::Arc<dyn Send + Sync>>,
+) -> Result<Progressive, String> {
     use std::{
         io::{Read, Seek, SeekFrom},
         net::TcpListener,
@@ -286,36 +834,111 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
     let stop = Arc::new(AtomicBool::new(false));
     // downloaded bytes, expected total, completed, failed
     let state = Arc::new((
-        Mutex::new((0u64, None::<u64>, false, false)),
+        Mutex::new((0u64, None::<u64>, false, false, 0)),
         Condvar::new(),
     ));
     let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     struct Writer {
         file: std::fs::File,
-        state: Arc<(Mutex<(u64, Option<u64>, bool, bool)>, Condvar)>,
+        state: Arc<CacheState>,
         stop: Arc<AtomicBool>,
-        skip: u64,
+        status: u16,
+        length: Option<u64>,
+        response_tag: Option<String>,
+        content_range: Option<(u64, u64, u64)>,
+        encoded: bool,
+        bad_headers: bool,
+        started: bool,
+        resume_from: Option<u64>,
+        original_tag: Option<String>,
+        original_url: Option<CString>,
+        handle: usize,
+        last_activity: std::time::Instant,
+        stalled: bool,
+        ready: bool,
     }
+
+    fn strong_tag(s: &str) -> bool {
+        s.len() >= 2
+            && s.len() <= 1024
+            && s.starts_with('"')
+            && s.ends_with('"')
+            && s.as_bytes()[1..s.len() - 1]
+                .iter()
+                .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b))
+    }
+
+    fn response_range(s: &str) -> Option<(u64, u64, u64)> {
+        let (scheme, value) = s.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bytes") {
+            return None;
+        }
+        let (interval, total) = value.split_once('/')?;
+        let (start, end) = interval.split_once('-')?;
+        let number = |v: &str| {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                v.parse::<u64>().ok()
+            }
+        };
+        Some((number(start)?, number(end)?, number(total)?))
+    }
+
     unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
         let w = &mut *user.cast::<Writer>();
         let len = size.saturating_mul(n);
         if w.stop.load(Ordering::Acquire) {
             return 0;
         }
-        let skip = w.skip.min(len as u64) as usize;
-        w.skip -= skip as u64;
+        if !w.ready {
+            return if (300..400).contains(&w.status) {
+                len
+            } else {
+                0
+            };
+        }
+        let Ok(mut s) = w.state.0.lock() else {
+            return 0;
+        };
+        let Some(end) = s.0.checked_add(len as u64) else {
+            return 0;
+        };
+        if s.1.is_some_and(|total| end > total) {
+            return 0;
+        }
+        // Sequential reads grant cache space as they consume it. An explicit
+        // far seek grants the prefix up to that offset, needed for tail-
+        // indexed media. An unknown-length origin has no reliable seek target.
+        while s.1.is_some() && end > s.4.saturating_add(CACHE_READ_AHEAD) {
+            if w.stop.load(Ordering::Acquire) {
+                return 0;
+            }
+            s = match w.state.1.wait_timeout(s, Duration::from_millis(100)) {
+                Ok((s, _)) => s,
+                Err(_) => return 0,
+            };
+        }
+        if w.stop.load(Ordering::Acquire) {
+            return 0;
+        }
+        drop(s);
         if w.file
-            .write_all(std::slice::from_raw_parts(data.add(skip), len - skip))
+            .write_all(std::slice::from_raw_parts(data, len))
             .is_err()
         {
             return 0;
         }
-        let mut s = w.state.0.lock().unwrap();
-        s.0 += (len - skip) as u64;
+        s = match w.state.0.lock() {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        s.0 = end;
+        w.last_activity = std::time::Instant::now();
         w.state.1.notify_all();
         len
     }
-    unsafe extern "C" fn headers(
+    unsafe extern "C" fn receive_headers(
         data: *const u8,
         size: usize,
         n: usize,
@@ -323,63 +946,208 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
     ) -> usize {
         let w = &mut *user.cast::<Writer>();
         let len = size.saturating_mul(n);
-        let line =
-            String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).to_ascii_lowercase();
-        let mut s = w.state.0.lock().unwrap();
-        if line.starts_with("http/") {
-            s.1 = None;
+        w.last_activity = std::time::Instant::now();
+        let line = String::from_utf8_lossy(std::slice::from_raw_parts(data, len));
+        if line
+            .get(..5)
+            .is_some_and(|v| v.eq_ignore_ascii_case("http/"))
+        {
+            w.status = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            w.length = None;
+            w.response_tag = None;
+            w.content_range = None;
+            w.encoded = false;
+            w.bad_headers = false;
+            w.ready = false;
+            return len;
         }
-        if let Some(v) = line.strip_prefix("content-length:") {
-            s.1 = v.trim().parse().ok();
+        if line == "\r\n" {
+            if matches!(w.status, 100..=199 | 300..=399) {
+                return len;
+            }
+            if w.ready {
+                return len;
+            } // HTTP trailers are not another entity.
+            let Ok(mut state) = w.state.0.lock() else {
+                return 0;
+            };
+            if w.bad_headers || w.encoded {
+                return 0;
+            }
+            let mut url = std::ptr::null::<c_char>();
+            if curl_easy_getinfo(w.handle as *mut c_void, 0x100001, &mut url) != 0 || url.is_null()
+            {
+                return 0;
+            }
+            let url = CStr::from_ptr(url);
+            if let Some(start) = w.resume_from {
+                let Some(total) = state.1 else {
+                    return 0;
+                };
+                if w.status != 206
+                    || state.0 != start
+                    || w.content_range != Some((start, total - 1, total))
+                    || w.length != Some(total - start)
+                    || w.response_tag.as_ref() != w.original_tag.as_ref()
+                    || w.original_url.as_deref() != Some(url)
+                {
+                    return 0;
+                }
+            } else {
+                if w.status != 200 || w.started || w.content_range.is_some() {
+                    return 0;
+                }
+                w.original_tag = w.response_tag.take();
+                w.original_url = Some(url.to_owned());
+                w.started = true;
+                state.1 = w.length;
+            }
+            w.ready = true;
+            w.state.1.notify_all();
+        } else if !w.ready {
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    let length = value.parse::<u64>().ok();
+                    w.bad_headers |=
+                        length.is_none() || w.length.is_some_and(|old| Some(old) != length);
+                    w.length = length;
+                } else if name.eq_ignore_ascii_case("content-range") {
+                    let range = response_range(value);
+                    w.bad_headers |= range.is_none() || w.content_range.is_some();
+                    w.content_range = range;
+                } else if name.eq_ignore_ascii_case("etag") {
+                    if strong_tag(value) {
+                        w.bad_headers |= w.response_tag.is_some();
+                        w.response_tag = Some(value.into());
+                    }
+                } else if name.eq_ignore_ascii_case("content-encoding") {
+                    w.encoded |= !value.eq_ignore_ascii_case("identity");
+                }
+            }
         }
-        w.state.1.notify_all();
         len
     }
     unsafe extern "C" fn progress(user: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
-        (&*user.cast::<Writer>()).stop.load(Ordering::Acquire) as i32
+        let w = &mut *user.cast::<Writer>();
+        if w.stop.load(Ordering::Acquire) {
+            return 1;
+        }
+        // The body callback refreshes this clock after returning from
+        // intentional backpressure; libcurl's low-speed timer cannot make
+        // that distinction.
+        if w.last_activity.elapsed() >= Duration::from_secs(30) {
+            w.stalled = true;
+            return 1;
+        }
+        0
     }
     let mut writer = Writer {
         file,
         state: state.clone(),
         stop: stop.clone(),
-        skip: 0,
+        status: 0,
+        length: None,
+        response_tag: None,
+        content_range: None,
+        encoded: false,
+        bad_headers: false,
+        started: false,
+        resume_from: None,
+        original_tag: None,
+        original_url: None,
+        handle: 0,
+        last_activity: std::time::Instant::now(),
+        stalled: false,
+        ready: false,
     };
+    let producer_lease = lease.clone();
     std::thread::spawn(move || {
+        let _lease = producer_lease;
         let result: Result<(), String> = (|| {
-            let h = Curl::new(&source)?;
-            unsafe {
-                curl_easy_setopt(
-                    h.0,
-                    20011,
-                    write as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
-                );
-                curl_easy_setopt(h.0, 10001, (&mut writer as *mut Writer).cast::<c_void>());
-                curl_easy_setopt(
-                    h.0,
-                    20079,
-                    headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
-                );
-                curl_easy_setopt(h.0, 10029, (&mut writer as *mut Writer).cast::<c_void>());
-            }
-            unsafe {
-                curl_easy_setopt(
-                    h.0,
-                    20219,
-                    progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
-                );
-                curl_easy_setopt(h.0, 10057, (&mut writer as *mut Writer).cast::<c_void>());
-            }
-            h.long(43, 0);
-            h.long(19, 1);
-            h.long(20, 30);
             for _ in 0..3 {
                 if writer.stop.load(Ordering::Acquire) {
                     break;
                 }
-                writer.skip = writer.state.0.lock().unwrap().0;
-                if h.perform() == 0 && writer.skip == 0 {
+                let mut headers = CurlHeaders(std::ptr::null_mut());
+                let h = Curl::new(&source)?;
+                unsafe {
+                    curl_easy_setopt(
+                        h.0,
+                        20011,
+                        write
+                            as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                    );
+                    curl_easy_setopt(h.0, 10001, (&mut writer as *mut Writer).cast::<c_void>());
+                    curl_easy_setopt(
+                        h.0,
+                        20079,
+                        receive_headers
+                            as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                    );
+                    curl_easy_setopt(h.0, 10029, (&mut writer as *mut Writer).cast::<c_void>());
+                }
+                unsafe {
+                    curl_easy_setopt(
+                        h.0,
+                        20219,
+                        progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+                    );
+                    curl_easy_setopt(h.0, 10057, (&mut writer as *mut Writer).cast::<c_void>());
+                }
+                h.long(43, 0);
+
+                if let Some(offset) = writer.resume_from {
+                    let etag = writer
+                        .original_tag
+                        .as_ref()
+                        .ok_or("Missing strong validator")?;
+                    let entry =
+                        CString::new(format!("If-Range: {etag}")).map_err(|e| e.to_string())?;
+                    headers.0 = unsafe { curl_slist_append(std::ptr::null_mut(), entry.as_ptr()) };
+                    let range = CString::new(format!("{offset}-")).map_err(|e| e.to_string())?;
+                    if headers.0.is_null()
+                        || unsafe {
+                            curl_easy_setopt(h.0, 10007, range.as_ptr()) != 0
+                                || curl_easy_setopt(h.0, 10023, headers.0) != 0
+                        }
+                    {
+                        return Err("Cannot authorize range resume".into());
+                    }
+                }
+                writer.ready = false;
+                writer.handle = h.0 as usize;
+                writer.last_activity = std::time::Instant::now();
+                writer.stalled = false;
+                let result = h.perform();
+                writer.handle = 0;
+                let state = writer.state.0.lock().unwrap();
+                if result == 0 && writer.ready && state.1.is_none_or(|total| total == state.0) {
                     return Ok(());
                 }
+                // No blind replay: restarts attach only to the same identified
+                // representation and only after a resumable network failure.
+                let Some(total) = state.1 else {
+                    break;
+                };
+                let offset = state.0;
+                if !(matches!(result, 18 | 28 | 55 | 56 | 92) || result == 42 && writer.stalled)
+                    || !writer.ready
+                    || writer.original_tag.is_none()
+                    || offset == 0
+                    || offset >= total
+                    || writer
+                        .resume_from
+                        .is_some_and(|previous| offset <= previous)
+                {
+                    break;
+                }
+                drop(state);
+                writer.resume_from = Some(offset);
             }
             Err("download failed".into())
         })();
@@ -388,39 +1156,72 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
         s.3 = result.is_err();
         writer.state.1.notify_all();
     });
+    let wake = state.clone();
     let cancel = stop.clone();
+    let readers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct ReaderSlot(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ReaderSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
     std::thread::spawn(move || {
         while !cancel.load(Ordering::Acquire) {
             let Ok((mut stream, _)) = listener.accept() else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            if readers.fetch_add(1, Ordering::Acquire) >= 8 {
+                readers.fetch_sub(1, Ordering::Release);
+                continue;
+            }
+            let slot = ReaderSlot(readers.clone());
             let state = state.clone();
             let path = path.clone();
             let stop = cancel.clone();
+            let reader_lease = lease.clone();
             std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _lease = reader_lease;
+                let _slot = slot;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                 let mut request = Vec::new();
-                let mut byte = [0u8; 1];
-                while request.len() < 16384 && stream.read_exact(&mut byte).is_ok() {
-                    request.push(byte[0]);
-                    if request.ends_with(b"\r\n\r\n") {
+                let mut buffer = [0u8; 1024];
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while request.len() < 16384
+                    && !stop.load(Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    let Ok(n) = stream.read(&mut buffer) else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..n]);
+                    if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
                         break;
                     }
                 }
-                let request = String::from_utf8_lossy(&request);
-                let head = request.starts_with("HEAD ");
-                let range = request.lines().find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("range: bytes=")
-                        .map(str::to_owned)
-                });
-                let (start, end) = range
-                    .as_deref()
-                    .and_then(|r| r.split_once('-'))
-                    .map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().ok()))
-                    .unwrap_or((0, None));
+                let Ok(request) = std::str::from_utf8(&request) else {
+                    return;
+                };
+                let Some((headers, _)) = request.split_once("\r\n\r\n") else {
+                    return;
+                };
+                let mut lines = headers.split("\r\n");
+                let mut method = lines.next().unwrap_or("").split_whitespace();
+                let verb = method.next();
+                let head = verb == Some("HEAD");
+                if !(head || verb == Some("GET")) || method.next() != Some("/media") {
+                    return;
+                }
+                let chunk_capable = method.next() == Some("HTTP/1.1");
+                let raw_range = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+                    .map(|(_, v)| v.trim());
+                let range = raw_range.map(parse_range).transpose();
                 let mut s = state.0.lock().unwrap();
                 while s.1.is_none() && s.0 == 0 && !s.2 && !stop.load(Ordering::Acquire) {
                     s = state
@@ -429,14 +1230,28 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
                         .unwrap()
                         .0;
                 }
-                let total = s.1.or(if s.2 { Some(s.0) } else { None });
-                drop(s);
-                if total.is_some_and(|n| start >= n) {
-                    let _=write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nConnection: close\r\n\r\n",total.unwrap());
+                let total = s.1.or(if s.2 && !s.3 { Some(s.0) } else { None });
+                if stop.load(Ordering::Acquire) {
                     return;
                 }
-                let end = total.map(|n| end.unwrap_or(n - 1).min(n - 1)).or(end);
-                let partial = range.is_some() && total.is_some();
+                if s.3 {
+                    let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                drop(s);
+                let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
+                let bounds = match (range, total) {
+                    (Ok(Some(range)), Some(n)) => range.resolve(n),
+                    (Ok(Some(ByteRange::From(0, None))), None) | (Ok(None), _) => {
+                        Some((0, total.and_then(|n| n.checked_sub(1))))
+                    }
+                    _ => None,
+                };
+                let Some((start, end)) = bounds else {
+                    let _ = write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        total.map(|n| format!("Content-Range: bytes */{n}\r\n")).unwrap_or_default());
+                    return;
+                };
                 let mut response = format!(
                     "HTTP/1.1 {}\r\nConnection: close\r\n",
                     if partial {
@@ -456,6 +1271,12 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
                         ));
                     }
                 }
+                let chunked = total.is_none() && chunk_capable;
+                if chunked {
+                    response.push_str("Transfer-Encoding: chunked\r\n");
+                } else if total == Some(0) {
+                    response.push_str("Content-Length: 0\r\n");
+                }
                 if let Some(e) = end {
                     if e < start {
                         return;
@@ -463,7 +1284,7 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
                     response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
                 }
                 response.push_str("\r\n");
-                if stream.write_all(response.as_bytes()).is_err() || head {
+                if stream.write_all(response.as_bytes()).is_err() || head || total == Some(0) {
                     return;
                 }
                 let Ok(mut file) = std::fs::File::open(path) else {
@@ -474,8 +1295,12 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
                 }
                 let mut pos = start;
                 let mut buf = [0u8; 65536];
-                while !stop.load(Ordering::Acquire) {
+                while !stop.load(Ordering::Acquire) && end.is_none_or(|e| pos <= e) {
                     let mut s = state.0.lock().unwrap();
+                    if pos > s.4 {
+                        s.4 = pos;
+                        state.1.notify_all();
+                    }
                     while s.0 <= pos && !s.2 && !stop.load(Ordering::Acquire) {
                         s = state
                             .1
@@ -487,13 +1312,19 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
                         end.map(|e| e.saturating_add(1).saturating_sub(pos))
                             .unwrap_or(u64::MAX),
                     );
+                    let clean_eof = s.2 && !s.3 && !stop.load(Ordering::Acquire);
                     drop(s);
                     if available == 0 {
+                        if chunked && clean_eof {
+                            let _ = stream.write_all(b"0\r\n\r\n");
+                        }
                         break;
                     }
                     let len = available.min(buf.len() as u64) as usize;
                     if file.read_exact(&mut buf[..len]).is_err()
+                        || (chunked && write!(stream, "{len:x}\r\n").is_err())
                         || stream.write_all(&buf[..len]).is_err()
+                        || (chunked && stream.write_all(b"\r\n").is_err())
                     {
                         break;
                     }
@@ -502,5 +1333,5 @@ pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String>
             });
         }
     });
-    Ok(Progressive { url, stop })
+    Ok(Progressive { url, stop, wake })
 }

@@ -1,0 +1,1893 @@
+use crate::native::{
+    open_decoder, AtempoPcm, AudioPcm, AudioSink, SubtitleBitmap, SubtitleDecoder,
+};
+use ffmpeg_next as ffmpeg;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+
+pub struct PresentedFrame {
+    pub epoch: u64,
+    pub pts: f64,
+    pub frame: ffmpeg::frame::Video,
+}
+/// Two due frames at most: allow brief render jitter without allowing
+/// unbounded decoded-video latency or an unbounded hardware surface pool.
+#[derive(Default)]
+pub struct FrameQueue {
+    due: VecDeque<PresentedFrame>,
+    dequeued: u64,
+    invalidated: u64,
+}
+impl FrameQueue {
+    pub fn take(&mut self) -> Option<PresentedFrame> {
+        let frame = self.due.pop_front()?;
+        self.dequeued = self.dequeued.saturating_add(1);
+        Some(frame)
+    }
+    pub fn is_some(&self) -> bool {
+        !self.due.is_empty()
+    }
+    fn clear(&mut self) {
+        self.invalidated = self.invalidated.saturating_add(self.due.len() as u64);
+        self.due.clear();
+    }
+    fn full(&self) -> bool {
+        self.due.len() >= 2
+    }
+    fn submit(&mut self, frame: PresentedFrame) -> Option<f64> {
+        let dropped = if self.full() {
+            self.due.pop_front().map(|frame| frame.pts)
+        } else {
+            None
+        };
+        self.due.push_back(frame);
+        dropped
+    }
+}
+pub type Frames = Arc<Mutex<FrameQueue>>;
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub status: String,
+    pub source: String,
+    pub properties: HashMap<String, String>,
+    pub tracks: Vec<Value>,
+    pub playlist: Vec<Value>,
+    pub serial: u64,
+}
+
+struct Video {
+    stream: usize,
+    time_base: f64,
+    decoder: ffmpeg::decoder::Video,
+    backend: &'static str,
+    next: Option<(ffmpeg::frame::Video, f64)>,
+    rate: f64,
+    next_pts: f64,
+    sealed: bool,
+    drained: bool,
+}
+enum AudioProcessor {
+    Resample(AudioPcm),
+    Stretch(AtempoPcm),
+}
+struct Audio {
+    stream: usize,
+    time_base: f64,
+    decoder: ffmpeg::decoder::Audio,
+    decoded: ffmpeg::frame::Audio,
+    processor: Option<AudioProcessor>,
+    format: Option<(
+        ffmpeg::format::Sample,
+        ffmpeg::ChannelLayout,
+        u32,
+        f64,
+        bool,
+    )>,
+    adjusted: Vec<u8>,
+    next_at: Option<f64>,
+    next: Option<(Vec<u8>, f64)>,
+    sealed: bool,
+    drained: bool,
+    sink: Option<AudioSink>,
+    attempted_sink: bool,
+    last_write: Option<(Instant, f64)>,
+}
+pub struct BitmapCue {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rect: [f32; 4],
+    pub rgba: Vec<u8>,
+}
+pub type Bitmaps = Arc<Mutex<Option<Arc<BitmapCue>>>>;
+static BITMAP_ID: AtomicU64 = AtomicU64::new(0);
+const BITMAP_BUDGET: usize = 16 * 1024 * 1024;
+struct Cue {
+    at: f64,
+    until: f64,
+    text: String,
+    bitmap: Option<Arc<BitmapCue>>,
+}
+struct Subtitle {
+    stream: usize,
+    decoder: SubtitleDecoder,
+    cues: VecDeque<Cue>,
+    bitmap_bytes: usize,
+}
+struct External<T> {
+    path: String,
+    input: ffmpeg::format::context::Input,
+    track: T,
+    end: bool,
+    pending: Option<ffmpeg::Packet>,
+}
+struct File {
+    input: ffmpeg::format::context::Input,
+    duration: f64,
+    start: f64,
+    video: Option<Video>,
+    audio: Option<Audio>,
+    subtitle: Option<Subtitle>,
+    external_audio: Option<External<Audio>>,
+    external_subtitle: Option<External<Subtitle>>,
+    tracks: Vec<Value>,
+    pending: Option<ffmpeg::Packet>,
+    eof: bool,
+    title: String,
+}
+struct ExternalTrack {
+    id: usize,
+    path: String,
+    kind: ffmpeg::media::Type,
+    info: Value,
+    selected: bool,
+}
+struct Entry {
+    name: String,
+    path: String,
+    direct: bool,
+    external: Vec<ExternalTrack>,
+}
+
+fn open_input(
+    path: &str,
+    direct: bool,
+    revision: &Arc<AtomicU64>,
+    epoch: u64,
+) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+    let mut options = ffmpeg::Dictionary::new();
+    if direct || path.starts_with("https://") || path.starts_with("http://") {
+        for (k, v) in [
+            ("rw_timeout", "5000000"),
+            ("reconnect", "1"),
+            ("reconnect_on_network_error", "1"),
+            ("reconnect_on_http_error", "5xx"),
+            ("reconnect_delay_max", "5"),
+            ("reconnect_max_retries", "3"),
+        ] {
+            options.set(k, v);
+        }
+    }
+    let revision = Arc::clone(revision);
+    ffmpeg::format::input_with_interrupt_and_dictionary(
+        path,
+        move || revision.load(Ordering::Relaxed) != epoch,
+        options,
+    )
+}
+
+impl Video {
+    fn new(stream: ffmpeg::Stream, hw: &str) -> Result<Self, ffmpeg::Error> {
+        let (decoder, backend) = open_decoder(stream.parameters(), hw)?;
+        let rate = f64::from(stream.avg_frame_rate());
+        Ok(Self {
+            stream: stream.index(),
+            time_base: f64::from(stream.time_base()),
+            decoder,
+            backend,
+            next: None,
+            next_pts: 0.0,
+            sealed: false,
+            drained: false,
+            rate: if rate.is_finite() && rate > 0.0 {
+                rate
+            } else {
+                25.0
+            },
+        })
+    }
+    fn receive(&mut self, start: f64) -> Result<bool, ffmpeg::Error> {
+        if self.next.is_some() || self.drained {
+            return Ok(false);
+        }
+        let mut frame = ffmpeg::frame::Video::empty();
+        match self.decoder.receive_frame(&mut frame) {
+            Ok(()) => {
+                let pts = frame
+                    .timestamp()
+                    .or(frame.pts())
+                    .map(|n| n as f64 * self.time_base - start)
+                    .unwrap_or(self.next_pts);
+                self.next_pts = pts + 1.0 / self.rate;
+                self.backend = match frame.format() {
+                    ffmpeg::format::Pixel::CUDA => "cuda",
+                    ffmpeg::format::Pixel::VAAPI => "vaapi",
+                    _ => "software",
+                };
+                self.next = Some((frame, pts));
+                Ok(true)
+            }
+            Err(ffmpeg::Error::Eof) => {
+                self.drained = true;
+                Ok(false)
+            }
+            Err(e) if decoder_empty(e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn finish_packets(&mut self) -> Result<(), ffmpeg::Error> {
+        if !self.sealed {
+            self.sealed = decoder_end(self.decoder.send_eof())?;
+        }
+        Ok(())
+    }
+}
+impl Audio {
+    fn new(stream: ffmpeg::Stream) -> Result<Self, ffmpeg::Error> {
+        let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?
+            .decoder()
+            .audio()?;
+        Ok(Self {
+            stream: stream.index(),
+            time_base: f64::from(stream.time_base()),
+            decoder,
+            decoded: ffmpeg::frame::Audio::empty(),
+            processor: None,
+            format: None,
+            adjusted: Vec::new(),
+            next_at: None,
+            next: None,
+            sealed: false,
+            drained: false,
+            sink: None,
+            attempted_sink: false,
+            last_write: None,
+        })
+    }
+    fn receive(
+        &mut self,
+        start: f64,
+        speed: f64,
+        pitch: bool,
+        gain: f32,
+        floor: f64,
+    ) -> Result<bool, ffmpeg::Error> {
+        if self.next.is_some() || self.drained {
+            return Ok(false);
+        }
+        let decoded = match self.decoder.receive_frame(&mut self.decoded) {
+            Ok(()) => true,
+            Err(ffmpeg::Error::Eof) => false,
+            Err(e) if decoder_empty(e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut out = std::mem::take(&mut self.adjusted);
+        out.clear();
+        if decoded {
+            let input_at = self
+                .decoded
+                .timestamp()
+                .or(self.decoded.pts())
+                .map(|n| n as f64 * self.time_base - start)
+                .unwrap_or_else(|| self.next_at.unwrap_or(floor));
+            let stretch = pitch && (speed - 1.0).abs() > 1e-8;
+            let format = Some((
+                self.decoded.format(),
+                self.decoded.channel_layout(),
+                self.decoded.rate(),
+                speed,
+                stretch,
+            ));
+            if self.format != format {
+                self.processor = Some(if stretch {
+                    AudioProcessor::Stretch(AtempoPcm::from_frame(&self.decoded, speed)?)
+                } else {
+                    AudioProcessor::Resample(AudioPcm::from_frame(&self.decoded, speed)?)
+                });
+                self.format = format;
+                self.next_at = Some(input_at);
+            } else if let Some(at) = self.next_at {
+                // True stream discontinuities restart the timestamp anchor;
+                // small packet rounding and filter delay stay continuous.
+                if (at - input_at).abs() > 0.5 {
+                    self.next_at = Some(input_at);
+                }
+            }
+        } else {
+            self.drained = true;
+        }
+        match self.processor.as_mut() {
+            Some(AudioProcessor::Resample(pcm)) => {
+                pcm.set_gain(gain);
+                let bytes = if decoded {
+                    pcm.convert(&self.decoded)?
+                } else {
+                    pcm.drain()?
+                };
+                out.extend_from_slice(bytes);
+            }
+            Some(AudioProcessor::Stretch(pcm)) => {
+                pcm.set_gain(gain);
+                if decoded {
+                    pcm.push(&self.decoded)?;
+                } else {
+                    pcm.finish()?;
+                }
+                while let Some(bytes) = pcm.pull()? {
+                    if out.len().saturating_add(bytes.len()) > 16 * 1024 * 1024 {
+                        return Err(ffmpeg::Error::InvalidData);
+                    }
+                    out.extend_from_slice(bytes);
+                }
+            }
+            None => {}
+        }
+        let start = self.next_at.unwrap_or(floor);
+        let seconds_per_sample = speed / 48_000.0;
+        self.next_at = Some(start + (out.len() / 8) as f64 * seconds_per_sample);
+        let skip = ((floor - start).max(0.0) / seconds_per_sample).ceil() as usize;
+        let skip = skip.min(out.len() / 8) * 8;
+        if skip != 0 {
+            out.drain(..skip);
+        }
+        if !out.is_empty() {
+            self.next = Some((out, start + ((skip / 8) as f64) * seconds_per_sample));
+        } else {
+            self.adjusted = out;
+        }
+        Ok(decoded || self.next.is_some())
+    }
+    fn write(
+        &mut self,
+        enabled: bool,
+        at: f64,
+        lead: f64,
+        speed: f64,
+        measure_clock: bool,
+    ) -> Result<Option<(u64, u64)>, ffmpeg::Error> {
+        let Some((_, pts)) = self.next.as_ref() else {
+            return Ok(None);
+        };
+        if *pts > at + lead {
+            return Ok(None);
+        }
+        let Some((bytes, pts)) = self.next.take() else {
+            return Ok(None);
+        };
+        let decoded = (bytes.len() / 8) as u64;
+        let mut played = 0;
+        if enabled && !bytes.is_empty() {
+            if !self.attempted_sink {
+                self.attempted_sink = true;
+                self.sink = AudioSink::new(None).ok();
+            }
+            if let Some(sink) = self.sink.as_mut() {
+                if sink.write(&bytes).is_err() {
+                    self.sink = None;
+                } else {
+                    played = (bytes.len() / 8) as u64;
+                    if measure_clock {
+                        self.last_write =
+                            Some((Instant::now(), pts + played as f64 * speed / 48_000.0));
+                    }
+                }
+            }
+        }
+        self.adjusted = bytes;
+        Ok(Some((played, decoded)))
+    }
+    fn drop_output(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            let _ = sink.flush();
+        }
+        self.sink = None;
+        self.attempted_sink = false;
+        self.last_write = None;
+        if let Some((buffer, _)) = self.next.take() {
+            self.adjusted = buffer;
+        }
+        self.processor = None;
+        self.format = None;
+        self.next_at = None;
+        self.drained = false;
+    }
+    fn reset(&mut self) -> Result<(), ffmpeg::Error> {
+        self.decoder.flush();
+        self.sealed = false;
+        self.drop_output();
+        Ok(())
+    }
+
+    fn finish_packets(&mut self) -> Result<(), ffmpeg::Error> {
+        if !self.sealed {
+            self.sealed = decoder_end(self.decoder.send_eof())?;
+        }
+        Ok(())
+    }
+}
+
+fn decoder_end(result: Result<(), ffmpeg::Error>) -> Result<bool, ffmpeg::Error> {
+    match result {
+        Ok(()) | Err(ffmpeg::Error::Eof) => Ok(true),
+        Err(e) if decoder_empty(e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+fn decoder_empty(e: ffmpeg::Error) -> bool {
+    matches!(
+        e,
+        ffmpeg::Error::Eof
+            | ffmpeg::Error::Other {
+                errno: ffmpeg::error::EAGAIN
+            }
+    )
+}
+fn combine_bitmaps(mut bitmaps: Vec<SubtitleBitmap>, viewport: (u32, u32)) -> Option<BitmapCue> {
+    let (cw, ch) = bitmaps
+        .iter()
+        .find(|b| b.source_width != 0 && b.source_height != 0)
+        .map_or(viewport, |b| (b.source_width, b.source_height));
+    if cw == 0 || ch == 0 || bitmaps.is_empty() {
+        return None;
+    }
+    let bounds = |bitmap: &SubtitleBitmap| -> Option<(u32, u32, u32, u32)> {
+        if (bitmap.source_width != 0 && bitmap.source_width != cw)
+            || (bitmap.source_height != 0 && bitmap.source_height != ch)
+            || bitmap.width == 0
+            || bitmap.height == 0
+            || (bitmap.width as usize)
+                .checked_mul(bitmap.height as usize)?
+                .checked_mul(4)?
+                != bitmap.rgba.len()
+        {
+            return None;
+        }
+        let (x, y) = (u32::try_from(bitmap.x).ok()?, u32::try_from(bitmap.y).ok()?);
+        let (right, bottom) = (x.checked_add(bitmap.width)?, y.checked_add(bitmap.height)?);
+        (right <= cw && bottom <= ch).then_some((x, y, right, bottom))
+    };
+    let (mut x, mut y, mut right, mut bottom) = (cw, ch, 0, 0);
+    for bitmap in &bitmaps {
+        let (sx, sy, sr, sb) = bounds(bitmap)?;
+        x = x.min(sx);
+        y = y.min(sy);
+        right = right.max(sr);
+        bottom = bottom.max(sb);
+    }
+    let (width, height) = (right.checked_sub(x)?, bottom.checked_sub(y)?);
+    let bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if bytes == 0 || bytes > BITMAP_BUDGET {
+        return None;
+    }
+    let rgba = if bitmaps.len() == 1 {
+        bitmaps.pop()?.rgba
+    } else {
+        let mut out = Vec::new();
+        out.try_reserve_exact(bytes).ok()?;
+        out.resize(bytes, 0u8);
+        for bitmap in bitmaps {
+            let (sx, sy, _, _) = bounds(&bitmap)?;
+            for (row, source) in bitmap
+                .rgba
+                .chunks_exact(bitmap.width as usize * 4)
+                .enumerate()
+            {
+                let start =
+                    ((sy - y) as usize * width as usize + row * width as usize + (sx - x) as usize)
+                        * 4;
+                let target = out.get_mut(start..start + source.len())?;
+                for (src, dst) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+                    let a = u32::from(src[3]);
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 || dst[3] == 0 {
+                        dst.copy_from_slice(src);
+                        continue;
+                    }
+                    let da = u32::from(dst[3]) * (255 - a);
+                    let alpha = a * 255 + da;
+                    for c in 0..3 {
+                        dst[c] =
+                            ((u32::from(src[c]) * a * 255 + u32::from(dst[c]) * da + alpha / 2)
+                                / alpha) as u8;
+                    }
+                    dst[3] = ((alpha + 127) / 255) as u8;
+                }
+            }
+        }
+        out
+    };
+    Some(BitmapCue {
+        id: BITMAP_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+        width,
+        height,
+        rgba,
+        rect: [
+            x as f32 / cw as f32,
+            y as f32 / ch as f32,
+            width as f32 / cw as f32,
+            height as f32 / ch as f32,
+        ],
+    })
+}
+
+impl Subtitle {
+    fn new(stream: ffmpeg::Stream) -> Result<Self, ffmpeg::Error> {
+        Ok(Self {
+            stream: stream.index(),
+            decoder: SubtitleDecoder::new(stream.parameters(), stream.time_base())?,
+            cues: VecDeque::new(),
+            bitmap_bytes: 0,
+        })
+    }
+    fn reset(&mut self) {
+        self.decoder.flush();
+        self.cues.clear();
+        self.bitmap_bytes = 0;
+    }
+    fn drop_front(&mut self) {
+        if let Some(cue) = self.cues.pop_front() {
+            self.bitmap_bytes -= cue.bitmap.as_ref().map_or(0, |b| b.rgba.len());
+        }
+    }
+    fn feed(
+        &mut self,
+        packet: &ffmpeg::Packet,
+        origin: f64,
+        viewport: (u32, u32),
+    ) -> Result<(), ffmpeg::Error> {
+        let Some(decoded) = self.decoder.decode(packet)? else {
+            return Ok(());
+        };
+        let bitmap = combine_bitmaps(decoded.bitmaps, viewport).map(Arc::new);
+        let bytes = bitmap.as_ref().map_or(0, |b| b.rgba.len());
+        while self.cues.len() >= 128 || self.bitmap_bytes + bytes > BITMAP_BUDGET {
+            self.drop_front();
+        }
+        if bitmap.is_some() || !decoded.text.is_empty() {
+            self.bitmap_bytes += bytes;
+            self.cues.push_back(Cue {
+                at: decoded.start - origin,
+                until: decoded.end - origin,
+                text: decoded.text,
+                bitmap,
+            });
+        }
+        Ok(())
+    }
+    fn projected(&mut self, time: f64) -> (String, Option<Arc<BitmapCue>>) {
+        while self.cues.front().is_some_and(|cue| cue.until < time - 2.0) {
+            self.drop_front();
+        }
+        let current = |cue: &&Cue| cue.at <= time && time < cue.until;
+        let text = self
+            .cues
+            .iter()
+            .filter(current)
+            .map(|c| c.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bitmap = self
+            .cues
+            .iter()
+            .rev()
+            .filter(current)
+            .find_map(|c| c.bitmap.clone());
+        (text, bitmap)
+    }
+}
+
+fn local_caption_paths(media: &str) -> Vec<String> {
+    let mut matches = Vec::new();
+    if media.contains("://") {
+        return matches;
+    }
+    let file = std::path::Path::new(media);
+    let Some(stem) = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return matches;
+    };
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return matches;
+    };
+    for entry in entries.take(4096).flatten() {
+        let path = entry.path();
+        let Some(name) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        if name.strip_prefix(&stem).is_none_or(|s| !s.starts_with('.'))
+            || !matches!(
+                name.rsplit('.').next(),
+                Some("srt" | "vtt" | "ass" | "ssa" | "sup")
+            )
+            || !entry.file_type().is_ok_and(|typ| typ.is_file())
+        {
+            continue;
+        }
+        if let Some(path) = path.to_str() {
+            matches.push(path.to_owned());
+        }
+    }
+    matches.sort_unstable();
+    matches.truncate(16);
+    matches
+}
+
+fn track(stream: ffmpeg::Stream, id: usize, external: Option<&str>) -> Option<Value> {
+    let t = match stream.parameters().medium() {
+        ffmpeg::media::Type::Video => "video",
+        ffmpeg::media::Type::Audio => "audio",
+        ffmpeg::media::Type::Subtitle => "sub",
+        _ => return None,
+    };
+    let metadata = stream.metadata();
+    let file = external
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|n| n.to_str());
+    let albumart = stream
+        .disposition()
+        .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC);
+    Some(
+        json!({"id": id, "type": t, "title": metadata.get("title").or(file).unwrap_or(""),
+        "lang": metadata.get("language").unwrap_or(""), "codec": stream.parameters().id().name(),
+        "albumart":albumart, "image":albumart, "external":external.is_some()}),
+    )
+}
+
+#[derive(Default)]
+struct Loss {
+    count: u64,
+    first: Option<f64>,
+    last: Option<f64>,
+}
+impl Loss {
+    fn at(&mut self, pts: f64) {
+        self.count = self.count.saturating_add(1);
+        self.first.get_or_insert(pts);
+        self.last = Some(pts);
+    }
+}
+#[derive(Default)]
+struct WorkTime {
+    total_us: u64,
+    max_us: u64,
+}
+impl WorkTime {
+    fn record(&mut self, since: Instant) {
+        let us = since.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+}
+
+/// Passive diagnostic only. Sampling Pulse is enabled expressly on the
+/// isolated test sink; it never rebases the production scheduling clock.
+#[derive(Default)]
+struct AudioClockProbe {
+    enabled: bool,
+    last_at: Option<Instant>,
+    samples: u64,
+    min_ms: f64,
+    max_ms: f64,
+    first_ms: f64,
+    last_ms: f64,
+    latency_ms: f64,
+}
+impl AudioClockProbe {
+    fn observe(&mut self, audio: Option<&Audio>, anchor: (Instant, f64), speed: f64, delay: f64) {
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(anchor.0) < std::time::Duration::from_millis(240)
+            || self.last_at.is_some_and(|last| {
+                now.duration_since(last) < std::time::Duration::from_millis(120)
+            })
+        {
+            return;
+        }
+        let Some((committed, end)) = audio.and_then(|a| a.last_write) else {
+            return;
+        };
+        if now.duration_since(committed) > std::time::Duration::from_millis(120) {
+            return;
+        }
+        self.last_at = Some(now);
+        let Some(latency) = audio
+            .and_then(|a| a.sink.as_ref())
+            .and_then(|sink| sink.latency_us().ok())
+            .filter(|latency| *latency < 2_000_000)
+        else {
+            return;
+        };
+        let elapsed = anchor.0.elapsed().as_secs_f64();
+        let media_clock = anchor.1 + elapsed * speed;
+        let audio_clock = end - latency as f64 * speed / 1_000_000.0 + delay;
+        let delta = (audio_clock - media_clock) * 1000.0;
+        if !delta.is_finite() {
+            return;
+        }
+        if self.samples == 0 {
+            self.first_ms = delta;
+            self.min_ms = delta;
+            self.max_ms = delta;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.min_ms = self.min_ms.min(delta);
+        self.max_ms = self.max_ms.max(delta);
+        self.last_ms = delta;
+        self.latency_ms = latency as f64 / 1000.0;
+    }
+}
+
+pub struct Playback {
+    file: Option<File>,
+    list: Vec<Entry>,
+    index: usize,
+    pub frames: Frames,
+    bitmaps: Bitmaps,
+    shown_bitmap: u64,
+    present_revision: Arc<AtomicU64>,
+    present_epoch: u64,
+    controls: HashMap<String, String>,
+    external_id: usize,
+    pub serial: u64,
+    frame_id: u64,
+    gpu_frames: u64,
+    seek_count: u64,
+    video_packets: u64,
+    preroll_frames: u64,
+    late_frames: Loss,
+    overwritten_frames: Loss,
+    send_time: WorkTime,
+    receive_time: WorkTime,
+    audio_frames: u64,
+    decoded_audio_frames: u64,
+    audio_clock_probe: AudioClockProbe,
+    paused: bool,
+    ended: bool,
+    anchor: (Instant, f64),
+    floor: f64,
+    headless: bool,
+    silent: bool,
+    quiet: bool,
+    revision: Arc<AtomicU64>,
+    epoch: u64,
+    pub status: String,
+    subtitle: String,
+    force_rgba: Arc<AtomicBool>,
+}
+impl Playback {
+    pub fn new(
+        frames: Frames,
+        bitmaps: Bitmaps,
+        present_revision: Arc<AtomicU64>,
+        revision: Arc<AtomicU64>,
+        force_rgba: Arc<AtomicBool>,
+    ) -> Self {
+        let headless = std::env::var_os("MYVID_HEADLESS_TEST").is_some();
+        let isolated = std::env::var("MYVID_ISOLATED_TEST").as_deref() == Ok("1")
+            && std::env::var("PULSE_SERVER").is_ok_and(|v| v.starts_with("unix:"))
+            && std::env::var_os("PULSE_SINK").is_some_and(|v| !v.is_empty());
+        let quiet = isolated || std::env::var_os("MYVID_QUIET_TEST").is_some();
+        let controls = [
+            ("speed", "1"),
+            ("volume", if quiet { "5" } else { "100" }),
+            ("mute", "no"),
+            ("sub-visibility", "yes"),
+            ("sub-scale", "1"),
+            ("sub-pos", "100"),
+            ("sub-ass-override", "scale"),
+            ("audio-pitch-correction", "yes"),
+            ("sub-delay", "0"),
+            ("audio-delay", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        Self {
+            file: None,
+            list: vec![],
+            index: 0,
+            frames,
+            bitmaps,
+            shown_bitmap: 0,
+            present_revision,
+            present_epoch: 0,
+            controls,
+            external_id: 1_000_000,
+            serial: 0,
+            frame_id: 0,
+            gpu_frames: 0,
+            seek_count: 0,
+            video_packets: 0,
+            preroll_frames: 0,
+            late_frames: Loss::default(),
+            overwritten_frames: Loss::default(),
+            send_time: WorkTime::default(),
+            receive_time: WorkTime::default(),
+            audio_frames: 0,
+            decoded_audio_frames: 0,
+            audio_clock_probe: AudioClockProbe {
+                enabled: isolated
+                    && std::env::var("MYVID_AUDIO_CLOCK_DIAGNOSTICS").as_deref() == Ok("1"),
+                ..AudioClockProbe::default()
+            },
+            paused: true,
+            ended: false,
+            anchor: (Instant::now(), 0.0),
+            floor: 0.0,
+            headless,
+            silent: (headless || quiet) && !isolated,
+            quiet,
+            revision,
+            epoch: 0,
+            status: String::new(),
+            subtitle: String::new(),
+            force_rgba,
+        }
+    }
+    pub fn stop(&mut self) {
+        self.invalidate_presented();
+        if let Some(file) = self.file.as_mut() {
+            if let Some(video) = file.video.as_mut() {
+                video.next.take();
+            }
+        }
+        self.file = None;
+        self.paused = true;
+        self.ended = false;
+        self.anchor = (Instant::now(), 0.0);
+        self.subtitle.clear();
+        self.publish_bitmap(None);
+    }
+
+    fn hw(&self) -> String {
+        if self.headless {
+            return "software".into();
+        }
+        match std::env::var("MYVID_HWDEC").as_deref() {
+            Ok("no" | "software") => "software".into(),
+            Ok("cuda") => "cuda".into(),
+            Ok("vaapi") => "vaapi".into(),
+            _ => "auto".into(),
+        }
+    }
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
+    pub fn add(&mut self, path: &str, name: &str, append: bool, direct: bool) {
+        if !append {
+            self.stop();
+            self.list.clear();
+            self.index = 0;
+        }
+        self.list.push(Entry {
+            name: name.into(),
+            path: path.into(),
+            direct,
+            external: vec![],
+        });
+        if self.list.len() == 1 {
+            self.load_index(0);
+        }
+    }
+    pub fn load_index(&mut self, index: usize) {
+        if index >= self.list.len() {
+            return;
+        }
+        self.stop();
+        self.index = index;
+        self.force_rgba.store(false, Ordering::Relaxed);
+        let result = self.open(index);
+        if self.revision.load(Ordering::Relaxed) != self.epoch {
+            return;
+        }
+        match result {
+            Ok(file) => {
+                self.status.clear();
+                self.frame_id = 0;
+                self.gpu_frames = 0;
+                self.seek_count = 0;
+                self.video_packets = 0;
+                self.preroll_frames = 0;
+                self.late_frames = Loss::default();
+                self.overwritten_frames = Loss::default();
+                self.send_time = WorkTime::default();
+                self.receive_time = WorkTime::default();
+                if let Ok(mut frames) = self.frames.lock() {
+                    frames.dequeued = 0;
+                    frames.invalidated = 0;
+                }
+                self.audio_frames = 0;
+                self.decoded_audio_frames = 0;
+                self.audio_clock_probe = AudioClockProbe {
+                    enabled: self.audio_clock_probe.enabled,
+                    ..AudioClockProbe::default()
+                };
+                self.controls.insert(
+                    "vid".into(),
+                    file.video
+                        .as_ref()
+                        .map_or("no".into(), |v| (v.stream + 1).to_string()),
+                );
+                self.controls.insert(
+                    "aid".into(),
+                    file.audio
+                        .as_ref()
+                        .map_or("no".into(), |a| (a.stream + 1).to_string()),
+                );
+                self.controls.insert(
+                    "sid".into(),
+                    file.subtitle
+                        .as_ref()
+                        .map_or("no".into(), |s| (s.stream + 1).to_string()),
+                );
+                self.file = Some(file);
+                self.paused = false;
+                self.floor = 0.0;
+                self.anchor = (Instant::now(), 0.0);
+                self.serial = self.serial.wrapping_add(1);
+                let external = self.list[index]
+                    .external
+                    .iter()
+                    .filter(|e| e.selected)
+                    .map(|e| (e.id, e.kind))
+                    .collect::<Vec<_>>();
+                for (id, kind) in external {
+                    let _ = self.select(
+                        if kind == ffmpeg::media::Type::Audio {
+                            "aid"
+                        } else {
+                            "sid"
+                        },
+                        &id.to_string(),
+                    );
+                }
+                if self.list[index].external.is_empty() {
+                    let path = self.list[index].path.clone();
+                    let candidates = local_caption_paths(&path);
+                    for path in candidates {
+                        let select = self.controls.get("sid").is_none_or(|s| s == "no");
+                        let _ = self.add_external(&path, ffmpeg::media::Type::Subtitle, select);
+                    }
+                }
+            }
+            Err(e) => self.status = format!("Cannot open media: {e}"),
+        }
+    }
+    fn open(&self, index: usize) -> Result<File, ffmpeg::Error> {
+        ffmpeg::init()?;
+        let entry = &self.list[index];
+        let input = open_input(&entry.path, entry.direct, &self.revision, self.epoch)?;
+        let duration = (input.duration() as f64 / 1_000_000.0).max(0.0);
+        let start = unsafe { (*input.as_ptr()).start_time };
+        let start = if start == ffmpeg::ffi::AV_NOPTS_VALUE {
+            0.0
+        } else {
+            start as f64 / 1_000_000.0
+        };
+        let video = input
+            .streams()
+            .best(ffmpeg::media::Type::Video)
+            .and_then(|s| Video::new(s, &self.hw()).ok());
+        let audio = input
+            .streams()
+            .best(ffmpeg::media::Type::Audio)
+            .and_then(|s| Audio::new(s).ok());
+        if video.is_none() && audio.is_none() {
+            return Err(ffmpeg::Error::StreamNotFound);
+        }
+        let subtitle = input
+            .streams()
+            .best(ffmpeg::media::Type::Subtitle)
+            .and_then(|s| Subtitle::new(s).ok());
+        let title = input
+            .metadata()
+            .get("title")
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                std::path::Path::new(&entry.name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&entry.name)
+                    .to_owned()
+            });
+        let mut tracks: Vec<Value> = input
+            .streams()
+            .filter_map(|s| {
+                let id = s.index() + 1;
+                track(s, id, None)
+            })
+            .collect();
+        tracks.extend(entry.external.iter().map(|e| e.info.clone()));
+        Ok(File {
+            input,
+            duration,
+            start,
+            video,
+            audio,
+            subtitle,
+            external_audio: None,
+            external_subtitle: None,
+            tracks,
+            pending: None,
+            eof: false,
+            title,
+        })
+    }
+    fn num(&self, k: &str, default: f64) -> f64 {
+        self.controls
+            .get(k)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+    }
+    fn position(&self) -> f64 {
+        let base = self.anchor.1
+            + if self.paused || self.ended {
+                0.0
+            } else {
+                self.anchor.0.elapsed().as_secs_f64() * self.num("speed", 1.0)
+            };
+        let duration = self.file.as_ref().map_or(0.0, |f| f.duration);
+        if duration > 0.0 {
+            base.clamp(0.0, duration)
+        } else {
+            base.max(0.0)
+        }
+    }
+    fn seek(&mut self, time: f64) -> Result<(), ffmpeg::Error> {
+        if !time.is_finite() {
+            return Err(ffmpeg::Error::InvalidData);
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        let at = if file.duration > 0.0 {
+            time.clamp(0.0, file.duration)
+        } else {
+            time.max(0.0)
+        };
+        let abs = ((at + file.start) * 1_000_000.0) as i64;
+        file.input.seek(abs, ..abs.saturating_add(1))?;
+        self.seek_count = self.seek_count.saturating_add(1);
+        if let Some(v) = file.video.as_mut() {
+            v.decoder.flush();
+            v.next = None;
+            v.next_pts = at;
+            v.sealed = false;
+            v.drained = false;
+        }
+        if let Some(a) = file.audio.as_mut() {
+            a.reset()?;
+        }
+        if let Some(a) = file.external_audio.as_mut() {
+            if a.input.seek((at * 1_000_000.0) as i64, ..).is_err() {
+                if let Ok(input) = open_input(&a.path, false, &self.revision, self.epoch) {
+                    a.input = input;
+                }
+            }
+            a.track.reset()?;
+            a.end = false;
+            a.pending = None;
+        }
+        if let Some(s) = file.subtitle.as_mut() {
+            s.reset();
+        }
+        if let Some(s) = file.external_subtitle.as_mut() {
+            if s.input.seek((at * 1_000_000.0) as i64, ..).is_err() {
+                if let Ok(input) = open_input(&s.path, false, &self.revision, self.epoch) {
+                    s.input = input;
+                }
+            }
+            s.track.reset();
+            s.end = false;
+        }
+        file.pending = None;
+        file.eof = false;
+        self.ended = false;
+        self.anchor = (Instant::now(), at);
+        self.floor = at;
+        self.subtitle.clear();
+        self.publish_bitmap(None);
+        self.invalidate_presented();
+        Ok(())
+    }
+    fn select(&mut self, key: &str, id: &str) -> Result<(), ffmpeg::Error> {
+        let position = self.position();
+        let hw = self.hw();
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        let kind = match key {
+            "vid" => ffmpeg::media::Type::Video,
+            "aid" => ffmpeg::media::Type::Audio,
+            _ => ffmpeg::media::Type::Subtitle,
+        };
+        if id == "no" {
+            match kind {
+                ffmpeg::media::Type::Video => {
+                    file.video = None;
+                    if let Ok(mut f) = self.frames.lock() {
+                        f.take();
+                    }
+                }
+                ffmpeg::media::Type::Audio => {
+                    file.audio = None;
+                    file.external_audio = None;
+                }
+                _ => {
+                    file.subtitle = None;
+                    file.external_subtitle = None;
+                    self.subtitle.clear();
+                }
+            }
+        } else {
+            let n = id
+                .parse::<usize>()
+                .map_err(|_| ffmpeg::Error::InvalidData)?;
+            if let Some(ext) = self.list[self.index]
+                .external
+                .iter()
+                .find(|x| x.id == n && x.kind == kind)
+            {
+                let input = open_input(&ext.path, false, &self.revision, self.epoch)?;
+                let stream = input
+                    .streams()
+                    .best(kind)
+                    .ok_or(ffmpeg::Error::StreamNotFound)?;
+                match kind {
+                    ffmpeg::media::Type::Audio => {
+                        let track = Audio::new(stream)?;
+                        file.audio = None;
+                        file.external_audio = Some(External {
+                            path: ext.path.clone(),
+                            input,
+                            track,
+                            end: false,
+                            pending: None,
+                        });
+                    }
+                    ffmpeg::media::Type::Subtitle => {
+                        let track = Subtitle::new(stream)?;
+                        file.subtitle = None;
+                        file.external_subtitle = Some(External {
+                            path: ext.path.clone(),
+                            input,
+                            track,
+                            end: false,
+                            pending: None,
+                        });
+                    }
+                    _ => return Err(ffmpeg::Error::InvalidData),
+                }
+            } else {
+                let stream = file
+                    .input
+                    .stream(n.checked_sub(1).ok_or(ffmpeg::Error::InvalidData)?)
+                    .filter(|s| s.parameters().medium() == kind)
+                    .ok_or(ffmpeg::Error::StreamNotFound)?;
+                match kind {
+                    ffmpeg::media::Type::Video => file.video = Some(Video::new(stream, &hw)?),
+                    ffmpeg::media::Type::Audio => {
+                        file.audio = Some(Audio::new(stream)?);
+                        file.external_audio = None;
+                    }
+                    _ => {
+                        file.subtitle = Some(Subtitle::new(stream)?);
+                        file.external_subtitle = None;
+                    }
+                }
+            }
+        }
+        let selected = id.parse::<usize>().ok();
+        for e in self.list[self.index]
+            .external
+            .iter_mut()
+            .filter(|e| e.kind == kind)
+        {
+            e.selected = selected == Some(e.id);
+        }
+        self.controls.insert(key.into(), id.into());
+        if position > 0.05 && id != "no" {
+            let _ = self.seek(position);
+        }
+        Ok(())
+    }
+    fn add_external(
+        &mut self,
+        path: &str,
+        kind: ffmpeg::media::Type,
+        select: bool,
+    ) -> Result<(), ffmpeg::Error> {
+        if self.file.is_none() {
+            return Err(ffmpeg::Error::StreamNotFound);
+        }
+        if let Some(e) = self.list[self.index]
+            .external
+            .iter()
+            .find(|e| e.path == path && e.kind == kind)
+        {
+            let id = e.id.to_string();
+            if select {
+                return self.select(
+                    if kind == ffmpeg::media::Type::Audio {
+                        "aid"
+                    } else {
+                        "sid"
+                    },
+                    &id,
+                );
+            }
+            return Ok(());
+        }
+        let input = open_input(path, false, &self.revision, self.epoch)?;
+        let stream = input
+            .streams()
+            .best(kind)
+            .ok_or(ffmpeg::Error::StreamNotFound)?;
+        let id = self.external_id;
+        let t = track(stream, id, Some(path)).ok_or(ffmpeg::Error::StreamNotFound)?;
+        self.external_id += 1;
+        self.list[self.index].external.push(ExternalTrack {
+            id,
+            path: path.into(),
+            kind,
+            info: t.clone(),
+            selected: false,
+        });
+        self.file.as_mut().unwrap().tracks.push(t);
+        if select {
+            self.select(
+                if kind == ffmpeg::media::Type::Audio {
+                    "aid"
+                } else {
+                    "sid"
+                },
+                &id.to_string(),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn command(&mut self, a: &str, b: &str, c: &str) -> Result<(), ffmpeg::Error> {
+        match a {
+            "stop" => self.stop(),
+            "playlist-next" => self.load_index(self.index.saturating_add(1)),
+            "playlist-prev" => {
+                if self.index > 0 {
+                    self.load_index(self.index - 1)
+                }
+            }
+            "playlist-play-index" => {
+                if let Ok(i) = b.parse() {
+                    self.load_index(i)
+                }
+            }
+            "seek" => {
+                let n = b.parse::<f64>().map_err(|_| ffmpeg::Error::InvalidData)?;
+                let at = if c.starts_with("absolute-percent") {
+                    self.file.as_ref().map_or(0.0, |f| f.duration) * n / 100.0
+                } else if c.starts_with("absolute") {
+                    n
+                } else {
+                    self.position() + n
+                };
+                self.seek(at)?;
+            }
+            "cycle" => {
+                let kind = match b {
+                    "vid" => "video",
+                    "aid" => "audio",
+                    "sid" => "sub",
+                    _ => return Ok(()),
+                };
+                let mut ids = self
+                    .file
+                    .as_ref()
+                    .map(|f| {
+                        f.tracks
+                            .iter()
+                            .filter(|t| t["type"] == kind)
+                            .filter_map(|t| t["id"].as_u64().map(|id| id.to_string()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                ids.push("no".into());
+                let next = ids
+                    .iter()
+                    .position(|id| self.controls.get(b) == Some(id))
+                    .map_or(0, |i| (i + 1) % ids.len());
+                self.select(b, &ids[next])?;
+            }
+            "set" => match b {
+                "pause" => {
+                    let pause = c == "yes";
+                    if pause != self.paused {
+                        let now = self.position();
+                        if !pause && self.ended {
+                            self.seek(0.0)?;
+                        } else if !pause && now > 0.0 {
+                            // Re-prime at the frozen instant; queued pre-pause Pulse
+                            // samples were discarded, not allowed to play under Pause.
+                            let _ = self.seek(now);
+                        } else {
+                            self.anchor = (Instant::now(), now);
+                        }
+                        self.paused = pause;
+                        if pause {
+                            if let Some(file) = self.file.as_mut() {
+                                if let Some(audio) = file.audio.as_mut() {
+                                    audio.drop_output();
+                                }
+                                if let Some(audio) = file.external_audio.as_mut() {
+                                    audio.track.drop_output();
+                                }
+                            }
+                        }
+                    }
+                }
+                "vid" | "aid" | "sid" => self.select(b, c)?,
+                "volume" => {
+                    let value = c
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .ok_or(ffmpeg::Error::InvalidData)?;
+                    self.controls.insert(
+                        b.into(),
+                        value
+                            .clamp(0.0, if self.quiet { 5.0 } else { 200.0 })
+                            .to_string(),
+                    );
+                }
+                "speed" => {
+                    let speed = c
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(ffmpeg::Error::InvalidData)?
+                        .clamp(0.25, 4.0);
+                    if (speed - self.num("speed", 1.0)).abs() < 1e-8 {
+                        return Ok(());
+                    }
+                    let now = self.position();
+                    self.anchor = (Instant::now(), now);
+                    self.controls.insert(b.into(), speed.to_string());
+                    if self.file.is_some() {
+                        let _ = self.seek(now);
+                    }
+                }
+                _ => {
+                    self.controls.insert(b.into(), c.into());
+                }
+            },
+            "audio-add" | "sub-add" => self.add_external(
+                b,
+                if a == "audio-add" {
+                    ffmpeg::media::Type::Audio
+                } else {
+                    ffmpeg::media::Type::Subtitle
+                },
+                c == "select",
+            )?,
+            "show-text" => {}
+            _ => return Err(ffmpeg::Error::InvalidData),
+        }
+        Ok(())
+    }
+    pub fn pump(&mut self) -> Result<(), ffmpeg::Error> {
+        if self.revision.load(Ordering::Relaxed) != self.epoch || self.ended {
+            return Ok(());
+        }
+        let position = self.position();
+        let speed = self.num("speed", 1.0);
+        let pitch = self
+            .controls
+            .get("audio-pitch-correction")
+            .is_some_and(|s| s == "yes");
+        let gain = if self.controls.get("mute").is_some_and(|s| s == "yes") {
+            0.0
+        } else {
+            self.num("volume", 100.0) as f32 / 100.0
+        };
+        let audio_delay = self.num("audio-delay", 0.0);
+        let sub_position = position - self.num("sub-delay", 0.0);
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        if self.paused {
+            return Ok(());
+        }
+        let viewport = file
+            .video
+            .as_ref()
+            .map_or((0, 0), |v| (v.decoder.width(), v.decoder.height()));
+        for _ in 0..24 {
+            let mut activity = false;
+            if let Some(v) = file.video.as_mut() {
+                let before = Instant::now();
+                let decoded = v.receive(file.start)?;
+                self.receive_time.record(before);
+                if decoded {
+                    self.frame_id = self.frame_id.saturating_add(1);
+                    if v.next.as_ref().is_some_and(|(frame, _)| {
+                        matches!(
+                            frame.format(),
+                            ffmpeg::format::Pixel::CUDA | ffmpeg::format::Pixel::VAAPI
+                        )
+                    }) {
+                        self.gpu_frames = self.gpu_frames.saturating_add(1);
+                    }
+                    activity = true;
+                }
+                if v.next
+                    .as_ref()
+                    .is_some_and(|(_, pts)| *pts + 0.0001 < self.floor || *pts <= position + 0.003)
+                {
+                    let (_, pts) = v.next.as_ref().unwrap();
+                    let pts = *pts;
+                    if pts + 0.0001 < self.floor {
+                        v.next.take();
+                        self.preroll_frames = self.preroll_frames.saturating_add(1);
+                        activity = true;
+                    } else if self.headless {
+                        v.next.take();
+                        activity = true;
+                    } else if position - pts >= 0.160 {
+                        v.next.take();
+                        self.late_frames.at(pts);
+                        activity = true;
+                    } else if self.present_revision.load(Ordering::Acquire) == self.present_epoch
+                        && self.revision.load(Ordering::Relaxed) == self.epoch
+                    {
+                        if let Ok(mut out) = self.frames.lock() {
+                            // Keep a due frame pending while the renderer catches
+                            // a short stall. After two actual frame durations,
+                            // newest content replaces only the oldest queued one.
+                            let late = position - pts > (2.0 / v.rate).clamp(0.024, 0.080);
+                            if !out.full() || late {
+                                let (frame, pts) = v.next.take().unwrap();
+                                if let Some(evicted) = out.submit(PresentedFrame {
+                                    epoch: self.present_epoch,
+                                    pts,
+                                    frame,
+                                }) {
+                                    self.overwritten_frames.at(evicted);
+                                }
+                                activity = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(a) = file.audio.as_mut() {
+                activity |= a.receive(file.start, speed, pitch, gain, self.floor)?;
+                if let Some((played, decoded)) = a.write(
+                    !self.silent,
+                    position - audio_delay,
+                    0.055,
+                    speed,
+                    self.audio_clock_probe.enabled,
+                )? {
+                    self.audio_frames += played;
+                    self.decoded_audio_frames += decoded;
+                    activity = true;
+                }
+            }
+            if let Some(a) = file.external_audio.as_mut() {
+                activity |= a.track.receive(0.0, speed, pitch, gain, self.floor)?;
+                if let Some((played, decoded)) = a.track.write(
+                    !self.silent,
+                    position - audio_delay,
+                    0.055,
+                    speed,
+                    self.audio_clock_probe.enabled,
+                )? {
+                    self.audio_frames += played;
+                    self.decoded_audio_frames += decoded;
+                    activity = true;
+                }
+                if a.end {
+                    a.track.finish_packets()?;
+                }
+                if !a.end && a.track.next.is_none() {
+                    if a.pending.is_none() {
+                        let mut packet = ffmpeg::Packet::empty();
+                        match packet.read(&mut a.input) {
+                            Ok(()) => {
+                                if packet.stream() == a.track.stream {
+                                    a.pending = Some(packet);
+                                }
+                                activity = true;
+                            }
+                            Err(ffmpeg::Error::Eof) => {
+                                a.end = true;
+                            }
+                            Err(e) if decoder_empty(e) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if let Some(packet) = a.pending.take() {
+                        match a.track.decoder.send_packet(&packet) {
+                            Ok(()) => activity = true,
+                            Err(e) if decoder_empty(e) => a.pending = Some(packet),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+            if let Some(s) = file.external_subtitle.as_mut() {
+                if !s.end
+                    && s.track
+                        .cues
+                        .back()
+                        .is_none_or(|cue| cue.at < sub_position + 5.0)
+                {
+                    let mut packet = ffmpeg::Packet::empty();
+                    match packet.read(&mut s.input) {
+                        Ok(()) => {
+                            if packet.stream() == s.track.stream {
+                                s.track.feed(&packet, 0.0, viewport)?;
+                            }
+                            activity = true;
+                        }
+                        Err(ffmpeg::Error::Eof) => s.end = true,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if file.pending.is_none() && !file.eof {
+                let mut packet = ffmpeg::Packet::empty();
+                match packet.read(&mut file.input) {
+                    Ok(()) => {
+                        file.pending = Some(packet);
+                        activity = true;
+                    }
+                    Err(ffmpeg::Error::Eof) => {
+                        file.eof = true;
+                    }
+                    Err(e) if decoder_empty(e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if file.eof {
+                if let Some(v) = file.video.as_mut() {
+                    v.finish_packets()?;
+                }
+                if let Some(a) = file.audio.as_mut() {
+                    a.finish_packets()?;
+                }
+            }
+            if let Some(packet) = file.pending.take() {
+                let stream = packet.stream();
+                let blocked = if let Some(v) = file.video.as_mut().filter(|v| v.stream == stream) {
+                    if v.next.is_some() {
+                        true
+                    } else {
+                        let before = Instant::now();
+                        let result = v.decoder.send_packet(&packet);
+                        self.send_time.record(before);
+                        match result {
+                            Ok(()) => {
+                                self.video_packets = self.video_packets.saturating_add(1);
+                                false
+                            }
+                            Err(e) if decoder_empty(e) => true,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                } else if let Some(a) = file.audio.as_mut().filter(|a| a.stream == stream) {
+                    if a.next.is_some() {
+                        true
+                    } else {
+                        match a.decoder.send_packet(&packet) {
+                            Ok(()) => false,
+                            Err(e) if decoder_empty(e) => true,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                } else {
+                    if let Some(s) = file.subtitle.as_mut().filter(|s| s.stream == stream) {
+                        s.feed(&packet, file.start, viewport)?;
+                    }
+                    false
+                };
+                if blocked {
+                    file.pending = Some(packet);
+                } else {
+                    activity = true;
+                }
+            }
+            if !activity {
+                break;
+            }
+        }
+        self.audio_clock_probe.observe(
+            file.external_audio
+                .as_ref()
+                .map(|a| &a.track)
+                .or(file.audio.as_ref()),
+            self.anchor,
+            speed,
+            audio_delay,
+        );
+        let (text, bitmap) = if self
+            .controls
+            .get("sub-visibility")
+            .is_some_and(|v| v == "no")
+        {
+            (String::new(), None)
+        } else if let Some(s) = file.external_subtitle.as_mut() {
+            s.track.projected(sub_position)
+        } else if let Some(s) = file.subtitle.as_mut() {
+            s.projected(sub_position)
+        } else {
+            (String::new(), None)
+        };
+        self.subtitle = text;
+        let bitmap_id = bitmap.as_ref().map_or(0, |b| b.id);
+        if self.shown_bitmap != bitmap_id {
+            if let Ok(mut shown) = self.bitmaps.lock() {
+                *shown = bitmap;
+                self.shown_bitmap = bitmap_id;
+            }
+        }
+        if file.eof
+            && file.pending.is_none()
+            && file
+                .video
+                .as_ref()
+                .is_none_or(|v| v.drained && v.next.is_none())
+            && file
+                .audio
+                .as_ref()
+                .is_none_or(|a| a.drained && a.next.is_none())
+            && file
+                .external_audio
+                .as_ref()
+                .is_none_or(|a| a.end && a.track.drained && a.track.next.is_none())
+        {
+            if file.duration == 0.0 || position + 0.03 >= file.duration {
+                if self.index + 1 < self.list.len() {
+                    self.load_index(self.index + 1);
+                } else {
+                    self.anchor = (Instant::now(), position);
+                    self.ended = true;
+                    self.paused = true;
+                }
+            }
+        }
+        Ok(())
+    }
+    // Frame/cue publication and terminal invalidation share one wake
+    // observation without moving a frame or granting a new renderer epoch.
+    pub(crate) fn display_activity(&self) -> (u64, u64, u64) {
+        (
+            self.frame_id,
+            self.shown_bitmap,
+            self.present_revision.load(Ordering::Acquire),
+        )
+    }
+    fn publish_bitmap(&mut self, bitmap: Option<Arc<BitmapCue>>) {
+        let id = bitmap.as_ref().map_or(0, |b| b.id);
+        if id != self.shown_bitmap {
+            if let Ok(mut shown) = self.bitmaps.lock() {
+                *shown = bitmap;
+                self.shown_bitmap = id;
+            }
+        }
+    }
+    fn invalidate_presented(&mut self) {
+        self.present_epoch = self
+            .present_revision
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if let Ok(mut frames) = self.frames.lock() {
+            frames.clear();
+        }
+    }
+    pub fn pump_interval(&self) -> u64 {
+        if self.file.is_some() && !self.paused {
+            5
+        } else {
+            20
+        }
+    }
+    pub fn playback_error(&mut self, e: ffmpeg::Error) {
+        if self.revision.load(Ordering::Relaxed) != self.epoch {
+            return;
+        }
+        self.status = format!("Playback failed: {e}");
+        self.anchor = (Instant::now(), self.position());
+        self.paused = true;
+    }
+    pub fn subtitle_path(&self) -> String {
+        if self.file.is_some() {
+            self.list
+                .get(self.index)
+                .map(|e| e.path.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+    pub fn properties(&self) -> HashMap<String, String> {
+        let mut p = self.controls.clone();
+        let active = self.file.is_some();
+        for (k, v) in [
+            ("pause", if self.paused { "yes" } else { "no" }),
+            ("idle-active", if active { "no" } else { "yes" }),
+            ("sub-text", self.subtitle.as_str()),
+        ] {
+            p.insert(k.into(), v.into());
+        }
+        p.insert("playlist-count".into(), self.list.len().to_string());
+        p.insert(
+            "playlist-pos".into(),
+            if active {
+                self.index.to_string()
+            } else {
+                "-1".into()
+            },
+        );
+        p.insert("time-pos".into(), self.position().to_string());
+        p.insert("decoded-video-frames".into(), self.frame_id.to_string());
+        p.insert(
+            "video-preroll-frames".into(),
+            self.preroll_frames.to_string(),
+        );
+        p.insert("video-packets".into(), self.video_packets.to_string());
+        p.insert("seek-count".into(), self.seek_count.to_string());
+        let probe = &self.audio_clock_probe;
+        if probe.enabled {
+            p.insert("audio-clock-samples".into(), probe.samples.to_string());
+            if probe.samples > 0 {
+                for (key, value) in [
+                    ("audio-clock-min-drift-ms", probe.min_ms),
+                    ("audio-clock-max-drift-ms", probe.max_ms),
+                    ("audio-clock-first-drift-ms", probe.first_ms),
+                    ("audio-clock-last-drift-ms", probe.last_ms),
+                    ("audio-clock-last-latency-ms", probe.latency_ms),
+                ] {
+                    p.insert(key.into(), value.to_string());
+                }
+            }
+        }
+        p.insert("played-audio-frames".into(), self.audio_frames.to_string());
+        p.insert(
+            "dropped-video-frames".into(),
+            self.late_frames
+                .count
+                .saturating_add(self.overwritten_frames.count)
+                .to_string(),
+        );
+        for (kind, loss) in [
+            ("late", &self.late_frames),
+            ("fifo-overwrite", &self.overwritten_frames),
+        ] {
+            p.insert(format!("{kind}-video-frames"), loss.count.to_string());
+            if let Some(pts) = loss.first {
+                p.insert(format!("first-{kind}-video-pts"), pts.to_string());
+            }
+            if let Some(pts) = loss.last {
+                p.insert(format!("last-{kind}-video-pts"), pts.to_string());
+            }
+        }
+        for (kind, work) in [("send", &self.send_time), ("receive", &self.receive_time)] {
+            p.insert(format!("video-{kind}-total-us"), work.total_us.to_string());
+            p.insert(format!("video-{kind}-max-us"), work.max_us.to_string());
+        }
+        if let Ok(frames) = self.frames.lock() {
+            p.insert("dequeued-video-frames".into(), frames.dequeued.to_string());
+            p.insert(
+                "invalidated-video-frames".into(),
+                frames.invalidated.to_string(),
+            );
+        }
+        p.insert(
+            "gpu-decoded-video-frames".into(),
+            self.gpu_frames.to_string(),
+        );
+        p.insert(
+            "playback-eof".into(),
+            if self.ended { "yes" } else { "no" }.into(),
+        );
+        p.insert(
+            "decoded-audio-frames".into(),
+            self.decoded_audio_frames.to_string(),
+        );
+        p.insert("path".into(), self.subtitle_path());
+        if let Some(f) = self.file.as_ref() {
+            p.insert("duration".into(), f.duration.to_string());
+            p.insert("media-title".into(), f.title.clone());
+            p.insert("track-list/count".into(), f.tracks.len().to_string());
+            let a = f
+                .audio
+                .as_ref()
+                .or_else(|| f.external_audio.as_ref().map(|a| &a.track));
+            if let Some(a) = a {
+                p.insert("audio-codec".into(), a.decoder.id().name().into());
+            }
+            if let Some(v) = f.video.as_ref() {
+                let width = v.decoder.width();
+                let height = v.decoder.height();
+                let sar = f64::from(v.decoder.aspect_ratio());
+                let aspect = if height > 0 {
+                    f64::from(width) / f64::from(height)
+                        * if sar.is_finite() && sar > 0.0 {
+                            sar
+                        } else {
+                            1.0
+                        }
+                } else {
+                    0.0
+                };
+                for (k, val) in [
+                    ("video-out-params/w", width.to_string()),
+                    ("video-params/w", width.to_string()),
+                    ("video-out-params/h", height.to_string()),
+                    ("video-out-params/aspect", aspect.to_string()),
+                    ("hwdec-current", v.backend.into()),
+                ] {
+                    p.insert(k.into(), val);
+                }
+            }
+        }
+        p
+    }
+    pub fn fill(&self, out: &mut Snapshot, status: &str, source: &str) {
+        out.serial = self.serial;
+        out.source = source.to_owned();
+        out.status = if status.is_empty() {
+            self.status.clone()
+        } else {
+            status.to_owned()
+        };
+        out.properties = self.properties();
+        out.tracks = self
+            .file
+            .as_ref()
+            .map(|f| f.tracks.clone())
+            .unwrap_or_default();
+        out.playlist = self
+            .list
+            .iter()
+            .map(|e| json!({"filename":e.path,"title":e.name}))
+            .collect();
+    }
+}

@@ -45,6 +45,50 @@ fn check(code: i32) -> Result<(), i32> {
         Err(code)
     }
 }
+struct DevicePin(*mut ffmpeg_next::ffi::AVBufferRef);
+impl Drop for DevicePin {
+    fn drop(&mut self) {
+        unsafe { ffmpeg_next::ffi::av_buffer_unref(&mut self.0) }
+    }
+}
+
+/// CUDA stacks are thread-local. Enter only for this call and verify that
+/// the corresponding pop still refers to the exact retained context.
+struct Current<'a> {
+    api: &'a CudaGl,
+    context: Ptr,
+    active: bool,
+}
+impl<'a> Current<'a> {
+    unsafe fn enter(api: &'a CudaGl, context: Ptr) -> Result<Self, i32> {
+        check((api.push)(context))?;
+        Ok(Self {
+            api,
+            context,
+            active: true,
+        })
+    }
+    unsafe fn pop(&mut self) -> Result<(), i32> {
+        self.active = false;
+        let mut removed = std::ptr::null_mut();
+        check((self.api.pop)(&mut removed))?;
+        if removed == self.context {
+            Ok(())
+        } else {
+            Err(-3)
+        }
+    }
+    unsafe fn leave(mut self) -> Result<(), i32> {
+        self.pop()
+    }
+}
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = unsafe { self.pop() };
+        }
+    }
+}
 impl CudaGl {
     pub fn new() -> Result<Self, i32> {
         unsafe {
@@ -78,11 +122,17 @@ impl CudaGl {
     /// Register two caller-owned GL textures once, then reuse for each decoded frame.
     pub fn register_planes(
         self: &std::rc::Rc<Self>,
-        ctx: Ptr,
+        planes: &crate::native::CudaPlanes<'_>,
         textures: [u32; 2],
     ) -> Result<Registered, i32> {
         unsafe {
-            check((self.push)(ctx))?;
+            let ctx = planes.context;
+            let retained = ffmpeg_next::ffi::av_buffer_ref(planes.device_ref);
+            if retained.is_null() {
+                return Err(-4);
+            }
+            let device = DevicePin(retained);
+            let current = Current::enter(self, ctx)?;
             let mut resources = [std::ptr::null_mut(); 2];
             let result: Result<(), i32> = (|| {
                 for i in 0..2 {
@@ -97,14 +147,18 @@ impl CudaGl {
                     }
                 }
             }
-            let mut previous = std::ptr::null_mut();
-            (self.pop)(&mut previous);
-            result?;
-            Ok(Registered {
+            if let Err(error) = result {
+                let _ = current.leave();
+                return Err(error);
+            }
+            let registered = Registered {
+                _device: device,
                 api: self.clone(),
                 ctx,
                 resources,
-            })
+            };
+            current.leave()?;
+            Ok(registered)
         }
     }
 }
@@ -116,6 +170,9 @@ impl Drop for CudaGl {
     }
 }
 pub struct Registered {
+    // Keep the AVHWDeviceContext alive independently of the last frame
+    // or decoded file, until after the registrations have been retired.
+    _device: DevicePin,
     api: std::rc::Rc<CudaGl>,
     ctx: Ptr,
     resources: [Ptr; 2],
@@ -127,7 +184,7 @@ impl Registered {
                 return Err(-3);
             }
             let a = &self.api;
-            check((a.push)(self.ctx))?;
+            let current = Current::enter(a, self.ctx)?;
             let result: Result<(), i32> = (|| {
                 check((a.map)(
                     2,
@@ -166,21 +223,18 @@ impl Registered {
                 ));
                 copied.and(unmapped)
             })();
-            let mut previous = std::ptr::null_mut();
-            (a.pop)(&mut previous);
-            result
+            result.and(current.leave())
         }
     }
 }
 impl Drop for Registered {
     fn drop(&mut self) {
         unsafe {
-            if (self.api.push)(self.ctx) == 0 {
+            if let Ok(current) = Current::enter(&self.api, self.ctx) {
                 for r in self.resources {
                     (self.api.unregister)(r);
                 }
-                let mut p = std::ptr::null_mut();
-                (self.api.pop)(&mut p);
+                let _ = current.leave();
             }
         }
     }
