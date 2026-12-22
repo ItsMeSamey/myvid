@@ -90,7 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let api = if egl.is_some() {
-        Some(cuda_gl::CudaGl::new().map_err(|e| format!("CUDA {e}"))?)
+        Some(std::rc::Rc::new(
+            cuda_gl::CudaGl::new().map_err(|e| format!("CUDA {e}"))?,
+        ))
     } else {
         None
     };

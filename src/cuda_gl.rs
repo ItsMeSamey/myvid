@@ -76,7 +76,11 @@ impl CudaGl {
         }
     }
     /// Register two caller-owned GL textures once, then reuse for each decoded frame.
-    pub fn register_planes(&self, ctx: Ptr, textures: [u32; 2]) -> Result<Registered<'_>, i32> {
+    pub fn register_planes(
+        self: &std::rc::Rc<Self>,
+        ctx: Ptr,
+        textures: [u32; 2],
+    ) -> Result<Registered, i32> {
         unsafe {
             check((self.push)(ctx))?;
             let mut resources = [std::ptr::null_mut(); 2];
@@ -97,7 +101,7 @@ impl CudaGl {
             (self.pop)(&mut previous);
             result?;
             Ok(Registered {
-                api: self,
+                api: self.clone(),
                 ctx,
                 resources,
             })
@@ -111,18 +115,18 @@ impl Drop for CudaGl {
         }
     }
 }
-pub struct Registered<'a> {
-    api: &'a CudaGl,
+pub struct Registered {
+    api: std::rc::Rc<CudaGl>,
     ctx: Ptr,
     resources: [Ptr; 2],
 }
-impl Registered<'_> {
+impl Registered {
     pub fn upload(&mut self, p: &crate::native::CudaPlanes<'_>) -> Result<(), i32> {
         unsafe {
             if p.context != self.ctx {
                 return Err(-3);
             }
-            let a = self.api;
+            let a = &self.api;
             check((a.push)(self.ctx))?;
             let result: Result<(), i32> = (|| {
                 check((a.map)(
@@ -168,7 +172,7 @@ impl Registered<'_> {
         }
     }
 }
-impl Drop for Registered<'_> {
+impl Drop for Registered {
     fn drop(&mut self) {
         unsafe {
             if (self.api.push)(self.ctx) == 0 {

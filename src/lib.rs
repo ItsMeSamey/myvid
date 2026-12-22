@@ -1,3 +1,9 @@
+#[cfg(feature = "native-decoder")]
+mod cuda_gl;
+#[cfg(feature = "native-decoder")]
+mod native;
+#[cfg(feature = "native-decoder")]
+mod native_bridge;
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
