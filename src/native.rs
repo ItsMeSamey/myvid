@@ -36,9 +36,86 @@ unsafe extern "C" fn choose_hardware(
     AVPixelFormat::AV_PIX_FMT_NONE
 }
 
+fn software_worker_budget(
+    format: ffmpeg::codec::Id,
+    width: i32,
+    height: i32,
+    fps: f64,
+    available_cpus: usize,
+    frame_threading: bool,
+    measured_pixel_layout: bool,
+) -> usize {
+    use ffmpeg::codec::Id;
+    // Limit the extra context to the measured workload. Keep tiny, unknown,
+    // oversized (e.g. 4K), still, single-core and unverified codecs at one.
+    let fps_floor = match format {
+        Id::H264 => 29.0,
+        Id::HEVC => 23.0,
+        _ => return 1,
+    };
+    let area = i64::from(width) * i64::from(height);
+    if available_cpus >= 2 && frame_threading && measured_pixel_layout && width > 0 && height > 0
+        && (1_500_000..=2_150_000).contains(&area)
+        && fps.is_finite() && (fps_floor..=120.0).contains(&fps) {
+        2
+    } else {
+        1
+    }
+}
+
+fn cpu_ranges(list: &str) -> Option<Vec<(u32, u32)>> {
+    let ranges = list.trim().split(',').map(|item| {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let (first, last) = (first.parse::<u32>().ok()?, last.parse::<u32>().ok()?);
+        (first <= last).then_some((first, last))
+    }).collect::<Option<Vec<_>>>()?;
+    ranges.windows(2).all(|p| p[0].1 < p[1].0).then_some(ranges)
+}
+
+fn has_core_outside_siblings(allowed: &[(u32, u32)], siblings: &[(u32, u32)]) -> bool {
+    let Some(&(first, _)) = allowed.first() else { return false };
+    if !siblings.iter().any(|&(lo, hi)| (lo..=hi).contains(&first)) {
+        return false;
+    }
+    allowed.iter().any(|&(first, last)| {
+        let covered: u64 = siblings.iter().map(|&(lo, hi)| {
+            let (lo, hi) = (first.max(lo), last.min(hi));
+            if lo <= hi { u64::from(hi) - u64::from(lo) + 1 } else { 0 }
+        }).sum();
+        covered < u64::from(last) - u64::from(first) + 1
+    })
+}
+
+/// available_parallelism handles quota and logical affinity. Linux sibling
+/// topology additionally refuses two SMT threads on the same physical core.
+fn playback_has_two_cores() -> bool {
+    let Some(allowed) = std::fs::read_to_string("/proc/thread-self/status").ok()
+        .and_then(|status| status.lines().find_map(|line| {
+            line.strip_prefix("Cpus_allowed_list:").and_then(cpu_ranges)
+        }))
+    else { return false };
+    let Some(&(first, _)) = allowed.first() else { return false };
+    let Some(siblings) = std::fs::read_to_string(format!(
+        "/sys/devices/system/cpu/cpu{first}/topology/thread_siblings_list"
+    )).ok().and_then(|list| cpu_ranges(&list)) else { return false };
+    has_core_outside_siblings(&allowed, &siblings)
+}
+
+pub(crate) fn decoder_worker_count(decoder: &ffmpeg::decoder::Video) -> usize {
+    unsafe { (*decoder.as_ptr()).thread_count.max(1) as usize }
+}
+
 pub fn open_decoder(
     params: ffmpeg::codec::Parameters,
     mode: &str,
+) -> Result<(ffmpeg::decoder::Video, &'static str), ffmpeg::Error> {
+    open_decoder_for_rate(params, mode, 0.0)
+}
+
+pub fn open_decoder_for_rate(
+    params: ffmpeg::codec::Parameters,
+    mode: &str,
+    fps: f64,
 ) -> Result<(ffmpeg::decoder::Video, &'static str), ffmpeg::Error> {
     let codec = ffmpeg::decoder::find(params.id()).ok_or(ffmpeg::Error::DecoderNotFound)?;
     for (kind, name) in [
@@ -103,8 +180,8 @@ pub fn open_decoder(
             (*context_ptr).hw_device_ctx = device;
             (*context_ptr).get_format = Some(choose_hardware);
             // Do not add one surface per FFmpeg frame worker to the codec's
-            // required reference/reorder pool. Software-only decoding below
-            // still uses its existing FFmpeg defaults.
+            // required reference/reorder pool. A device-backed decoder remains
+            // at one worker even if its get_format selects software later.
             (*context_ptr).thread_count = 1;
             (*context_ptr).extra_hw_frames = 0;
             if let Ok(decoder) = context.decoder().open_as(codec).and_then(|d| d.video()) {
@@ -115,12 +192,40 @@ pub fn open_decoder(
     if mode != "auto" && mode != "software" {
         return Err(ffmpeg::Error::DecoderNotFound);
     }
-    Ok((
-        ffmpeg::codec::context::Context::from_parameters(params)?
-            .decoder()
-            .video()?,
-        "software",
-    ))
+    let (width, height, pixel_format) = unsafe {
+        let p = &*params.as_ptr();
+        (p.width, p.height, p.format)
+    };
+    // Extra software frame storage was measured for 8/10-bit 4:2:0.
+    // Avoid extrapolating that memory cost to 4:2:2/4:4:4/alpha or to
+    // inputs whose decoder format is not yet known.
+    let measured_pixel_layout = [
+        AVPixelFormat::AV_PIX_FMT_YUV420P,
+        AVPixelFormat::AV_PIX_FMT_YUV420P10LE,
+        AVPixelFormat::AV_PIX_FMT_YUV420P10BE,
+    ].iter().any(|&format| pixel_format == format as i32);
+    let supports_workers =
+        unsafe { (*codec.as_ptr()).capabilities & AV_CODEC_CAP_FRAME_THREADS as i32 != 0 };
+    let workers = software_worker_budget(
+        params.id(), width, height, fps,
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        supports_workers,
+        measured_pixel_layout,
+    );
+    if workers > 1 && playback_has_two_cores() {
+        let mut context = ffmpeg::codec::context::Context::from_parameters(params.clone())?;
+        let mut config = ffmpeg::codec::threading::Config::kind(ffmpeg::codec::threading::Type::Frame);
+        config.count = workers;
+        context.set_threading(config);
+        if let Ok(decoder) = context.decoder().open_as(codec).and_then(|d| d.video()) {
+            return Ok((decoder, "software"));
+        }
+        // Thread creation can fail under process limits. Keep the old
+        // software path available on the same input, not a failed playback.
+    }
+    let mut single = ffmpeg::codec::context::Context::from_parameters(params)?;
+    single.set_threading(ffmpeg::codec::threading::Config::count(1));
+    Ok((single.decoder().video()?, "software"))
 }
 
 /// Opt-in first-frame/format-change snapshot. The private decoder pool and
@@ -1211,5 +1316,44 @@ mod native_tests {
             ass_text("0,0,Default,,0,0,0,,{\\i1}Hello\\N{\\p1}discard{\\p0}world").unwrap(),
             "Hello\nworld"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod software_worker_tests {
+    use super::*;
+    use ffmpeg::codec::Id;
+    #[test]
+    fn physical_core_test_refuses_smt_only_and_invalid_topology() {
+        let smt = cpu_ranges("4-5").unwrap();
+        assert!(!has_core_outside_siblings(&smt, &smt));
+        assert!(has_core_outside_siblings(&cpu_ranges("4-7").unwrap(), &smt));
+        assert!(has_core_outside_siblings(
+            &cpu_ranges("0-8").unwrap(), &cpu_ranges("0,8").unwrap()
+        ));
+        assert!(!has_core_outside_siblings(&cpu_ranges("2-3").unwrap(), &smt));
+        assert!(cpu_ranges("4-6,5-7").is_none());
+        assert!(cpu_ranges("4-").is_none());
+    }
+
+    #[test]
+    fn frame_worker_budget_is_bounded_and_requires_a_measured_pipeline() {
+        assert_eq!(software_worker_budget(Id::H264, 1920, 1080, 60.0, 2, true, true), 2);
+        assert_eq!(software_worker_budget(Id::HEVC, 1080, 1920, 24.0, 32, true, true), 2);
+        for (codec, w, h, fps, cores, available, layout) in [
+            (Id::H264, 1920, 1080, 60.0, 1, true, true),
+            (Id::HEVC, 1920, 1080, 60.0, 16, false, true),
+            (Id::H264, 1920, 1080, 24.0, 16, true, true),
+            (Id::HEVC, 3840, 2160, 60.0, 16, true, true),
+            (Id::H264, 1280, 720, 60.0, 16, true, true),
+            (Id::HEVC, 1920, 1080, f64::NAN, 16, true, true),
+            (Id::HEVC, 1920, 1080, 0.0, 16, true, true),
+            (Id::H264, 1920, -1080, 60.0, 16, true, true),
+            (Id::VP9, 1920, 1080, 60.0, 16, true, true),
+            (Id::H264, 1920, 1080, 60.0, 16, true, false),
+        ] {
+            assert_eq!(software_worker_budget(codec, w, h, fps, cores, available, layout), 1);
+        }
     }
 }

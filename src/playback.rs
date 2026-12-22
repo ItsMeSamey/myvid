@@ -1,6 +1,6 @@
 use crate::snapshot::{List, PlaylistRow, Snapshot};
 use crate::native::{
-    open_decoder, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
+    decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
 use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
@@ -279,16 +279,16 @@ fn clear_interrupted_io(input: &mut ffmpeg::format::context::Input) {
 
 impl Video {
     fn new(stream: ffmpeg::Stream, hw: &str) -> Result<Self, ffmpeg::Error> {
-        let (decoder, backend) = open_decoder(stream.parameters(), hw)?;
         let rate = f64::from(stream.avg_frame_rate());
+        let attached_picture = stream.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC);
+        let (decoder, backend) =
+            open_decoder_for_rate(stream.parameters(), hw, if attached_picture { 0.0 } else { rate })?;
         Ok(Self {
             stream: stream.index(),
             time_base: f64::from(stream.time_base()),
             decoder,
             backend,
-            attached_picture: stream
-                .disposition()
-                .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC),
+            attached_picture,
             hw_memory: HwMemoryProfile::from_env(),
             corruption: VideoCorruption::default(),
             next: None,
@@ -2645,6 +2645,9 @@ impl Playback {
                 p.insert("audio-codec".into(), a.decoder.id().name().into());
             }
             if let Some(v) = f.video.as_ref() {
+                if self.buffer_diagnostics {
+                    p.insert("video-decoder-workers".into(), decoder_worker_count(&v.decoder).to_string());
+                }
                 let width = v.decoder.width();
                 let height = v.decoder.height();
                 let sar = f64::from(v.decoder.aspect_ratio());
