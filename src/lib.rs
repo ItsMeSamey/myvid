@@ -127,6 +127,7 @@ pub extern "C" fn my_new() -> *mut c_void {
     }
     if std::env::var_os("MYVID_QUIET_TEST").is_some() {
         opt(h, "volume", "5");
+        opt(h, "ao", "null");
     }
     if std::env::var_os("MYVID_HEADLESS_TEST").is_some() {
         opt(h, "vo", "null");

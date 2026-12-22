@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 (ROOT / ".tmp").mkdir(exist_ok=True)
@@ -22,11 +23,25 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as d:
                MYVID_TEST_NO_PREFS="1", MYVID_EFFECT_PROFILE="1",
                MYVID_UI_PROFILE="1", MYVID_TEST_POPUP=str(tmp / "popup.png"),
                MYVID_TEST_SUB_DIALOG=str(tmp / "subtitle.png"))
-    with subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0",
-                           "1280x800x24", "-nolisten", "tcp"],
-                          stdout=subprocess.PIPE, text=True) as server:
+    wayland = env.get("MYVID_TEST_WAYLAND") == "1"
+    if wayland:
+        runtime = tmp / "runtime"
+        runtime.mkdir(mode=0o700)
+        env.update(XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY="myvid-test", QT_QPA_PLATFORM="wayland")
+        command = ["weston", "--backend=headless", "--renderer=gl", "--socket=myvid-test",
+                   "--width=1280", "--height=800", "--no-config", "--idle-time=0", "--log="+str(tmp/"weston.log")]
+    else:
+        command = ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp"]
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as server:
         try:
-            env["DISPLAY"] = ":" + server.stdout.readline().strip()
+            if wayland:
+                for _ in range(100):
+                    if (runtime / "myvid-test").exists(): break
+                    if server.poll() is not None: raise RuntimeError((tmp/"weston.log").read_text())
+                    time.sleep(.05)
+                else: raise RuntimeError("Weston startup timeout")
+            else:
+                env["DISPLAY"] = ":" + server.stdout.readline().strip()
             result = subprocess.run([env.get("MYVID_TEST_BIN", str(ROOT / "build/myvid")),
                                      "--self-test", str(clip)], env=env,
                                     capture_output=True, text=True, timeout=30)
