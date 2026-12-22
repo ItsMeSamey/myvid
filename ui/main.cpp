@@ -235,7 +235,7 @@ public:
 class FrostBar:public QWidget{public:using QWidget::QWidget;protected:void paintEvent(QPaintEvent*)override{QPainter p(this);auto c=palette().color(QPalette::Window);c.setAlpha(205);p.fillRect(rect(),c);}};
 class Window:public QMainWindow{
  DesktopTheme& theme;bool ambient=true;bool altTap=false;QMenuBar* detailed=nullptr;
- void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status,*titleLabel;IconButton *play,*mute,*fullButton=nullptr,*tuneButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false,qtSubtitle=false,backendSubtitleHidden=false; IconButton* queueButton=nullptr; QHash<QByteArray,int> pendingEffects; QTimer effectTimer; int audioDelayMs=0;QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; QElapsedTimer volumeIntent,seekIntent,pauseIntent,muteIntent; bool seeking=false;double wheelRemainder=0; int speedTenths=10,speedRetries=0,lastSubPos=-1; int subtitlePosition=100,subtitleDelayMs=0; double subtitleScale=0.85;
+ void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status,*titleLabel;IconButton *play,*mute,*fullButton=nullptr,*tuneButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false,backendSubtitleHidden=false; IconButton* queueButton=nullptr; QHash<QByteArray,int> pendingEffects; QTimer effectTimer; int audioDelayMs=0;QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; QElapsedTimer volumeIntent,seekIntent,pauseIntent,muteIntent; bool seeking=false;double wheelRemainder=0; int speedTenths=10,speedRetries=0,lastSubPos=-1; int subtitlePosition=100,subtitleDelayMs=0; double subtitleScale=0.85;
  MediaBus* mediaBus=nullptr;
  int audioSpeed=10,videoSpeed=10; bool audioOnly=false; QString speedPath,artPath,artSource,pendingArt; QTemporaryDir artworkDir; QProcess* artworkProcess=nullptr;
  void refreshMedia(){
@@ -399,7 +399,7 @@ class Window:public QMainWindow{
   if(!liveSubtitle)return;
   bool plain=false;
   for(auto entry:tracksSnapshot){auto t=entry.toObject();if(t.value("type")!="sub"||t.value("id").toVariant().toString()!=get("sid"))continue;auto codec=t.value("codec").toString();plain=codec=="subrip"||codec=="srt"||codec=="webvtt"||codec=="mov_text"||codec=="text";break;}
-  qtSubtitle=plain;if(video)video->setSeparateText(plain||get("sid")=="no");
+  if(video)video->setSeparateText(plain||get("sid")=="no"||get("sid").isEmpty());
   bool hidden=previewActive||plain;
   if(hidden!=backendSubtitleHidden){backendSubtitleHidden=hidden;cmd("set","sub-visibility",hidden?"no":"yes");}
   auto text=plain&&!previewActive?get("sub-text"):QString();

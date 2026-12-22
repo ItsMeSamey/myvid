@@ -2,7 +2,7 @@ use ffmpeg_next as ffmpeg;
 use std::time::Instant;
 #[path = "../native.rs"]
 mod native;
-use native::{open_decoder, AudioPcm, AudioSink};
+use native::{open_decoder, AudioPcm, AudioSink, PlaybackClock};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;
@@ -41,6 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             AudioSink::new(Some(&name)).map_err(|e| format!("audio open error {e}").into())
         })
         .transpose()?;
+    let mut clock = PlaybackClock::default();
+    clock.reset();
     let mut pcm_bytes = 0usize;
     let mut audio_frame = ffmpeg::util::frame::Audio::empty();
     let mut audio_samples = 0usize;
@@ -134,6 +136,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if let Some(sink) = sink.as_mut() {
+        clock.audio_written(pcm_bytes as f64 / (48000.0 * 8.0));
+        let latency = sink
+            .latency_us()
+            .map_err(|e| format!("audio latency error {e}"))?;
+        if let Some(pts) = last {
+            println!(
+                "last_video_delta_ms={:.2}",
+                clock.delay(pts as f64 * f64::from(time_base), Some(latency)) * 1000.0
+            );
+        }
         println!(
             "audio_latency_us={}",
             sink.latency_us()

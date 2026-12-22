@@ -256,3 +256,48 @@ impl Drop for AudioSink {
         unsafe { pa_simple_free(self.stream.as_ptr()) }
     }
 }
+
+/// Audio-master clock. Audio end timestamps are in media seconds; device latency
+/// is subtracted to estimate the sample currently being played.
+#[derive(Default)]
+pub struct PlaybackClock {
+    audio_end: Option<f64>,
+    origin: Option<(std::time::Instant, f64)>,
+}
+
+impl PlaybackClock {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn audio_written(&mut self, end: f64) {
+        if end.is_finite() {
+            self.audio_end = Some(end);
+        }
+    }
+    pub fn position(&mut self, video_pts: f64, latency_us: Option<u64>) -> f64 {
+        if let (Some(end), Some(latency)) = (self.audio_end, latency_us) {
+            return end - latency as f64 / 1_000_000.0;
+        }
+        let (start, pts) = self
+            .origin
+            .get_or_insert_with(|| (std::time::Instant::now(), video_pts));
+        *pts + start.elapsed().as_secs_f64()
+    }
+    pub fn delay(&mut self, pts: f64, latency_us: Option<u64>) -> f64 {
+        pts - self.position(pts, latency_us)
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::PlaybackClock;
+    #[test]
+    fn audio_master_and_seek_reset() {
+        let mut clock = PlaybackClock::default();
+        clock.audio_written(10.0);
+        assert!((clock.delay(9.98, Some(80_000)) - 0.06).abs() < 1e-9);
+        assert!(clock.delay(9.8, Some(80_000)) < 0.0);
+        clock.reset();
+        assert!(clock.delay(30.0, None).abs() < 0.01);
+    }
+}
