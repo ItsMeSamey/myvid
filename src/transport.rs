@@ -255,3 +255,231 @@ pub fn download(url: &str, path: &Path) -> Result<(), String> {
     }
     Err("Remote download failed after three attempts".into())
 }
+
+/// Disk-backed HTTP cache. Readers can seek ahead and wait for the requested
+/// bytes without forcing another upstream request.
+pub struct Progressive {
+    pub url: String,
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for Progressive {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+pub fn progressive(source: String, path: PathBuf) -> Result<Progressive, String> {
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Condvar, Mutex,
+        },
+        time::Duration,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let url = format!(
+        "http://{}/media",
+        listener.local_addr().map_err(|e| e.to_string())?
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    // downloaded bytes, expected total, completed, failed
+    let state = Arc::new((
+        Mutex::new((0u64, None::<u64>, false, false)),
+        Condvar::new(),
+    ));
+    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    struct Writer {
+        file: std::fs::File,
+        state: Arc<(Mutex<(u64, Option<u64>, bool, bool)>, Condvar)>,
+        stop: Arc<AtomicBool>,
+    }
+    unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
+        let w = &mut *user.cast::<Writer>();
+        let len = size.saturating_mul(n);
+        if w.stop.load(Ordering::Acquire) {
+            return 0;
+        }
+        if w.file
+            .write_all(std::slice::from_raw_parts(data, len))
+            .is_err()
+        {
+            return 0;
+        }
+        let mut s = w.state.0.lock().unwrap();
+        s.0 += len as u64;
+        w.state.1.notify_all();
+        len
+    }
+    unsafe extern "C" fn headers(
+        data: *const u8,
+        size: usize,
+        n: usize,
+        user: *mut c_void,
+    ) -> usize {
+        let w = &mut *user.cast::<Writer>();
+        let len = size.saturating_mul(n);
+        let line =
+            String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).to_ascii_lowercase();
+        let mut s = w.state.0.lock().unwrap();
+        if line.starts_with("http/") {
+            s.1 = None;
+        }
+        if let Some(v) = line.strip_prefix("content-length:") {
+            s.1 = v.trim().parse().ok();
+        }
+        w.state.1.notify_all();
+        len
+    }
+    let mut writer = Writer {
+        file,
+        state: state.clone(),
+        stop: stop.clone(),
+    };
+    std::thread::spawn(move || {
+        let result: Result<(), String> = (|| {
+            let h = Curl::new(&source)?;
+            unsafe {
+                curl_easy_setopt(
+                    h.0,
+                    20011,
+                    write as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                );
+                curl_easy_setopt(h.0, 10001, (&mut writer as *mut Writer).cast::<c_void>());
+                curl_easy_setopt(
+                    h.0,
+                    20079,
+                    headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                );
+                curl_easy_setopt(h.0, 10029, (&mut writer as *mut Writer).cast::<c_void>());
+            }
+            h.long(19, 1);
+            h.long(20, 30);
+            if h.perform() == 0 {
+                Ok(())
+            } else {
+                Err("download failed".into())
+            }
+        })();
+        let mut s = writer.state.0.lock().unwrap();
+        s.2 = true;
+        s.3 = result.is_err();
+        writer.state.1.notify_all();
+    });
+    let cancel = stop.clone();
+    std::thread::spawn(move || {
+        while !cancel.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let state = state.clone();
+            let path = path.clone();
+            let stop = cancel.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while request.len() < 16384 && stream.read_exact(&mut byte).is_ok() {
+                    request.push(byte[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let head = request.starts_with("HEAD ");
+                let range = request.lines().find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_owned)
+                });
+                let (start, end) = range
+                    .as_deref()
+                    .and_then(|r| r.split_once('-'))
+                    .map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().ok()))
+                    .unwrap_or((0, None));
+                let mut s = state.0.lock().unwrap();
+                while s.1.is_none() && s.0 == 0 && !s.2 && !stop.load(Ordering::Acquire) {
+                    s = state
+                        .1
+                        .wait_timeout(s, Duration::from_millis(100))
+                        .unwrap()
+                        .0;
+                }
+                let total = s.1.or(if s.2 { Some(s.0) } else { None });
+                drop(s);
+                if total.is_some_and(|n| start >= n) {
+                    let _=write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nConnection: close\r\n\r\n",total.unwrap());
+                    return;
+                }
+                let end = total.map(|n| end.unwrap_or(n - 1).min(n - 1)).or(end);
+                let partial = range.is_some() && total.is_some();
+                let mut response = format!(
+                    "HTTP/1.1 {}\r\nConnection: close\r\n",
+                    if partial {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    }
+                );
+                if let Some(n) = total {
+                    response.push_str("Accept-Ranges: bytes\r\n");
+                    if partial {
+                        response.push_str(&format!(
+                            "Content-Range: bytes {}-{}/{}\r\n",
+                            start,
+                            end.unwrap(),
+                            n
+                        ));
+                    }
+                }
+                if let Some(e) = end {
+                    if e < start {
+                        return;
+                    }
+                    response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
+                }
+                response.push_str("\r\n");
+                if stream.write_all(response.as_bytes()).is_err() || head {
+                    return;
+                }
+                let Ok(mut file) = std::fs::File::open(path) else {
+                    return;
+                };
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    return;
+                }
+                let mut pos = start;
+                let mut buf = [0u8; 65536];
+                while !stop.load(Ordering::Acquire) {
+                    let mut s = state.0.lock().unwrap();
+                    while s.0 <= pos && !s.2 && !stop.load(Ordering::Acquire) {
+                        s = state
+                            .1
+                            .wait_timeout(s, Duration::from_millis(100))
+                            .unwrap()
+                            .0;
+                    }
+                    let available = s.0.saturating_sub(pos).min(
+                        end.map(|e| e.saturating_add(1).saturating_sub(pos))
+                            .unwrap_or(u64::MAX),
+                    );
+                    drop(s);
+                    if available == 0 {
+                        break;
+                    }
+                    let len = available.min(buf.len() as u64) as usize;
+                    if file.read_exact(&mut buf[..len]).is_err()
+                        || stream.write_all(&buf[..len]).is_err()
+                    {
+                        break;
+                    }
+                    pos += len as u64;
+                }
+            });
+        }
+    });
+    Ok(Progressive { url, stop })
+}

@@ -63,11 +63,13 @@ fn prop(h: Handle, k: &str) -> String {
     }
 }
 struct Adapter {
+    streams: std::sync::Arc<std::sync::Mutex<Vec<transport::Progressive>>>,
     rx: Receiver<String>,
     temp: std::path::PathBuf,
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
+        self.streams.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&self.temp);
     }
 }
@@ -329,6 +331,8 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
     {
         let (tx, rx) = mpsc::channel();
         let root = temp.clone();
+        let streams = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let active = streams.clone();
         thread::spawn(move || {
             for (i, url) in urls.iter().enumerate() {
                 let remote = url.starts_with("http://") || url.starts_with("https://");
@@ -352,6 +356,22 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                 if !zip && (!remote || manifest || (!forward && ranges)) {
                     let _ = tx
                         .send(serde_json::json!({"url":url,"name":url,"direct":true}).to_string());
+                    continue;
+                }
+                if remote && !zip {
+                    match transport::progressive(
+                        url.clone(),
+                        root.join(format!("download-{i}.media")),
+                    ) {
+                        Ok(stream) => {
+                            let _ = tx
+                                .send(serde_json::json!({"url":stream.url,"name":url}).to_string());
+                            active.lock().unwrap().push(stream);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(serde_json::json!({"error":e}).to_string());
+                        }
+                    }
                     continue;
                 }
                 let local = if remote {
@@ -411,7 +431,7 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
                 }
             }
         });
-        p.adapter = Some(Adapter { rx, temp });
+        p.adapter = Some(Adapter { rx, temp, streams });
         p.status = "Opening archive...".into();
         return;
     }
