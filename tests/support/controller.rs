@@ -19,6 +19,9 @@ use std::{
 #[path = "nonref_oracle.rs"]
 mod nonref_oracle;
 
+#[path = "malformed_sources.rs"]
+mod malformed_sources;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn secure_test_audio() {

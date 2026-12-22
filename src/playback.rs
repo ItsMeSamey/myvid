@@ -133,6 +133,7 @@ pub struct BitmapCue {
 pub type Bitmaps = Arc<Mutex<Option<Arc<BitmapCue>>>>;
 static BITMAP_ID: AtomicU64 = AtomicU64::new(0);
 const BITMAP_BUDGET: usize = 16 * 1024 * 1024;
+const MAX_CONSECUTIVE_BAD_CAPTIONS: u8 = 8;
 struct Cue {
     at: f64,
     until: f64,
@@ -144,6 +145,7 @@ struct Subtitle {
     decoder: SubtitleDecoder,
     cues: VecDeque<Cue>,
     bitmap_bytes: usize,
+    consecutive_bad_captions: u8,
 }
 struct External<T> {
     path: String,
@@ -725,12 +727,14 @@ impl Subtitle {
             decoder: SubtitleDecoder::new(stream.parameters(), stream.time_base())?,
             cues: VecDeque::new(),
             bitmap_bytes: 0,
+            consecutive_bad_captions: 0,
         })
     }
     fn reset(&mut self) {
         self.decoder.flush();
         self.cues.clear();
         self.bitmap_bytes = 0;
+        self.consecutive_bad_captions = 0;
     }
     fn drop_front(&mut self) {
         if let Some(cue) = self.cues.pop_front() {
@@ -742,10 +746,24 @@ impl Subtitle {
         packet: &ffmpeg::Packet,
         origin: f64,
         viewport: (u32, u32),
-    ) -> Result<(), ffmpeg::Error> {
-        let Some(decoded) = self.decoder.decode(packet)? else {
-            return Ok(());
+    ) -> Result<bool, ffmpeg::Error> {
+        let decoded = match self.decoder.decode(packet) {
+            Ok(cue) => {
+                self.consecutive_bad_captions = 0;
+                cue
+            }
+            Err(ffmpeg::Error::InvalidData) => {
+                self.consecutive_bad_captions += 1;
+                // Keep the subtitle decoder and its adjacent valid cues
+                // after isolated damage; retire sustained failures.
+                if self.consecutive_bad_captions < MAX_CONSECUTIVE_BAD_CAPTIONS {
+                    return Ok(true);
+                }
+                return Err(ffmpeg::Error::InvalidData);
+            }
+            Err(e) => return Err(e),
         };
+        let Some(decoded) = decoded else { return Ok(false) };
         let bitmap = combine_bitmaps(decoded.bitmaps, viewport).map(Arc::new);
         let bytes = bitmap.as_ref().map_or(0, |b| b.rgba.len());
         while self.cues.len() >= 128 || self.bitmap_bytes + bytes > BITMAP_BUDGET {
@@ -760,7 +778,7 @@ impl Subtitle {
                 bitmap,
             });
         }
-        Ok(())
+        Ok(false)
     }
     fn projected(&mut self, time: f64) -> (String, Option<Arc<BitmapCue>>) {
         while self.cues.front().is_some_and(|cue| cue.until < time - 2.0) {
@@ -1016,6 +1034,7 @@ pub struct Playback {
     receive_time: WorkTime,
     audio_frames: u64,
     decoded_audio_frames: u64,
+    discarded_caption_packets: u64,
     audio_clock_probe: AudioClockProbe,
     buffer_diagnostics: bool,
     paused: bool,
@@ -1028,6 +1047,7 @@ pub struct Playback {
     revision: Arc<AtomicU64>,
     epoch: u64,
     pub status: String,
+    subtitle_warning: String,
     subtitle: String,
     force_rgba: Arc<AtomicBool>,
 }
@@ -1105,6 +1125,7 @@ impl Playback {
             receive_time: WorkTime::default(),
             audio_frames: 0,
             decoded_audio_frames: 0,
+            discarded_caption_packets: 0,
             buffer_diagnostics: std::env::var("MYVID_HW_MEMORY_PROFILE").as_deref() == Ok("1"),
             audio_clock_probe: AudioClockProbe {
                 enabled: isolated
@@ -1121,6 +1142,7 @@ impl Playback {
             revision,
             epoch: 0,
             status: String::new(),
+            subtitle_warning: String::new(),
             subtitle: String::new(),
             force_rgba,
         }
@@ -1140,6 +1162,7 @@ impl Playback {
         self.paused = true;
         self.ended = false;
         self.anchor = (Instant::now(), 0.0);
+        self.subtitle_warning.clear();
         self.subtitle.clear();
         self.publish_bitmap(None);
     }
@@ -1270,6 +1293,7 @@ impl Playback {
                 }
                 self.audio_frames = 0;
                 self.decoded_audio_frames = 0;
+                self.discarded_caption_packets = 0;
                 self.audio_clock_probe = AudioClockProbe {
                     enabled: self.audio_clock_probe.enabled,
                     ..AudioClockProbe::default()
@@ -1636,6 +1660,9 @@ impl Playback {
             .filter(|e| e.kind == kind)
         {
             e.selected = selected == Some(e.id);
+        }
+        if kind == ffmpeg::media::Type::Subtitle {
+            self.subtitle_warning.clear();
         }
         self.controls.insert(key.into(), id.into());
         if position > 0.05 && id != "no" {
@@ -2243,15 +2270,44 @@ impl Playback {
                         self.anchor = (Instant::now(), position);
                         return Ok(());
                     }
+                    let mut subtitle_failure = None;
                     match read {
                         Ok(()) => {
                             if packet.stream() == s.track.stream {
-                                s.track.feed(&packet, 0.0, viewport)?;
+                                match s.track.feed(&packet, 0.0, viewport) {
+                                    Ok(dropped) => self.discarded_caption_packets =
+                                        self.discarded_caption_packets.saturating_add(u64::from(dropped)),
+                                    Err(e) => {
+                                        self.discarded_caption_packets =
+                                            self.discarded_caption_packets.saturating_add(1);
+                                        subtitle_failure = Some(e);
+                                    }
+                                }
                             }
                             activity = true;
                         }
                         Err(ffmpeg::Error::Eof) => s.end = true,
-                        Err(e) => return Err(e),
+                        Err(e) if decoder_empty(e) => {}
+                        Err(e) => {
+                            if self.seek_control.waiting(self.epoch)
+                                || self.revision.load(Ordering::Acquire) != self.epoch
+                            {
+                                return Ok(());
+                            }
+                            subtitle_failure = Some(e);
+                        }
+                    }
+                    if let Some(error) = subtitle_failure {
+                        file.external_subtitle = None;
+                        // Keep the listed track retryable, but do not restore
+                        // this failed selection when revisiting the playlist row.
+                        for track in &mut self.list[self.index].external {
+                            if track.kind == ffmpeg::media::Type::Subtitle {
+                                track.selected = false;
+                            }
+                        }
+                        self.controls.insert("sid".into(), "no".into());
+                        self.subtitle_warning = format!("Subtitles unavailable: {error}");
                     }
                 }
             }
@@ -2370,7 +2426,17 @@ impl Playback {
                     }
                 } else {
                     if let Some(s) = file.subtitle.as_mut().filter(|s| s.stream == stream) {
-                        s.feed(&packet, file.start, viewport)?;
+                        match s.feed(&packet, file.start, viewport) {
+                            Ok(dropped) => self.discarded_caption_packets =
+                                self.discarded_caption_packets.saturating_add(u64::from(dropped)),
+                            Err(error) => {
+                                self.discarded_caption_packets =
+                                    self.discarded_caption_packets.saturating_add(1);
+                                file.subtitle = None;
+                                self.controls.insert("sid".into(), "no".into());
+                                self.subtitle_warning = format!("Subtitles unavailable: {error}");
+                            }
+                        }
                     }
                     false
                 };
@@ -2611,6 +2677,9 @@ impl Playback {
             self.preroll_wait_ms.to_string(),
         );
         p.insert("time-pos".into(), self.position().to_string());
+        if self.discarded_caption_packets != 0 {
+            p.insert("discarded-caption-packets".into(), self.discarded_caption_packets.to_string());
+        }
         p.insert("decoded-video-frames".into(), self.frame_id.to_string());
         p.insert(
             "video-preroll-frames".into(),
@@ -2764,10 +2833,12 @@ impl Playback {
             serial: self.serial,
             revision: self.epoch,
             source: source.to_owned(),
-            status: if status.is_empty() {
+            status: if !status.is_empty() {
+                status.to_owned()
+            } else if !self.status.is_empty() {
                 self.status.clone()
             } else {
-                status.to_owned()
+                self.subtitle_warning.clone()
             },
             properties: self.properties(),
             tracks: self
