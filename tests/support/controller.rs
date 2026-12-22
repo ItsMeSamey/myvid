@@ -988,3 +988,106 @@ fn realtime_audio_resume_rate_and_clock_stay_bounded() {
     eprintln!("private muted output 1x and 1.5x, clock drift {lo:.1}..{hi:.1}ms over {} samples, written frames {}",
         count(&resumed,"audio-clock-samples"),count(&resumed,"played-audio-frames"));
 }
+
+#[test]
+#[ignore = "requires the private software-only controller fixture"]
+fn hidden_full_video_queue_reaches_eof_and_restore_accepts_an_exact_frame() {
+    use super::{my_video_expect, my_video_presented};
+    use crate::native_bridge::{
+        my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
+        PlaybackRenderer,
+    };
+
+    if std::env::var_os("MYVID_HIDDEN_TAIL_CHILD").is_none() {
+        secure_test_audio();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller_tests::hidden_full_video_queue_reaches_eof_and_restore_accepts_an_exact_frame",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_remove("MYVID_HEADLESS_TEST")
+            .env_remove("MYVID_TEST_PRESENT_QUEUE")
+            .env("MYVID_HWDEC", "software")
+            .env("MYVID_HW_MEMORY_PROFILE", "1")
+            .env("MYVID_HIDDEN_TAIL_CHILD", "1")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+    let fixture = Fixtures::new();
+    let path = fixture.clip("hidden-tail.mp4", "320x180");
+    let player = Player::new();
+    player.command("set", "hwdec", "no");
+    my_video_expect(player.0, false);
+    player.open(path.to_str().unwrap());
+    player.wait(
+        "the unattended production presentation queue to fill",
+        |state| {
+            count(state, "video-present-queued") == 2
+                && count(state, "video-present-queue-limit") == 2
+                && count(state, "dequeued-video-frames") == 0
+        },
+    );
+    let eof = player.wait(
+        "hidden playback EOF without consuming the video queue",
+        |state| prop(state, "playback-eof") == "yes",
+    );
+    assert_eq!(count(&eof, "dequeued-video-frames"), 0);
+    assert_eq!(prop(&eof, "time-pos"), prop(&eof, "duration"));
+
+    struct Renderer(*mut PlaybackRenderer);
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            unsafe { my_video_renderer_drop(self.0) };
+        }
+    }
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
+    assert!(!renderer.0.is_null());
+    let accept = || {
+        let mut info = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+        let status = unsafe { my_video_next(renderer.0, info.as_mut_ptr()) };
+        assert!(status >= 0, "software frame preparation failed");
+        (status == 1)
+            .then(|| {
+                let frame = unsafe { info.assume_init() };
+                assert_eq!(frame.software, 1);
+                (frame.pts, frame.epoch)
+            })
+            .filter(|(_, epoch)| my_video_presented(player.0, *epoch))
+    };
+    let previous_serial = serial(&eof);
+    my_video_expect(player.0, true);
+    player.wait(
+        "last decoded PTS retained when showing the ended source",
+        |_| accept().is_some_and(|(pts, _)| pts >= 1.45),
+    );
+    player.open(path.to_str().unwrap());
+    player.wait(
+        "software frames after showing the same source again",
+        |state| serial(state) > previous_serial && accept().is_some_and(|(pts, _)| pts > 0.12),
+    );
+    player.command("set", "pause", "yes");
+    player.wait("visible paused state", |state| {
+        prop(state, "pause") == "yes"
+    });
+    player.command("seek", "1.3333333333", "absolute+exact");
+    let exact = player.wait("paused exact frame near visible EOF", |state| {
+        prop(state, "pause") == "yes"
+            && prop(state, "seek-outcome") == "presented"
+            && accept().is_some_and(|(pts, epoch)| {
+                (pts - 1.3333333333).abs() < 0.001 && epoch == count(state, "seek-frame-epoch")
+            })
+    });
+    assert_eq!(prop(&exact, "playback-eof"), "no");
+    thread::sleep(Duration::from_millis(220));
+    let held = player.snapshot();
+    assert_eq!(prop(&held, "pause"), "yes");
+    assert_eq!(prop(&held, "time-pos"), prop(&exact, "time-pos"));
+    assert_eq!(prop(&held, "playback-eof"), "no");
+}

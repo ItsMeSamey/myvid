@@ -1218,13 +1218,21 @@ impl Playback {
             .filter(|v| v.is_finite())
             .unwrap_or(default)
     }
-    fn position(&self) -> f64 {
-        let base = self.anchor.1
-            + if self.paused || self.ended || self.preroll.is_some() || self.active_seek.is_some() || self.scrub_preview.is_some() {
+    fn unclamped_position(&self) -> f64 {
+        self.anchor.1
+            + if self.paused
+                || self.ended
+                || self.preroll.is_some()
+                || self.active_seek.is_some()
+                || self.scrub_preview.is_some()
+            {
                 0.0
             } else {
                 self.anchor.0.elapsed().as_secs_f64() * self.num("speed", 1.0)
-            };
+            }
+    }
+    fn position(&self) -> f64 {
+        let base = self.unclamped_position();
         let duration = self.file.as_ref().map_or(0.0, |f| f.duration);
         if duration > 0.0 {
             base.clamp(0.0, duration)
@@ -1729,6 +1737,22 @@ impl Playback {
         let seeking = self.active_seek;
         let warming = self.preroll.is_some() || seeking.is_some();
         let position = self.position();
+        let overwrite_clock = if !warming
+            && !self.paused
+            && !self.visible_renderer.load(Ordering::Acquire)
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|f| f.duration > 0.0 && position >= f.duration)
+        {
+            // A withdrawn renderer cannot drain its queue. At known EOF the
+            // public position stops, but earlier queued frames must still age
+            // so the actual tail can replace them and finish demuxing. Keep
+            // the last frames for restore; do not age them out or move audio.
+            self.unclamped_position()
+        } else {
+            position
+        };
         let speed = self.num("speed", 1.0);
         let pitch = self
             .controls
@@ -1847,7 +1871,7 @@ impl Playback {
                             // Keep a due frame pending while the renderer catches
                             // a short stall. After two actual frame durations,
                             // newest content replaces only the oldest queued one.
-                            let late = position - pts > (2.0 / v.rate).clamp(0.024, 0.080);
+                            let late = overwrite_clock - pts > (2.0 / v.rate).clamp(0.024, 0.080);
                             if !out.full() || late {
                                 let (frame, pts) = v.next.take().unwrap();
                                 if let Some(evicted) = out.submit(PresentedFrame {
