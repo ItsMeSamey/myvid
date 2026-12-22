@@ -36,6 +36,7 @@ bool my_video_pending(void*);
 bool my_video_surface_current(void*,uint64_t);
 int my_video_upload(void*,unsigned,unsigned,unsigned);
 void my_video_release_textures(void*);
+bool my_video_idle_current(void*); void my_video_reclaim_idle(void*);
 void my_video_renderer_drop(void*);
 struct NativeSubtitleInfo { uint64_t id; unsigned width,height; float x,y,w,h; const uint8_t* rgba; };
 int my_video_subtitle(void*,NativeSubtitleInfo*);
@@ -82,7 +83,7 @@ public:
  quint64 uploads=0;
  MeasuredStage prepareCost,uploadCost;
  const bool profileMemory=qEnvironmentVariableIntValue("MYVID_HW_MEMORY_PROFILE")==1;
- GLuint planes[3]{}, subtitleTexture=0; uint64_t subtitleId=0; QVector4D subtitleRect;
+ GLuint planes[3]{}, subtitleTexture=0; unsigned subtitleWidth=0,subtitleHeight=0; uint64_t subtitleId=0; QVector4D subtitleRect;
  void bindVideo(QOpenGLShaderProgram& shader,QOpenGLExtraFunctions* gl){
   if(!info.layout){
    gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,planes[0]);shader.setUniformValue("rgbFrame",0);
@@ -130,25 +131,45 @@ public:
   if(profileMemory)fprintf(stderr,"MYVID_MEMORY video_texture_nominal=%llu width=%u height=%u layout=%u bit_depth=%u cpu_upload=%u\n",
       static_cast<unsigned long long>(bytes),next.width,next.height,next.layout,next.ten_bit?10u:8u,next.software);
  }
+ void clearSubtitle(QOpenGLExtraFunctions* gl,bool pressure){
+  subtitleId=0;
+  constexpr uint64_t reuseBudget=256*1024;
+  if(subtitleTexture&&(pressure||4ull*subtitleWidth*subtitleHeight>reuseBudget)){
+   gl->glDeleteTextures(1,&subtitleTexture);subtitleTexture=0;subtitleWidth=subtitleHeight=0;
+  }
+ }
  void uploadSubtitle(QOpenGLExtraFunctions* gl,const NativeSubtitleInfo& next){
   if(next.id==subtitleId)return;
-  subtitleId=0;
-  // The decoder has already cropped transparent padding. Bound and
-  // validate the one cue upload independently before calling GL.
   if(!next.id||!next.rgba||!next.width||!next.height||
-     uint64_t(next.width)*next.height>4*1024*1024||!(next.w>0&&next.h>0))return;
+     uint64_t(next.width)*next.height>4*1024*1024||!(next.w>0&&next.h>0)){
+   clearSubtitle(gl,false);return;
+  }
   GLint maximum=0;gl->glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maximum);
-  if(maximum<1||next.width>unsigned(maximum)||next.height>unsigned(maximum))return;
-  if(!subtitleTexture)gl->glGenTextures(1,&subtitleTexture);
+  if(maximum<1||next.width>unsigned(maximum)||next.height>unsigned(maximum)){clearSubtitle(gl,false);return;}
+  const bool fresh=!subtitleTexture;
+  if(fresh)gl->glGenTextures(1,&subtitleTexture);
   gl->glBindTexture(GL_TEXTURE_2D,subtitleTexture);
-  gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-  gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-  gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
-  gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-  GLint row=0,align=0;gl->glGetIntegerv(GL_UNPACK_ROW_LENGTH,&row);gl->glGetIntegerv(GL_UNPACK_ALIGNMENT,&align);
+  if(fresh){
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  }
+  GLint row=0,align=0,skipRows=0,skipPixels=0,unpack=0;
+  gl->glGetIntegerv(GL_UNPACK_ROW_LENGTH,&row);gl->glGetIntegerv(GL_UNPACK_ALIGNMENT,&align);
+  gl->glGetIntegerv(GL_UNPACK_SKIP_ROWS,&skipRows);gl->glGetIntegerv(GL_UNPACK_SKIP_PIXELS,&skipPixels);
+  gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpack);gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
   gl->glPixelStorei(GL_UNPACK_ROW_LENGTH,0);gl->glPixelStorei(GL_UNPACK_ALIGNMENT,1);
-  gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,next.width,next.height,0,GL_RGBA,GL_UNSIGNED_BYTE,next.rgba);
+  gl->glPixelStorei(GL_UNPACK_SKIP_ROWS,0);gl->glPixelStorei(GL_UNPACK_SKIP_PIXELS,0);
+  if(next.width==subtitleWidth&&next.height==subtitleHeight)
+   gl->glTexSubImage2D(GL_TEXTURE_2D,0,0,0,next.width,next.height,GL_RGBA,GL_UNSIGNED_BYTE,next.rgba);
+  else{
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,next.width,next.height,0,GL_RGBA,GL_UNSIGNED_BYTE,next.rgba);
+   subtitleWidth=next.width;subtitleHeight=next.height;
+  }
   gl->glPixelStorei(GL_UNPACK_ROW_LENGTH,row);gl->glPixelStorei(GL_UNPACK_ALIGNMENT,align);
+  gl->glPixelStorei(GL_UNPACK_SKIP_ROWS,skipRows);gl->glPixelStorei(GL_UNPACK_SKIP_PIXELS,skipPixels);
+  gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,GLuint(unpack));
   subtitleId=next.id;subtitleRect=QVector4D(next.x,next.y,next.w,next.h);
  }
  bool updateTextures(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& program,QOpenGLVertexArrayObject& vao,bool profile){
@@ -177,12 +198,15 @@ public:
   if((std::exchange(dirty,false)||advanced||clearing)&&haveFrame)drawHistory(gl,program,vao);
   return advanced;
  }
- void cleanup(QOpenGLExtraFunctions* gl){
-  if(renderer){my_video_release_textures(renderer);my_video_renderer_drop(renderer);renderer=nullptr;}
+ void reclaimIdle(QOpenGLExtraFunctions* gl){
+  if(renderer){my_video_release_textures(renderer);my_video_reclaim_idle(renderer);}
   if(planes[0])gl->glDeleteTextures(3,planes);
-  if(subtitleTexture)gl->glDeleteTextures(1,&subtitleTexture);
-  planes[0]=planes[1]=planes[2]=subtitleTexture=0;subtitleId=0;
-  history.reset();ambientClock.invalidate();haveFrame=false;
+  planes[0]=planes[1]=planes[2]=0;
+  clearSubtitle(gl,true);history.reset();ambientClock.invalidate();haveFrame=false;
+ }
+ void cleanup(QOpenGLExtraFunctions* gl){
+  reclaimIdle(gl);
+  if(renderer){my_video_renderer_drop(renderer);renderer=nullptr;}
  }
  void drawHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao){
   if(resetHistory){history.reset();ambientClock.invalidate();resetHistory=false;}
@@ -193,6 +217,11 @@ public:
   bool fresh=!history||history->size()!=tiny;
   if(fresh){QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
   if(!history->isValid())return;
+  if(fresh){
+   gl->glBindTexture(GL_TEXTURE_2D,history->texture());
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  }
   if(fresh&&qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused history %dx%d, <= %d bytes; video %dx%d\n",tiny.width(),tiny.height(),tiny.width()*tiny.height()*8,w,h);
   gl->glBindFramebuffer(GL_FRAMEBUFFER,history->handle());gl->glViewport(0,0,tiny.width(),tiny.height());
   gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
@@ -208,9 +237,10 @@ public:
 };
 class Video:public QOpenGLWidget{
  void* player; NativeSurface renderer;
- QTimer videoTick; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
+ QTimer videoTick,idleReclaim; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
  QElapsedTimer seekFrameDeadline;
- bool playDemand=false,seekDemand=false,paintPosted=false,retired=false;
+ bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
+ int idleAttempts=0; unsigned idleReclaims=0;
  double pendingSwapPts=0,lastSwapPts=0;
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
  qint64 lastSwapSteadyNs=0;
@@ -289,6 +319,19 @@ public:
     my_display_drain(player);requestPaint();
    });
   }
+  idleReclaim.setSingleShot(true);
+  connect(&idleReclaim,&QTimer::timeout,this,[this]{
+   if(!noVideo||retired||!context())return;
+   if(nativePending()||!my_video_idle_current(player)){
+    if(++idleAttempts<3)idleReclaim.start(100);
+    return;
+   }
+   makeCurrent();
+   if(QOpenGLContext::currentContext()==context()){
+    renderer.reclaimIdle(context()->extraFunctions());++idleReclaims;
+   }
+   doneCurrent();requestPaint();
+  });
   videoTick.setTimerType(Qt::PreciseTimer);
   connect(&videoTick,&QTimer::timeout,this,[this]{
    if(seekDemand&&seekFrameDeadline.hasExpired(2200)){seekDemand=false;refreshWatchdog();}
@@ -296,7 +339,7 @@ public:
   });
  }
  ~Video(){retire();}
- void retire(){retired=true;my_video_expect(player,false);if(displayEvents)displayEvents->setEnabled(false);QObject::disconnect(aboutToDestroy);releaseGl();}
+ void retire(){retired=true;idleReclaim.stop();my_video_expect(player,false);if(displayEvents)displayEvents->setEnabled(false);QObject::disconnect(aboutToDestroy);releaseGl();}
  void showEvent(QShowEvent* event)override{
   QOpenGLWidget::showEvent(event);if(retired)return;
   my_video_expect(player,true);
@@ -316,6 +359,15 @@ public:
   }
   if(visible)requestPaint();else pendingSwapEpoch=0;
   refreshWatchdog();
+ }
+ void setNoVideo(bool value){
+  if(value==noVideo)return;
+  noVideo=value;idleAttempts=0;
+  if(!value){idleReclaim.stop();return;}
+  clearVideo();
+  // Confirmed idle/video-off retains no still. A rapid new open can
+  // cancel this idle retirement before allocations are destroyed.
+  idleReclaim.start(300);
  }
  void setPlaybackDemand(bool active){if(playDemand!=active){playDemand=active;refreshWatchdog();if(active&&nativePending())requestPaint();}}
  void startSeekFrame(){pendingSwapEpoch=0;seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
@@ -360,7 +412,7 @@ public:
    auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
-   auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);};
+   auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
    auto history=renderer.history.get();bind(3,history?history->texture():0);
    presentation->bind();renderer.bindVideo(*presentation,gl);
    presentation->setUniformValue("historyPass",0);presentation->setUniformValue("preserveMargins",0);
@@ -396,6 +448,8 @@ public:
   QImage image=renderer.history->toImage();
   doneCurrent();return image;
  }
+ GLuint videoPlaneName()const{return renderer.planes[0];}
+ unsigned confirmedIdleReclaims()const{return idleReclaims;}
  uint64_t presentedFrames()const{return uniquePaints;}
  uint64_t zeroCopyPresentedFrames()const{return zeroCopyPaints;}
  qint64 firstPresentedSteadyNs()const{return firstPaintNs;}
@@ -413,6 +467,7 @@ class FrostBar:public QWidget{public:using QWidget::QWidget;protected:void paint
 class Window:public QMainWindow{
  DesktopTheme& theme;bool ambient=true;bool altTap=false;QMenuBar* detailed=nullptr;
  void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status,*titleLabel;IconButton *play,*mute,*fullButton=nullptr,*tuneButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr; QHash<QByteArray,int> pendingEffects; QTimer effectTimer; int audioDelayMs=0;QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; QElapsedTimer volumeIntent,seekIntent,pauseIntent,muteIntent; uint64_t requestedSeekTicket=0; double requestedSeekPosition=0; bool seeking=false;double wheelRemainder=0; int speedTenths=10,speedRetries=0,lastSubPos=-1; int subtitlePosition=100,subtitleDelayMs=0; double subtitleScale=0.85;
+ bool explicitStopRequested=false;
  QTimer scrubTimer; QElapsedTimer lastScrubOffer;
  uint64_t scrubSerial=0,scrubTicket=0;
  int scrubPosition=0,lastScrubPosition=-1; double scrubOrigin=0;
@@ -524,8 +579,10 @@ class Window:public QMainWindow{
    status->setText("Seeking…");
    return ticket;
   }
+  if(video&&command=="set"&&b=="vid"&&c!="no")video->setNoVideo(false);
   if(video&&QByteArray(a)=="set"&&(b=="brightness"||b=="contrast"||b=="saturation"||b=="gamma"||b=="hue")){properties[b.toUtf8()]=c;video->setAdjustment(b.toUtf8(),c.toInt());}
-  my_cmd(p,a,b.toUtf8().constData(),c.toUtf8().constData());
+  if(my_cmd(p,a,b.toUtf8().constData(),c.toUtf8().constData())==0&&command=="stop")
+   explicitStopRequested=true;
   return 0;
  }
  bool handleKey(QKeyEvent* e){
@@ -735,6 +792,7 @@ class Window:public QMainWindow{
  void open(const QString& s,bool forward=false){
   if(s.trimmed().isEmpty())return;
   status->setText("Opening...");
+  explicitStopRequested=false;
   stopScrub(false);
   requestedSeekTicket=0;seekIntent.invalidate();if(video)video->endSeekFrame();
   // Demux/audio own their own worker and must not depend on a surface
@@ -744,7 +802,7 @@ class Window:public QMainWindow{
   my_open(p,s.toUtf8().constData(),forward);
   if(headless)return;
   if(!video){video=new Video(p,videoHost);video->setAmbient(ambient);video->setMouseTracking(true);video->installEventFilter(this);videoHost->layout()->addWidget(video);}
-  video->clearVideo();video->show();reveal();positionBar();bar->raise();video->setFocus();
+  video->setNoVideo(false);video->clearVideo();video->show();reveal();positionBar();bar->raise();video->setFocus();
  }
  void paste(){
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Open URLs"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();open(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,QCursor::pos());text->setFocus();
@@ -811,6 +869,8 @@ class Window:public QMainWindow{
   if(video){
    video->videoSize(QSize(get("video-out-params/w").toInt(),get("video-out-params/h").toInt()),get("video-out-params/aspect").toDouble());
    video->setPlaybackDemand(get("idle-active")!="yes"&&get("pause")!="yes"&&get("video-params/w").toInt()>0);
+   video->setNoVideo((explicitStopRequested&&get("idle-active")=="yes")||
+       (!get("path").isEmpty()&&get("vid")=="no"&&get("video-params/w").toInt()==0));
   }
   const auto title=get("media-title");
   const auto caption=title.isEmpty()?QString("myvid"):title+" / myvid";
@@ -1033,7 +1093,46 @@ public:
   });
   check->start(8);
  }
+ void memoryCleanupSelftest(const QString& file){
+  if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){
+   fprintf(stderr,"Memory cleanup test requires a private visible compositor\n");QCoreApplication::exit(61);return;
+  }
+  changeVolume(5);open(file);
+  auto timer=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  connect(timer,&QTimer::timeout,this,[this,timer,elapsed,phase=0,entered=qint64(0),texture=GLuint(0),reclaims=0u]()mutable{
+   const qint64 now=elapsed->elapsed();
+   auto fail=[&](const char* reason){fprintf(stderr,"MEMORY_SELFTEST %s phase=%d\n",reason,phase);timer->stop();QCoreApplication::exit(62);};
+   if(now>15000){fail("timeout");return;}
+   if(!video)return;
+   switch(phase){
+    case 0:
+     if(video->presentedFrames()<2||!video->videoPlaneName())return;
+     texture=video->videoPlaneName();reclaims=video->confirmedIdleReclaims();
+     cmd("set","pause","yes");phase=1;return;
+    case 1:
+     if(get("pause")!="yes")return;
+     phase=2;entered=now;return;
+    case 2:
+     if(now-entered<550)return;
+     if(texture!=video->videoPlaneName()||reclaims!=video->confirmedIdleReclaims()){fail("pause retired target");return;}
+     cmd("set","pause","no");phase=3;return;
+    case 3:
+     if(get("playback-eof")!="yes")return;
+     phase=4;entered=now;return;
+    case 4:
+     if(now-entered<550)return;
+     if(texture!=video->videoPlaneName()||reclaims!=video->confirmedIdleReclaims()){fail("EOF retired target");return;}
+     cmd("stop");phase=5;return;
+    case 5:
+     if(get("idle-active")!="yes"||video->videoPlaneName()||video->confirmedIdleReclaims()==reclaims)return;
+     fprintf(stderr,"MEMORY_SELFTEST retained_pause=1 retained_eof=1 reclaimed_stop=1\n");
+     timer->stop();QCoreApplication::exit(0);return;
+   }
+  });
+  timer->start(20);
+ }
  void selftest(const QString& file,qint64 processStartedNs){
+  if(qEnvironmentVariableIsSet("MYVID_MEMORY_TEST")){memoryCleanupSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_SEEK_TEST")){seekSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_PERF_TEST")){performanceSelftest(file,processStartedNs);return;}
   QKeyEvent altDown(QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier),altUp(QEvent::KeyRelease,Qt::Key_Alt,Qt::NoModifier);

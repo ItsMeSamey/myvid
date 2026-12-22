@@ -635,6 +635,45 @@ pub unsafe extern "C" fn my_video_release_textures(renderer: *mut PlaybackRender
         r.context = std::ptr::null_mut();
     }
 }
+/// The actor snapshot must still describe this exact source generation.
+#[no_mangle]
+pub extern "C" fn my_video_idle_current(player: *mut c_void) -> bool {
+    let Some(front) = crate::frontend(player) else {
+        return false;
+    };
+    let source = front.revision.load(std::sync::atomic::Ordering::Acquire);
+    let Ok(snapshot) = front.snapshot.try_lock() else {
+        return false;
+    };
+    let property = |key| {
+        snapshot
+            .properties
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("")
+    };
+    snapshot.revision == source
+        && (property("idle-active") == "yes"
+            || (!property("path").is_empty()
+                && property("vid") == "no"
+                && property("video-params/w").parse::<u32>().unwrap_or(0) == 0))
+        && front.revision.load(std::sync::atomic::Ordering::Acquire) == source
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_reclaim_idle(renderer: *mut PlaybackRenderer) {
+    if let Some(renderer) = renderer.as_mut() {
+        renderer.cpu_upload.take();
+        renderer.current.take();
+        renderer.retry_transfer = false;
+        renderer.bitmap.take();
+        renderer.clear_transfer();
+        renderer.scale.take();
+        renderer.scale_color = None;
+        ffmpeg::ffi::av_frame_unref(renderer.rgba.as_mut_ptr());
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn my_video_renderer_drop(renderer: *mut PlaybackRenderer) {
     if !renderer.is_null() {
