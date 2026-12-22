@@ -1,0 +1,46 @@
+// Reuse the existing tested restream transport on this machine.
+import { startAutoZipServer } from "../../js/restream/common/zipstream.ts";
+import { startRestreamServer } from "../../js/restream/common/restream.ts";
+import { createServer } from "node:http";
+import { createReadStream, statSync } from "node:fs";
+import { basename } from "node:path";
+const forward = process.argv[2] === "forward";
+const servers: {close:()=>unknown}[] = [];
+const emit = (value:unknown) => console.log(JSON.stringify(value));
+const zip = (name:string) => name.split(/[?#]/)[0].toLowerCase().endsWith(".zip");
+const media = (name:string) => /\.(mkv|mp4|webm|avi|mov|m4v|ts|mpg|mpeg|mp3|flac|m4a|ogg|wav|wmv|vob|srt|ass|ssa|vtt)$/i.test(name);
+async function local(path:string):Promise<string>{
+ const size=statSync(path).size;
+ const server=createServer((req,res)=>{
+  const m=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range??"");
+  const start=m?Number(m[1]):0,end=m&&m[2]?Math.min(Number(m[2]),size-1):size-1;
+  if(start>=size||end<start){res.writeHead(416,{"Content-Range":`bytes */${size}`});res.end();return}
+  res.writeHead(m?206:200,{"Accept-Ranges":"bytes","Content-Length":end-start+1,...(m?{"Content-Range":`bytes ${start}-${end}/${size}`}:{})});
+  if(req.method==="HEAD"){res.end();return}
+  const stream=createReadStream(path,{start,end});res.on("close",()=>stream.destroy());stream.on("error",()=>res.destroy());stream.pipe(res);
+ });
+ await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));servers.push(server);
+ return `http://127.0.0.1:${(server.address() as any).port}/${encodeURIComponent(basename(path))}`;
+}
+async function forwardOnly(source:string):Promise<boolean>{
+ try{
+  const r=await fetch(source,{method:"HEAD",redirect:"follow",signal:AbortSignal.timeout(5000)});
+  return r.ok && r.headers.get("accept-ranges")?.toLowerCase()==="none";
+ }catch{return false}
+}
+async function resolve(source:string,name=source,depth=0){
+ if(depth>8)throw Error("Archive nesting exceeds 8 levels");
+ if(zip(name)){
+  const url=new URL(/^https?:\/\//i.test(source)?source:await local(source));
+  const running=await startAutoZipServer({archiveUrl:url,archiveName:name,host:"127.0.0.1",port:0});servers.push(running.server);
+  const seen=new Set<string>();
+  async function scan(){for(const f of running.files){if(seen.has(f.url))continue;seen.add(f.url);if(zip(f.name))await resolve(f.url,f.name,depth+1);else if(media(f.name)&&!/\.(srt|ass|ssa|vtt)$/i.test(f.name))emit({url:f.url});}}
+  if(running.streaming){let done=false;let failure:unknown;running.done.then(()=>done=true,e=>{failure=e;done=true});while(!done){await scan();await Bun.sleep(150)}if(failure)throw failure}
+  await scan();
+ }else if(/^https?:\/\//i.test(source)&&! /\.(m3u8|mpd)(?:[?#]|$)/i.test(source) && (forward||await forwardOnly(source))){
+  const running=await startRestreamServer({sourceUrl:new URL(source),host:"127.0.0.1",port:0,idleBytesPerSecond:1024,idleTickMs:250});servers.push(running.server);emit({url:running.localUrl});
+ }else emit({url:source});
+}
+for(const source of process.argv.slice(3)){try{await resolve(source)}catch(e){emit({error:String(e)})}}
+process.on("SIGTERM",()=>{for(const s of servers)s.close();process.exit(0)});
+setInterval(()=>{},60000);
