@@ -548,7 +548,7 @@ struct SeekRangeHttp {
 }
 
 impl SeekRangeHttp {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(bytes: Vec<u8>, min_held_offset: usize) -> Self {
         use std::sync::{atomic::AtomicBool, Arc};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -577,8 +577,15 @@ impl SeekRangeHttp {
                     let blocked_send = blocked_send.clone();
                     let closed_send = closed_send.clone();
                     s.spawn(move || {
-                        let _ =
-                            Self::serve(stream, &data, &arm, &claimed, blocked_send, closed_send);
+                        let _ = Self::serve(
+                            stream,
+                            &data,
+                            &arm,
+                            &claimed,
+                            min_held_offset,
+                            blocked_send,
+                            closed_send,
+                        );
                     });
                 }
             });
@@ -598,6 +605,7 @@ impl SeekRangeHttp {
         bytes: &[u8],
         arm: &std::sync::atomic::AtomicBool,
         claimed: &std::sync::atomic::AtomicBool,
+        min_held_offset: usize,
         blocked: mpsc::Sender<usize>,
         closed: mpsc::Sender<bool>,
     ) -> std::io::Result<()> {
@@ -645,7 +653,10 @@ impl SeekRangeHttp {
         if head {
             return Ok(());
         }
-        if start > 0 && arm.load(Ordering::Acquire) && !claimed.swap(true, Ordering::AcqRel) {
+        if start >= min_held_offset
+            && arm.load(Ordering::Acquire)
+            && !claimed.swap(true, Ordering::AcqRel)
+        {
             let _ = blocked.send(start);
             let ended = match stream.read(&mut chunk) {
                 Ok(0) => true,
@@ -671,6 +682,11 @@ impl Drop for SeekRangeHttp {
 #[test]
 #[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
 fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
+    use crate::native_bridge::{
+        my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
+        PlaybackRenderer,
+    };
+
     secure_test_audio();
     let fixture = Fixtures::new();
     let movie = fixture.0.join("faststart.mp4");
@@ -680,7 +696,7 @@ fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
         "-i",
         "testsrc2=size=640x360:rate=30",
         "-t",
-        "8",
+        "60",
         "-c:v",
         "libx264",
         "-preset",
@@ -699,28 +715,75 @@ fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
         "+faststart",
         movie.to_str().unwrap(),
     ]);
-    let bytes = std::fs::read(movie).unwrap();
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,pos,flags",
+            "-of",
+            "json",
+            movie.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let index: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let far_keyframe = index["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pkt| {
+            pkt["flags"].as_str().unwrap().contains('K')
+                && pkt["pts_time"].as_str().unwrap().parse::<f64>().unwrap() == 56.0
+        })
+        .unwrap();
+    let far_offset = far_keyframe["pos"]
+        .as_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    const MIB: usize = 1024 * 1024;
     assert!(
-        bytes.len() > 500_000,
-        "fixture must force a nonzero HTTP range"
+        far_offset > 15 * MIB,
+        "far keyframe must be beyond RAM preload: {far_offset}"
     );
-    let origin = SeekRangeHttp::new(bytes);
+    let min_held_offset = far_offset - MIB / 2;
+    let origin = SeekRangeHttp::new(std::fs::read(movie).unwrap(), min_held_offset);
     let player = Player::new();
     player.open(&origin.url);
     player.wait("a real network frame before arming the blocked seek", |s| {
-        prop(s, "path") == origin.url && count(s, "decoded-video-frames") > 0
+        s["playlist"][0]["title"].as_str() == Some(origin.url.as_str())
+            && prop(s, "cache-kind") == "ram"
+            && prop(s, "path") != origin.url
+            && count(s, "decoded-video-frames") > 0
     });
     player.command("set", "pause", "yes");
-    player.wait("paused network timeline", |s| prop(s, "pause") == "yes");
+    let paused = player.wait("paused network timeline", |s| prop(s, "pause") == "yes");
+    assert!(
+        count(&paused, "cache-window-end-bytes") < min_held_offset as u64,
+        "the held target must be a genuine miss outside the RAM window: {paused}"
+    );
+    struct Renderer(*mut PlaybackRenderer);
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            unsafe { my_video_renderer_drop(self.0) };
+        }
+    }
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
+    assert!(!renderer.0.is_null());
     let mode = CString::new("absolute+exact").unwrap();
     let seek = |amount: &str| {
         let amount = CString::new(amount).unwrap();
         super::my_seek(player.0, amount.as_ptr(), mode.as_ptr())
     };
     origin.arm.store(true, Ordering::Release);
-    let first = seek("6.2");
+    let first = seek("56.2");
     assert_ne!(first, 0);
-    assert!(origin.blocked.recv_timeout(Duration::from_secs(2)).unwrap() > 0);
+    let blocked_offset = origin.blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(blocked_offset >= min_held_offset);
     let started = Instant::now();
     let last = seek("2.25");
     assert!(last > first);
@@ -741,14 +804,21 @@ fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
         pts >= 2.25 - 0.0001 && pts <= 2.25 + 1.0 / 30.0 + 0.0001,
         "{landed}"
     );
-    assert!(count(&landed, "seek-frame-epoch") > 0);
+    let expected_epoch = count(&landed, "seek-frame-epoch");
+    assert!(expected_epoch > 0);
     assert_eq!(prop(&landed, "pause"), "yes");
+    let mut frame = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+    assert_eq!(unsafe { my_video_next(renderer.0, frame.as_mut_ptr()) }, 1);
+    let frame = unsafe { frame.assume_init() };
+    assert_eq!(frame.software, 1);
+    assert_eq!(frame.epoch, expected_epoch);
+    assert!((frame.pts - pts).abs() < 0.0001);
     assert!(
         origin.closed.recv_timeout(Duration::from_secs(1)).unwrap(),
         "superseded HTTP response remained open before player shutdown"
     );
     eprintln!(
-        "Superseded blocked range {first}; {last} decoded exact PTS {pts:.3} in {:.1} ms",
+        "Superseded blocked origin range at byte {blocked_offset}, ticket {first}; {last} delivered actual exact PTS {pts:.3} in {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
     );
 }
@@ -1093,6 +1163,7 @@ fn hidden_full_video_queue_reaches_eof_and_restore_accepts_an_exact_frame() {
 }
 
 #[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
 fn snapshot_delta_round_trips_live_playlist_clear_and_reopen() {
     secure_test_audio();
     let fixtures = Fixtures::new();
