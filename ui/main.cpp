@@ -160,8 +160,8 @@ class Window:public QMainWindow{
   auto view=detailed->addMenu("Vie&w");add(view,"Fullscreen","view-fullscreen",[this]{fullscreen();});connect(view,&QMenu::aboutToShow,this,[this,view]{for(auto a:view->actions())if(a->text()=="Ambient mode"){a->setChecked(ambient);}});ambientAction(view);auto themes=view->addMenu("Theme");connect(themes,&QMenu::aboutToShow,this,[this,themes]{themes->clear();themeMenu(themes);});detailed->hide();
  }
  void setSubtitleDelay(int ms,bool osd=false){subtitleDelayMs=qBound(-3600000,ms,3600000);cmd("set","sub-delay",QString::number(subtitleDelayMs/1000.0,'f',3));if(osd)cmd("show-text",QString("Subtitle delay: %1 ms").arg(subtitleDelayMs));}
- void setSubtitleScale(double n){subtitleScale=qBound(0.25,n,4.0);cmd("set","sub-scale",QString::number(subtitleScale,'f',2));if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QSettings("myvid","myvid").setValue("subtitleScale",subtitleScale);}
- void setSubtitlePosition(int n){subtitlePosition=qBound(0,n,100);positionBar();if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QSettings("myvid","myvid").setValue("subtitlePosition",subtitlePosition);}
+ void setSubtitleScale(double n){subtitleScale=qBound(0.25,n,4.0);cmd("set","sub-scale",QString::number(subtitleScale,'f',2));if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QSettings("myvid","myvid").setValue("subtitleScale",subtitleScale);}
+ void setSubtitlePosition(int n){subtitlePosition=qBound(0,n,100);positionBar();if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QSettings("myvid","myvid").setValue("subtitlePosition",subtitlePosition);}
  void subtitleSettings(){
   QDialog d(this);d.setWindowTitle("Subtitle settings");QFormLayout form(&d);
   QSpinBox size,pos;size.setRange(25,400);size.setSuffix("%");size.setSingleStep(10);size.setValue(qRound(subtitleScale*100));
@@ -175,7 +175,9 @@ class Window:public QMainWindow{
   connect(&overrideStyle,&QCheckBox::toggled,&d,[this](bool on){cmd("set","sub-ass-override",on?"force":"scale");});
   QDialogButtonBox buttons(QDialogButtonBox::Reset|QDialogButtonBox::Close);form.addRow(&buttons);
   connect(buttons.button(QDialogButtonBox::Reset),&QPushButton::clicked,&d,[&]{size.setValue(100);pos.setValue(100);delay.setValue(0);overrideStyle.setChecked(false);});
-  connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.resize(460,220);d.exec();
+  connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);form.setSizeConstraint(QLayout::SetFixedSize);d.setMinimumWidth(460);d.adjustSize();
+  if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,&d,[&]{d.grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));size.setValue(150);pos.setValue(65);delay.setValue(0.2);overrideStyle.setChecked(true);d.accept();});
+  d.exec();
  }
  void positionBar(){if(!bar)return;bar->setGeometry(0,qMax(0,video->height()-bar->sizeHint().height()),video->width(),bar->sizeHint().height());bar->raise();video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,video->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}}
  void resizeEvent(QResizeEvent* e)override{QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
@@ -282,10 +284,11 @@ public:
     testKey(Qt::Key_Down);testKey(Qt::Key_Up);if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){setSubtitleScale(1.5);setSubtitlePosition(65);}
     cmd("set","saturation","15");cmd("seek","2","absolute+exact");speedRetries=5;speedTimer.start(100);
     check->stop();
+    if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))subtitleSettings();
     if(qEnvironmentVariableIsSet("MYVID_TEST_SCREENSHOT")){grab().save(qEnvironmentVariable("MYVID_TEST_SCREENSHOT"));}
     if(qEnvironmentVariableIsSet("MYVID_TEST_MENU")){QPointF pt(100,100);QMouseEvent right(QEvent::MouseButtonRelease,pt,video->mapToGlobal(pt.toPoint()),Qt::RightButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);}
     QTimer::singleShot(1200,this,[this,elapsed]{
-     bool ok=get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&qAbs(get("sub-delay").toDouble()-0.2)<0.001&&(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||(qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("saturation").toDouble()==15&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
+     bool ok=(!qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||(get("sub-ass-override")=="force"&&qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("time-pos").toDouble()>2&&qAbs(get("speed").toDouble()-1.3)<0.01&&qAbs(get("sub-delay").toDouble()-0.2)<0.001&&(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||(qAbs(get("sub-scale").toDouble()-1.5)<0.01&&get("sub-pos").toDouble()==65))&&get("saturation").toDouble()==15&&get("audio-pitch-correction")=="yes"&&get("sid")!="no"&&!get("sid").isEmpty();
      fprintf(stderr,"SELFTEST %d position=%s hwdec=%s video=%s audio=%s subtitle=%s speed=%s delay=%s saturation=%s pitch=%s\n",ok,qPrintable(get("time-pos")),qPrintable(get("hwdec-current")),qPrintable(get("video-params/w")),qPrintable(get("audio-codec")),qPrintable(get("sid")),qPrintable(get("speed")),qPrintable(get("sub-delay")),qPrintable(get("saturation")),qPrintable(get("audio-pitch-correction")));
      delete elapsed;QCoreApplication::exit(ok?0:2);
     });
