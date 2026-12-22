@@ -2,7 +2,7 @@ use ffmpeg_next as ffmpeg;
 use std::time::Instant;
 #[path = "../native.rs"]
 mod native;
-use native::{open_decoder, AudioPcm};
+use native::{open_decoder, AudioPcm, AudioSink};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     ffmpeg::init()?;
@@ -33,6 +33,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .transpose()?;
     let mut pcm = audio.as_ref().map(|(_, d)| AudioPcm::new(d)).transpose()?;
+    // Explicit test sink only; default decoder validation never produces sound.
+    let mut sink = std::env::var("MYVID_NATIVE_AUDIO_SINK")
+        .ok()
+        .map(|name| -> Result<AudioSink, Box<dyn std::error::Error>> {
+            let name = std::ffi::CString::new(name)?;
+            AudioSink::new(Some(&name)).map_err(|e| format!("audio open error {e}").into())
+        })
+        .transpose()?;
     let mut pcm_bytes = 0usize;
     let mut audio_frame = ffmpeg::util::frame::Audio::empty();
     let mut audio_samples = 0usize;
@@ -44,7 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     audio_samples += audio_frame.samples();
                     audio_rate = audio_frame.rate();
                     if let Some(pcm) = pcm.as_mut() {
-                        pcm_bytes += pcm.convert(&audio_frame)?.len();
+                        let bytes = pcm.convert(&audio_frame)?;
+                        pcm_bytes += bytes.len();
+                        if let Some(sink) = sink.as_mut() {
+                            sink.write(bytes).map_err(|_| ffmpeg::Error::External)?;
+                        }
                     }
                     unsafe {
                         ffmpeg::ffi::av_frame_unref(audio_frame.as_mut_ptr());
@@ -111,12 +123,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(pcm) = pcm.as_mut() {
         loop {
-            let bytes = pcm.drain()?.len();
-            if bytes == 0 {
+            let bytes = pcm.drain()?;
+            if bytes.is_empty() {
                 break;
             }
-            pcm_bytes += bytes;
+            pcm_bytes += bytes.len();
+            if let Some(sink) = sink.as_mut() {
+                sink.write(bytes).map_err(|_| ffmpeg::Error::External)?;
+            }
         }
+    }
+    if let Some(sink) = sink.as_mut() {
+        println!(
+            "audio_latency_us={}",
+            sink.latency_us()
+                .map_err(|e| format!("audio latency error {e}"))?
+        );
+        sink.drain().map_err(|e| format!("audio drain error {e}"))?;
     }
     println!("audio_samples={audio_samples} audio_rate={audio_rate} pcm_bytes={pcm_bytes}");
     println!("backend={backend} elapsed_ms={} frames={count} gpu_frames={gpu_frames} width={} height={} first_pts={first:?} last_pts={last:?} time_base={time_base}", start.elapsed().as_millis(), decoder.width(), decoder.height());
