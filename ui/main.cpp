@@ -49,7 +49,9 @@ public:
   if(consumerFence){auto state=gl->glClientWaitSync(consumerFence,0,0);if(state==GL_TIMEOUT_EXPIRED){ctx->doneCurrent();QTimer::singleShot(2,this,[this]{request();});return;}gl->glDeleteSync(consumerFence);consumerFence=nullptr;}
   if(fence){auto state=gl->glClientWaitSync(fence,0,0);if(state==GL_TIMEOUT_EXPIRED){ctx->doneCurrent();QTimer::singleShot(2,this,[this]{request();});return;}gl->glDeleteSync(fence);fence=nullptr;}
   if(!render)initializeRenderer();
-  if(!frame||frame->size()!=target)frame=std::make_unique<QOpenGLFramebufferObject>(target);
+  QSize renderSize=target;
+  if(source.isValid()&&aspect>0){double fittedW=qMin(double(target.width()),target.height()*aspect),fittedH=qMin(double(target.height()),target.width()/aspect);double scale=qMin(1.0,qMax(source.width()/fittedW,source.height()/fittedH));renderSize=QSize(qMax(1,qRound(target.width()*scale)),qMax(1,qRound(target.height()*scale)));}
+  if(!frame||frame->size()!=renderSize)frame=std::make_unique<QOpenGLFramebufferObject>(renderSize);
   if(frame->isValid()){frame->bind();drawFrame();fence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();}
   ctx->doneCurrent();lock.unlock();if(ready)ready();
  }
@@ -94,7 +96,8 @@ void main(){
   if(resetHistory){for(auto& f:history)f.reset();ambientClock.invalidate();resetHistory=false;}
   int w=fbo.w,h=fbo.h;
   if(w<=0||h<=0)return;
-  int sh=qBound(0,int(strip*dpr),h);
+  double pixelScale=dpr*double(w)/qMax(1,target.width());
+  int sh=qBound(0,int(strip*pixelScale),h);
   int vw=w,vh=h;
   if(aspect>0&&source.isValid()){
    if(double(w)/h>aspect)vw=qBound(1,qRound(h*aspect),w);
@@ -104,9 +107,9 @@ void main(){
   bool glow=ambient&&source.isValid()&&aspect>0&&(x>1||y>1);
   if(!glow&&!sh&&popupRegion.isEmpty()){blur.reset();for(auto& f:history)f.reset();ambientClock.invalidate();return;}
   // One scratch texture serves both effects, bounded by source and viewport.
-  int sw=qMax(qMax(1,(int(popupRegion.width()*dpr)+47)/48),(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
+  int sw=qMax(qMax(1,(int(popupRegion.width()*pixelScale)+47)/48),(qMin(sh?w:qMin(vw,384),source.isValid()?source.width():w)+47)/48);
   int bh=glow?qMin(384,qMin(vh,source.height())):0;
-  int th=qMax(qMax(1,(int(popupRegion.height()*dpr)+47)/48),(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
+  int th=qMax(qMax(1,(int(popupRegion.height()*pixelScale)+47)/48),(qMax(bh,qMin(sh,source.isValid()?source.height():sh))+47)/48);
   QSize tiny(sw,th);
   if(!blur||blur->size()!=tiny)blur=std::make_unique<QOpenGLFramebufferObject>(tiny);
   if(!blur->isValid())return;
@@ -163,7 +166,7 @@ void main(){
    gl->glBindTexture(GL_TEXTURE_2D,0);
   };
   if(glow){
-   int radius=qMax(1,qMin(int(360*dpr),qMin(vw,vh)*2/3));
+   int radius=qMax(1,qMin(int(360*pixelScale),qMin(vw,vh)*2/3));
    int band=qMax(1,qMin(vw,vh)/12);
    int gx=qMin(x,radius),gy=qMin(y,radius),gr=qMin(w-x-vw,radius),gt=qMin(h-y-vh,radius);
    int sx=qMin(sw,8),sy=qMin(th,8);
@@ -173,7 +176,7 @@ void main(){
    draw(x,y+vh-band,x+vw,y+vh,x,y+vh,x+vw,y+vh+gt,sx,1,4);
   }
   if(!popupRegion.isEmpty()){
-   double d=dpr;QRect r(qRound(popupRegion.x()*d),qRound(popupRegion.y()*d),qRound(popupRegion.width()*d),qRound(popupRegion.height()*d));r=r.intersected(QRect(0,0,w,h));
+   double d=pixelScale;QRect r(qRound(popupRegion.x()*d),qRound(popupRegion.y()*d),qRound(popupRegion.width()*d),qRound(popupRegion.height()*d));r=r.intersected(QRect(0,0,w,h));
    if(!r.isEmpty())draw(r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),r.x(),h-r.y()-r.height(),r.x()+r.width(),h-r.y(),qMin(sw,qMax(1,(r.width()+47)/48)),qMin(th,qMax(1,(r.height()+47)/48)),0);
   }
   if(sh){
