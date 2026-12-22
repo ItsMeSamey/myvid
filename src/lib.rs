@@ -152,8 +152,21 @@ pub extern "C" fn my_new() -> *mut c_void {
         p.engine.use_seek_control(out_seeks.clone());
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
         let mut display_activity = p.engine.display_activity();
+        let mut initialized = false;
         while !out_shutdown.load(Ordering::Acquire) {
-            let changed = match rx.recv_timeout(Duration::from_millis(p.engine.pump_interval())) {
+            let dormant_before = !p.engine.has_media() && p.adapter.is_none();
+            let work = if !initialized {
+                // Publish the initial idle state without delaying a queued Open.
+                rx.recv_timeout(Duration::ZERO)
+            } else if dormant_before {
+                // No demux/presentation work or out-of-band adapter notices
+                // exist. All commands, including seeks and shutdown, wake rx.
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(Duration::from_millis(p.engine.pump_interval()))
+            };
+            initialized = true;
+            let changed = match work {
                 Ok(Work::Open(raw, forward, epoch)) => {
                     p.engine.set_epoch(epoch);
                     open_player(&mut p, &raw, forward);
@@ -239,7 +252,10 @@ pub extern "C" fn my_new() -> *mut c_void {
                 p.loaded_subs.clear();
                 attach_subs(&mut p);
             }
-            if changed || sought || last_snapshot.elapsed() >= Duration::from_millis(35) {
+            let dormant_after = !p.engine.has_media() && p.adapter.is_none();
+            if changed || sought || dormant_before != dormant_after
+                || last_snapshot.elapsed() >= Duration::from_millis(35)
+            {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
                 let mut next = p.engine.snapshot(&p.status, source);
                 p.cache_view.update(

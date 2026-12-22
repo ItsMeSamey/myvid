@@ -1481,3 +1481,75 @@ fn replacing_held_zip_preview_cancels_its_epoch_and_cleans_temp_member() {
     assert_ne!(current["playlist"][0]["filename"], old);
     assert!(prop(&current, "archive-crc-pending").is_empty());
 }
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn parked_actor_wakes_for_control_open_seek_stop_and_reopen() {
+    use crate::native_bridge::{
+        my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
+        PlaybackRenderer,
+    };
+
+    secure_test_audio();
+    let fixture = Fixtures::new();
+    let first = fixture.clip("from-idle.mp4", "160x90");
+    let second = fixture.clip("reopened.mp4", "192x108");
+    let player = Player::new();
+    let idle = player.wait("initial empty snapshot", |state| {
+        prop(state, "idle-active") == "yes" && state["tracks"].as_array().is_some_and(Vec::is_empty)
+    });
+    assert!(idle["playlist"].as_array().is_some_and(Vec::is_empty));
+    thread::sleep(Duration::from_millis(100));
+    player.command("set", "volume", "3");
+    player.wait("idle command wakes the backend", |state| {
+        prop(state, "idle-active") == "yes" && prop(state, "volume") == "3"
+    });
+    player.open(first.to_str().unwrap());
+    let opened = player.wait("open directly from a parked worker", |state| {
+        prop(state, "path") == first.to_str().unwrap()
+            && count(state, "decoded-video-frames") > 0
+            && count(state, "played-audio-frames") > 0
+    });
+    let serial_one = serial(&opened);
+    assert_eq!(count(&opened, "video-params/w"), 160);
+    player.command("set", "pause", "yes");
+    player.wait("pause before seek", |state| prop(state, "pause") == "yes");
+    player.command("seek", "0.75", "absolute+exact");
+    let seek = player.wait("exact seek admitted after waking", |state| {
+        prop(state, "seek-outcome") == "presented" && count(state, "seek-frame-epoch") != 0
+    });
+    struct Renderer(*mut PlaybackRenderer);
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            unsafe { my_video_renderer_drop(self.0) };
+        }
+    }
+    let renderer = Renderer(my_video_renderer_new(player.0, false));
+    assert!(!renderer.0.is_null());
+    let mut frame = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+    assert_eq!(unsafe { my_video_next(renderer.0, frame.as_mut_ptr()) }, 1);
+    let frame = unsafe { frame.assume_init() };
+    assert_eq!(frame.epoch, count(&seek, "seek-frame-epoch"));
+    assert!(frame.software == 1 && (frame.pts - 0.75).abs() < 0.001);
+    player.command("stop", "", "");
+    let stopped = player.wait("final idle metadata is published before parking", |state| {
+        prop(state, "idle-active") == "yes"
+            && prop(state, "path").is_empty()
+            && state["tracks"].as_array().is_some_and(Vec::is_empty)
+    });
+    assert_eq!(prop(&stopped, "time-pos"), "0");
+    assert_eq!(stopped["playlist"][0]["filename"], first.to_str().unwrap());
+    thread::sleep(Duration::from_millis(100));
+    player.open(second.to_str().unwrap());
+    let reopened = player.wait("reopen wakes parked worker with newer metadata", |state| {
+        serial(state) > serial_one
+            && prop(state, "path") == second.to_str().unwrap()
+            && count(state, "video-params/w") == 192
+    });
+    assert_eq!(
+        reopened["playlist"][0]["filename"],
+        second.to_str().unwrap()
+    );
+    drop(renderer);
+    drop(player);
+}
