@@ -1,0 +1,61 @@
+#version 330 core
+// One destination pass: sample native YUV planes or RGB, apply adjustments,
+// then blend the small shared effect texture. No intermediate effect image.
+uniform sampler2D planeY;
+uniform sampler2D planeUV;
+uniform sampler2D planeV;
+uniform sampler2D rgbFrame;
+uniform sampler2D backdrop;
+uniform int pixelLayout; // 0 RGB, 1 NV12/P010, 2 planar YUV
+uniform mat3 yuvMatrix;
+uniform vec3 yuvOffset;
+uniform vec3 yuvScale;
+uniform vec4 videoRect; // normalized destination x,y,width,height
+uniform vec4 overlayRect;
+uniform vec2 backdropTexel;
+uniform float brightness;
+uniform float contrast;
+uniform float saturation;
+uniform float gammaValue;
+uniform float hue;
+uniform float ambientStrength;
+uniform float overlayStrength;
+in vec2 uv;
+out vec4 color;
+
+vec3 adjusted(vec3 c) {
+    c = (c - 0.5) * contrast + 0.5 + brightness;
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    c = mix(vec3(dot(c,luma)), c, saturation);
+    // Rotate chroma about the neutral axis.
+    vec3 axis = vec3(0.577350269);
+    c = c*cos(hue) + cross(axis,c)*sin(hue) + axis*dot(axis,c)*(1.0-cos(hue));
+    return pow(clamp(c,0.0,1.0), vec3(1.0/max(gammaValue,0.01)));
+}
+vec3 video(vec2 p) {
+    if(pixelLayout==0) return adjusted(texture(rgbFrame,p).rgb);
+    vec2 chroma = pixelLayout==1 ? texture(planeUV,p).rg : vec2(texture(planeUV,p).r,texture(planeV,p).r);
+    return adjusted(yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale));
+}
+vec3 softSample(vec2 p) {
+    vec2 halfTexel=backdropTexel*0.5;
+    return texture(backdrop,clamp(p,halfTexel,1.0-halfTexel)).rgb;
+}
+void main() {
+    vec2 p=(uv-videoRect.xy)/videoRect.zw;
+    vec2 edge=clamp(p,0.0,1.0);
+    bool inside=all(equal(p,edge));
+    vec3 c;
+    if(inside) c=video(p);
+    else {
+        vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(0.5),p)),vec2(0.00001));
+        vec2 distance=abs(p-edge)*videoRect.zw/margin;
+        float falloff=1.0-smoothstep(0.0,1.0,max(distance.x,distance.y));
+        c=softSample(edge)*ambientStrength*falloff*falloff;
+    }
+    vec2 o=(uv-overlayRect.xy)/max(overlayRect.zw,vec2(0.00001));
+    if(overlayStrength>0.0 && all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1))))
+        c=mix(c,softSample(edge),overlayStrength);
+    float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
+    color=vec4(clamp(c+noise/255.0,0.0,1.0),1.0);
+}
