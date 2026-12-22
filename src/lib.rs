@@ -4,8 +4,12 @@ use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
     ptr,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+    },
     thread,
+    time::Duration,
 };
 type Handle = *mut c_void;
 #[link(name = "mpv")]
@@ -74,9 +78,23 @@ struct Player {
     loaded_subs: std::collections::HashSet<String>,
     loaded_path: String,
 }
-fn player<'a>(p: *mut c_void) -> &'a mut Player {
-    unsafe { &mut *p.cast::<Player>() }
+enum Work {
+    Open(String, bool),
+    Loaded,
+    Stop,
 }
+struct Frontend {
+    h: Handle,
+    tx: Sender<Work>,
+    snapshot: Arc<Mutex<(String, String)>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+fn frontend<'a>(p: *mut c_void) -> &'a Frontend {
+    unsafe { &*p.cast::<Frontend>() }
+}
+// The worker owns all mutable stream state. libmpv handles are thread-safe.
+unsafe impl Send for Player {}
+
 #[no_mangle]
 pub extern "C" fn my_new() -> *mut c_void {
     let h = unsafe { mpv_create() };
@@ -119,7 +137,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         unsafe { mpv_terminate_destroy(h) };
         return ptr::null_mut();
     }
-    Box::into_raw(Box::new(Player {
+    let mut state = Player {
         h,
         adapter: None,
         status: String::new(),
@@ -128,21 +146,56 @@ pub extern "C" fn my_new() -> *mut c_void {
         subtitles: Default::default(),
         loaded_subs: Default::default(),
         loaded_path: String::new(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let snapshot = Arc::new(Mutex::new((String::new(), String::new())));
+    let output = snapshot.clone();
+    let worker = thread::spawn(move || {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Work::Open(raw, forward)) => open_player(&mut state, &raw, forward),
+                Ok(Work::Loaded) => loaded_player(&mut state),
+                Ok(Work::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            poll_player(&mut state);
+            let source = state
+                .names
+                .get(&state.loaded_path)
+                .unwrap_or(&state.loaded_path)
+                .clone();
+            if let Ok(mut out) = output.lock() {
+                *out = (state.status.clone(), source);
+            }
+        }
+        drop(state);
+    });
+    Box::into_raw(Box::new(Frontend {
+        h,
+        tx,
+        snapshot,
+        worker: Some(worker),
     }))
     .cast()
 }
 #[no_mangle]
 pub extern "C" fn my_handle(p: *mut c_void) -> Handle {
-    player(p).h
+    frontend(p).h
 }
 #[no_mangle]
 pub extern "C" fn my_drop(p: *mut c_void) {
     if !p.is_null() {
-        let p = unsafe { Box::from_raw(p.cast::<Player>()) };
-        unsafe { mpv_terminate_destroy(p.h) };
-        drop(p)
+        let mut p = unsafe { Box::from_raw(p.cast::<Frontend>()) };
+        let _ = p.tx.send(Work::Stop);
+        if let Some(worker) = p.worker.take() {
+            let _ = worker.join();
+        }
+        unsafe {
+            mpv_terminate_destroy(p.h);
+        }
     }
 }
+
 #[no_mangle]
 pub extern "C" fn my_cmd(
     p: *mut c_void,
@@ -166,15 +219,14 @@ pub extern "C" fn my_cmd(
         .map(|s| s.as_ptr())
         .chain(std::iter::once(ptr::null()))
         .collect();
-    unsafe { mpv_command_async(player(p).h, 0, ptrs.as_ptr()) }
+    unsafe { mpv_command_async(frontend(p).h, 0, ptrs.as_ptr()) }
 }
 #[no_mangle]
 pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
-    let p = player(p);
+    let p = frontend(p);
     let k = input(k);
     if k == "subtitle-source" {
-        let path = prop(p.h, "path");
-        return cs(p.names.get(&path).unwrap_or(&path)).into_raw();
+        return cs(&p.snapshot.lock().unwrap().1).into_raw();
     }
     cs(&prop(p.h, &k)).into_raw()
 }
@@ -209,7 +261,9 @@ fn archive(s: &str) -> bool {
 }
 #[no_mangle]
 pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
-    let p = player(p);
+    let _ = frontend(p).tx.send(Work::Open(input(raw), forward));
+}
+fn open_player(p: &mut Player, raw: &str, forward: bool) {
     command(p.h, &["stop"]);
     p.adapter = None;
     p.pending.clear();
@@ -218,7 +272,7 @@ pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
     p.loaded_subs.clear();
     p.loaded_path.clear();
     p.status.clear();
-    let urls: Vec<_> = input(raw)
+    let urls: Vec<_> = raw
         .lines()
         .map(normalize)
         .filter(|s| !s.is_empty())
@@ -324,14 +378,18 @@ fn attach_subs(p: &mut Player) {
 }
 #[no_mangle]
 pub extern "C" fn my_loaded(p: *mut c_void) {
-    let p = player(p);
+    let _ = frontend(p).tx.send(Work::Loaded);
+}
+fn loaded_player(p: &mut Player) {
     p.loaded_subs.clear();
     p.loaded_path = prop(p.h, "path");
     attach_subs(p);
 }
 #[no_mangle]
 pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
-    let p = player(p);
+    cs(&frontend(p).snapshot.lock().unwrap().0).into_raw()
+}
+fn poll_player(p: &mut Player) {
     let mut done = false;
     let messages: Vec<_> = p
         .adapter
@@ -384,7 +442,6 @@ pub extern "C" fn my_poll(p: *mut c_void) -> *mut c_char {
             }
         }
     }
-    cs(&p.status).into_raw()
 }
 #[cfg(test)]
 mod tests {

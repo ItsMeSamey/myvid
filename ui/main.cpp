@@ -92,6 +92,7 @@ void main(){
   if(!blur->isValid())return;
   auto gl=context()->extraFunctions();
   if(!effect)return;
+  QElapsedTimer perf;bool measure=qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE");if(measure)perf.start();
   auto draw=[&](int l,int b,int r,int t,int dl,int db,int dr,int dt,int tw,int rows,int mode){
    if(dr<=dl||dt<=db)return;
    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo.fbo);
@@ -126,6 +127,7 @@ void main(){
    draw(0,0,w,sh,0,0,w,sh,sw,rows,0);
   }
   gl->glViewport(0,0,w,h);
+  if(measure){static qint64 total=0;static int count=0;total+=perf.nsecsElapsed();if(++count==60){fprintf(stderr,"Effect CPU submission mean: %.2f us, scratch %dx%d\n",total/60000.0,sw,th);count=0;total=0;}}
   gl->glBindFramebuffer(GL_FRAMEBUFFER,fbo.fbo);
  }
 };
@@ -149,7 +151,7 @@ class Window:public QMainWindow{
  QString get(const char* k){
   QByteArray key(k);
   if(key=="subtitle-source")return take(my_prop(p,k));
-  if(!properties.contains(key))return take(my_prop(p,k));
+  if(!properties.contains(key))return {};
   return properties.value(key);
  }
  void setSpeed(int n){speedTenths=qBound(1,n,100);status->setText(get("hwdec-current")+"  "+QString::number(speedTenths/10.0,'f',1)+"x");cmd("set","speed",QString::number(speedTenths/10.0,'f',1));}
@@ -270,7 +272,7 @@ class Window:public QMainWindow{
   return QMainWindow::eventFilter(o,e);
  }
  void keyPressEvent(QKeyEvent* e)override{if(handleKey(e))e->accept();else QMainWindow::keyPressEvent(e);}
- void open(const QString& s,bool forward=false){if(!s.trimmed().isEmpty())my_open(p,s.toUtf8().constData(),forward);}
+ void open(const QString& s,bool forward=false){if(!s.trimmed().isEmpty()){status->setText("Opening...");my_open(p,s.toUtf8().constData(),forward);}}
  void paste(){QDialog d(this);d.setWindowTitle("Open URLs");QVBoxLayout l(&d);QPlainTextEdit text(QApplication::clipboard()->text());text.setPlaceholderText("One URL per line");QCheckBox forward("Force forward-only mode (normally auto-detected)");QDialogButtonBox buttons(QDialogButtonBox::Open|QDialogButtonBox::Cancel);l.addWidget(&text);l.addWidget(&forward);l.addWidget(&buttons);connect(&buttons,&QDialogButtonBox::accepted,&d,&QDialog::accept);connect(&buttons,&QDialogButtonBox::rejected,&d,&QDialog::reject);d.resize(560,240);if(d.exec())open(text.toPlainText(),forward.isChecked());}
  void queue(){
   QDialog d(this);d.setWindowTitle("Playlist");QVBoxLayout layout(&d);QListWidget list;layout.addWidget(&list);
