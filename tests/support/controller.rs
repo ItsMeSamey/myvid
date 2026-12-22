@@ -476,7 +476,14 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
     };
     let seek_latency = seek_started.elapsed();
     let landed_state = player.wait("the exact seek completion snapshot", |state| {
+        // Seek outcome is live; wait for the worker snapshot's matching
+        // paused position before using its demux count as the baseline.
         prop(state, "seek-outcome") == "presented"
+            && prop(state, "pause") == "yes"
+            && count(state, "seek-count") > 0
+            && prop(state, "time-pos")
+                .parse::<f64>()
+                .is_ok_and(|pts| (pts - landed).abs() < 0.0001)
             && prop(state, "seek-frame-pts")
                 .parse::<f64>()
                 .is_ok_and(|pts| (pts - landed).abs() < 0.0001)
