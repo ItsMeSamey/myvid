@@ -187,7 +187,7 @@ void main(){
  }
 };
 class Video:public QOpenGLWidget{
- mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;QSize source;double aspect=0;int strip=0;QRect popup;bool retry=false;
+ mpv_handle* h;QThread thread;RenderWorker* worker=nullptr;QOffscreenSurface* surface=nullptr;bool ambient=true;QSize source;double aspect=0;int strip=0;QRect popup;bool retry=false,initialized=false;std::function<void()> onReady;GLuint readFbo=0;
  void syncState(){if(!worker)return;auto w=worker;auto size=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));auto d=devicePixelRatioF();auto a=ambient;auto s=source;auto ar=aspect;auto st=strip;auto p=popup;QMetaObject::invokeMethod(w,[=]{w->target=size;w->dpr=d;w->ambient=a;w->source=s;w->aspect=ar;w->strip=st;w->popupRegion=p;w->request();},Qt::QueuedConnection);}
 public:
  Video(mpv_handle* handle):h(handle){QSurfaceFormat f;f.setDepthBufferSize(0);f.setStencilBufferSize(0);f.setSamples(0);setFormat(f);setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::PartialUpdate);}
@@ -196,23 +196,25 @@ public:
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;syncState();}}
  void blurPopup(QRect r){if(popup!=r){popup=r;syncState();}}
  void blurStrip(int h){if(strip!=h){strip=h;syncState();}}
- ~Video(){if(worker){QMetaObject::invokeMethod(worker,[w=worker]{w->cleanup();},Qt::BlockingQueuedConnection);thread.quit();thread.wait();delete surface;}}
+ ~Video(){if(worker){QMetaObject::invokeMethod(worker,[w=worker]{w->cleanup();},Qt::BlockingQueuedConnection);thread.quit();thread.wait();if(readFbo){makeCurrent();context()->extraFunctions()->glDeleteFramebuffers(1,&readFbo);doneCurrent();}delete surface;}}
  void initializeGL()override{}
- void prepare(){
-  if(worker||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))return;
-  makeCurrent();auto ctx=new QOpenGLContext;ctx->setFormat(context()->format());ctx->setShareContext(context());if(!ctx->create()){delete ctx;doneCurrent();return;}
+ void prepare(std::function<void()> callback){
+  if(initialized){callback();return;}onReady=std::move(callback);
+  if(worker)return;
+  makeCurrent();auto ctx=new QOpenGLContext;ctx->setFormat(context()->format());ctx->setShareContext(context());if(!ctx->create()){delete ctx;doneCurrent();qWarning("Cannot create shared rendering context");return;}
   surface=new QOffscreenSurface;surface->setFormat(ctx->format());surface->create();doneCurrent();
   worker=new RenderWorker(h);worker->ctx=ctx;worker->surface=surface;worker->ready=[this]{QMetaObject::invokeMethod(this,[this]{update();},Qt::QueuedConnection);};
-  ctx->moveToThread(&thread);worker->moveToThread(&thread);connect(&thread,&QThread::finished,worker,&QObject::deleteLater);thread.start();QMetaObject::invokeMethod(worker,[w=worker]{if(w->ctx->makeCurrent(w->surface)){w->initializeRenderer();w->ctx->doneCurrent();}},Qt::BlockingQueuedConnection);syncState();
+  ctx->moveToThread(&thread);worker->moveToThread(&thread);connect(&thread,&QThread::finished,worker,&QObject::deleteLater);thread.start();QMetaObject::invokeMethod(worker,[this,w=worker]{if(w->ctx->makeCurrent(w->surface)){w->initializeRenderer();w->ctx->doneCurrent();}bool ok=w->render!=nullptr;QMetaObject::invokeMethod(this,[this,ok]{if(!ok){qWarning("Cannot initialize renderer");return;}initialized=true;syncState();if(onReady){auto cb=std::move(onReady);cb();}},Qt::QueuedConnection);},Qt::QueuedConnection);
  }
  void resizeGL(int,int)override{syncState();}
  void paintGL()override{
-  if(!worker){auto gl=context()->functions();gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
+  if(!worker||!initialized){auto gl=context()->functions();gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
   std::unique_lock<std::mutex> lock(worker->mutex,std::try_to_lock);if(!lock.owns_lock()){scheduleRetry();return;}
   auto gl=context()->extraFunctions();if(!worker->frame||!worker->fence){scheduleRetry();return;}
   auto state=gl->glClientWaitSync(worker->fence,0,0);if(state==GL_TIMEOUT_EXPIRED){scheduleRetry();return;}
   // FBO names are context-local; attach the shared texture to a temporary read FBO.
-  GLuint read=0;gl->glGenFramebuffers(1,&read);gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,read);gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,worker->frame->texture(),0);gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,defaultFramebufferObject());gl->glBlitFramebuffer(0,0,worker->frame->width(),worker->frame->height(),0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()),GL_COLOR_BUFFER_BIT,GL_LINEAR);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glDeleteFramebuffers(1,&read);
+  if(!readFbo)gl->glGenFramebuffers(1,&readFbo);
+  gl->glBindFramebuffer(GL_READ_FRAMEBUFFER,readFbo);gl->glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,worker->frame->texture(),0);gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER,defaultFramebufferObject());gl->glBlitFramebuffer(0,0,worker->frame->width(),worker->frame->height(),0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()),GL_COLOR_BUFFER_BIT,GL_LINEAR);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());
   if(worker->consumerFence)gl->glDeleteSync(worker->consumerFence);
   worker->consumerFence=gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);gl->glFlush();
  }
@@ -431,7 +433,7 @@ class Window:public QMainWindow{
   return QMainWindow::eventFilter(o,e);
  }
  void keyPressEvent(QKeyEvent* e)override{if(handleKey(e))e->accept();else QMainWindow::keyPressEvent(e);}
- void open(const QString& s,bool forward=false){if(!s.trimmed().isEmpty()){status->setText("Opening...");if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){if(!video){video=new Video(static_cast<mpv_handle*>(my_handle(p)));video->setAmbient(ambient);video->setMouseTracking(true);video->installEventFilter(this);videoHost->layout()->addWidget(video);}video->show();video->prepare();positionBar();bar->raise();(video?static_cast<QWidget*>(video):videoHost)->setFocus();}my_open(p,s.toUtf8().constData(),forward);}}
+ void open(const QString& s,bool forward=false){if(!s.trimmed().isEmpty()){status->setText("Opening...");if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){if(!video){video=new Video(static_cast<mpv_handle*>(my_handle(p)));video->setAmbient(ambient);video->setMouseTracking(true);video->installEventFilter(this);videoHost->layout()->addWidget(video);}video->show();positionBar();bar->raise();(video?static_cast<QWidget*>(video):videoHost)->setFocus();video->prepare([this,s,forward]{my_open(p,s.toUtf8().constData(),forward);});}else my_open(p,s.toUtf8().constData(),forward);}}
  void paste(){
   auto pop=new QWidget(this);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Open URLs"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();open(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,QCursor::pos());text->setFocus();
  }
