@@ -288,11 +288,20 @@ class Window:public QMainWindow{
 
  void cmd(const char* a,const QString& b={},const QString& c={}){my_cmd(p,a,b.toUtf8().constData(),c.toUtf8().constData());}
  bool handleKey(QKeyEvent* e){
+  auto focus=QApplication::focusWidget();
+  if(inlinePopup&&focus&&inlinePopup->isAncestorOf(focus)){
+   if(e->key()==Qt::Key_Escape){closeInline();return true;}
+   return false;
+  }
   if(e->matches(QKeySequence::Paste)){paste();return true;}
+  if(e->matches(QKeySequence::Open)){files();return true;}
+  if(e->matches(QKeySequence::Quit)){close();return true;}
+  if(e->modifiers()==Qt::ControlModifier&&e->key()==Qt::Key_L){paste();return true;}
+  if(e->modifiers()==Qt::ControlModifier&&e->key()==Qt::Key_P){queue();return true;}
   if(e->modifiers()&(Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier))return false;
   switch(e->key()){
-   case Qt::Key_Right:seekBy(5);break;
-   case Qt::Key_Left:seekBy(-5);break;
+   case Qt::Key_Right:seekBy(e->modifiers()&Qt::ShiftModifier?30:5);break;
+   case Qt::Key_Left:seekBy(e->modifiers()&Qt::ShiftModifier?-30:-5);break;
    case Qt::Key_Up:changeVolume(volume->value()+5);break;
    case Qt::Key_Down:changeVolume(volume->value()-5);break;
    case Qt::Key_BracketLeft:setSubtitleDelay(subtitleDelayMs-100,true);break;
@@ -302,9 +311,24 @@ class Window:public QMainWindow{
    case Qt::Key_J:cmd("cycle","sid");cmd("show-text","Subtitle: "+get("sid"));break;
    case Qt::Key_K:cmd("cycle","aid");cmd("show-text","Audio: "+get("aid"));break;
    case Qt::Key_L:cmd("cycle","vid");cmd("show-text","Video: "+get("vid"));break;
-   case Qt::Key_Space:togglePause();break;
+   case Qt::Key_M:case Qt::Key_VolumeMute:if(!e->isAutoRepeat())toggleMute();break;
+   case Qt::Key_VolumeUp:changeVolume(volume->value()+5);break;
+   case Qt::Key_VolumeDown:changeVolume(volume->value()-5);break;
+   case Qt::Key_Space:case Qt::Key_P:case Qt::Key_MediaTogglePlayPause:if(!e->isAutoRepeat())togglePause();break;
+   case Qt::Key_MediaPlay:cmd("set","pause","no");break;
+   case Qt::Key_MediaPause:cmd("set","pause","yes");break;
+   case Qt::Key_MediaStop:cmd("stop");break;
+   case Qt::Key_MediaNext:case Qt::Key_Greater:cmd("playlist-next","force");break;
+   case Qt::Key_MediaPrevious:case Qt::Key_Less:cmd("playlist-prev","force");break;
+   case Qt::Key_Home:cmd("seek","0","absolute");break;
+   case Qt::Key_End:cmd("seek","100","absolute-percent");break;
+   case Qt::Key_Backspace:setSpeed(10);break;
+   case Qt::Key_Plus:case Qt::Key_Equal:setSpeed(speedTenths+1);break;
+   case Qt::Key_Minus:setSpeed(speedTenths-1);break;
+   case Qt::Key_0:changeVolume(volume->value()+5);break;
+   case Qt::Key_9:changeVolume(volume->value()-5);break;
    case Qt::Key_Q:close();break;
-   case Qt::Key_F:fullscreen();break;
+   case Qt::Key_F:case Qt::Key_F11:if(!e->isAutoRepeat())fullscreen();break;
    case Qt::Key_Escape:if(inlinePopup){closeInline();break;}if(isFullScreen())fullscreen();break;
    default:return false;
   }
@@ -399,13 +423,13 @@ class Window:public QMainWindow{
  }
  void contextMenu(QPoint pos){
   auto rootMenu=new QMenu(this);auto& menu=*rootMenu;auto action=[&](QMenu* m,QString label,QString shortcut,std::function<void()> f){auto a=m->addAction(label);if(!shortcut.isEmpty())a->setShortcut(QKeySequence(shortcut));connect(a,&QAction::triggered,this,f);return a;};
-  action(&menu,"Open files...","",[this]{files();})->setIcon(QIcon::fromTheme("document-open"));action(&menu,"Open URLs...","Ctrl+V",[this]{paste();})->setIcon(QIcon::fromTheme("insert-link"));action(&menu,"Queue","",[this]{queue();})->setIcon(QIcon::fromTheme("view-list-details"));menu.addSeparator();
+  action(&menu,"Open files...","Ctrl+O",[this]{files();})->setIcon(QIcon::fromTheme("document-open"));action(&menu,"Open URLs...","Ctrl+V",[this]{paste();})->setIcon(QIcon::fromTheme("insert-link"));action(&menu,"Queue","Ctrl+P",[this]{queue();})->setIcon(QIcon::fromTheme("view-list-details"));menu.addSeparator();
   action(&menu,get("pause")=="yes"?"Play":"Pause","Space",[this]{togglePause();});
   auto speed=menu.addMenu(QIcon::fromTheme("speedometer"),"Playback speed");action(speed,"Global playback speed...","",[this]{speedSettings();});for(double rate:{0.5,0.8,1.0,1.2,1.5,2.0,2.5,3.0}){auto a=action(speed,QString::number(rate)+"x","",[=,this]{setSpeed(qRound(rate*10));});a->setCheckable(true);a->setChecked(qAbs(speedTenths/10.0-rate)<0.01);}
-  auto audio=menu.addMenu(QIcon::fromTheme("audio-volume-high"),"Audio track");tracks(audio,"audio","aid");audio->addSeparator();action(audio,"Add audio tracks...","",[this]{addTracks(true);});action(audio,"Audio timing...","",[this]{audioSettings();});action(audio,"Mute / unmute","",[this]{toggleMute();});
+  auto audio=menu.addMenu(QIcon::fromTheme("audio-volume-high"),"Audio track");tracks(audio,"audio","aid");audio->addSeparator();action(audio,"Add audio tracks...","",[this]{addTracks(true);});action(audio,"Audio timing...","",[this]{audioSettings();});action(audio,"Mute / unmute","M",[this]{toggleMute();});
   auto sub=menu.addMenu(QIcon::fromTheme("media-view-subtitles"),"Subtitles");tracks(sub,"sub","sid");sub->addSeparator();action(sub,"Download subtitles...","",[this]{subtitles();});action(sub,"Add subtitle file...","",[this]{addSub();});action(sub,"Subtitle settings...","",[this]{subtitleSettings();});action(sub,"Reset subtitle delay","",[this]{setSubtitleDelay(0);});
   auto vid=menu.addMenu(QIcon::fromTheme("video-x-generic"),"Video track");tracks(vid,"video","vid");action(&menu,"Video adjustments...","",[this]{adjustments();})->setIcon(QIcon::fromTheme("configure"));
-  ambientAction(&menu);themeMenu(menu.addMenu("Theme"));menu.addSeparator();action(&menu,isFullScreen()?"Exit fullscreen":"Fullscreen","F",[this]{fullscreen();})->setIcon(QIcon::fromTheme("view-fullscreen"));action(&menu,"Close player","",[this]{close();});showMenuPanel(rootMenu,pos);
+  ambientAction(&menu);themeMenu(menu.addMenu("Theme"));menu.addSeparator();action(&menu,isFullScreen()?"Exit fullscreen":"Fullscreen","F",[this]{fullscreen();})->setIcon(QIcon::fromTheme("view-fullscreen"));action(&menu,"Close player","Q",[this]{close();});showMenuPanel(rootMenu,pos);
   if(qEnvironmentVariableIsSet("MYVID_TEST_MENU"))QTimer::singleShot(150,this,[this]{if(inlinePopup){inlinePopup->grab().save(qEnvironmentVariable("MYVID_TEST_MENU"));closeInline();}});
 
  }
@@ -485,7 +509,7 @@ public:
   seek=new Timeline;controls->addWidget(seek);auto row=new QHBoxLayout;row->setSpacing(4);controls->addLayout(row);
   auto button=[&](QString icon,QString tip,std::function<void()> f){auto b=new IconButton(icon,tip);row->addWidget(b);connect(b,&QAbstractButton::clicked,this,f);return b;};
   button("open","Open files",[this]{files();});button("link","Open URLs (Ctrl+V)",[this]{paste();});button("prev","Previous",[this]{cmd("playlist-prev","force");});play=button("play","Play / pause (Space)",[this]{togglePause();});button("next","Next",[this]{cmd("playlist-next","force");});time=new QLabel("0:00 / 0:00");time->setObjectName("time");row->addWidget(time);row->addStretch();
-  mute=button("volume","Mute / unmute",[this]{toggleMute();});volume=new QSlider(Qt::Horizontal);volume->setRange(0,200);volume->setValue(100);volume->setToolTip("Volume: 100%");volume->installEventFilter(this);bar->installEventFilter(this);volume->setFixedWidth(78);volume->setFocusPolicy(Qt::NoFocus);row->addWidget(volume);
+  mute=button("volume","Mute / unmute (M)",[this]{toggleMute();});volume=new QSlider(Qt::Horizontal);volume->setRange(0,200);volume->setValue(100);volume->setToolTip("Volume: 100%");volume->installEventFilter(this);bar->installEventFilter(this);volume->setFixedWidth(78);volume->setFocusPolicy(Qt::NoFocus);row->addWidget(volume);
   queueButton=button("queue","Queue",[this]{queue();});button("sub","Subtitles",[this]{auto m=new QMenu(this);tracks(m,"sub","sid");m->addSeparator();m->addAction("Subtitle settings...",this,[this]{subtitleSettings();});m->addAction("Download subtitles...",this,[this]{subtitles();});m->addAction("Add subtitle file...",this,[this]{addSub();});showMenuPanel(m,QCursor::pos());});tuneButton=button("tune","Video adjustments",[this]{adjustments();});fullButton=button("full","Fullscreen (F)",[this]{fullscreen();});auto more=button("more","More options",[this]{contextMenu(QCursor::pos());});Q_UNUSED(more);
   effectTimer.setSingleShot(true);effectTimer.setInterval(16);connect(&effectTimer,&QTimer::timeout,this,[this]{auto batch=std::exchange(pendingEffects,{});for(auto i=batch.begin();i!=batch.end();++i)cmd("set",i.key().constData(),QString::number(i.value()));});setCentralWidget(root);bar->show();QTimer::singleShot(0,this,[this]{positionBar();});videoHost->setMouseTracking(true);hideTimer.setSingleShot(true);connect(&hideTimer,&QTimer::timeout,this,[this]{if(isFullScreen()&&!bar->underMouse()&&!QApplication::activePopupWidget()&&!inlinePopup){bar->hide();positionBar();videoHost->setCursor(Qt::BlankCursor);}else if(isFullScreen())hideTimer.start(1000);});
   connect(seek,&QSlider::sliderPressed,this,[this]{seeking=true;});connect(seek,&QSlider::sliderReleased,this,[this]{seeking=false;seekIntent.start();cmd("seek",QString::number(seek->value()/100.0),"absolute-percent+exact");});connect(seek,&QSlider::actionTriggered,this,[this](int action){if(!seeking&&action!=QAbstractSlider::SliderMove){seekIntent.start();cmd("seek",QString::number(seek->sliderPosition()/100.0),"absolute-percent+exact");}});connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
@@ -510,6 +534,8 @@ public:
    if(pos>0.5&&get("video-params/w").toInt()>0){
     if(get("sid")=="no"||get("sid").isEmpty())testKey(Qt::Key_J);
     setSpeed(10);QElapsedTimer inputLatency;inputLatency.start();testKey(Qt::Key_D);testKey(Qt::Key_D);testKey(Qt::Key_D);testKey(Qt::Key_S);testKey(Qt::Key_D);if(!status->text().endsWith("1.3x")){QCoreApplication::exit(5);return;}fprintf(stderr,"Immediate speed UI: %lld us for five inputs\n",static_cast<long long>(inputLatency.nsecsElapsed()/1000));testKey(Qt::Key_BracketRight);testKey(Qt::Key_BracketRight);
+    auto wasMuted=get("mute");testKey(Qt::Key_M);if(get("mute")==wasMuted){QCoreApplication::exit(11);return;}testKey(Qt::Key_M);if(get("mute")!=wasMuted){QCoreApplication::exit(11);return;}
+    testKey(Qt::Key_Backspace);if(speedTenths!=10){QCoreApplication::exit(11);return;}testKey(Qt::Key_Plus);testKey(Qt::Key_Minus);if(speedTenths!=10){QCoreApplication::exit(11);return;}setSpeed(13);
     testKey(Qt::Key_Down);testKey(Qt::Key_Up);
     changeVolume(100);QWheelEvent wheel(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,240),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);eventFilter(video?static_cast<QWidget*>(video):videoHost,&wheel);
     if(volume->value()!=qMin(200,100+2*QApplication::wheelScrollLines())){QCoreApplication::exit(6);return;}
