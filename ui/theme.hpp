@@ -4,7 +4,7 @@
 // The standalone Wayland session does not load KDE's platform theme plugin.
 class DesktopTheme final : public QObject {
  QFileSystemWatcher watcher;
- QString path=QDir::home().filePath(".config/kdeglobals");
+ QString path=QDir(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)).filePath("kdeglobals");
  QPalette native;
  void apply(){
   QSettings settings(path,QSettings::IniFormat);
@@ -29,7 +29,7 @@ class DesktopTheme final : public QObject {
   auto base=palette.color(QPalette::Window),fg=palette.color(QPalette::WindowText);
   auto blend=[&](int n){return QColor((base.red()*(100-n)+fg.red()*n)/100,(base.green()*(100-n)+fg.green()*n)/100,(base.blue()*(100-n)+fg.blue()*n)/100);};
   palette.setColor(QPalette::Mid,blend(25));palette.setColor(QPalette::Midlight,blend(12));
-  qApp->setPalette(palette);
+  qApp->setPalette(palette);qApp->setProperty("desktopColorScheme",settings.value("General/ColorScheme").toString());
   auto icons=settings.value("Icons/Theme").toString();if(!icons.isEmpty())QIcon::setThemeName(icons);
   if(QFile::exists(path)&&!watcher.files().contains(path))watcher.addPath(path);
  }

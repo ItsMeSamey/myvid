@@ -15,7 +15,11 @@ ROOT=Path(__file__).resolve().parents[1]
 ENV={**os.environ}
 ENV.setdefault("XDG_RUNTIME_DIR",f"/run/user/{os.getuid()}")
 ENV.setdefault("WAYLAND_DISPLAY","wayland-1")
-ENV.setdefault("QT_QPA_PLATFORM","wayland")
+if os.environ.get("MYVID_VISIBLE_TEST") != "1":
+    ENV["QT_QPA_PLATFORM"]="offscreen"
+    ENV["MYVID_HEADLESS_TEST"]="1"
+else:
+    ENV.setdefault("QT_QPA_PLATFORM","wayland")
 
 def run(source):
     result=subprocess.run([str(ROOT/"build/myvid"),"--self-test",str(source)],env=ENV,
