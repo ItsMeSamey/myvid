@@ -17,6 +17,9 @@ uniform vec3 yuvScale;
 uniform vec4 videoRect; // normalized destination x,y,width,height
 uniform vec4 overlayRect;
 uniform vec4 stripRect;
+uniform vec2 targetPixels;
+uniform float overlayRadiusPx;
+uniform float outputQuantization;
 uniform vec4 sourceRect;
 uniform int historyPass;
 uniform int preserveMargins;
@@ -58,6 +61,21 @@ vec3 softSample(vec2 p) {
     }
     return adjusted(c);
 }
+// The Qt panel has an 8 logical-pixel radius. Match it in physical
+// framebuffer pixels, including fractional DPR and subpixel edge coverage.
+// Never blur a rectangular corner outside the actual rounded panel.
+float rectangularCoverage(vec4 rect, float radius) {
+    if(any(lessThanEqual(rect.zw,vec2(0)))) return 0.0;
+    vec2 halfSize=vec2(rect.zw*targetPixels)*0.5;
+    radius=clamp(radius,0.0,min(halfSize.x,halfSize.y));
+    vec2 q=abs((uv-rect.xy-rect.zw*0.5)*targetPixels)-halfSize+radius;
+    float d=length(max(q,vec2(0)))+min(max(q.x,q.y),0.0)-radius;
+    // One-sided AA prevents blur from leaking outside the Qt shape.
+    return 1.0-smoothstep(-1.0,0.0,d);
+}
+float interleavedNoise(vec2 pixel) {
+    return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
+}
 void main() {
     if(historyPass!=0){
         vec3 sum=vec3(0);
@@ -70,19 +88,24 @@ void main() {
     vec2 p=(uv-videoRect.xy)/videoRect.zw;
     vec2 edge=clamp(p,0.0,1.0);
     bool inside=all(equal(p,edge));
+    float coverage=0.0;
+    if(overlayStrength>0.0) {
+        coverage=max(rectangularCoverage(overlayRect,overlayRadiusPx),
+                     rectangularCoverage(stripRect,0.0))*overlayStrength;
+    }
+    // Reuse the same tiny-history blur sample for a margin and an overlay.
+    vec3 soft=vec3(0.0);
+    if(!inside || coverage>0.0) soft=softSample(edge);
     vec3 c;
     if(inside) c=video(p);
     else {
         vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(0.5),p)),vec2(0.00001));
         vec2 distance=abs(p-edge)*videoRect.zw/margin;
         float falloff=1.0-smoothstep(0.0,1.0,max(distance.x,distance.y));
-        c=softSample(edge)*ambientStrength*falloff*falloff;
+        c=soft*ambientStrength*falloff*falloff;
         if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
     }
-    vec2 o=(uv-overlayRect.xy)/max(overlayRect.zw,vec2(0.00001));
-    vec2 st=(uv-stripRect.xy)/max(stripRect.zw,vec2(0.00001));
-    if(overlayStrength>0.0 && ((all(greaterThan(overlayRect.zw,vec2(0))) && all(greaterThanEqual(o,vec2(0))) && all(lessThanEqual(o,vec2(1)))) || (all(greaterThan(stripRect.zw,vec2(0))) && all(greaterThanEqual(st,vec2(0))) && all(lessThanEqual(st,vec2(1))))))
-        c=mix(c,softSample(edge),overlayStrength);
+    if(coverage>0.0) c=mix(c,soft,coverage);
     if(inside && subtitleVisible!=0){
         vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
         if(all(greaterThanEqual(cue,vec2(0))) && all(lessThanEqual(cue,vec2(1)))){
@@ -90,6 +113,14 @@ void main() {
             c=mix(c,sub.rgb,sub.a);
         }
     }
-    float noise=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))))-0.5;
-    color=vec4(clamp(c+noise/255.0,0.0,1.0),1.0);
+    // Stable screen-space triangular dither (two decorrelated uniform
+    // samples). Dark gradients and tinted overlays need more than the
+    // half-LSB used for ordinary video: subsequent Qt tint compositing
+    // attenuates the underlying signal. Fade into true black, no color noise.
+    vec2 pixel=floor(gl_FragCoord.xy);
+    float noise=interleavedNoise(pixel)+interleavedNoise(vec2(pixel.y+71.0,-pixel.x+37.0))-1.0;
+    float amplitude=max(inside?0.75:2.0,coverage*3.0);
+    float q=max(outputQuantization,1.0/1023.0);
+    float blackGate=smoothstep(0.0,4.0*q,max(max(c.r,c.g),c.b));
+    color=vec4(clamp(c+noise*amplitude*q*blackGate,0.0,1.0),1.0);
 }

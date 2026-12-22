@@ -244,7 +244,7 @@ class Video:public QOpenGLWidget{
  double pendingSwapPts=0,lastSwapPts=0;
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
  qint64 lastSwapSteadyNs=0;
- GLuint lastReportedFbo=0; QSize lastReportedTarget;
+ GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
  std::unique_ptr<QOpenGLShaderProgram> presentation;
  QOpenGLVertexArrayObject presentationVao; QHash<QByteArray,int> adjustments;
  QMetaObject::Connection aboutToDestroy;
@@ -267,18 +267,20 @@ class Video:public QOpenGLWidget{
   if(!videoTick.isActive()||videoTick.interval()!=interval)videoTick.start(interval);
  }
  void reportVideoTarget(QOpenGLExtraFunctions* gl){
-  if(!renderer.profileMemory)return;
   const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
   const auto fbo=defaultFramebufferObject();
   if(!fbo||target.isEmpty()||(fbo==lastReportedFbo&&target==lastReportedTarget))return;
   lastReportedFbo=fbo;lastReportedTarget=target;
   const GLenum channels[]={GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
       GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE};
-  GLint bits=0,samples=0;
-  for(auto channel:channels){
-   GLint value=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,channel,&value);
+  GLint bits=0,samples=0,colorBits=0;
+  for(int i=0;i<4;i++){
+   GLint value=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,channels[i],&value);
    bits+=value;
+   if(i<3&&value>0)colorBits=colorBits?qMin(colorBits,value):value;
   }
+  outputQuantization=1.f/float((1u<<qBound(8,colorBits,10))-1u);
+  if(!renderer.profileMemory)return;
   gl->glGetIntegerv(GL_SAMPLES,&samples);
   // Only this observed attachment. Qt/Wayland swapchain, resolves, padding
   // and compositor and driver allocations are not inferred from this number.
@@ -423,6 +425,9 @@ public:
     presentation->setUniformValue("subtitleRect",renderer.subtitleRect);
    }
    presentation->setUniformValue("overlayRect",region(renderer.popupRegion));presentation->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
+   presentation->setUniformValue("targetPixels",QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   presentation->setUniformValue("overlayRadiusPx",float(8.0*devicePixelRatioF()));
+   presentation->setUniformValue("outputQuantization",outputQuantization);
    presentation->setUniformValue("backdropTexel",QVector2D(history?1.f/history->width():1.f/w,history?1.f/history->height():1.f/h));
    presentation->setUniformValue("brightness",adjustments.value("brightness")/100.f);presentation->setUniformValue("contrast",1.f+adjustments.value("contrast")/100.f);presentation->setUniformValue("saturation",1.f+adjustments.value("saturation")/100.f);presentation->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));presentation->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));presentation->setUniformValue("ambientStrength",renderer.ambient&&history?0.8f:0.f);presentation->setUniformValue("overlayStrength",history?1.f:0.f);
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();presentation->release();gl->glActiveTexture(GL_TEXTURE0);
@@ -893,7 +898,21 @@ class Window:public QMainWindow{
   if(time->text()!=clock)time->setText(clock);
   if(!pauseIntent.isValid()||pauseIntent.elapsed()>300)play->icon(get("pause")=="yes"||get("idle-active")=="yes"?"play":"pause");
   if(!muteIntent.isValid()||muteIntent.elapsed()>300)mute->icon(get("mute")=="yes"?"mute":"volume");
-  seek->setCached(dur>0?int(qMin(dur,get("demuxer-cache-time").toDouble())/dur*10000):0);
+  const auto cacheMode=get("cache-kind");
+  QString cacheText;
+  if(cacheMode=="ram"){
+   auto bytes=[&](const char* key){return QLocale().formattedDataSize(get(key).toLongLong());};
+   if(get("cache-global-limit-bytes").isEmpty())cacheText="RAM cache: reading stats…";
+   else{
+    cacheText=QString("RAM cache: %1 retained • %2 of %3 allocated overall")
+        .arg(bytes("cache-source-valid-bytes"),bytes("cache-global-allocated-bytes"),bytes("cache-global-limit-bytes"));
+    if(!get("cache-retained-backward-bytes").isEmpty())cacheText+=QString("\nAt read cursor: %1 behind, %2 ahead")
+        .arg(bytes("cache-retained-backward-bytes"),bytes("cache-retained-ahead-bytes"));
+   }
+  }else if(cacheMode=="adaptive")cacheText="No MyVid RAM cache for this adaptive stream";
+  else if(cacheMode=="direct")cacheText="No MyVid RAM cache for this source";
+  seek->setCacheHint(cacheText);
+  if(status->toolTip()!=cacheText)status->setToolTip(cacheText);
   if(!volumeIntent.isValid()||volumeIntent.elapsed()>300){QSignalBlocker b(volume);volume->setValue(int(get("volume").toDouble()));volume->setToolTip(QString("Volume: %1%").arg(volume->value()));}
   const auto state=msg.isEmpty()?(scrubTicket?QString("Previewing…"):requestedSeekTicket?QString("Seeking…"):
       get("hwdec-current")+"  "+QString::number(speedTenths/10.0,'f',1)+"x"):msg;
@@ -933,7 +952,7 @@ public:
   });
   connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
   if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){auto prefs=QSettings("myvid","myvid");audioSpeed=qBound(1,prefs.value("audioSpeed",10).toInt(),100);videoSpeed=qBound(1,prefs.value("videoSpeed",10).toInt(),100);if(qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))audioSpeed=videoSpeed=10;speedTenths=videoSpeed;subtitlePosition=qBound(0,prefs.value("subtitlePosition",100).toInt(),100);subtitleScale=qBound(0.25,prefs.value("subtitleScale",0.85).toDouble(),4.0);}cmd("set","sub-scale",QString::number(subtitleScale));setupMenus();videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
-  speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{if(qAbs(get("speed").toDouble()-speedTenths/10.0)>0.01){cmd("set","speed",QString::number(speedTenths/10.0,'f',1));if(--speedRetries>0)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","demuxer-cache-time","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.insert(k,{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});timer.start(50);videoHost->setFocus();
+  speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{if(qAbs(get("speed").toDouble()-speedTenths/10.0)>0.01){cmd("set","speed",QString::number(speedTenths/10.0,'f',1));if(--speedRetries>0)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.insert(k,{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});timer.start(50);videoHost->setFocus();
   if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="open"){initial({b});return;}if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);});
  }
  ~Window()override{if(video)video->retire();}
