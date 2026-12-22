@@ -608,7 +608,7 @@ fn open_player(p: &mut Player, raw: &str, forward: bool) {
         return;
     }
     {
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (tx, rx) = mpsc::sync_channel(adapter_notices::BATCH);
         let temp = Arc::new(TempLease(temp));
         let directory = temp.clone();
         let streams = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -735,7 +735,7 @@ fn poll_player(p: &mut Player) {
     let messages: Vec<_> = p
         .adapter
         .as_ref()
-        .map(|a| a.rx.try_iter().collect())
+        .map(|a| a.rx.try_iter().take(adapter_notices::BATCH).collect())
         .unwrap_or_default();
     for line in messages {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -770,6 +770,44 @@ fn poll_player(p: &mut Player) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_subtitles_keep_encounter_order_in_both_arrival_directions() {
+        use std::path::Path;
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel(adapter_notices::BATCH);
+        let mut entries = ArchiveEntries::default();
+        for (name, path) in [
+            ("film.zz.srt", "/subtitle-first"),
+            ("film.aa.srt", "/subtitle-second"),
+            ("film.mkv", "/media-first"),
+            ("film.zz.mkv", "/media-second"),
+            ("film.zz.de.srt", "/subtitle-last"),
+        ] {
+            entries
+                .publish(name, Path::new(path), &tx, &cancel)
+                .unwrap();
+        }
+        let pairs: Vec<_> = rx
+            .try_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .filter_map(|v| {
+                Some((
+                    v["media"].as_str()?.to_owned(),
+                    v["sub"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("/media-first".into(), "/subtitle-first".into()),
+                ("/media-first".into(), "/subtitle-second".into()),
+                ("/media-second".into(), "/subtitle-first".into()),
+                ("/media-first".into(), "/subtitle-last".into()),
+                ("/media-second".into(), "/subtitle-last".into()),
+            ]
+        );
+    }
     #[test]
     fn subtitle_credentials_are_escaped_and_reject_header_injection() {
         let auth = SubtitleAuth {

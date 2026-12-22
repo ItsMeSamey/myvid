@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) const BATCH: usize = 16;
+
 /// Run only on an adapter worker. A backed-up UI throttles that worker, but
 /// superseding the adapter also stops it if the old receiver still exists.
 pub(crate) fn send(
@@ -33,9 +35,9 @@ mod tests {
 
     #[test]
     fn saturated_adapter_cancels_even_while_receiver_is_alive() {
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (tx, rx) = mpsc::sync_channel(BATCH);
         let cancelled = AtomicBool::new(false);
-        for i in 0..16 {
+        for i in 0..BATCH {
             send(&tx, &cancelled, i.to_string()).unwrap();
         }
         std::thread::scope(|scope| {
@@ -56,12 +58,12 @@ mod tests {
                 .unwrap()
                 .is_err());
         });
-        assert_eq!(rx.try_iter().count(), 16);
+        assert_eq!(rx.try_iter().count(), BATCH);
     }
 
     #[test]
     fn dropped_receiver_releases_adapter() {
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (tx, rx) = mpsc::sync_channel(BATCH);
         let cancelled = AtomicBool::new(false);
         drop(rx);
         assert!(send(&tx, &cancelled, "stale".into()).is_err());
