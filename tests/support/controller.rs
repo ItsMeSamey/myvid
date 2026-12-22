@@ -1559,3 +1559,6 @@ fn parked_actor_wakes_for_control_open_seek_stop_and_reopen() {
     drop(renderer);
     drop(player);
 }
+
+#[path = "hls_audio.rs"]
+mod hls_audio;
