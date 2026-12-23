@@ -92,7 +92,7 @@ struct Video {
     decoder: ffmpeg::decoder::Video,
     backend: &'static str,
     attached_picture: bool,
-    progressive_avc1: bool,
+    progressive_nonref_codec: bool,
     nonref_prefix_open: bool,
     nonref_decoder_active: bool,
     hw_memory: Option<HwMemoryProfile>,
@@ -307,10 +307,12 @@ fn clear_interrupted_io(input: &mut ffmpeg::format::context::Input) {
 }
 
 /// AVDiscard applies to a whole decoder. Only enter NONREF on a freshly
-/// flushed progressive AVC timeline; once we see any packet that could
+/// flushed progressive AVC/HEVC timeline. FFmpeg n9.1 HEVC discards
+/// explicitly non-reference NAL types before decoding them, not arbitrary
+/// B pictures. Once we see any packet that could
 /// cover the target (including reordered, malformed or unknown timing),
 /// return to the normal decoder and never re-enter for this demux seek.
-fn avc_packet_is_wholly_early(packet: &ffmpeg::Packet, cutoff_ticks: i64) -> bool {
+fn packet_is_wholly_early(packet: &ffmpeg::Packet, cutoff_ticks: i64) -> bool {
     !packet.is_corrupt() && packet.duration() > 0
         && packet.pts().zip(packet.dts()).is_some_and(|(pts, dts)| {
             pts.max(dts).checked_add(packet.duration()).is_some_and(|end| end < cutoff_ticks)
@@ -325,12 +327,18 @@ impl Video {
             && (rate - nominal_rate).abs() <= rate * 0.000001;
         let attached_picture = stream.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC);
         let params = stream.parameters();
-        let progressive_avc1 = unsafe {
+        let progressive_nonref_codec = unsafe {
             let spec = &*params.as_ptr();
-            params.id() == ffmpeg::codec::Id::H264
-                && spec.codec_tag == u32::from_le_bytes(*b"avc1")
-                && spec.field_order == ffmpeg::ffi::AVFieldOrder::AV_FIELD_PROGRESSIVE
-                && spec.format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+            spec.field_order == ffmpeg::ffi::AVFieldOrder::AV_FIELD_PROGRESSIVE
+                && ((params.id() == ffmpeg::codec::Id::H264
+                    && spec.codec_tag == u32::from_le_bytes(*b"avc1")
+                    && spec.format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32)
+                || (params.id() == ffmpeg::codec::Id::HEVC
+                    && [u32::from_le_bytes(*b"hvc1"), u32::from_le_bytes(*b"hev1")].contains(&spec.codec_tag)
+                    && ((spec.profile == ffmpeg::ffi::AV_PROFILE_HEVC_MAIN
+                         && spec.format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32)
+                        || (spec.profile == ffmpeg::ffi::AV_PROFILE_HEVC_MAIN_10
+                         && spec.format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE as i32))))
         };
         let (decoder, backend) =
             open_decoder_for_rate(params, hw, if attached_picture { 0.0 } else { rate })?;
@@ -340,7 +348,7 @@ impl Video {
             decoder,
             backend,
             attached_picture,
-            progressive_avc1,
+            progressive_nonref_codec,
             nonref_prefix_open: false,
             nonref_decoder_active: false,
             hw_memory: HwMemoryProfile::from_env(),
@@ -364,12 +372,12 @@ impl Video {
         if !self.nonref_prefix_open {
             return false;
         }
-        if !cutoff.is_some_and(|ticks| avc_packet_is_wholly_early(packet, ticks)) {
+        if !cutoff.is_some_and(|ticks| packet_is_wholly_early(packet, ticks)) {
             self.end_nonref_prefix();
             return false;
         }
         if !self.nonref_decoder_active {
-            // Hardware H.264 uses one codec worker. Never change skip mode
+            // Hardware video uses one codec worker. Never change skip mode
             // with asynchronously scheduled FFmpeg frame-decoder workers.
             unsafe {
                 (*self.decoder.as_mut_ptr()).skip_frame = ffmpeg::ffi::AVDiscard::AVDISCARD_NONREF;
@@ -1694,7 +1702,7 @@ impl Playback {
         let file = self.file.as_mut().ok_or(ffmpeg::Error::StreamNotFound)?;
         if let Some(v) = file.video.as_mut() {
             v.end_nonref_prefix();
-            v.nonref_prefix_open = !preview && v.progressive_avc1;
+            v.nonref_prefix_open = !preview && v.progressive_nonref_codec;
             v.decoder.flush();
             v.corruption.consecutive = 0;
             v.next = None;
@@ -2285,7 +2293,7 @@ impl Playback {
                 let cuda = v.backend == "cuda" && self.gpu_frames != 0;
                 #[cfg(test)]
                 let cuda = cuda || std::env::var_os("MYVID_TEST_AVC_NONREF_CPU").is_some();
-                (v.nonref_prefix_open && v.progressive_avc1 && cuda
+                (v.nonref_prefix_open && v.progressive_nonref_codec && cuda
                     && decoder_worker_count(&v.decoder) == 1
                     && v.time_base.is_finite() && v.time_base > 0.0)
                     .then(|| ((self.floor + file.start - 0.250) / v.time_base).floor() as i64)
@@ -3338,8 +3346,8 @@ mod nonref_timestamp_tests {
             p.set_flags(flags);
             p
         };
-        assert!(avc_packet_is_wholly_early(&packet(Some(75),Some(82),10,Flags::empty()),100));
-        assert!(avc_packet_is_wholly_early(&packet(Some(60),Some(40),12,Flags::KEY),100));
+        assert!(packet_is_wholly_early(&packet(Some(75),Some(82),10,Flags::empty()),100));
+        assert!(packet_is_wholly_early(&packet(Some(60),Some(40),12,Flags::KEY),100));
         for (pts, dts, duration, flags) in [
             (Some(80), None, 10, Flags::empty()),
             (None, Some(80), 10, Flags::empty()),
@@ -3351,7 +3359,7 @@ mod nonref_timestamp_tests {
             (Some(i64::MAX), Some(20), 10, Flags::empty()),
             (Some(25), Some(20), 10, Flags::CORRUPT),
         ] {
-            assert!(!avc_packet_is_wholly_early(&packet(pts,dts,duration,flags),100));
+            assert!(!packet_is_wholly_early(&packet(pts,dts,duration,flags),100));
         }
     }
 }

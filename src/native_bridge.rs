@@ -214,12 +214,14 @@ impl PlaybackRenderer {
     /// Fingerprint visible 8-bit Y, U, and V samples without row padding.
     pub(crate) fn visible_yuv_fingerprint(&self) -> Option<u64> {
         let frame = &self.current.as_ref()?.frame;
-        if frame.format() != ffmpeg::format::Pixel::YUV420P {
-            return None;
-        }
+        let bytes_per_sample=match frame.format(){
+            ffmpeg::format::Pixel::YUV420P=>1,
+            ffmpeg::format::Pixel::YUV420P10LE=>2,
+            _=>return None,
+        };
         let mut digest = 0xcbf29ce484222325u64;
         for plane in 0..3 {
-            let width = frame.plane_width(plane) as usize;
+            let width = (frame.plane_width(plane) as usize).checked_mul(bytes_per_sample)?;
             let height = frame.plane_height(plane) as usize;
             let stride = frame.stride(plane);
             if stride < width || stride == 0 {

@@ -141,35 +141,27 @@ fn nonref_exact_seek_pixels_and_resumed_motion() {
         );
     }
     secure_test_audio();
+    for codec in ["h264","hevc8","hevc10","hevc10-open"] {
+        run_oracle(codec);
+    }
+}
+fn run_oracle(codec:&str) {
     let fixture = Fixtures::new();
     let clip = fixture.0.join("reordered.mp4");
     let external = fixture.0.join("external.wav");
-    // A low raster keeps FFmpeg on one codec worker on any CPU and the
-    // injected policy CPU-only. Force B pictures, with closed 6-second GOPs.
+    let (encoder,params,pix)=match codec {
+        "h264"=>("libx264","keyint=180:min-keyint=180:scenecut=0:open-gop=0:bframes=3:b-pyramid=normal","yuv420p"),
+        "hevc8"=>("libx265","keyint=180:min-keyint=180:scenecut=0:open-gop=0:bframes=4:b-pyramid=1:pools=1:frame-threads=1:log-level=error","yuv420p"),
+        "hevc10"=>("libx265","keyint=180:min-keyint=180:scenecut=0:open-gop=0:bframes=4:b-pyramid=1:pools=1:frame-threads=1:log-level=error","yuv420p10le"),
+        "hevc10-open"=>("libx265","keyint=180:min-keyint=180:scenecut=0:open-gop=1:bframes=4:b-pyramid=1:pools=1:frame-threads=1:log-level=error","yuv420p10le"),
+        _=>panic!("unsupported fixture codec")
+    };
     fixture.ffmpeg([
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=320x180:rate=30",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000",
-        "-t",
-        "12",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-threads",
-        "1",
-        "-x264-params",
-        "keyint=180:min-keyint=180:scenecut=0:open-gop=0:bframes=3:b-pyramid=normal",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        clip.to_str().unwrap(),
+        "-f","lavfi","-i","testsrc2=size=320x180:rate=30",
+        "-f","lavfi","-i","sine=frequency=440:sample_rate=48000",
+        "-t","12","-c:v",encoder,"-preset","veryfast","-threads","1",
+        if codec=="h264"{"-x264-params"}else{"-x265-params"},params,
+        "-pix_fmt",pix,"-tag:v",match codec{"h264"=>"avc1","hevc8"=>"hvc1",_=>"hev1"},"-c:a","aac",clip.to_str().unwrap(),
     ]);
     fixture.ffmpeg([
         "-f",
@@ -230,5 +222,5 @@ fn nonref_exact_seek_pixels_and_resumed_motion() {
     let candidate = run(true);
     assert_eq!(base["exact"], candidate["exact"]);
     assert_eq!(base["motion"], candidate["motion"]);
-    eprintln!("Identical visible YUV fingerprints and PTS at 10 exact seeks + 8 resumed frames; {} early packets submitted in NONREF",candidate["prefix"]);
+    eprintln!("{codec}: identical visible YUV fingerprints and PTS at 10 exact seeks + 8 resumed frames; {} early packets submitted in NONREF",candidate["prefix"]);
 }

@@ -17,6 +17,7 @@ import time
 # Import the shared helper without leaving bytecode in the checkout.
 sys.dont_write_bytecode = True
 from performance import FORMATS, ROOT, SCRATCH, checksum, installed_player_active, isolated_environment, terminate
+FORMATS = {**FORMATS, "hevc-8": ("hevc", "yuv420p", [])}
 
 PREFIX = "MYVID_SEEK_JSON "
 
@@ -136,7 +137,7 @@ def main():
     if not args.fixtures_only:
         results.update(binary=str(binary), sha256=digest, backend=args.backend, queue_requested=args.queue)
     failed = False
-    for case in args.format or FORMATS:
+    for case in args.format or ("h264-8", "hevc-10"):
         path, proof = fixture(folder, case, args.fixtures_from)
         if args.fixtures_only:
             print(case, proof, flush=True)
