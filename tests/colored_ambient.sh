@@ -14,7 +14,7 @@ mkdir -p "$root/.tmp"
 mkdir -m700 "$work"
 # Deliberately colored edge segments, with diagonal depth and a mild
 # luma gradient. Generate exact limited-range planes at both bit depths.
-fixture="$root/.tmp/colored-source-$depth-$aspect.mp4"
+fixture="$root/.tmp/colored-combined-source-$depth-$aspect.mp4"
 raw="$work/frame.raw"
 python - "$raw" "$width" "$height" "$depth" <<'PYFRAME'
 import math,struct,sys
@@ -30,7 +30,11 @@ with open(file,'wb') as f:
             # Close to the edge, vertical color segments. Deeper inside,
             # a diagonal traverses the same color neighborhoods.
             shift=max(0,min(y,h//2-1-y)-12)//2
-            f.write(pack([palette[((x+shift)//36)%len(palette)][channel] for x in range(w//2)]))
+            def color(x):
+                if abs(x-w/4)<w/12:
+                    return (64,192)[channel] if abs(x-w/4)<w/96 else 128
+                return palette[((x+shift)//36)%len(palette)][channel]
+            f.write(pack([color(x) for x in range(w//2)]))
 PYFRAME
 set -- -c:v libx264 -preset ultrafast -qp 0
 if [ "$depth" = 10 ]; then
