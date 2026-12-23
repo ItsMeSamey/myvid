@@ -94,6 +94,7 @@ impl PreviewWriter {
             _file_lease: Some(preview.lease.clone()),
             seek_entity: Arc::new(OnceLock::new()),
             seek_generation: AtomicU64::new(0),
+            opening_probes: AtomicUsize::new(0),
             range_unsupported: AtomicBool::new(true),
             relay_slot: Mutex::new(()),
             readers: AtomicUsize::new(0),
@@ -646,6 +647,48 @@ mod tests {
 
     fn tmp_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("myvid-transport-{}-{label}", std::process::id()))
+    }
+
+    #[test]
+    fn unvalidated_far_opening_probe_preserves_sequential_reader() {
+        use std::{io::Read,net::TcpListener,sync::mpsc,time::Duration};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let source=format!("http://{}/redirect.mkv",listener.local_addr().unwrap());
+        let (release,wait)=mpsc::channel();
+        let origin=std::thread::spawn(move||{
+            let (mut stream,_)=listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len()<16384{
+                let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /redirect.mkv "));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nAccept-Ranges: bytes\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\nHEAD").unwrap();
+            wait.recv_timeout(Duration::from_secs(4)).unwrap();
+            stream.write_all(b"BODY").unwrap();
+        });
+        let c=progressive_ram(source).unwrap();
+        let _probe=opening_probe(&c.url).unwrap();
+        assert!(opening_probe(&format!("{}?wrong",c.url)).is_none());
+        let (host,path)=c.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut primary=TcpStream::connect(host).unwrap();
+        primary.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        write!(primary,"GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes=0-\r\n\r\n").unwrap();
+        let mut header=Vec::new();
+        while !header.ends_with(b"\r\n\r\n"){
+            let mut b=[0];primary.read_exact(&mut b).unwrap();header.push(b[0]);
+        }
+        assert!(header.starts_with(b"HTTP/1.1 206"));
+        let mut data=[0;4];primary.read_exact(&mut data).unwrap();assert_eq!(&data,b"HEAD");
+        let generation=c.endpoint.seek_generation.load(Ordering::Acquire);
+        assert!(local_request(&c.url,"Range: bytes=900000-\r\n").starts_with("HTTP/1.1 409"));
+        assert_eq!(c.endpoint.seek_generation.load(Ordering::Acquire),generation);
+        assert!(c.endpoint.state.0.lock().unwrap().demand<=4);
+        release.send(()).unwrap();
+        primary.read_exact(&mut data).unwrap();assert_eq!(&data,b"BODY");
+        drop(_probe);
+        assert_eq!(c.endpoint.opening_probes.load(Ordering::Acquire),0);
+        origin.join().unwrap();
     }
 
     #[test]
@@ -2805,6 +2848,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         _file_lease: None,
         seek_entity,
         seek_generation: AtomicU64::new(0),
+        opening_probes: AtomicUsize::new(0),
         range_unsupported: AtomicBool::new(false),
         relay_slot: Mutex::new(()),
         readers: AtomicUsize::new(0),
@@ -2837,6 +2881,7 @@ struct CacheEndpoint {
     _file_lease: Option<Arc<dyn Send + Sync>>,
     seek_entity: Arc<OnceLock<SeekEntity>>,
     seek_generation: AtomicU64,
+    opening_probes: AtomicUsize,
     range_unsupported: AtomicBool,
     relay_slot: Mutex<()>,
     readers: AtomicUsize,
@@ -2888,16 +2933,35 @@ impl Drop for ReaderSlot<'_> {
 
 static HUB: OnceLock<Result<CacheHub, String>> = OnceLock::new();
 
+// Recognize only our exact live loopback route, without creating the hub.
+fn registered_cache_route(path: &str) -> Option<(&'static CacheHub,u64)> {
+    let hub=HUB.get()?.as_ref().ok()?;
+    let (authority,id)=path.strip_prefix("http://")?.split_once("/media/")?;
+    if authority.parse::<SocketAddr>().ok()!=Some(hub.address)
+        || id.is_empty() || !id.bytes().all(|b|b.is_ascii_digit())
+        || id.starts_with('0') { return None; }
+    Some((hub,id.parse().ok()?))
+}
+
+/// Demuxer open may opportunistically read Matroska seekhead metadata near
+/// EOF before the first packet. The same sequential representation must
+/// remain readable if that speculative range is not identity-verified.
+pub(crate) struct OpeningProbe(Arc<CacheEndpoint>);
+impl Drop for OpeningProbe {
+    fn drop(&mut self) { self.0.opening_probes.fetch_sub(1,Ordering::Release); }
+}
+pub(crate) fn opening_probe(path:&str)->Option<OpeningProbe>{
+    let (hub,id)=registered_cache_route(path)?;
+    let endpoint=hub.routes.lock().ok()?.get(&id)?.upgrade()?;
+    if endpoint.file.is_some() || endpoint.stop.load(Ordering::Acquire){return None;}
+    endpoint.opening_probes.fetch_add(1,Ordering::AcqRel);
+    Some(OpeningProbe(endpoint))
+}
+
 /// Only our registered, admitted, finite ETag-backed RAM representation.
 /// No locks are waited on, and looking up a route never starts the hub.
 pub(crate) fn verified_progressive_seek(path: &str) -> bool {
-    let Some(hub) = HUB.get().and_then(|h| h.as_ref().ok()) else { return false; };
-    let Some((authority, id)) = path.strip_prefix("http://")
-        .and_then(|p| p.split_once("/media/")) else { return false; };
-    if authority.parse::<SocketAddr>().ok() != Some(hub.address)
-        || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit())
-        || id.starts_with('0') { return false; }
-    let Ok(id) = id.parse::<u64>() else { return false; };
+    let Some((hub,id))=registered_cache_route(path) else{return false;};
     let endpoint = hub.routes.try_lock().ok()
         .and_then(|routes| routes.get(&id).and_then(Weak::upgrade));
     let Some(ep) = endpoint else { return false; };
@@ -3047,7 +3111,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     if stop.load(Ordering::Acquire) {
         return;
     }
-    let (frontier, done, failed) = (s.frontier, s.done, s.failed);
+    let (frontier, done, failed, identity_refused) = (s.frontier, s.done, s.failed, s.identity_refused);
     drop(s);
     let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
     let bounds = match (range, total) {
@@ -3062,6 +3126,18 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
                         total.map(|n| format!("Content-Range: bytes */{n}\r\n")).unwrap_or_default());
         return;
     };
+    // Never let an optional demuxer header probe abandon the active
+    // sequential reader or grant a multi-GiB scan to unverified metadata.
+    // HTTP seek failure preserves FFmpeg's existing connection. Do this
+    // before generation/cursor mutation and leave ordinary playback and
+    // explicitly requested seeks unchanged; verified sparse ranges still work.
+    if !head && file.is_none() && endpoint.opening_probes.load(Ordering::Acquire)>0
+        && start>frontier.saturating_add(DIRECT_GAP)
+        && (seek_entity.get().is_none() || range_unsupported.load(Ordering::Acquire) || identity_refused)
+    {
+        let _=stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let mut response = format!(
         "HTTP/1.1 {}\r\nConnection: close\r\n",
         if partial {

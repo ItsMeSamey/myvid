@@ -268,6 +268,8 @@ fn open_input(
     epoch: u64,
     seek: &Arc<SeekControl>,
 ) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+    // Scope only actual FFmpeg opening/stream discovery, not user seeks.
+    let _probe=crate::transport::opening_probe(path);
     let mut options = ffmpeg::Dictionary::new();
     if direct || path.starts_with("https://") || path.starts_with("http://") {
         for (k, v) in [

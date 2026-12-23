@@ -10,6 +10,7 @@ import socket
 import sys
 import re
 import zipfile
+from support.matroska_tail import test_startup
 
 ROOT=Path(__file__).resolve().parents[1]
 (ROOT/".tmp").mkdir(exist_ok=True)
@@ -110,3 +111,4 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp") as d:
         assert retry_if_range and all(value==etag for value in retry_if_range),retry_if_range
         print("PASS reconnect resumed from a nonzero byte offset with an exact strong validator")
     finally:server.shutdown()
+    test_startup(data,run)
