@@ -2697,11 +2697,16 @@ public:
          "Subtitles","Video adjustments...","Fullscreen","Exit fullscreen"};
     bool reset=false,globe=false,plus=false;
     for(auto a:options->actions()){
-     if(duplicates.contains(a->text())||a->text().startsWith("MyVid ")){finish(false);return;}
+     if(duplicates.contains(a->text())||a->text().startsWith("MyVid ")||a->text()==tr("Theme")){finish(false);return;}
      if(auto submenu=a->menu())for(auto child:submenu->actions())if(duplicates.contains(child->text())){finish(false);return;}
     }
-    for(auto a:subtitles->actions()) {reset|=a->text()=="Reset subtitle delay";globe|=a->text().startsWith("Download")&&!a->icon().isNull();plus|=a->text().startsWith("Add subtitle")&&!a->icon().isNull();}
-    if(reset||!globe||!plus){finish(false);return;}
+    for(auto a:subtitles->actions()) {reset|=a->text()=="Reset subtitle delay";globe|=a->text().startsWith("Download")&&a->property("myvidSymbol").toInt()==1;plus|=a->text().startsWith("Add subtitle")&&a->property("myvidSymbol").toInt()==2;}
+    // The palette-derived symbol is drawn by MenuRow rather than a
+    // frozen QIcon. Check that both actual glyph rasters remain distinct
+    // from the no-symbol row and from each other.
+    auto glyph=[](int n){MenuRow row(QIcon(),QString(),false,false,n);row.resize(112,32);row.setAttribute(Qt::WA_UnderMouse,false);return row.grab().toImage().copy(9,0,18,32);};
+    const auto blank=glyph(0),earth=glyph(1),add=glyph(2);
+    if(reset||!globe||!plus||blank==earth||blank==add||earth==add){finish(false);return;}
     move(video,top(40));hideTimer.start(40);step=1;started=elapsed->elapsed();return;
    }
    if(step==1){
@@ -2718,7 +2723,7 @@ public:
       QMouseEvent right(type,QPointF(at),video->mapToGlobal(at),Qt::RightButton,type==QEvent::MouseButtonPress?Qt::RightButton:Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);
      }
      if(!inlinePopup||!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
-     auto themeRows=inlinePopup->findChildren<QPushButton*>();for(auto row:themeRows)if(row->text()==tr("Theme")){row->click();break;}
+     auto trackRows=inlinePopup->findChildren<QPushButton*>();for(auto row:trackRows)if(row->text()==tr("Audio track")){row->click();break;}
      if(popupStack.size()!=2||!bar->isHidden()){finish(false);return;}closeInline();
      if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
     }
