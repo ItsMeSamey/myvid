@@ -59,7 +59,7 @@ try:
     threading.Thread(target=reader,daemon=True).start()
     # Qt's initial GL map may retire a provisional first toplevel.
     # Resolve the actual live one only after the player's first ready marker.
-    vid=None;workspace=0;hidden=False
+    vid=None;hidden=False
     deadline=time.monotonic()+70
     while True:
         line=lines.get(timeout=max(1,deadline-time.monotonic()))
@@ -81,13 +81,16 @@ try:
             assert windows()[vid]["rect"] is not None
         elif line.startswith("EXPOSURE_READY hide"):
             assert not hidden
-            workspace=1-workspace
-            ipc("move_workspace",id=vid,workspace=workspace)
+            # Suspend the original workspace, not the individual window:
+            # moving it would change tiled geometry alongside the unfocused
+            # probe, legitimately closing resize-sensitive popups and
+            # invalidating the exact same-size paused-pixel oracle.
+            ipc("workspace",workspace=1)
             wait(lambda:windows()[vid]["rect"] is None)
             hidden=True
         elif line.startswith("EXPOSURE_READY show"):
             assert hidden
-            ipc("workspace",workspace=workspace)
+            ipc("workspace",workspace=0)
             wait(lambda:windows()[vid]["rect"] is not None)
             hidden=False
     assert player.wait(timeout=3)==0,player.returncode
