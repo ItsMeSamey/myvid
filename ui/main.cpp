@@ -742,7 +742,7 @@ public:
  void windowAvailabilityChanged(){applyAvailability(canDemand());}
  bool presentationDemand()const{return canDemand();}
  unsigned hiddenVisualReclaims()const{return hiddenReclaims;}
- bool hasVisualPlanes()const{return renderer.planes[0]!=0||renderer.history||renderer.prefilter||renderer.phaseGrid||stackOutput||stackScratch;}
+ bool hasVisualPlanes()const{return renderer.haveFrame||renderer.planes[0]||renderer.planes[1]||renderer.planes[2]||renderer.subtitleTexture||renderer.history||renderer.prefilter||renderer.phaseGrid||stackOutput||stackScratch||stackTexture||std::any_of(stackCrops.begin(),stackCrops.end(),[](const auto& c){return !c.image.isNull();});}
  bool hiddenReleaseDeferred()const{return hiddenReleasePending;}
  void setNoVideo(bool value){
   if(value==noVideo)return;
