@@ -87,7 +87,10 @@ float rectangularCoverage(vec4 rect, float radius) {
     vec2 halfSize=vec2(rect.zw*targetPixels)*0.5;
     radius=clamp(radius,0.0,min(halfSize.x,halfSize.y));
     vec2 q=abs((uv-rect.xy-rect.zw*0.5)*targetPixels)-halfSize+radius;
-    float d=length(max(q,vec2(0)))+min(max(q.x,q.y),0.0)-radius;
+    float m=max(q.x,q.y);
+    if(m>=radius)return 0.0;
+    // Straight edges and rectangular strips never need a square root.
+    float d=(min(q.x,q.y)<=0.0?m:length(q))-radius;
     // One-sided AA prevents blur from leaking outside the Qt shape.
     return 1.0-smoothstep(-1.0,0.0,d);
 }
@@ -124,10 +127,13 @@ void main() {
     vec3 c;
     if(inside) c=video(p);
     else {
-        vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(0.5),p)),vec2(0.00001));
-        vec2 distance=abs(p-edge)*videoRect.zw/margin;
-        float falloff=1.0-smoothstep(0.0,1.0,max(distance.x,distance.y));
-        c=soft*ambientStrength*falloff*falloff;
+        c=vec3(0.0);
+        if(ambientStrength>0.0){
+            vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(0.5),p)),vec2(0.00001));
+            vec2 distance=abs(p-edge)*videoRect.zw/margin;
+            float falloff=1.0-smoothstep(0.0,1.0,max(distance.x,distance.y));
+            c=soft*ambientStrength*falloff*falloff;
+        }
         if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
     }
     if(coverage>0.0) c=mix(c,soft,coverage);

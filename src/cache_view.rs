@@ -7,8 +7,11 @@ use std::{
 
 #[derive(Default)]
 pub struct CacheView {
-    at: Option<Instant>,
+    next_sample: Option<Instant>,
     source: Option<(u64, u64)>,
+    path: String,
+    ram_id: Option<u64>,
+    stale: bool,
     view: View,
 }
 
@@ -23,6 +26,44 @@ enum View {
 }
 
 impl CacheView {
+    fn classify(&mut self, view: View) {
+        self.view = view;
+        self.ram_id = None;
+        self.stale = false;
+    }
+
+    fn reset_source(&mut self, epoch: u64, serial: u64, path: &str) {
+        let source = (epoch, serial);
+        if self.source != Some(source) || self.path != path {
+            self.source = Some(source);
+            self.path.clear();
+            self.path.push_str(path);
+            self.next_sample = None;
+            self.classify(View::None);
+        }
+    }
+
+    fn mark_missed(&mut self) {
+        // Only a coherent sample for the same stream/path can be retained.
+        // The absence of a try_lock sample is not an empty cache.
+        self.stale = matches!(self.view, View::Ram(Some(_)));
+    }
+
+    fn record_ram(&mut self, id: u64, stats: Option<CacheStats>) -> bool {
+        if self.ram_id != Some(id) {
+            self.classify(View::Ram(None));
+            self.ram_id = Some(id);
+        }
+        if let Some(stats) = stats {
+            self.view = View::Ram(Some(stats));
+            self.stale = false;
+            true
+        } else {
+            self.mark_missed();
+            false
+        }
+    }
+
     pub fn update(
         &mut self,
         epoch: u64,
@@ -31,48 +72,48 @@ impl CacheView {
         streams: Option<&Mutex<Vec<Progressive>>>,
         out: &mut HashMap<String, String>,
     ) {
-        let source = (epoch, serial);
-        if self.source != Some(source) {
-            self.source = Some(source);
-            self.at = None;
-            self.view = View::None;
-        }
+        self.reset_source(epoch, serial, path);
+        let now = Instant::now();
         if path.is_empty() {
-            self.at = None;
-            self.view = View::None;
-        } else if self
-            .at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
-        {
-            self.at = Some(Instant::now());
-            let http = path.starts_with("http://") || path.starts_with("https://");
-            if let Some(streams) = streams {
+            self.next_sample = None;
+            self.classify(View::None);
+        } else if self.next_sample.is_none_or(|at| now >= at) {
+            let direct = || {
+                if is_adaptive_manifest(path) && (path.starts_with("http://") || path.starts_with("https://")) {
+                    View::Adaptive
+                } else if path.starts_with("http://") || path.starts_with("https://") {
+                    View::Direct
+                } else { View::None }
+            };
+            let sampled = if let Some(streams) = streams {
                 if let Ok(streams) = streams.try_lock() {
-                    self.view = if let Some(stream) = streams.iter().find(|s| s.url == path) {
+                    if let Some(stream) = streams.iter().find(|s| s.url == path) {
                         if stream.extracted_zip() {
-                            View::ExtractedZip
+                            self.classify(View::ExtractedZip);
+                            true
                         } else {
-                            View::Ram(stream.cache_stats())
+                            self.record_ram(stream.cache_identity(), stream.cache_stats())
                         }
-                    } else if http && is_adaptive_manifest(path) {
-                        View::Adaptive
-                    } else if http {
-                        View::Direct
                     } else {
-                        View::None
-                    };
+                        self.classify(direct());
+                        true
+                    }
+                } else {
+                    self.mark_missed();
+                    false
                 }
             } else {
-                self.view = if http && is_adaptive_manifest(path) {
-                    View::Adaptive
-                } else if http {
-                    View::Direct
-                } else {
-                    View::None
-                };
-            }
+                self.classify(direct());
+                true
+            };
+            // Existing actor snapshots retry a missed lock promptly, without
+            // creating a separate timer or blocking a decoder/transport.
+            self.next_sample = Some(now + Duration::from_millis(if sampled {250} else {50}));
         }
         self.view.write(out);
+        if self.stale {
+            out.insert("cache-sample-stale".into(), "yes".into());
+        }
     }
 }
 
@@ -174,6 +215,31 @@ mod tests {
         assert!(!out.contains_key("cache-source-length-bytes"));
     }
 
+    #[test]
+    fn misses_preserve_only_coherent_same_stream_sample() {
+        let sample = CacheStats {
+            allocated_bytes: 256, limit_bytes: 1024, reserve_bytes: 0, reserve_limit_bytes: 128,
+            source_allocated_bytes: 128, source_valid_bytes: 70, cursor: 75,
+            interval: Some((50,100)), source_length: Some(200),
+            range_verified: true, strong_validator: true,
+        };
+        let mut cache=CacheView::default();
+        cache.reset_source(1,1,"http://localhost/one");
+        assert!(cache.record_ram(123,Some(sample)));
+        assert!(!cache.record_ram(123,None));
+        assert!(cache.stale);
+        let mut out=HashMap::new();cache.view.write(&mut out);
+        assert_eq!(out["cache-window-start-bytes"], "50");
+        assert!(cache.record_ram(123,Some(sample)) && !cache.stale);
+        assert!(!cache.record_ram(124,None) && !cache.stale);
+        out.clear();cache.view.write(&mut out);
+        assert!(!out.contains_key("cache-window-start-bytes"));
+        cache.record_ram(124,Some(sample));
+        cache.reset_source(1,1,"http://localhost/two");
+        cache.mark_missed();
+        assert!(!cache.stale);
+        out.clear();cache.view.write(&mut out);assert!(out.is_empty());
+    }
     #[test]
     fn transitions_do_not_reuse_old_source_telemetry() {
         let mut view = CacheView::default();

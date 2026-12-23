@@ -1571,6 +1571,8 @@ impl Progressive {
         self.endpoint.file.is_some()
     }
 
+    pub(crate) fn cache_identity(&self) -> u64 { self.endpoint.cache.id() }
+
     pub(crate) fn cache_stats(&self) -> Option<CacheStats> {
         if self.endpoint.file.is_none() {
             let state = self.endpoint.state.0.try_lock().ok()?;

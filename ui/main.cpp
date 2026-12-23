@@ -61,7 +61,15 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bo
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
  auto frag=source(":/native_video.frag");
  if(neutral&&!frag.isEmpty())frag.insert(frag.indexOf('\n')+1,"#define MYVID_NEUTRAL_COLOR 1\n");
- if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!program->link()){qWarning()<<program->log();return {};}return program;
+ if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!program->link()){qWarning()<<program->log();return {};}
+ if(!program->bind())return {};
+ // These uniforms never change for this linked presentation program.
+ program->setUniformValue("rgbFrame",0);program->setUniformValue("planeY",0);
+ program->setUniformValue("planeUV",1);program->setUniformValue("planeV",2);
+ program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);
+ program->setUniformValue("flipVideo",1);program->setUniformValue("sourceRect",QVector4D(0,0,1,1));
+ program->setUniformValue("preserveMargins",0);program->release();
+ return program;
 }
 struct MeasuredStage {
  quint64 count=0, nanos=0, longest=0, overFrame=0;
@@ -99,10 +107,9 @@ public:
  GLuint planes[3]{}, subtitleTexture=0; unsigned subtitleWidth=0,subtitleHeight=0; uint64_t subtitleId=0; QVector4D subtitleRect;
  void bindVideo(QOpenGLShaderProgram& shader,QOpenGLExtraFunctions* gl){
   if(!info.layout){
-   gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,planes[0]);shader.setUniformValue("rgbFrame",0);
+   gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,planes[0]);
   }else{
    for(unsigned i=0;i<=info.layout;i++){gl->glActiveTexture(GL_TEXTURE0+i);gl->glBindTexture(GL_TEXTURE_2D,planes[i]);}
-   shader.setUniformValue("planeY",0);shader.setUniformValue("planeUV",1);shader.setUniformValue("planeV",2);
    const auto kr=info.kr,kb=info.kb,kg=1.f-kr-kb;
    const float m[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
    shader.setUniformValue("yuvMatrix",QMatrix3x3(m));
@@ -115,8 +122,6 @@ public:
        QVector3D(storage/(219.f*codeUnit),storage/(224.f*codeUnit),storage/(224.f*codeUnit)));
   }
   shader.setUniformValue("pixelLayout",int(info.layout));
-  shader.setUniformValue("flipVideo",1);
-  shader.setUniformValue("sourceRect",QVector4D(0,0,1,1));
  }
  void preparePlanes(QOpenGLExtraFunctions* gl,const NativeFrameInfo& next){
   if(planes[0]&&next.width==info.width&&next.height==info.height&&next.ten_bit==info.ten_bit&&next.layout==info.layout&&next.dma_buf==info.dma_buf)return;
@@ -300,7 +305,7 @@ public:
    gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
    gl->glActiveTexture(GL_TEXTURE3);gl->glBindSampler(3,0);gl->glBindTexture(GL_TEXTURE_2D,history->texture());
-   effect.bind();effect.setUniformValue("historyPass",2);effect.setUniformValue("backdrop",3);
+   effect.bind();effect.setUniformValue("historyPass",2);
    effect.setUniformValue("backdropTexel",QVector2D(1.f/history->width(),1.f/history->height()));
    vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
    phaseDirty=false;++phaseBuilds;
@@ -510,9 +515,7 @@ public:
    renderer.haveFrame=false;renderer.resetHistory=true;advanced=false;
   }
   if(nativePending())requestPaint();
-  gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());
-  reportVideoTarget(gl);
-  if(!renderer.haveFrame||!presentation){pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
+  if(!renderer.haveFrame||!presentation){gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    double ar=aspect>0?aspect:double(w)/h;
@@ -520,13 +523,14 @@ public:
    QVector4D rect(float((width()-fittedW)/2/width()),float((height()-fittedH)/2/height()),float(fittedW/width()),float(fittedH/height()));
    auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
    const QRect widgetRect(0,0,width(),height());
-   const bool softVisible=(renderer.ambient&&(fittedW<width()||fittedH<height()))||
-       renderer.popupRegion.intersects(widgetRect)||renderer.tooltipRegion.intersects(widgetRect)||renderer.strip>0;
+   const bool marginVisible=renderer.ambient&&(fittedW<width()||fittedH<height());
+   const bool overlayVisible=renderer.popupRegion.intersects(widgetRect)||renderer.tooltipRegion.intersects(widgetRect)||renderer.strip>0;
+   const bool softVisible=marginVisible||overlayVisible;
    const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible);
-   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
-   auto history=renderer.history.get();bind(3,phase?renderer.phaseGrid->texture():history?history->texture():0);
+   auto history=renderer.history.get();if(softVisible)bind(3,phase?renderer.phaseGrid->texture():history?history->texture():0);
    if(activeAdjustments&&presentationNeutral&&!adjustedAttempted){
     adjustedAttempted=true;
     adjustedPresentation=fusedProgram(context());
@@ -535,11 +539,10 @@ public:
    auto* drawProgram=activeAdjustments&&adjustedPresentation?adjustedPresentation.get():presentation.get();
    const bool drawsAdjustments=!presentationNeutral||drawProgram==adjustedPresentation.get();
    drawProgram->bind();renderer.bindVideo(*drawProgram,gl);
-   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("backdropPhase",phase?1:0);drawProgram->setUniformValue("preserveMargins",0);
-   drawProgram->setUniformValue("backdrop",3);drawProgram->setUniformValue("videoRect",rect);
+   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("backdropPhase",phase?1:0);drawProgram->setUniformValue("videoRect",rect);
    drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
    if(renderer.subtitleId){
-    bind(4,renderer.subtitleTexture);drawProgram->setUniformValue("bitmapSubtitle",4);
+    bind(4,renderer.subtitleTexture);
     drawProgram->setUniformValue("subtitleRect",renderer.subtitleRect);
    }
    drawProgram->setUniformValue("overlayRect",region(renderer.popupRegion));drawProgram->setUniformValue("tooltipRect",region(renderer.tooltipRegion));drawProgram->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
@@ -555,7 +558,7 @@ public:
     drawProgram->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));
     adjustmentsDirty=false;
    }
-   drawProgram->setUniformValue("ambientStrength",renderer.ambient&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",history?1.f:0.f);
+   drawProgram->setUniformValue("ambientStrength",marginVisible&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
    if(advanced){
@@ -1282,6 +1285,7 @@ class Window:public QMainWindow{
    seek->setCacheWindow(dur*double(start)/double(len),dur*double(end)/double(len));
    cacheText+=tr("\nTimeline cache stripe: estimated position (compressed bytes)");
   }else seek->setCacheWindow(0,0);
+  if(get("cache-sample-stale")=="yes")cacheText+=tr("\nCache sample updating");
   seek->setCacheHint(cacheText);
   const auto colorWarning=video&&video->colorAdjustmentsUnavailable()?
       tr("Color adjustments unavailable; showing unadjusted video"):QString();
