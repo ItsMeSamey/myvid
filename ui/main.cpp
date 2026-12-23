@@ -2323,14 +2323,17 @@ public:
     QEnterEvent enter(QPointF(top(100)),QPointF(top(100)),video->mapToGlobal(top(100)));
     QApplication::sendEvent(video,&enter);
     if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
-    // Right-click in the dead zone must open only the menu, not transport.
-    for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
-     const auto at=top(110);QMouseEvent right(type,QPointF(at),video->mapToGlobal(at),Qt::RightButton,type==QEvent::MouseButtonPress?Qt::RightButton:Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);
+    // Secondary activation in either half opens only the menu, not
+    // transport. Clicking does not manufacture mouse movement.
+    for(const auto at:{top(110),QPoint(video->width()/3,video->height()*2/3)}){
+     for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
+      QMouseEvent right(type,QPointF(at),video->mapToGlobal(at),Qt::RightButton,type==QEvent::MouseButtonPress?Qt::RightButton:Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);
+     }
+     if(!inlinePopup||!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+     auto themeRows=inlinePopup->findChildren<QPushButton*>();for(auto row:themeRows)if(row->text()==tr("Theme")){row->click();break;}
+     if(popupStack.size()!=2||!bar->isHidden()){finish(false);return;}closeInline();
+     if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
     }
-    if(!inlinePopup||!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
-    auto themeRow=inlinePopup->findChildren<QPushButton*>();for(auto row:themeRow)if(row->text()==tr("Theme")){row->click();break;}
-    if(popupStack.size()!=2||!bar->isHidden()){finish(false);return;}closeInline();
-    if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
     move(video,bottom());
     if(bar->isHidden()||!hideTimer.isActive()||hideTimer.interval()!=UiControlsModel::hideMs()){finish(false);return;}
     // Enter a real child of the visible control bar and remain entirely still.
@@ -2451,6 +2454,9 @@ public:
  }
  bool verifyStablePanel(){
   const auto before=bar->geometry();const auto text=status->text();const bool restart=!restartButton->isHidden();
+  const auto original=get("media-title");properties.set("media-title",QStringLiteral("A deliberately long title & subtitle").repeated(40));positionBar();
+  if(bar->geometry()!=before){properties.set("media-title",original);return false;}
+  properties.set("media-title",original);positionBar();
   for(const auto& state:{tr("Seeking…"),tr("Opening…"),tr("Connection failed; restart required. A long diagnostic must not move the transport.")}){
    setStatus(state);restartButton->setVisible(state.startsWith(tr("Connection failed")));placeOsd();positionBar();
    if(bar->geometry()!=before||!osdHost->isVisible()||bar->isAncestorOf(status))return false;
@@ -2681,8 +2687,13 @@ public:
     auto wasMuted=get("mute");testKey(Qt::Key_M);if(get("mute")==wasMuted){QCoreApplication::exit(11);return;}testKey(Qt::Key_M);if(get("mute")!=wasMuted){QCoreApplication::exit(11);return;}
     testKey(Qt::Key_Backspace);if(controlModel.speed()!=10){QCoreApplication::exit(11);return;}testKey(Qt::Key_Plus);testKey(Qt::Key_Minus);if(controlModel.speed()!=10){QCoreApplication::exit(11);return;}setSpeed(13);
     testKey(Qt::Key_Down);testKey(Qt::Key_Up);
-    changeVolume(100);QWheelEvent wheel(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,240),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);eventFilter(video?static_cast<QWidget*>(video):videoHost,&wheel);
-    if(volume->value()!=110){QCoreApplication::exit(6);return;}
+    changeVolume(100);
+    const int oldLines=QApplication::wheelScrollLines();QApplication::setWheelScrollLines(7);
+    auto wheelInput=[&](int angle,int pixel){QWheelEvent wheel(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);eventFilter(video?static_cast<QWidget*>(video):videoHost,&wheel);};
+    wheelInput(120,70);const bool single=volume->value()==105;
+    for(int i=0;i<3;++i)wheelInput(40,0);
+    QApplication::setWheelScrollLines(oldLines);
+    if(!single||volume->value()!=110){QCoreApplication::exit(6);return;}
     changeVolume(250);if(volume->value()!=200){QCoreApplication::exit(6);return;}if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){setSubtitleScale(1.5);setSubtitlePosition(65);}
     setAudioDelay(250);cmd("set","saturation","15");cmd("seek","2","absolute+exact");controlModel.retryStart(5);speedTimer.start(100);
     check->stop();
