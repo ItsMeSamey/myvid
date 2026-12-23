@@ -3084,17 +3084,14 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             break;
         }
         pos += len as u64;
-        if file.is_none() {
-            cache.delivered(generation, pos);
-        }
         let mut s = state.0.lock().unwrap();
         // Consuming a far sparse range must not make the original
         // sequential producer download all skipped bytes.
-        if pos <= s.frontier && pos > s.demand {
-            if file.is_some() || cache.sequential_demand(generation, pos) {
-                s.demand = pos;
-                state.1.notify_all();
-            }
+        let sequential = pos <= s.frontier && pos > s.demand;
+        let current = file.is_some() || cache.deliver_and_demand(generation, pos, sequential);
+        if sequential && current {
+            s.demand = pos;
+            state.1.notify_all();
         }
     }
 }

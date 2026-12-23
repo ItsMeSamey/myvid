@@ -182,13 +182,26 @@ impl ByteCache {
         }
     }
 
-    pub(super) fn delivered(&self, generation: u64, offset: u64) {
+    // One consumer publication per socket block. Advance the delivered
+    // cursor and sequential demand atomically under the shared pool lock.
+    // Sparse reads do not move the original sequential producer forward.
+    pub(super) fn deliver_and_demand(&self, generation: u64, offset: u64, sequential: bool) -> bool {
         let mut p = pool().0.lock().unwrap();
         let cursor = p.cursors.entry(self.id).or_default();
-        if cursor.generation == generation {
-            cursor.delivered = offset;
-            self.cursor.store(offset, Ordering::Relaxed);
+        if cursor.generation != generation {
+            return false;
         }
+        cursor.delivered = offset;
+        self.cursor.store(offset, Ordering::Relaxed);
+        if sequential {
+            cursor.sequential = cursor.sequential.max(offset);
+            if cursor.sequential_waiting.is_some_and(|at| offset > at) {
+                cursor.sequential_waiting = None;
+            }
+            p.trim_reserve();
+            pool().1.notify_all();
+        }
+        true
     }
 
     pub(super) fn sequential_demand(&self, generation: u64, offset: u64) -> bool {
@@ -470,7 +483,7 @@ mod tests {
         cache.begin_read(2, 1000);
         assert!(cache.range_verified(2, 1000));
         cache.range_delivered(1, 150);
-        cache.delivered(1, 200);
+        assert!(!cache.deliver_and_demand(1, 200, true));
         cache.range_finished(1);
         cache.begin_read(1, 0);
         assert!(!cache.sequential_demand(1, 500));
@@ -480,6 +493,30 @@ mod tests {
         assert_eq!(cursor.delivered, 1000);
         assert_eq!(cursor.range_pin, Some((2, 1000)));
         assert_eq!(cache.cursor.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn delivered_cursor_and_sequential_demand_are_independent() {
+        let cache = ByteCache::new();
+        cache.begin_read(1, 0);
+        cache.sequential_waiting(1, 10);
+        assert!(cache.deliver_and_demand(1, 20, true));
+        assert!(cache.deliver_and_demand(1, 1000, false));
+        {
+            let p = pool().0.lock().unwrap();
+            let c = p.cursors.get(&cache.id).unwrap();
+            assert_eq!(c.delivered, 1000);
+            assert_eq!(c.sequential, 20);
+            assert_eq!(c.sequential_waiting, None);
+        }
+        cache.begin_read(2, 0);
+        cache.sequential_waiting(2, 30);
+        assert!(!cache.deliver_and_demand(1, 2000, true));
+        let p = pool().0.lock().unwrap();
+        let c = p.cursors.get(&cache.id).unwrap();
+        assert_eq!(c.delivered, 0);
+        assert_eq!(c.sequential, 20);
+        assert_eq!(c.sequential_waiting, Some(30));
     }
 
     #[test]
