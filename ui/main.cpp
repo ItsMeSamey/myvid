@@ -26,6 +26,8 @@
 #include <poll.h>
 #include <unistd.h>
 #include <cerrno>
+#include <array>
+#include <sys/stat.h>
 #include "controls.hpp"
 #include "ui_controls_abi.hpp"
 #include "ui_presentation_abi.hpp"
@@ -131,45 +133,65 @@ class PhysicalWheelScale {
   socklen_t len=sizeof(peer);
   return ::getsockopt(socket.fd,SOL_SOCKET,SO_PEERCRED,&peer,&len)==0&&len==sizeof(peer)&&peer.uid==geteuid()&&peer.pid>0;
  }
- static int query(const QString& display,const QString& control){
+ struct Result {bool identified=false;int factor=0;};
+ static Result query(const QString& display,const QString& control){
   QDeadlineTimer deadline(500);
   Socket wayland,ipc;ucred wl{},ctl{};
-  if(!connectTo(wayland,display,deadline,wl)||!connectTo(ipc,control,deadline,ctl)||wl.pid!=ctl.pid)return 0;
+  if(!connectTo(wayland,display,deadline,wl)||!connectTo(ipc,control,deadline,ctl)||wl.pid!=ctl.pid)return {};
   // Match the actual display server, not inherited desktop environment
   // labels or a similarly-named file belonging to another compositor.
-  if(QFileInfo(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(wl.pid))).fileName()!="mywm")return 0;
+  auto executable=QFileInfo(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(wl.pid))).fileName();
+  // Kernel appends this exact suffix when pacman replaces a running
+  // executable. The two verified live socket peers still identify MyWM.
+  if(executable.endsWith(" (deleted)"))executable.chop(10);
+  if(executable!="mywm")return {};
+  const Result unavailable{true,0};
   constexpr char request[]="{\"action\":\"settings\"}\n";
   qsizetype sent=0;
   while(sent<qsizetype(sizeof(request)-1)){
-   if(!ready(ipc.fd,POLLOUT,deadline))return 0;
+   if(!ready(ipc.fd,POLLOUT,deadline))return unavailable;
    const auto n=::send(ipc.fd,request+sent,sizeof(request)-1-size_t(sent),MSG_NOSIGNAL);
-   if(n>0)sent+=n;else if(n==0||(errno!=EINTR&&errno!=EAGAIN&&errno!=EWOULDBLOCK))return 0;
+   if(n>0)sent+=n;else if(n==0||(errno!=EINTR&&errno!=EAGAIN&&errno!=EWOULDBLOCK))return unavailable;
   }
   QByteArray bytes;char chunk[512];
   while(bytes.size()<65536){
-   if(!ready(ipc.fd,POLLIN,deadline))return 0;
+   if(!ready(ipc.fd,POLLIN,deadline))return unavailable;
    const auto n=::recv(ipc.fd,chunk,sizeof(chunk),0);
-   if(n<=0){if(n<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK))continue;return 0;}
+   if(n<=0){if(n<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK))continue;return unavailable;}
    bytes.append(chunk,n);const auto end=bytes.indexOf('\n');
    if(end<0)continue;
    const auto response=QJsonDocument::fromJson(bytes.left(end)).object();
-   if(!response.value("ok").toBool())return 0;
+   if(!response.value("ok").toBool())return unavailable;
    int found=0;
    for(const auto& value:response.value("result").toArray()){
     const auto row=value.toString();const auto eq=row.indexOf('=');
     if(eq<0||row.left(eq).trimmed()!="mouse_scroll_multiplier")continue;
     bool ok=false;const double n=row.mid(eq+1).trimmed().toDouble(&ok);
-    if(found||!ok||!std::isfinite(n)||n<.01||n>20)return 0;
-    found=qRound(n*one);
+    if(found||!ok||!std::isfinite(n)||n<.01||n>20)return unavailable;
+    // Quantize the actual reported double before ppm representation,
+    // avoiding a rounding-boundary mismatch with MyWM's wire v120.
+    found=qRound(qRound(n*120.0)*(one/120.0));
    }
-   return found;
+   return {true,found};
   }
-  return 0;
+  return unavailable;
  }
- std::unique_ptr<QFutureWatcher<int>> request;
+ std::unique_ptr<QFutureWatcher<Result>> request;
  std::unique_ptr<QFileSystemWatcher> watch;
- QString display,control,file,dir,parent;
- int factor=one;bool pending=false,busy=false;
+ QString display,control,file,dir,parent,runtime;
+ int factor=one;bool pending=false,busy=false;unsigned initialRetries=0;
+ std::array<int,64> queued{};size_t queuedCount=0;
+ using SocketIdentity=std::pair<dev_t,ino_t>;
+ SocketIdentity controlIdentity{};
+ SocketIdentity identity()const{
+  struct stat st{};return ::lstat(QFile::encodeName(control).constData(),&st)==0&&S_ISSOCK(st.st_mode)?SocketIdentity{st.st_dev,st.st_ino}:SocketIdentity{};
+ }
+ void deliverQueued(){
+  const auto count=queuedCount;if(!count)return;
+  const auto events=queued;queuedCount=0;
+  if(!resolved)return;
+  for(size_t i=0;i<count;++i)resolved(events[i],factor);
+ }
  void paths(){
   if(QFileInfo::exists(dir)){
    if(!watch->directories().contains(dir))watch->addPath(dir);
@@ -185,26 +207,43 @@ class PhysicalWheelScale {
 public:
  PhysicalWheelScale(){
   if(!QGuiApplication::platformName().startsWith("wayland")||qEnvironmentVariableIsSet("WAYLAND_SOCKET"))return;
-  const auto runtime=qEnvironmentVariable("XDG_RUNTIME_DIR"),name=qEnvironmentVariable("WAYLAND_DISPLAY",QStringLiteral("wayland-0"));
+  runtime=qEnvironmentVariable("XDG_RUNTIME_DIR");const auto name=qEnvironmentVariable("WAYLAND_DISPLAY",QStringLiteral("wayland-0"));
   if(runtime.isEmpty()||name.isEmpty()||name.contains('/'))return;
   display=runtime+"/"+name;control=runtime+"/mywm-"+name+".ctl";
   if(!QFileInfo::exists(control))return;
-  request=std::make_unique<QFutureWatcher<int>>();factor=0; // do not guess the first physical notch
+  request=std::make_unique<QFutureWatcher<Result>>();factor=0; // do not guess the first physical notch
   QObject::connect(request.get(),&QFutureWatcher<int>::finished,request.get(),[this]{
    const auto live=request->result();busy=false;
-   // Failure is not a new setting. Retain a previously verified live value.
-   if(!live&&!factor)factor=one;
-   if(live){factor=live;if(!watch){
+   // A verified compositor with an unavailable response remains distinct
+   // from stock Wayland. Register event-driven recovery even on the first
+   // failed settings reply; never overwrite an existing verified value.
+   if(live.identified&&!watch){
     dir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm";file=dir+"/input.conf";
     parent=QFileInfo(dir).absolutePath();watch=std::make_unique<QFileSystemWatcher>();
+    controlIdentity=identity();watch->addPath(runtime);
     auto changed=[this]{paths();refresh();};
     QObject::connect(watch.get(),&QFileSystemWatcher::fileChanged,watch.get(),changed);
-    QObject::connect(watch.get(),&QFileSystemWatcher::directoryChanged,watch.get(),changed);
-    paths();pending=true; // cover setting changes between initial query and watcher registration
-   }}
+    QObject::connect(watch.get(),&QFileSystemWatcher::directoryChanged,watch.get(),[this,changed](const QString& path){
+     if(path!=runtime){changed();return;}
+     const auto current=identity();if(current!=controlIdentity){controlIdentity=current;refresh();}
+    });
+    paths();
+    if(initialRetries++==0)pending=true; // cover startup race / one failed reply
+   }
+   if(live.factor){factor=live.factor;deliverQueued();}
+   else if(!live.identified&&!watch&&!factor){factor=one;deliverQueued();}
+
    if(pending)refresh();
   });
   refresh();
+ }
+ std::function<void(int,int)> resolved;
+ void cancelDeferred(){queuedCount=0;}
+ void defer(int angle){
+  if(!angle)return;
+  // Preserve packet order and per-event clamp semantics. This bounded
+  // startup FIFO is never used once the compositor reply is known.
+  if(queuedCount<queued.size())queued[queuedCount++]=angle;
  }
  int multiplier(const QWheelEvent* event)const{
   if(event->phase()!=Qt::NoScrollPhase||event->angleDelta().isNull())return one;
@@ -1356,7 +1395,7 @@ class Window:public QMainWindow{
   placePopup(pop,controlAnchor(speedButton));
  }
  void togglePause(){reveal();const bool paused=controlModel.toggle(UiControlsModel::Pause,properties.get(QLatin1StringView("pause"))=="yes",seekNow());play->icon(paused?"play":"pause");cmd("set","pause",paused?"yes":"no");}
- void changeVolume(int n){const int old=controlModel.prefs().volume;n=controlModel.setVolume(n,seekNow());{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(tr("Volume: %1%").arg(n));if(old==n)return;scheduleControlPrefs();cmd("set","volume",QString::number(backendVolume(n)));showOsd(tr("Volume: %1%").arg(n));}
+ void changeVolume(int n){physicalWheel.cancelDeferred();const int old=controlModel.prefs().volume;n=controlModel.setVolume(n,seekNow());{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(tr("Volume: %1%").arg(n));if(old==n)return;scheduleControlPrefs();cmd("set","volume",QString::number(backendVolume(n)));showOsd(tr("Volume: %1%").arg(n));}
  void seekBy(int seconds){cmd("seek",QString::number(seconds),"relative");}
  void toggleMute(){const bool muted=controlModel.toggle(UiControlsModel::Mute,properties.get(QLatin1StringView("mute"))=="yes",seekNow());mute->icon(muted?"mute":"volume");cmd("set","mute",muted?"yes":"no");showOsd(muted?tr("Muted"):tr("Unmuted"));}
 
@@ -1958,8 +1997,8 @@ class Window:public QMainWindow{
   if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
    reveal();auto w=static_cast<QWheelEvent*>(e);
    const int factor=physicalWheel.multiplier(w);
-   if(!factor){w->accept();return true;} // initial bounded authority query
    if(wheelTesting)testWheelAngle+=w->angleDelta().y();
+   if(!factor){physicalWheel.defer(w->angleDelta().y());w->accept();return true;}
    const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull(),factor);
    if(delta)changeVolume(volume->value()+delta);
    // Explicit accept prevents propagation/reprocessing by the parent.
@@ -1982,7 +2021,7 @@ class Window:public QMainWindow{
  void keyPressEvent(QKeyEvent* e)override{if(handleKey(e)){if(isVisible())reveal();e->accept();}else QMainWindow::keyPressEvent(e);}
  void open(const QString& s,bool forward=false){
   if(s.trimmed().isEmpty())return;
-  setStatus(tr("Opening…"));
+  physicalWheel.cancelDeferred();setStatus(tr("Opening…"));
   my_ui_seek_stop_state(seekModel,0);
   stopScrub(false);
   my_ui_seek_requested(seekModel,0,0,0);if(video)video->endSeekFrame();
@@ -2132,7 +2171,7 @@ class Window:public QMainWindow{
     };
     announce("sid",previousSid,[this]{return tr("Subtitles");});announce("aid",previousAid,[this]{return tr("Audio");});announce("vid",previousVid,[this]{return tr("Video");});
    }
-   if(serial&&serial!=loadedSerial()){const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
+   if(serial&&serial!=loadedSerial()){physicalWheel.cancelDeferred();const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
   }
   if(seekView().requestedTicket){
    const auto ticket=get("seek-ticket").toULongLong();
@@ -2262,6 +2301,7 @@ public:
   connect(seek,&QSlider::actionTriggered,this,[this](int action){
    if(!seekView().scrubbing&&action!=QAbstractSlider::SliderMove)cmd("seek",QString::number(seek->seekSecondsForSlider(seek->sliderPosition()),'f',9),"absolute+exact");
   });
+  physicalWheel.resolved=[this](int angle,int factor){const int delta=controlModel.wheel(angle,0,false,factor);if(delta)changeVolume(volume->value()+delta);};
   connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
   controlPrefsTimer.setSingleShot(true);connect(&controlPrefsTimer,&QTimer::timeout,this,[this]{persistControlPrefs();});
   if(controlPrefsEnabled()){
@@ -2700,15 +2740,32 @@ public:
  }
  void wheelSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
-  changeVolume(0);open(file);wheelTesting=true;
+  changeVolume(0);wheelTesting=true;
   const bool native=qEnvironmentVariableIsSet("MYVID_WHEEL_TEST_NATIVE");
   const auto expected=qEnvironmentVariableIntValue("MYVID_WHEEL_EXPECT_FACTOR");
+  const bool early=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY")==1;
+  const bool cancel=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY_CANCEL")==1;
+  if(early){
+   QWheelEvent probe(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+   if(physicalWheel.multiplier(&probe)!=0||expected!=2500000){QCoreApplication::exit(89);return;}
+   for(int i=0;i<20;++i){
+    QWheelEvent e(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,300),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+    QApplication::sendEvent(bar,&e);
+   }
+   if(cancel)changeVolume(17);
+  }else open(file);
   auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
-  connect(check,&QTimer::timeout,this,[this,check,clock,native,expected,step=0,phaseAt=qint64{}]() mutable{
+  connect(check,&QTimer::timeout,this,[this,check,clock,native,expected,file,cancel,step=early?-1:0,phaseAt=qint64{}]() mutable{
    auto finish=[&](bool ok){fprintf(stderr,"WHEEL_SELFTEST %s step=%d volume=%d angle=%lld\n",ok?"PASS":"FAIL",step,volume->value(),static_cast<long long>(testWheelAngle));check->stop();QCoreApplication::exit(ok?0:88);};
    auto event=[&](int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){return QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,phase,false);};
    auto send=[&](QWidget* target,int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){auto e=event(angle,pixel,phase);e.ignore();QApplication::sendEvent(target,&e);};
    if(clock->elapsed()>20000){finish(false);return;}
+   if(step==-1){
+    auto probe=event(120,0);if(physicalWheel.multiplier(&probe)!=expected){if(clock->elapsed()>4000)finish(false);return;}
+    if(volume->value()!=(cancel?17:100)||testWheelAngle!=6000){finish(false);return;}
+    fprintf(stderr,"WHEEL_EARLY %s volume=%d angle=6000\n",cancel?"CANCEL":"REPLAY",volume->value());
+    changeVolume(0);open(file);step=0;return;
+   }
    if(step==0){
     if(!loadedSerial()||!video||video->presentedFrames()<2)return;
     auto probe=event(120,0);if(physicalWheel.multiplier(&probe)!=expected){if(clock->elapsed()>4000)finish(false);return;}

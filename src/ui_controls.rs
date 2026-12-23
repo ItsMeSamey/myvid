@@ -80,7 +80,7 @@ impl Default for Controls {
             hover: false,
             alt_tap: false,
             wheel_units: 0,
-            wheel_factor: WHEEL_FACTOR_ONE,
+            wheel_factor: 120,
             wheel_fraction: 0,
             pause: Intent::default(),
             mute: Intent::default(),
@@ -158,18 +158,22 @@ impl Controls {
             // Some compositors scale physical v120 before sending it to
             // clients. The Qt adapter identifies the current source; divide
             // only that angle stream, preserving its sub-unit remainder.
-            let factor = if (10_000..=20_000_000).contains(&factor) {
+            let factor = if (8_333..=20_000_000).contains(&factor) {
                 i64::from(factor)
             } else {
                 WHEEL_FACTOR_ONE
             };
-            if factor != self.wheel_factor {
-                self.wheel_factor = factor;
+            // MyWM rounds each native full-detent v120 to an integer.
+            // Normalize against that same wire scalar, not the underlying
+            // floating factor (e.g. 1.337 * 120 is sent as 160).
+            let wire = ((factor * 120 + WHEEL_FACTOR_ONE / 2) / WHEEL_FACTOR_ONE).max(1);
+            if wire != self.wheel_factor {
+                self.wheel_factor = wire;
                 self.wheel_fraction = 0;
             }
-            let numerator = i64::from(angle_y) * 5 * WHEEL_FACTOR_ONE + self.wheel_fraction;
-            self.wheel_fraction = numerator % factor;
-            numerator / factor
+            let numerator = i64::from(angle_y) * 5 * 120 + self.wheel_fraction;
+            self.wheel_fraction = numerator % wire;
+            numerator / wire
         } else if angle_null {
             i64::from(pixel_y) * 6
         } else {
@@ -660,6 +664,18 @@ mod tests {
         assert_eq!(s.wheel(120, 0, false, 1_000_000), 5);
         assert_eq!(s.wheel(0, 20, true, 2_500_000), 1); // touchpad unchanged
         assert_eq!(s.wheel(120, 0, false, 0), 5); // generic fallback
+        for (factor, wire) in [(1_337_000,160),(13_000,2),(1_234_000,148),(8_333,1),(1_333_333,160)] {
+            let mut s=Controls::default();
+            s.set_volume(0);
+            for sign in [1,-1] {
+                for _ in 0..20 {
+                    let delta=s.wheel(sign*wire,0,false,factor);
+                    assert_eq!(delta,sign*5);
+                    s.set_volume(s.volume+delta);
+                }
+                assert_eq!(s.volume,if sign>0 {100}else{0});
+            }
+        }
     }
     #[test]
     fn wheel_and_alt_are_bounded() {
