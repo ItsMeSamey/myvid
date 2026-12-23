@@ -2853,6 +2853,7 @@ public:
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
   changeVolume(0);wheelTesting=true;
   const bool native=qEnvironmentVariableIsSet("MYVID_WHEEL_TEST_NATIVE");
+  const bool midpoint=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_MIDPOINT")==1;
   const auto expected=qEnvironmentVariableIntValue("MYVID_WHEEL_EXPECT_FACTOR");
   const bool early=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY")==1;
   const bool cancel=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY_CANCEL")==1;
@@ -2866,7 +2867,7 @@ public:
    if(cancel)changeVolume(17);
   }else open(file);
   auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
-  connect(check,&QTimer::timeout,this,[this,check,clock,native,expected,file,cancel,step=early?-1:0,phaseAt=qint64{}]() mutable{
+  connect(check,&QTimer::timeout,this,[this,check,clock,native,midpoint,expected,file,cancel,step=early?-1:0,phaseAt=qint64{},upMid=false,downMid=false]() mutable{
    auto finish=[&](bool ok){fprintf(stderr,"WHEEL_SELFTEST %s step=%d volume=%d angle=%lld\n",ok?"PASS":"FAIL",step,volume->value(),static_cast<long long>(testWheelAngle));check->stop();QCoreApplication::exit(ok?0:88);};
    auto event=[&](int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){return QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,phase,false);};
    auto send=[&](QWidget* target,int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){auto e=event(angle,pixel,phase);e.ignore();QApplication::sendEvent(target,&e);};
@@ -2892,12 +2893,23 @@ public:
     step=3;return;
    }
    if(step==1){
-    const int wire=qRound(120.0*expected/1000000.)*20;
+    const int detent=qRound(120.0*expected/1000000.),wire=detent*20;
+    if(midpoint&&!upMid){
+     if(testWheelAngle<detent*2)return;
+     if(testWheelAngle!=detent*2||volume->value()!=10){finish(false);return;}
+     upMid=true;fprintf(stderr,"WHEEL_NATIVE_MID up angle=%d volume=10\n",detent*2);return;
+    }
     if(testWheelAngle<wire)return;
     if(testWheelAngle!=wire||volume->value()!=100){finish(false);return;}
     fprintf(stderr,"WHEEL_READY down20 angle=%d volume=100\n",wire);step=2;return;
    }
    if(step==2){
+    const int detent=qRound(120.0*expected/1000000.);
+    if(midpoint&&!downMid){
+     if(testWheelAngle>detent*18)return;
+     if(testWheelAngle!=detent*18||volume->value()!=90){finish(false);return;}
+     downMid=true;fprintf(stderr,"WHEEL_NATIVE_MID down angle=%d volume=90\n",detent*18);return;
+    }
     if(testWheelAngle>0)return;
     if(testWheelAngle!=0||volume->value()!=0){finish(false);return;}
     fprintf(stderr,"WHEEL_NATIVE_RETURN angle=0 volume=0\n");step=3;

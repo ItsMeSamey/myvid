@@ -31,6 +31,7 @@ configured=float(os.environ.get('MYVID_FIXTURE_WHEEL_FACTOR','2.5'))
 wire=int(configured*120+.5)
 factor=int(wire*(1_000_000/120)+.5)
 native_only=os.environ.get('MYVID_TEST_NATIVE_ONLY')=='1'
+midpoint=os.environ.get('MYVID_WHEEL_TEST_MIDPOINT')=='1'
 env=dict(os.environ,XDG_CURRENT_DESKTOP='mywm',XDG_SESSION_DESKTOP='mywm',
          MYVID_WHEEL_TEST='1',MYVID_WHEEL_TEST_NATIVE='1',MYVID_WHEEL_EXPECT_FACTOR=str(factor),MYVID_WHEEL_TEST_NATIVE_ONLY='1' if native_only else '0')
 before={w['id'] for w in ipc('windows')}
@@ -52,7 +53,11 @@ with log.open('w') as stream:
             replacement.write_text('mouse_scroll_multiplier = invalid\n')
             os.replace(replacement,config);time.sleep(.65)
             assert abs(live()-configured)<1e-8
-        subprocess.check_call([wheel,*point,'4','10'])
+        if midpoint:
+            subprocess.check_call([wheel,*point,'4','1'])
+            wait(lambda:f'WHEEL_NATIVE_MID up angle={wire*2} volume=10' in log.read_text())
+            subprocess.check_call([wheel,*point,'4','9'])
+        else:subprocess.check_call([wheel,*point,'4','10'])
         wait(lambda:'WHEEL_READY down20' in log.read_text())
         if os.environ.get('MYVID_TEST_REJECTED_FILE')=='1':
             # The real socket's pathname can be temporarily unavailable.
@@ -71,6 +76,10 @@ with log.open('w') as stream:
             finally:
                 ctl.unlink(missing_ok=True);os.rename(parked,ctl)
             assert abs(live()-configured)<1e-8
+        elif midpoint:
+            subprocess.check_call([wheel,*point,'5','1'])
+            wait(lambda:f'WHEEL_NATIVE_MID down angle={wire*18} volume=90' in log.read_text())
+            subprocess.check_call([wheel,*point,'5','9'])
         else:
             subprocess.check_call([wheel,*point,'5','10'])
         if factor!=1_000_000 and not native_only:
