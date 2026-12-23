@@ -668,6 +668,12 @@ mod tests {
             stream.write_all(b"BODY").unwrap();
         });
         let c=progressive_ram(source).unwrap();
+        // A cold random first GET does not acquire HEAD-prefetch authority,
+        // even when its origin has already delivered a few initial bytes.
+        assert!(local_request(&c.url,"Range: bytes=900000-\r\n").starts_with("HTTP/1.1 409"));
+        assert_eq!(c.endpoint.seek_generation.load(Ordering::Acquire),0);
+        assert!(!c.endpoint.state.0.lock().unwrap().header_prefetch);
+        assert!(take_cold_range_refusal(&c.url));
         let (host,path)=c.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
         let mut primary=TcpStream::connect(host).unwrap();
         primary.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
@@ -2515,6 +2521,7 @@ struct Transfer {
     failed: bool,
     demand: u64,
     admitted: bool,
+    header_prefetch: bool,
     identity_refused: bool,
     retrying:bool,
     range_health:RangeHealth,
@@ -3089,6 +3096,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     let mut s = state.0.lock().unwrap();
     if !s.admitted {
         s.admitted = true;
+        s.header_prefetch=head;
         if let Some(begin) = begin.lock().unwrap().take() {
             if std::thread::Builder::new()
                 .name("myvid-origin".into())
@@ -3115,7 +3123,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     if stop.load(Ordering::Acquire) {
         return;
     }
-    let (frontier, done, failed, identity_refused) = (s.frontier, s.done, s.failed, s.identity_refused);
+    let (frontier, done, failed, identity_refused, header_prefetch) = (s.frontier, s.done, s.failed, s.identity_refused, s.header_prefetch);
     drop(s);
     let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
     let bounds = match (range, total) {
@@ -3137,7 +3145,14 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     // playback. Refuse before generation/cursor mutation so FFmpeg retains
     // its old connection. Cached/nearby sequential reads and validated
     // sparse ranges remain available, without a second unverified GET.
-    if !head && !failed && endpoint.unavailable_unverified_cut(start,frontier,identity_refused) {
+    // A HEAD-only prefetch has no primary reader to lose. Preserve the
+    // bounded first tail read when the remaining finite body is small.
+    // Actual demuxer probes follow its first GET and cannot use this path.
+    let prefetched_tail=header_prefetch&&seek_generation.load(Ordering::Acquire)==0
+        && frontier>0 && start>=frontier
+        && total.is_some_and(|n|n.saturating_sub(frontier)<=cache.read_ahead().min(CACHE_READ_AHEAD));
+    let unavailable=!head&&!failed&&endpoint.unavailable_unverified_cut(start,frontier,identity_refused);
+    if unavailable&&!prefetched_tail {
         endpoint.cold_refused.store(true,Ordering::Release);
         let _=stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
@@ -3176,6 +3191,15 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     response.push_str("\r\n");
     let generation = if head {
         seek_generation.load(Ordering::Acquire)
+    } else if unavailable {
+        // Exactly one first reader may use the header-prefetch exception.
+        // A concurrent GET that already acquired the generation wins.
+        if seek_generation.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){
+            endpoint.cold_refused.store(true,Ordering::Release);
+            let _=stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        1
     } else {
         seek_generation
             .fetch_add(1, Ordering::AcqRel)
