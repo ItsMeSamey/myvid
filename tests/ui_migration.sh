@@ -25,6 +25,22 @@ run windowed MYVID_CONTROL_TEST=1
 run fullscreen MYVID_CONTROL_TEST=1 MYVID_CONTROL_TEST_FULLSCREEN=1
 run tooltip MYVID_TOOLTIP_TEST=1
 run layout MYVID_LAYOUT_TEST=1
+# Both cases use an isolated KDE file and stale app mode. Only the
+# standalone fallback may consume system KDE roles.
+for theme in fallback native; do
+ if ! timeout 25 tests/sandbox.sh wayland /bin/sh -c '
+  set -eu
+  mkdir -p "$XDG_CONFIG_HOME/myvid"
+  printf "[General]\ntheme=light\n" >"$XDG_CONFIG_HOME/myvid/myvid.conf"
+  printf "[Colors:Window]\nBackgroundNormal=30,45,85\nForegroundNormal=245,245,245\n" >"$XDG_CONFIG_HOME/kdeglobals"
+  export XDG_CURRENT_DESKTOP=mywm MYVID_SYSTEM_THEME_TEST="$1"
+  if [ "$1" = native ]; then export QT_QPA_PLATFORMTHEME=gtk3; else unset QT_QPA_PLATFORMTHEME; fi
+  exec "$2" --self-test "$3"
+ ' sh "$theme" "$binary" "$tmp/source.mp4" >"$tmp/theme-$theme.log" 2>&1; then
+  cat "$tmp/theme-$theme.log"; exit 1
+ fi
+ grep "SYSTEM_THEME PASS" "$tmp/theme-$theme.log"
+done
 cp "$tmp/source.mp4" "$tmp/second.mp4"
 MYVID_TEST_BIN="$binary" timeout 35 tests/ui_prefs.sh "$tmp/source.mp4" "$tmp/second.mp4" >"$tmp/prefs.log" 2>&1 || { cat "$tmp/prefs.log"; exit 1; }
 cat "$tmp/prefs.log"

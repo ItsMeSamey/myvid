@@ -1,59 +1,72 @@
 #pragma once
 #include <QtWidgets>
+#include <memory>
 
-// The standalone Wayland session does not load KDE's platform theme plugin.
+// Qt's configured platform theme owns the live application palette/icons.
+// Only a standalone session without a platform theme needs a KDE settings
+// fallback; never install an application-specific light/dark palette.
 class DesktopTheme final : public QObject {
- QFileSystemWatcher watcher;
- QString path=QDir(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)).filePath("kdeglobals");
+ std::unique_ptr<QFileSystemWatcher> watcher;
+ std::unique_ptr<QTimer> debounce;
+ QString path,dir,nativeIcons;
  QPalette native;
- QString mode_="system";
- QSettings prefs{"myvid","myvid"};
+ bool applied=false;
+ void paths(){
+  if(QFileInfo::exists(dir)&&!watcher->directories().contains(dir))watcher->addPath(dir);
+  if(QFileInfo::exists(path)&&!watcher->files().contains(path))watcher->addPath(path);
+ }
  void apply(){
-  QSettings settings(path,QSettings::IniFormat);
   auto palette=native;
-  auto read=[&](const QString& key,QPalette::ColorRole role){
-   auto value=settings.value(key);auto parts=value.toStringList();
-   if(parts.size()!=3)parts=value.toString().split(',');
-   if(parts.size()!=3)return;
-   bool a,b,c;int r=parts[0].toInt(&a),g=parts[1].toInt(&b),bl=parts[2].toInt(&c);
-   if(a&&b&&c&&r>=0&&r<=255&&g>=0&&g<=255&&bl>=0&&bl<=255)palette.setColor(role,QColor(r,g,bl));
-  };
-  read("Colors:Window/BackgroundNormal",QPalette::Window);
-  read("Colors:Window/ForegroundNormal",QPalette::WindowText);
-  read("Colors:View/BackgroundNormal",QPalette::Base);
-  read("Colors:View/BackgroundAlternate",QPalette::AlternateBase);
-  read("Colors:View/ForegroundNormal",QPalette::Text);
-  read("Colors:Button/BackgroundNormal",QPalette::Button);
-  read("Colors:Button/ForegroundNormal",QPalette::ButtonText);
-  read("Colors:Selection/BackgroundNormal",QPalette::Highlight);
-  read("Colors:Selection/ForegroundNormal",QPalette::HighlightedText);
-  read("Colors:View/ForegroundLink",QPalette::Link);
-  if(mode_!="system"){
-   bool dark=mode_=="dark";
-   auto color=[&](QPalette::ColorRole role,const char* night,const char* day){palette.setColor(role,QColor(dark?night:day));};
-   color(QPalette::Window,"#292e34","#f3f4f5");
-   color(QPalette::WindowText,"#bac2cb","#424953");
-   color(QPalette::Base,"#303841","#ffffff");
-   color(QPalette::Text,"#d9dce2","#26282c");
-   color(QPalette::AlternateBase,"#454d57","#e1e4e8");
-   color(QPalette::Highlight,"#526a80","#c1dcf4");
-   color(QPalette::HighlightedText,"#ffffff","#152634");
-   color(QPalette::Button,"#39434d","#e1e7ed");
-   color(QPalette::ButtonText,"#d9dce2","#293644");
-   color(QPalette::Link,"#91b9df","#3573a7");
+  bool colors=false,window=false,foreground=false;
+  QString icons=nativeIcons;
+  if(QFileInfo(path).isReadable()){
+   QSettings settings(path,QSettings::IniFormat);settings.sync();
+   auto read=[&](const QString& key,QPalette::ColorRole role){
+    auto value=settings.value(key);auto parts=value.toStringList();
+    if(parts.size()!=3)parts=value.toString().split(',');
+    if(parts.size()!=3)return false;
+    bool a,b,c;const int r=parts[0].toInt(&a),g=parts[1].toInt(&b),bl=parts[2].toInt(&c);
+    if(!a||!b||!c||r<0||r>255||g<0||g>255||bl<0||bl>255)return false;
+    palette.setColor(role,QColor(r,g,bl));colors=true;return true;
+   };
+   window=read("Colors:Window/BackgroundNormal",QPalette::Window);
+   foreground=read("Colors:Window/ForegroundNormal",QPalette::WindowText);
+   read("Colors:View/BackgroundNormal",QPalette::Base);
+   read("Colors:View/BackgroundAlternate",QPalette::AlternateBase);
+   read("Colors:View/ForegroundNormal",QPalette::Text);
+   read("Colors:Button/BackgroundNormal",QPalette::Button);
+   read("Colors:Button/ForegroundNormal",QPalette::ButtonText);
+   read("Colors:Selection/BackgroundNormal",QPalette::Highlight);
+   read("Colors:Selection/ForegroundNormal",QPalette::HighlightedText);
+   read("Colors:View/ForegroundLink",QPalette::Link);
+   const auto systemIcons=settings.value("Icons/Theme").toString();if(!systemIcons.isEmpty())icons=systemIcons;
   }
-  auto base=palette.color(QPalette::Window),fg=palette.color(QPalette::WindowText);
-  auto blend=[&](int n){return QColor((base.red()*(100-n)+fg.red()*n)/100,(base.green()*(100-n)+fg.green()*n)/100,(base.blue()*(100-n)+fg.blue()*n)/100);};
-  palette.setColor(QPalette::Mid,blend(25));palette.setColor(QPalette::Midlight,blend(12));
-  qApp->setPalette(palette);qApp->setProperty("desktopColorScheme",settings.value("General/ColorScheme").toString());
-  auto icons=settings.value("Icons/Theme").toString();if(mode_!="system")icons=mode_=="dark"?"breeze-dark":"breeze";if(!icons.isEmpty())QIcon::setThemeName(icons);
-  if(QFile::exists(path)&&!watcher.files().contains(path))watcher.addPath(path);
+  // The frost border and subtle hover tones are relative to the actual
+  // system colors, never a guessed fixed palette. If no readable window
+  // roles exist, keep the platform's default derived roles.
+  if(window&&foreground){
+   const auto base=palette.color(QPalette::Window),fg=palette.color(QPalette::WindowText);
+   auto blend=[&](int n){return QColor((base.red()*(100-n)+fg.red()*n)/100,(base.green()*(100-n)+fg.green()*n)/100,(base.blue()*(100-n)+fg.blue()*n)/100);};
+   palette.setColor(QPalette::Mid,blend(25));palette.setColor(QPalette::Midlight,blend(12));
+  }
+  if((colors||applied)&&qApp->palette()!=palette)qApp->setPalette(palette);
+  applied=colors;
+  if(QIcon::themeName()!=icons)QIcon::setThemeName(icons);
+  paths(); // system settings may be atomically replaced
  }
 public:
- QString mode()const{return mode_;}
- void setMode(QString mode){if(mode!="system"&&mode!="dark"&&mode!="light")return;mode_=mode;if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))prefs.setValue("theme",mode);apply();}
- DesktopTheme():native(qApp->palette()){
-  mode_=prefs.value("theme","system").toString();if(mode_!="dark"&&mode_!="light")mode_="system";apply();
-  if(QFile::exists(path)){apply();connect(&watcher,&QFileSystemWatcher::fileChanged,this,[this]{QTimer::singleShot(100,this,[this]{apply();});});}
+ DesktopTheme(){
+  if(!qEnvironmentVariable("QT_QPA_PLATFORMTHEME").isEmpty())return;
+  const auto desktop=qEnvironmentVariable("XDG_CURRENT_DESKTOP").toLower();
+  if(!desktop.isEmpty()&&!desktop.split(':').contains("mywm"))return;
+  dir=QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+  if(dir.isEmpty()||!QFileInfo::exists(dir))return;
+  path=QDir(dir).filePath("kdeglobals");native=qApp->palette();nativeIcons=QIcon::themeName();
+  watcher=std::make_unique<QFileSystemWatcher>();debounce=std::make_unique<QTimer>();debounce->setSingleShot(true);
+  QObject::connect(debounce.get(),&QTimer::timeout,this,[this]{apply();});
+  auto changed=[this]{debounce->start(100);};
+  QObject::connect(watcher.get(),&QFileSystemWatcher::fileChanged,this,changed);
+  QObject::connect(watcher.get(),&QFileSystemWatcher::directoryChanged,this,changed);
+  apply();
  }
 };
