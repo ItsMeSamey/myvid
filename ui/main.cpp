@@ -470,10 +470,12 @@ public:
     // units (DPR cancels), then add() supplies the original filter halo.
     // Both axes can have margins in synthetic/alternate geometry; bound
     // the diagonal as well so no sample can read a stale interior cell.
+    // Added kernel variance is bounded by base (existing 3-cell halo)
+    // plus 1.4 times the outward radius.
     const qreal horizontal=qMax(fitted.left(),viewport.width()-fitted.right());
     const qreal vertical=qMax(fitted.top(),viewport.height()-fitted.bottom());
     const qreal d=std::hypot(horizontal,vertical),side=qMin(fitted.width(),fitted.height());
-    const qreal reach=qMin(.65*d,.30*side)+qMin(.85*d,.35*side);
+    const qreal reach=qMin(.65*d,.30*side)+1.4*qMin(.85*d,.35*side);
     if(fitted.top()>0)add(QRectF(0,0,viewport.width(),fitted.top()+reach));
     if(fitted.bottom()<viewport.height())add(QRectF(0,fitted.bottom()-reach,viewport.width(),viewport.height()-fitted.bottom()+reach));
     if(fitted.left()>0)add(QRectF(0,fitted.top(),fitted.left()+reach,fitted.height()));

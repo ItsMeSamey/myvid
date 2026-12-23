@@ -125,7 +125,10 @@ vec3 diffuseAtlas(vec2 p,vec2 edge){
     vec2 cells=radius/backdropTexel;
     float spread=max(cells.x,cells.y);
     if(spread<=1.0)return softRaw(center);
-    vec2 r=max(cells,vec2(2.0)),z=center/backdropTexel-.5;
+    // Add the outward diffusion variance to the original 3x3 soft
+    // footprint. Replacing that footprint by a small triangular kernel
+    // actually narrows ordinary wide-screen margins.
+    vec2 r=sqrt(vec2(2.6*2.6)+cells*cells*(1.4*1.4)),z=center/backdropTexel-.5;
     ivec2 lo=ivec2(floor(z-r)),hi=ivec2(ceil(z+r));
     vec3 sum=vec3(0);float total=0.;
     for(int y=lo.y;y<=hi.y;y+=2){
@@ -141,7 +144,7 @@ vec3 diffuseAtlas(vec2 p,vec2 edge){
         }
     }
     vec3 blurred=sum/max(total,.00001);
-    return spread<3.?mix(softRaw(center),blurred,smoothstep(1.,3.,spread)):blurred;
+    return spread<2.?mix(softRaw(center),blurred,smoothstep(1.,2.,spread)):blurred;
 }
 vec3 diffuseAmbient(vec2 p,vec2 edge){
     if(ambientGridEnabled!=0)
@@ -152,7 +155,7 @@ vec3 diffuseAmbient(vec2 p,vec2 edge){
     // Normal presentation never selects the overlay-phase texture when
     // an ambient margin exists. Sample raw history with the same 9-fetch
     // budget as the old reference blur, rather than nesting convolutions.
-    radius=max(radius,backdropTexel*1.5);
+    radius=sqrt(radius*radius*1.4*1.4+backdropTexel*backdropTexel*2.25);
     vec3 c=vec3(0);vec2 halfTexel=backdropTexel*.5;
     for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
         vec2 q=clamp(center+vec2(x,y)*radius,halfTexel,1.0-halfTexel);
