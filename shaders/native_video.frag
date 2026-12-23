@@ -16,6 +16,7 @@ uniform vec3 yuvOffset;
 uniform vec3 yuvScale;
 uniform vec4 videoRect; // normalized destination x,y,width,height
 uniform vec4 overlayRect;
+uniform vec4 tooltipRect;
 uniform vec4 stripRect;
 uniform vec2 targetPixels;
 uniform float overlayRadiusPx;
@@ -94,7 +95,8 @@ void main() {
     bool inside=all(equal(p,edge));
     float coverage=0.0;
     if(overlayStrength>0.0) {
-        coverage=max(rectangularCoverage(overlayRect,overlayRadiusPx),
+        coverage=max(max(rectangularCoverage(overlayRect,overlayRadiusPx),
+                         rectangularCoverage(tooltipRect,overlayRadiusPx)),
                      rectangularCoverage(stripRect,0.0))*overlayStrength;
     }
     // Reuse the same tiny-history blur sample for a margin and an overlay.

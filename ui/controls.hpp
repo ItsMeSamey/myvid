@@ -1,6 +1,7 @@
 #pragma once
 #include <QtWidgets>
 #include <QPainterPath>
+#include <functional>
 
 class IconButton final : public QAbstractButton {
  QString glyph;
@@ -35,6 +36,7 @@ protected:
 class Timeline final : public QSlider {
  double duration=0;bool previewing=false;QString cacheHint;
 public:
+ std::function<void(QWidget*,QPoint,const QString&)> hint;
  explicit Timeline(QWidget* parent=nullptr):QSlider(Qt::Horizontal,parent){setRange(0,10000);setFixedHeight(20);setMouseTracking(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);}
  void setDuration(double n){duration=n;}
  void setPreviewing(bool value){
@@ -45,7 +47,7 @@ public:
 protected:
  int at(int x)const{return qBound(0,qRound((x-7.0)*maximum()/qMax(1,width()-14)),maximum());}
  void mousePressEvent(QMouseEvent* e)override{if(e->button()!=Qt::LeftButton)return;setSliderDown(true);setSliderPosition(at(e->position().x()));}
- void mouseMoveEvent(QMouseEvent* e)override{if(isSliderDown())setSliderPosition(at(e->position().x()));QString note;if(duration>0){int sec=int(duration*at(e->position().x())/maximum());note=QString("%1:%2").arg(sec/60).arg(sec%60,2,10,QChar('0'));}if(!cacheHint.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+cacheHint;if(!note.isEmpty())QToolTip::showText(e->globalPosition().toPoint(),note,this);}
+ void mouseMoveEvent(QMouseEvent* e)override{if(isSliderDown())setSliderPosition(at(e->position().x()));QString note;if(duration>0){int sec=int(duration*at(e->position().x())/maximum());note=QString("%1:%2").arg(sec/60).arg(sec%60,2,10,QChar('0'));}if(!cacheHint.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+cacheHint;if(hint)hint(this,e->globalPosition().toPoint(),note);}
  void mouseReleaseEvent(QMouseEvent* e)override{if(e->button()==Qt::LeftButton&&isSliderDown()){setSliderPosition(at(e->position().x()));setSliderDown(false);}}
  void paintEvent(QPaintEvent*)override{
   QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);

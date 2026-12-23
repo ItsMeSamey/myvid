@@ -27,8 +27,10 @@ pub struct FrameQueue {
     dequeued: u64,
     invalidated: u64,
     one_frame_probe: bool,
+    waker: Option<std::os::unix::net::UnixStream>,
 }
 impl FrameQueue {
+    pub(crate) fn set_waker(&mut self, writer: Option<std::os::unix::net::UnixStream>) { self.waker=writer; }
     pub fn take(&mut self) -> Option<PresentedFrame> {
         let frame = self.due.pop_front()?;
         self.dequeued = self.dequeued.saturating_add(1);
@@ -54,6 +56,9 @@ impl FrameQueue {
             None
         };
         self.due.push_back(frame);
+        // A demux read later in this pump may block. Notify the display at
+        // publication, not after unrelated network or audio work finishes.
+        if let Some(writer)=self.waker.as_mut(){crate::signal_readiness(writer);}
         dropped
     }
 }
@@ -92,8 +97,10 @@ struct Video {
     hw_memory: Option<HwMemoryProfile>,
     corruption: VideoCorruption,
     next: Option<(ffmpeg::frame::Video, f64)>,
+    receive_scratch: Option<ffmpeg::frame::Video>,
     rate: f64,
     next_pts: f64,
+    last_due_pts: Option<f64>,
     sealed: bool,
     drained: bool,
 }
@@ -328,7 +335,9 @@ impl Video {
             hw_memory: HwMemoryProfile::from_env(),
             corruption: VideoCorruption::default(),
             next: None,
+            receive_scratch: None,
             next_pts: 0.0,
+            last_due_pts: None,
             sealed: false,
             drained: false,
             rate: if rate.is_finite() && rate > 0.0 {
@@ -371,7 +380,7 @@ impl Video {
         if self.next.is_some() || self.drained {
             return Ok(false);
         }
-        let mut frame = ffmpeg::frame::Video::empty();
+        let mut frame = self.receive_scratch.take().unwrap_or_else(ffmpeg::frame::Video::empty);
         match self.decoder.receive_frame(&mut frame) {
             Ok(()) => {
                 self.corruption.consecutive = 0;
@@ -396,7 +405,10 @@ impl Video {
                 self.drained = true;
                 Ok(false)
             }
-            Err(e) if decoder_empty(e) => Ok(false),
+            Err(e) if decoder_empty(e) => {
+                unsafe { ffmpeg::ffi::av_frame_unref(frame.as_mut_ptr()); }
+                self.receive_scratch=Some(frame);Ok(false)
+            },
             Err(e) => self.corruption.recover(e).map(|()| false),
         }
     }
@@ -533,7 +545,7 @@ impl Audio {
         at: f64,
         lead: f64,
         speed: f64,
-        measure_clock: bool,
+        _measure_clock: bool,
     ) -> Result<Option<(u64, u64)>, ffmpeg::Error> {
         let Some((_, pts)) = self.next.as_ref() else {
             return Ok(None);
@@ -569,9 +581,10 @@ impl Audio {
                 self.audio_not_writable_since = None;
                 let played = (n / 8) as u64;
                 let end = *pts + played as f64 * speed / 48_000.0;
-                if measure_clock {
-                    self.last_write = Some((now, end));
-                }
+                // Track the accepted media horizon even when expensive Pulse
+                // latency diagnostics are disabled. A stalled demux must not
+                // run the video clock ahead of audio that has actually arrived.
+                self.last_write = Some((now, end));
                 *pts = end;
                 range.start += n;
                 if range.is_empty() {
@@ -1058,6 +1071,9 @@ pub struct Playback {
     late_frames: Loss,
     overwritten_frames: Loss,
     send_time: WorkTime,
+    read_time: WorkTime,
+    rebuffer_events: u64,
+    rebuffer_wall_ms: f64,
     receive_time: WorkTime,
     audio_frames: u64,
     decoded_audio_frames: u64,
@@ -1149,6 +1165,9 @@ impl Playback {
             late_frames: Loss::default(),
             overwritten_frames: Loss::default(),
             send_time: WorkTime::default(),
+            read_time: WorkTime::default(),
+            rebuffer_events: 0,
+            rebuffer_wall_ms: 0.0,
             receive_time: WorkTime::default(),
             audio_frames: 0,
             decoded_audio_frames: 0,
@@ -1313,6 +1332,8 @@ impl Playback {
                 self.late_frames = Loss::default();
                 self.overwritten_frames = Loss::default();
                 self.send_time = WorkTime::default();
+                self.read_time = WorkTime::default();
+                self.rebuffer_events=0;self.rebuffer_wall_ms=0.0;
                 self.receive_time = WorkTime::default();
                 if let Ok(mut frames) = self.frames.lock() {
                     frames.dequeued = 0;
@@ -1535,6 +1556,7 @@ impl Playback {
             v.corruption.consecutive = 0;
             v.next = None;
             v.next_pts = at;
+            v.last_due_pts = None;
             v.sealed = false;
             v.drained = false;
         }
@@ -2042,8 +2064,8 @@ impl Playback {
         }
         let seeking = self.active_seek;
         let warming = self.preroll.is_some() || seeking.is_some();
-        let position = self.position();
-        let overwrite_clock = if !warming
+        let mut position = self.position();
+        let mut overwrite_clock = if !warming
             && !self.paused
             && !self.visible_renderer.load(Ordering::Acquire)
             && self
@@ -2140,6 +2162,7 @@ impl Playback {
                         {
                             if let Ok(mut out) = self.frames.lock() {
                                 let (frame, pts) = v.next.take().unwrap();
+                                v.last_due_pts=Some(pts);
                                 if let Some(evicted) = out.submit(PresentedFrame {
                                     epoch: self.present_epoch,
                                     pts,
@@ -2198,6 +2221,7 @@ impl Playback {
                             let late = overwrite_clock - pts > (2.0 / v.rate).clamp(0.024, 0.080);
                             if !out.full() || late {
                                 let (frame, pts) = v.next.take().unwrap();
+                                v.last_due_pts=Some(pts);
                                 if let Some(evicted) = out.submit(PresentedFrame {
                                     epoch: self.present_epoch,
                                     pts,
@@ -2314,10 +2338,9 @@ impl Playback {
                         file.deferred_audio_bytes -= bytes;
                         activity = true;
                     }
-                    if activity {
-                        continue;
-                    }
-                    break;
+                    // A future audio packet must not prevent demuxing due
+                    // video packets. Retain FIFO order and enforce its cap
+                    // when admitting a later audio packet below.
                 }
             }
             if let Some(s) = file.external_subtitle.as_mut() {
@@ -2376,9 +2399,39 @@ impl Playback {
                     }
                 }
             }
-            if file.pending.is_none() && !file.eof {
+            // Do not read ahead into a blocking origin while both tracks
+            // already have work to drain. The compressed FIFO is to escape
+            // interleave head-of-line blocking, not a second read-ahead cache.
+            let video_ready=file.video.as_ref().is_none_or(|v|v.drained||v.next.is_some()||!file.deferred_video.is_empty());
+            let audio_ready=file.audio.as_ref().is_none_or(|a|a.drained||a.next.is_some()||!file.deferred_audio.is_empty()
+                ||a.last_write.is_some_and(|(_,end)|end>=position-audio_delay+0.025*speed));
+            if file.pending.is_none() && !file.eof && (warming||!video_ready||!audio_ready) {
                 let mut packet = ffmpeg::Packet::empty();
+                let before=Instant::now();
                 let (read, interrupted) = read_pack(&mut packet, &mut file.input, &self.seek_control);
+                self.read_time.record(before);
+                if !interrupted && !warming && !self.paused && !file.regular_local && file.duration>0.0 && before.elapsed()>=Duration::from_millis(50) {
+                    // A VOD transport cannot deliver frames while blocked. Let
+                    // already-accepted audio/video finish, then stop advancing
+                    // the clock until the next data arrives. Never chase time
+                    // that the origin could not supply (especially at 2x+).
+                    let video_end=file.video.as_ref().filter(|v|!v.attached_picture)
+                        .and_then(|v|v.last_due_pts.map(|p|p+1.0/v.rate));
+                    let audio_end=file.external_audio.as_ref().map(|a|&a.track).or(file.audio.as_ref())
+                        .and_then(|a|a.last_write.map(|(_,p)|p+audio_delay));
+                    if let Some(horizon)=video_end.into_iter().chain(audio_end).reduce(f64::max) {
+                        let now=Instant::now();
+                        let at_read=self.anchor.1+before.saturating_duration_since(self.anchor.0).as_secs_f64()*speed;
+                        let after=self.anchor.1+now.saturating_duration_since(self.anchor.0).as_secs_f64()*speed;
+                        let resume=at_read.max(horizon).min(after);
+                        let lost_wall=(after-resume)/speed;
+                        if lost_wall>=0.050 {
+                            self.anchor=(now,resume);position=resume;overwrite_clock=resume;
+                            self.rebuffer_events=self.rebuffer_events.saturating_add(1);
+                            self.rebuffer_wall_ms+=lost_wall*1000.0;
+                        }
+                    }
+                }
                 if interrupted {
                     self.pause_read_cut = Some(position);
                     self.network_pause_interrupts = self.network_pause_interrupts.saturating_add(1);
@@ -2401,7 +2454,7 @@ impl Playback {
                 if file.deferred_video.is_empty() {
                     if let Some(v) = file.video.as_mut() { v.finish_packets()?; }
                 }
-                if !warming {
+                if !warming && file.deferred_audio.is_empty() {
                     if let Some(a) = file.audio.as_mut() {
                         a.finish_packets()?;
                     }
@@ -2453,7 +2506,8 @@ impl Playback {
                     }
                 }
                 let is_video=file.video.as_ref().is_some_and(|v|v.stream==stream);
-                let queue_video=file.hls_interleave&&!warming&&file.audio.is_some()&&is_video;
+                let queue_video=!warming&&file.audio.is_some()&&is_video;
+                let queue_audio=!warming&&file.video.is_some()&&file.audio.as_ref().is_some_and(|a|a.stream==stream);
                 let blocked = if let Some(v) = file.video.as_mut().filter(|v| v.stream == stream) {
                     if v.next.is_some() || !file.deferred_video.is_empty() {
                         true
@@ -2482,7 +2536,7 @@ impl Playback {
                         }
                     }
                 } else if let Some(a) = file.audio.as_mut().filter(|a| a.stream == stream) {
-                    if a.next.is_some() {
+                    if a.next.is_some() || !file.deferred_audio.is_empty() {
                         true
                     } else {
                         match a.decoder.send_packet(&packet) {
@@ -2517,6 +2571,12 @@ impl Playback {
                             file.deferred_video_peak_bytes=file.deferred_video_peak_bytes.max(file.deferred_video_bytes);
                             file.deferred_video_peak_packets=file.deferred_video_peak_packets.max(file.deferred_video.len());
                             activity=true;
+                        }else{file.pending=Some(packet);}
+                    }else if queue_audio {
+                        let bytes=packet_retained_bytes(&packet);
+                        if file.deferred_audio.len()<PREROLL_PACKET_COUNT
+                            && bytes<=PREROLL_PACKET_BYTES.saturating_sub(file.deferred_audio_bytes) {
+                            file.deferred_audio_bytes+=bytes;file.deferred_audio.push_back((packet,bytes));activity=true;
                         }else{file.pending=Some(packet);}
                     }else{file.pending=Some(packet);}
                 } else {
@@ -2618,7 +2678,7 @@ impl Playback {
     // observation without moving a frame or granting a new renderer epoch.
     pub(crate) fn display_activity(&self) -> (u64, u64, u64) {
         (
-            self.frame_id,
+            0, // Frames wake the display immediately through the queue.
             self.shown_bitmap,
             self.present_revision.load(Ordering::Acquire),
         )
@@ -2776,6 +2836,8 @@ impl Playback {
             p.insert("seek-nonref-prefix-packets".into(), self.seek_nonref_prefix_packets.to_string());
         }
         p.insert("network-pause-interrupts".into(), self.network_pause_interrupts.to_string());
+        p.insert("rebuffer-events".into(),self.rebuffer_events.to_string());
+        p.insert("rebuffer-wall-ms".into(),self.rebuffer_wall_ms.to_string());
         let probe = &self.audio_clock_probe;
         if probe.enabled {
             p.insert("audio-clock-samples".into(), probe.samples.to_string());
@@ -2811,7 +2873,7 @@ impl Playback {
                 p.insert(format!("last-{kind}-video-pts"), pts.to_string());
             }
         }
-        for (kind, work) in [("send", &self.send_time), ("receive", &self.receive_time)] {
+        for (kind, work) in [("send", &self.send_time), ("receive", &self.receive_time),("read",&self.read_time)] {
             p.insert(format!("video-{kind}-total-us"), work.total_us.to_string());
             p.insert(format!("video-{kind}-max-us"), work.max_us.to_string());
         }
@@ -2851,7 +2913,13 @@ impl Playback {
         if let Some(f) = self.file.as_ref() {
             p.insert("duration".into(), f.duration.to_string());
             p.insert("media-title".into(), f.title.clone());
+            if let Some(v)=f.video.as_ref(){p.insert("video-fps".into(),v.rate.to_string());}
             p.insert("track-list/count".into(), f.tracks.len().to_string());
+            if self.buffer_diagnostics {
+                p.insert("video-compressed-queued-bytes".into(),f.deferred_video_bytes.to_string());
+                p.insert("audio-compressed-queued-bytes".into(),f.deferred_audio_bytes.to_string());
+                p.insert("video-compressed-queued-count".into(),f.deferred_video.len().to_string());
+            }
             if f.hls_interleave {
                 p.insert("hls-video-queue-peak-bytes".into(),f.deferred_video_peak_bytes.to_string());
                 p.insert("hls-video-queue-peak-packets".into(),f.deferred_video_peak_packets.to_string());

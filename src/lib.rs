@@ -125,6 +125,7 @@ pub extern "C" fn my_new() -> *mut c_void {
     // This readiness belongs to Window, not to the optionally hidden Video.
     let (idle_ui_events, mut idle_ui_waker) = readiness_pair();
     let frames: Frames = Default::default();
+    if let Ok(mut queue)=frames.lock(){queue.set_waker(display_waker.as_ref().and_then(|w|w.try_clone().ok()));}
     let bitmaps: Bitmaps = Default::default();
     let out_bitmaps = bitmaps.clone();
     let present_revision = Arc::new(AtomicU64::new(0));
