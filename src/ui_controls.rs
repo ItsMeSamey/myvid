@@ -11,6 +11,13 @@ use std::ffi::c_void;
 const INTENT_NS: u64 = 300_000_000;
 const MIN_SPEED: i32 = 3;
 const MAX_SPEED: i32 = 40;
+const MIN_VOLUME: i32 = 0;
+const MAX_VOLUME: i32 = 200;
+const DIRTY_SPEED: u8 = 1;
+const DIRTY_VOLUME: u8 = 2;
+// Fixed point: 120 units/percentage point, 5/detent (120 angle units);
+// pixel-only drivers keep a smooth 1% per 20 px. No floating rounding drift.
+const WHEEL_SCALE: i64 = 120;
 const HIDE_MS: i32 = 3000;
 const SHOW: u8 = 1;
 const HIDE: u8 = 2;
@@ -53,12 +60,13 @@ impl Intent {
 struct Controls {
     hover: bool,
     alt_tap: bool,
-    wheel: f64,
+    wheel_units: i64,
     pause: Intent,
     mute: Intent,
-    volume: Intent,
-    audio_speed: i32,
-    video_speed: i32,
+    rate: i32,
+    volume: i32,
+    saved_rate: i32,
+    saved_volume: i32,
     audio_only: bool,
     source_serial: u64,
     speed_retries: u8,
@@ -68,12 +76,13 @@ impl Default for Controls {
         Self {
             hover: false,
             alt_tap: false,
-            wheel: 0.,
+            wheel_units: 0,
             pause: Intent::default(),
             mute: Intent::default(),
-            volume: Intent::default(),
-            audio_speed: 10,
-            video_speed: 10,
+            rate: 10,
+            volume: 100,
+            saved_rate: 10,
+            saved_volume: 100,
             audio_only: false,
             source_serial: 0,
             speed_retries: 0,
@@ -136,15 +145,33 @@ impl Controls {
     ) -> bool {
         known && !over_bar && lower && ((movement && moved) || activation)
     }
-    fn wheel(&mut self, angle_y: i32, pixel_y: i32, angle_null: bool, scroll_lines: i32) -> i32 {
-        let lines = if angle_null {
-            f64::from(pixel_y) / 20.
+    fn wheel(&mut self, angle_y: i32, pixel_y: i32, angle_null: bool, _scroll_lines: i32) -> i32 {
+        // Prefer actual vertical angle events to pixel estimates. A
+        // horizontal-only angle event must not consume a vertical wheel
+        // fallback; angle_null describes the whole native angle vector.
+        let units = if angle_y != 0 {
+            i64::from(angle_y) * 5
+        } else if angle_null {
+            i64::from(pixel_y) * 6
         } else {
-            f64::from(angle_y) / 120. * f64::from(scroll_lines.max(0))
+            0
         };
-        let total = (self.wheel + lines).clamp(-200., 200.);
-        let delta = total.trunc() as i32;
-        self.wheel = total - f64::from(delta);
+        if units == 0 {
+            return 0;
+        }
+        let total = self.wheel_units + units;
+        let whole = total / WHEEL_SCALE;
+        let delta = whole.clamp(
+            i64::from(MIN_VOLUME - self.volume),
+            i64::from(MAX_VOLUME - self.volume),
+        ) as i32;
+        self.wheel_units = total % WHEEL_SCALE;
+        // Discard unapplied outward motion at either endpoint: reversing
+        // direction must immediately respond, not repay hidden overscroll.
+        let next = self.volume + delta;
+        if (next == MAX_VOLUME && total > 0) || (next == MIN_VOLUME && total < 0) {
+            self.wheel_units = 0;
+        }
         delta
     }
     fn alt(&mut self, alt: bool, press: bool, repeat: bool) -> u8 {
@@ -168,7 +195,6 @@ impl Controls {
         match which {
             0 => Some(&mut self.pause),
             1 => Some(&mut self.mute),
-            2 => Some(&mut self.volume),
             _ => None,
         }
     }
@@ -176,7 +202,7 @@ impl Controls {
         match which {
             0 => self.pause.value(backend, now),
             1 => self.mute.value(backend, now),
-            2 => self.volume.value(backend, now),
+            2 => self.volume,
             _ => backend,
         }
     }
@@ -184,6 +210,7 @@ impl Controls {
         match which {
             0 => self.pause.immediate(backend, now),
             1 => self.mute.immediate(backend, now),
+            2 => self.volume,
             _ => backend,
         }
     }
@@ -196,23 +223,49 @@ impl Controls {
         self.intent(which)
             .map_or(i32::from(backend), |intent| intent.offer(value, now))
     }
-    fn speed(&self, audio: bool) -> i32 {
-        if audio {
-            self.audio_speed
-        } else {
-            self.video_speed
+    fn speed(&self, _audio: bool) -> i32 {
+        self.rate
+    }
+    fn set_speed(&mut self, _audio: bool, rate: i32) -> bool {
+        let rate = rate.clamp(MIN_SPEED, MAX_SPEED);
+        let changed = self.rate != rate;
+        self.rate = rate;
+        changed
+    }
+    fn set_volume(&mut self, volume: i32) -> i32 {
+        self.volume = volume.clamp(MIN_VOLUME, MAX_VOLUME);
+        if (self.volume == MAX_VOLUME && self.wheel_units > 0)
+            || (self.volume == MIN_VOLUME && self.wheel_units < 0)
+        {
+            self.wheel_units = 0;
+        }
+        self.volume
+    }
+    fn init_prefs(&mut self, rate: i32, volume: i32) {
+        self.set_speed(false, rate);
+        self.set_volume(volume);
+        self.saved_rate = self.rate;
+        self.saved_volume = self.volume;
+        self.wheel_units = 0;
+    }
+    fn prefs(&self) -> ControlPrefs {
+        ControlPrefs {
+            speed: self.rate,
+            volume: self.volume,
+            dirty: u8::from(self.rate != self.saved_rate) * DIRTY_SPEED
+                | u8::from(self.volume != self.saved_volume) * DIRTY_VOLUME,
+            reserved: [0; 3],
         }
     }
-    fn set_speed(&mut self, audio: bool, rate: i32) -> bool {
-        let rate = rate.clamp(MIN_SPEED, MAX_SPEED);
-        let value = if audio {
-            &mut self.audio_speed
-        } else {
-            &mut self.video_speed
-        };
-        let changed = *value != rate;
-        *value = rate;
-        changed
+    fn committed(&mut self, speed: i32, volume: i32, mask: u8) {
+        // The caller acknowledges the exact values successfully persisted,
+        // not whichever newer values happen to exist when completion lands.
+        if mask & DIRTY_SPEED != 0 {
+            self.saved_rate = speed.clamp(MIN_SPEED, MAX_SPEED);
+        }
+        if mask & DIRTY_VOLUME != 0 {
+            self.saved_volume = volume.clamp(MIN_VOLUME, MAX_VOLUME);
+        }
     }
     fn media(&mut self, serial: u64, moving: bool) -> bool {
         if serial == 0 {
@@ -360,9 +413,49 @@ pub unsafe extern "C" fn my_ui_controls_toggle(
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn my_ui_controls_volume(p: *mut c_void, value: i32, now: u64) -> i32 {
-    let value = value.clamp(0, 200);
-    unsafe { state(p) }.map_or(value, |s| s.volume.offer(value, now))
+pub unsafe extern "C" fn my_ui_controls_volume(p: *mut c_void, value: i32, _now: u64) -> i32 {
+    let value = value.clamp(MIN_VOLUME, MAX_VOLUME);
+    unsafe { state(p) }.map_or(value, |s| s.set_volume(value))
+}
+/// Values only, no borrowed pointers; Qt is responsible for the physical
+/// settings write and acknowledges only successfully persisted dirty fields.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlPrefs {
+    pub speed: i32,
+    pub volume: i32,
+    pub dirty: u8,
+    pub reserved: [u8; 3],
+}
+const _: () = assert!(std::mem::size_of::<ControlPrefs>() == 12);
+#[no_mangle]
+pub unsafe extern "C" fn my_ui_controls_prefs_init(p: *mut c_void, speed: i32, volume: i32) {
+    if let Some(s) = unsafe { state(p) } {
+        s.init_prefs(speed, volume);
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn my_ui_controls_prefs(p: *mut c_void) -> ControlPrefs {
+    unsafe { state(p) }.map_or(
+        ControlPrefs {
+            speed: 10,
+            volume: 100,
+            dirty: 0,
+            reserved: [0; 3],
+        },
+        |s| s.prefs(),
+    )
+}
+#[no_mangle]
+pub unsafe extern "C" fn my_ui_controls_prefs_committed(
+    p: *mut c_void,
+    speed: i32,
+    volume: i32,
+    mask: u8,
+) {
+    if let Some(s) = unsafe { state(p) } {
+        s.committed(speed, volume, mask);
+    }
 }
 #[repr(C)]
 pub struct ControlView {
@@ -384,8 +477,8 @@ pub unsafe extern "C" fn my_ui_controls_view(p: *mut c_void) -> ControlView {
         reserved: [0; 2],
     };
     unsafe { state(p) }.map_or(default, |s| ControlView {
-        audio_speed: s.audio_speed,
-        video_speed: s.video_speed,
+        audio_speed: s.rate,
+        video_speed: s.rate,
         current_speed: s.speed(s.audio_only),
         audio_only: u8::from(s.audio_only),
         hovered: u8::from(s.hover),
@@ -431,7 +524,7 @@ mod tests {
                     v.audio_only,
                     v.hovered
                 ),
-                (22, 10, 22, 1, 1)
+                (22, 22, 22, 1, 1)
             );
             my_ui_controls_drop(p);
             assert_eq!(my_ui_controls_view(std::ptr::null_mut()).current_speed, 10);
@@ -511,21 +604,41 @@ mod tests {
         assert_eq!(s.toggle(1, false, 30), 1);
         assert_eq!(s.project(0, 1, 30), 0);
         assert_eq!(s.project(1, 0, 30), 1);
-        s.volume.offer(200, 40);
+        s.set_volume(200);
         assert_eq!(s.project(2, 5, 40 + INTENT_NS), 200);
-        assert_eq!(s.project(2, 5, 41 + INTENT_NS), 5);
+        assert_eq!(s.project(2, 5, 41 + INTENT_NS), 200);
+        assert_eq!(s.immediate(2, 5, u64::MAX), 200);
+        assert_eq!(s.prefs().dirty, DIRTY_VOLUME);
         assert_eq!(s.project(1, 0, 31 + INTENT_NS), 0);
     }
     #[test]
     fn wheel_and_alt_are_bounded() {
         let mut s = Controls::default();
+        // Native text setting must not alter media wheel semantics.
+        for lines in [0, 1, 3, 5, 7, i32::MAX] {
+            assert_eq!(s.wheel(120, 0, false, lines), 5);
+            assert_eq!(s.wheel(-120, 0, false, lines), -5);
+        }
+        assert_eq!(s.wheel(240, 1000, false, 7), 10); // no double count
+        assert_eq!(s.wheel(0, 100, false, 7), 0); // horizontal angle only
         for _ in 0..6 {
-            assert_eq!(s.wheel(0, 3, true, 3), 0)
+            assert_eq!(s.wheel(0, 3, true, 3), 0);
         }
         assert_eq!(s.wheel(0, 3, true, 3), 1);
-        assert_eq!(s.wheel(240, 0, false, 3), 6);
-        assert_eq!(s.wheel(i32::MAX, 0, false, i32::MAX), 200);
-        assert_eq!(s.wheel(i32::MIN, 0, false, i32::MAX), -200);
+        assert_eq!(s.wheel(0, -1, true, 3), 0); // cancel residual
+        assert_eq!(s.wheel(12, 0, false, 3), 0);
+        assert_eq!(s.wheel(0, 10, true, 3), 1); // mixed half-percent events
+        assert_eq!(s.wheel(-6, 0, false, 3), 0);
+        assert_eq!(s.wheel(-18, 0, false, 3), -1);
+        assert_eq!(s.wheel(i32::MAX, 0, false, 0), 100);
+        s.set_volume(200);
+        assert_eq!(s.wheel(12, 0, false, 0), 0);
+        assert_eq!(s.wheel(i32::MAX, 0, false, 0), 0);
+        assert_eq!(s.wheel(-24, 0, false, 0), -1);
+        assert_eq!(s.wheel(i32::MIN, 0, false, 0), -200);
+        s.set_volume(0);
+        assert_eq!(s.wheel(-12, 0, false, 0), 0);
+        assert_eq!(s.wheel(24, 0, false, 0), 1);
         assert_eq!(s.alt(true, true, false), 1);
         assert_eq!(s.alt(false, true, false), 0);
         assert_eq!(s.alt(true, false, false), 1);
@@ -541,6 +654,7 @@ mod tests {
         assert!(!s.set_speed(false, 40));
         assert!(s.set_speed(true, 1));
         assert_eq!(s.speed(true), 3);
+        assert_eq!(s.speed(false), 3);
         assert!(s.media(1, true));
         assert!(!s.media(1, true));
         assert!(s.media(2, true));
@@ -553,5 +667,97 @@ mod tests {
         s.speed_retries = 2;
         assert_eq!(s.retry(0.3), 0);
         assert_eq!(s.retry(1.), 0);
+    }
+    #[test]
+    fn persisted_controls_change_only_at_explicit_user_intent() {
+        let mut s = Controls::default();
+        s.init_prefs(22, 73);
+        assert_eq!(
+            s.prefs(),
+            ControlPrefs {
+                speed: 22,
+                volume: 73,
+                dirty: 0,
+                reserved: [0; 3]
+            }
+        );
+        for (serial, moving) in [(1, true), (1, false), (2, false), (3, true), (0, false)] {
+            s.media(serial, moving);
+            assert_eq!(s.speed(moving), 22);
+            assert_eq!(s.project(2, 0, u64::MAX), 73);
+            assert_eq!(s.prefs().dirty, 0);
+        }
+        assert_eq!(s.toggle(1, false, 10), 1); // mute does not rewrite volume
+        assert_eq!(s.prefs().dirty, 0);
+        assert!(!s.set_speed(false, 22));
+        s.set_volume(73);
+        assert_eq!(s.prefs().dirty, 0);
+        s.set_speed(true, 23);
+        s.set_volume(75);
+        assert_eq!(s.prefs().dirty, DIRTY_SPEED | DIRTY_VOLUME);
+        s.set_speed(false, 22);
+        s.set_volume(73);
+        assert_eq!(s.prefs().dirty, 0); // A->B->A before debounce: no write
+        s.set_speed(false, 25);
+        s.set_volume(80);
+        let queued = s.prefs();
+        s.set_speed(true, 26);
+        s.committed(queued.speed, queued.volume, queued.dirty);
+        assert_eq!(s.prefs().dirty, DIRTY_SPEED); // stale write receipt
+        let final_state = s.prefs();
+        s.committed(final_state.speed, final_state.volume, final_state.dirty);
+        assert_eq!(s.prefs().dirty, 0);
+        let mut reopened = Controls::default();
+        reopened.init_prefs(final_state.speed, final_state.volume);
+        assert_eq!(reopened.prefs(), s.prefs());
+        reopened.init_prefs(i32::MAX, i32::MIN);
+        assert_eq!(
+            (
+                reopened.speed(true),
+                reopened.volume,
+                reopened.prefs().dirty
+            ),
+            (MAX_SPEED, MIN_VOLUME, 0)
+        );
+        reopened.set_volume(i32::MAX);
+        assert_eq!(reopened.volume, MAX_VOLUME);
+        assert_eq!(reopened.prefs().dirty, DIRTY_VOLUME);
+    }
+    #[test]
+    fn prefs_ffi_stable_and_null_safe() {
+        unsafe {
+            let p = my_ui_controls_new();
+            my_ui_controls_prefs_init(p, 18, 42);
+            assert_eq!(
+                my_ui_controls_prefs(p),
+                ControlPrefs {
+                    speed: 18,
+                    volume: 42,
+                    dirty: 0,
+                    reserved: [0; 3]
+                }
+            );
+            assert_eq!(my_ui_controls_volume(p, 99, 0), 99);
+            assert_eq!(my_ui_controls_set_speed(p, 1, 20), 1);
+            let v = my_ui_controls_prefs(p);
+            assert_eq!(v.dirty, 3);
+            my_ui_controls_prefs_committed(p, v.speed, v.volume, DIRTY_SPEED);
+            assert_eq!(my_ui_controls_prefs(p).dirty, DIRTY_VOLUME);
+            my_ui_controls_prefs_committed(p, v.speed, v.volume, DIRTY_VOLUME);
+            assert_eq!(my_ui_controls_prefs(p).dirty, 0);
+            my_ui_controls_drop(p);
+            let null = std::ptr::null_mut();
+            my_ui_controls_prefs_init(null, 20, 50);
+            my_ui_controls_prefs_committed(null, 20, 50, 3);
+            assert_eq!(
+                my_ui_controls_prefs(null),
+                ControlPrefs {
+                    speed: 10,
+                    volume: 100,
+                    dirty: 0,
+                    reserved: [0; 3]
+                }
+            );
+        }
     }
 }
