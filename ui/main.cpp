@@ -3880,7 +3880,7 @@ int main(int argc,char** argv){
  if(argc==2&&std::strcmp(argv[1],"--version")==0){
   std::puts("myvid " MYVID_BUILD_VERSION);return 0;
  }
- qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&(qEnvironmentVariable("MYVID_PREFS_TEST")=="write"||qEnvironmentVariable("MYVID_PREFS_TEST")=="read"))qunsetenv("MYVID_TEST_NO_PREFS");else qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
+ qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&(qEnvironmentVariable("MYVID_PREFS_TEST")=="write"||qEnvironmentVariable("MYVID_PREFS_TEST")=="read"||qEnvironmentVariable("MYVID_SUBTITLE_OUTLINE_PREFS_TEST")=="1"))qunsetenv("MYVID_TEST_NO_PREFS");else qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
  const auto arguments=app.arguments().mid(1);
  if(!arguments.isEmpty()&&std::all_of(arguments.begin(),arguments.end(),[](const QString& v){auto scheme=QUrl(v).scheme();return scheme=="http"||scheme=="https";})){
   auto bus=QDBusConnection::sessionBus();
