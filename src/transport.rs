@@ -951,6 +951,15 @@ mod tests {
                 assert!(Instant::now()<until,"initial single origin did not reach fixture frontier");
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // RAM admission intentionally precedes frontier publication.
+            // The first read can consume its final in-flight IO_BLOCK before
+            // the writer publishes the matching frontier; its conservative
+            // sequential demand is reconciled by the next cached read.
+            // Establish the exact intended high-water mark deterministically
+            // from the now-published cache before testing the warm rewind.
+            read(8*mib-4096,8*mib);
+            assert_eq!(cache.endpoint.state.0.lock().unwrap().demand,8*mib);
+            assert_eq!(coherent_cache_stats(&cache).cursor,8*mib);
             // Finish an actual finite warm backwards read before releasing
             // the original origin, so the old 8MiB high-water mark is stale.
             read(4*mib-4096,4*mib);
