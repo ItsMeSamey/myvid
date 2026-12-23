@@ -843,19 +843,19 @@ impl Subtitle {
         }
         Ok(false)
     }
-    fn projected(&mut self, time: f64) -> (String, Option<Arc<BitmapCue>>) {
-        while self.cues.front().is_some_and(|cue| cue.until < time - 2.0) {
-            self.drop_front();
-        }
+    fn prune(&mut self,position:f64,projected:f64) {
+        // Preserve a bounded history for reversible live timing adjustment.
+        // Negative delay must never prune cues based on a future clock.
+        let cutoff=position.min(projected)-30.0;
+        while self.cues.front().is_some_and(|cue|cue.until<cutoff){self.drop_front();}
+    }
+    fn projected(&self, time: f64) -> (String, Option<Arc<BitmapCue>>) {
         let current = |cue: &&Cue| cue.at <= time && time < cue.until;
-        let text = self
-            .cues
-            .iter()
-            .filter(current)
-            .map(|c| c.text.as_str())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text=String::new();
+        for cue in self.cues.iter().filter(current).filter(|c|!c.text.is_empty()){
+            if !text.is_empty(){text.push('\n');}
+            text.push_str(&cue.text);
+        }
         let bitmap = self
             .cues
             .iter()
@@ -1758,6 +1758,8 @@ impl Playback {
         }
         if kind == ffmpeg::media::Type::Subtitle {
             self.subtitle_warning.clear();
+            self.subtitle.clear();
+            self.publish_bitmap(None);
         }
         self.controls.insert(key.into(), id.into());
         if position > 0.05 && id != "no" {
@@ -1952,6 +1954,19 @@ impl Playback {
                     if self.file.is_some() {
                         let _ = self.seek(now);
                     }
+                }
+                "sub-delay" | "sub-visibility" => {
+                    if b=="sub-delay" && !c.parse::<f64>().is_ok_and(|v|v.is_finite()) {
+                        return Err(ffmpeg::Error::InvalidData);
+                    }
+                    self.controls.insert(b.into(),c.into());
+                    let at=self.position()-self.num("sub-delay",0.0);
+                    let visible=self.controls.get("sub-visibility").is_none_or(|v|v!="no");
+                    let (text,bitmap)=self.file.as_ref().filter(|_|visible).map_or((String::new(),None),|f|{
+                        f.external_subtitle.as_ref().map(|s|&s.track).or(f.subtitle.as_ref())
+                            .map_or((String::new(),None),|s|s.projected(at))
+                    });
+                    self.subtitle=text;self.publish_bitmap(bitmap);
                 }
                 _ => {
                     self.controls.insert(b.into(), c.into());
@@ -2638,6 +2653,9 @@ impl Playback {
             speed,
             audio_delay,
         );
+        if let Some(track)=file.external_subtitle.as_mut().map(|s|&mut s.track).or(file.subtitle.as_mut()){
+            if !self.paused {track.prune(position,sub_position);}
+        }
         let (text, bitmap) = if self
             .controls
             .get("sub-visibility")

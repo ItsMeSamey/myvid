@@ -392,6 +392,23 @@ fn external_audio_and_caption_are_selected_and_consumed() {
             track["id"].as_u64() == Some(id) && track["type"] == kind && track["external"] == true
         }));
     }
+    player.command("set","pause","yes");
+    let paused=player.wait("paused existing subtitle cue",|s|prop(s,"pause")=="yes"&&prop(s,"sub-text").contains("controller subtitle sentinel"));
+    let at=prop(&paused,"time-pos").parse::<f64>().unwrap();
+    let frames=count(&paused,"decoded-video-frames");
+    for delay in ["-60","0","60","0"] {
+        player.command("set","sub-delay",delay);
+        let changed=player.wait("immediate paused subtitle reprojection",|s|prop(s,"sub-delay")==delay&&
+            (prop(s,"sub-text").contains("controller subtitle sentinel")==(delay=="0")));
+        assert_eq!(serial(&changed),serial(&paused));
+        assert_eq!(count(&changed,"decoded-video-frames"),frames);
+        assert!((prop(&changed,"time-pos").parse::<f64>().unwrap()-at).abs()<0.01);
+    }
+    player.command("set","sub-visibility","no");
+    player.wait("paused subtitles disabled",|s|prop(s,"sub-text").is_empty()&&prop(s,"sub-visibility")=="no");
+    player.command("set","sub-visibility","yes");
+    player.wait("paused subtitles restored",|s|prop(s,"sub-text").contains("controller subtitle sentinel"));
+    player.command("set","pause","no");
     let played = count(&selected, "played-audio-frames");
     player.wait("the selected audio reaches the private sink", |s| {
         prop(s, "audio-codec") == "pcm_s16le" && count(s, "played-audio-frames") > played + 4_800
