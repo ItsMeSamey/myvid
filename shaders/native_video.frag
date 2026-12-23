@@ -149,10 +149,14 @@ vec3 diffuseAmbient(vec2 p,vec2 edge){
     // Renderable/filterable half-float is optional on some ES drivers.
     // Keep an allocation-free, bounded direct kernel as a fallback.
     vec2 center,radius;ambientFootprint(p,edge,center,radius);
-    vec3 c=vec3(0);
+    // Normal presentation never selects the overlay-phase texture when
+    // an ambient margin exists. Sample raw history with the same 9-fetch
+    // budget as the old reference blur, rather than nesting convolutions.
+    radius=max(radius,backdropTexel*1.5);
+    vec3 c=vec3(0);vec2 halfTexel=backdropTexel*.5;
     for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
-        vec2 q=clamp(center+vec2(x,y)*radius,vec2(0),vec2(1));
-        c+=softLinear(q)*float((2-abs(x))*(2-abs(y)))/16.;
+        vec2 q=clamp(center+vec2(x,y)*radius,halfTexel,1.0-halfTexel);
+        c+=texture(backdrop,q).rgb*float((2-abs(x))*(2-abs(y)))/16.;
     }
     return adjusted(c);
 }

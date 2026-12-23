@@ -142,14 +142,14 @@ int main(int argc,char** argv){
     // and no pixel may leave the two adjacent codes.
     double darkSquared=0,darkMax=0;
     int darkRows=0,darkFlat=0;
-    for(int code:{0,1,2,3,4,6,8,12,16}){
+    for(bool useAtlas:{false,true})for(int code:{0,1,2,3,4,6,8,12,16}){
         unsigned char pixel[]={static_cast<unsigned char>(code),static_cast<unsigned char>(code),static_cast<unsigned char>(code),255};
         for(int i=0;i<2;++i){
             gl->glBindTexture(GL_TEXTURE_2D,tex[i]);
             gl->glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
         }
-        const auto image=draw(false,8);
-        if(image!=draw(false,8)||image!=draw(false,8,0,QSize(1,1),false,1,0,QVector4D(0,.2f,1,.6f),.8f,true))return 26;
+        const auto image=draw(false,8,0,QSize(1,1),false,1,0,QVector4D(0,.2f,1,.6f),.8f,useAtlas);
+        if(image!=draw(false,8,0,QSize(1,1),false,1,0,QVector4D(0,.2f,1,.6f),.8f,useAtlas))return 26;
         const double extent=.2*H,feather=std::clamp(extent*.5,2.5,24.);
         auto smooth=[](double d){d=std::clamp(d,0.,1.);return d*d*(3-2*d);};
         for(int row=0;row<int(extent)-1;row++){
@@ -379,8 +379,10 @@ int main(int argc,char** argv){
         }
         for(float gamma:{1.f,1.5f}){
             const float hue=gamma==1.f?0.f:.3f;
-            auto reference=draw(true,8,tex[1],size,false,gamma,hue);
-            auto candidate=draw(true,8,grid.texture(),size,true,gamma,hue);
+            // The original phase grid is now an overlay-only optimization;
+            // ambient geometry uses the separate atlas mode (tested above).
+            auto reference=draw(true,8,tex[1],size,false,gamma,hue,QVector4D(0,0,1,1),0);
+            auto candidate=draw(true,8,grid.texture(),size,true,gamma,hue,QVector4D(0,0,1,1),0);
             if(reference.isNull()||candidate.isNull())return 19;
             for(int y=0;y<H;y++)for(int x=0;x<W;x++){
                 const QRgb a=reference.pixel(x,y),b=candidate.pixel(x,y);
