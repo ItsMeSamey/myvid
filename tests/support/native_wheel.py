@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Actual Wayland wheel path via private Xvfb nested MyWM/XTest fixture.
+
+Winit's X11 backend emits a wheel delta for both XTest button press and
+release. Ten injected clicks generate twenty native 120-unit detents.
+We check both the actual wire angle sum and application volume, so this
+known fixture quirk cannot silently weaken or double the acceptance test.
+"""
+import json, os, pathlib, socket, subprocess, sys, time
+rt = pathlib.Path(os.environ['XDG_RUNTIME_DIR'])
+binary, clip = sys.argv[1:]
+wheel = os.environ['MYWM_FIXTURE_WHEEL']
+def ipc(action, **args):
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+        s.settimeout(3);s.connect(os.environ['MYWM_FIXTURE_CTL'])
+        s.sendall(json.dumps(dict(action=action,**args)).encode()+b'\n')
+        reply=json.loads(s.makefile().readline());assert reply['ok'],reply
+        return reply['result']
+def wait(f,seconds=12):
+    until=time.monotonic()+seconds
+    while time.monotonic()<until:
+        x=f()
+        if x:return x
+        time.sleep(.05)
+    raise RuntimeError('timeout')
+log=rt/'myvid-wheel.log'
+factor=round(float(os.environ.get('MYVID_FIXTURE_WHEEL_FACTOR','2.5'))*1_000_000)
+env=dict(os.environ,XDG_CURRENT_DESKTOP='mywm',XDG_SESSION_DESKTOP='mywm',
+         MYVID_WHEEL_TEST='1',MYVID_WHEEL_TEST_NATIVE='1',MYVID_WHEEL_EXPECT_FACTOR=str(factor))
+before={w['id'] for w in ipc('windows')}
+with log.open('w') as stream:
+    p=subprocess.Popen([binary,'--self-test',clip],env=env,stdout=stream,stderr=subprocess.STDOUT)
+    try:
+        window=wait(lambda:next((w for w in ipc('windows') if w['id'] not in before and w.get('rect')),None))
+        wait(lambda:'WHEEL_READY up20' in log.read_text())
+        ipc('focus',id=window['id'])
+        x,y,w,h=window['rect'];point=[str(x+w//2),str(y+h//2)]
+        subprocess.check_call([wheel,*point,'4','10'])
+        wait(lambda:'WHEEL_READY down20' in log.read_text())
+        subprocess.check_call([wheel,*point,'5','10'])
+        assert p.wait(timeout=10)==0
+        assert 'WHEEL_SELFTEST PASS' in log.read_text()
+        print(log.read_text(),flush=True)
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try:p.wait(timeout=3)
+            except subprocess.TimeoutExpired:p.kill();p.wait(timeout=3)
+        if p.returncode:
+            print(log.read_text(),file=sys.stderr)

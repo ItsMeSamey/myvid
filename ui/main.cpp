@@ -2512,14 +2512,15 @@ public:
     step=3;return;
    }
    if(step==1){
-    if(testWheelAngle<6000)return;
-    if(testWheelAngle!=6000||volume->value()!=100){finish(false);return;}
-    fprintf(stderr,"WHEEL_READY down20\n");step=2;return;
+    const int wire=qRound(120.0*expected/1000000.)*20;
+    if(testWheelAngle<wire)return;
+    if(testWheelAngle!=wire||volume->value()!=100){finish(false);return;}
+    fprintf(stderr,"WHEEL_READY down20 angle=%d volume=100\n",wire);step=2;return;
    }
    if(step==2){
     if(testWheelAngle>0)return;
     if(testWheelAngle!=0||volume->value()!=0){finish(false);return;}
-    step=3;
+    fprintf(stderr,"WHEEL_NATIVE_RETURN angle=0 volume=0\n");step=3;
    }
    if(step==3){
     if(expected==1000000){finish(true);return;}

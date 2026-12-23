@@ -29,6 +29,7 @@ check() {
   tests/controller.sh
   tests/timeline.sh
   tests/ui_bridge.sh
+  tests/wheel_ui.sh build/myvid
   tests/backdrop.sh
   tests/ambient_shader.sh
   tests/area_yuv.sh software
