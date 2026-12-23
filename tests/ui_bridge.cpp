@@ -69,6 +69,8 @@ int main(){
  assert(ctrl.project(C::Volume,5,~uint64_t(0))==65);
  assert(ctrl.wheel(120,999,false,7)==5);
  assert(ctrl.wheel(-120,0,false,1)==-5);
+ assert(ctrl.wheel(300,50,false,2500000)==5);
+ assert(ctrl.wheel(-300,-50,false,2500000)==-5);
  assert(ctrl.wheel(12,0,false,3)==0&&ctrl.wheel(0,10,true)==1);
  assert(ctrl.setVolume(66,16)==66&&ctrl.prefs().dirty==2);
  assert(ctrl.setSpeed(false,20)&&ctrl.prefs().dirty==3);

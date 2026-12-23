@@ -92,6 +92,51 @@ static QStringList clipboardSources(const QMimeData* mime){
  }
  return out;
 }
+// MyWM intentionally scales wheel v120 for ordinary scrolling apps.
+// For media volume use its physical detent count. Other compositors and
+// touchpad gestures retain their native deltas; no per-event config I/O.
+class PhysicalWheelScale {
+ static constexpr int one=1000000;
+ std::unique_ptr<QFileSystemWatcher> watch;
+ QString file,dir,parent;
+ int factor=one;
+ void reload(){
+  int next=one;QFile f(file);
+  if(f.open(QIODevice::ReadOnly)&&f.size()<=65536){
+   bool seen=false;
+   while(!f.atEnd()){
+    const auto row=QString::fromUtf8(f.readLine()).section('#',0,0);
+    const auto eq=row.indexOf('=');
+    if(eq<0||row.left(eq).trimmed()!="mouse_scroll_multiplier")continue;
+    bool ok=false;const auto n=row.mid(eq+1).trimmed().toDouble(&ok);
+    if(seen||!ok||!std::isfinite(n)||n<.01||n>20){next=one;break;}
+    seen=true;next=qRound(n*one);
+   }
+  }
+  factor=next;
+  if(QFileInfo::exists(dir)){
+   if(!watch->directories().contains(dir))watch->addPath(dir);
+   if(watch->directories().contains(parent))watch->removePath(parent);
+  }else if(QFileInfo::exists(parent)&&!watch->directories().contains(parent))watch->addPath(parent);
+  if(QFileInfo::exists(file)&&!watch->files().contains(file))watch->addPath(file);
+ }
+public:
+ PhysicalWheelScale(){
+  if(!QGuiApplication::platformName().startsWith("wayland")||qEnvironmentVariable("XDG_CURRENT_DESKTOP")!="mywm")return;
+  const auto session=qEnvironmentVariable("XDG_SESSION_DESKTOP");
+  if(!session.isEmpty()&&session!="mywm")return;
+  dir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm";file=dir+"/input.conf";
+  parent=QFileInfo(dir).absolutePath();watch=std::make_unique<QFileSystemWatcher>();
+  QObject::connect(watch.get(),&QFileSystemWatcher::fileChanged,watch.get(),[this]{reload();});
+  QObject::connect(watch.get(),&QFileSystemWatcher::directoryChanged,watch.get(),[this]{reload();});
+  reload();
+ }
+ int multiplier(const QWheelEvent* event)const{
+  if(event->phase()!=Qt::NoScrollPhase||event->angleDelta().isNull())return one;
+  if(const auto* device=event->pointingDevice();device&&device->type()==QInputDevice::DeviceType::TouchPad)return one;
+  return factor;
+ }
+};
 static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false){
  auto program=std::make_unique<QOpenGLShaderProgram>();
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
@@ -1010,7 +1055,7 @@ protected:
  }
 };
 class Window:public QMainWindow{
- DesktopTheme& theme;FrostHints* hints=nullptr;bool ambient=true;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
+ DesktopTheme& theme;FrostHints* hints=nullptr;bool ambient=true;PhysicalWheelScale physicalWheel;bool wheelTesting=false;qint64 testWheelAngle=0;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
  void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr;bool wideTitle=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
  QString lastSeekOutcome;
  QPointF lastControlPointer;bool controlPointerKnown=false;
@@ -1707,9 +1752,12 @@ class Window:public QMainWindow{
   if(o==this&&e->type()==QEvent::WindowDeactivate){controlPointerKnown=false;setControlsHovered(false);controlModel.alt(false,true,false);}
   if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
    reveal();auto w=static_cast<QWheelEvent*>(e);
-   const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull());
+   const int factor=physicalWheel.multiplier(w);
+   if(wheelTesting)testWheelAngle+=w->angleDelta().y();
+   const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull(),factor);
    if(delta)changeVolume(volume->value()+delta);
-   return true;
+   // Explicit accept prevents propagation/reprocessing by the parent.
+   w->accept();return true;
   }
   if((o==video||o==videoHost||o==this||o==detailed)&&(e->type()==QEvent::KeyPress||e->type()==QEvent::KeyRelease)){
    auto k=static_cast<QKeyEvent*>(e);
@@ -2437,6 +2485,62 @@ public:
    move(video,bottom()+QPoint(20,0));finish(!bar->isHidden()&&hideTimer.isActive());
   });check->start(25);
  }
+ void wheelSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
+  changeVolume(0);open(file);wheelTesting=true;
+  const bool native=qEnvironmentVariableIsSet("MYVID_WHEEL_TEST_NATIVE");
+  const auto config=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm/input.conf";
+  const auto expected=qEnvironmentVariableIntValue("MYVID_WHEEL_EXPECT_FACTOR");
+  auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
+  connect(check,&QTimer::timeout,this,[this,check,clock,native,config,expected,step=0,phaseAt=qint64{}]() mutable{
+   auto finish=[&](bool ok){fprintf(stderr,"WHEEL_SELFTEST %s step=%d volume=%d angle=%lld\n",ok?"PASS":"FAIL",step,volume->value(),static_cast<long long>(testWheelAngle));check->stop();QCoreApplication::exit(ok?0:88);};
+   auto event=[&](int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){return QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,phase,false);};
+   auto send=[&](QWidget* target,int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){auto e=event(angle,pixel,phase);e.ignore();QApplication::sendEvent(target,&e);};
+   if(clock->elapsed()>20000){finish(false);return;}
+   if(step==0){
+    if(!loadedSerial()||!video||video->presentedFrames()<2)return;
+    auto probe=event(120,0);if(physicalWheel.multiplier(&probe)!=expected){finish(false);return;}
+    changeVolume(0);testWheelAngle=0;
+    if(native){fprintf(stderr,"WHEEL_READY up20\n");step=1;return;}
+    const int a=qRound(120.0*expected/1000000.);
+    // Multiple receivers, a real ignored event routed through Qt, and
+    // exactly 20 detents must yield 100, without duplicate parent dispatch.
+    for(int i=0;i<20;++i)send(i%3==0?bar:i%3==1?static_cast<QWidget*>(volume):static_cast<QWidget*>(video),a,15);
+    if(volume->value()!=100||testWheelAngle!=20*a){finish(false);return;}
+    for(int i=0;i<20;++i)send(video,-a,-15);
+    if(volume->value()!=0||testWheelAngle!=0){finish(false);return;}
+    step=3;return;
+   }
+   if(step==1){
+    if(testWheelAngle<6000)return;
+    if(testWheelAngle!=6000||volume->value()!=100){finish(false);return;}
+    fprintf(stderr,"WHEEL_READY down20\n");step=2;return;
+   }
+   if(step==2){
+    if(testWheelAngle>0)return;
+    if(testWheelAngle!=0||volume->value()!=0){finish(false);return;}
+    step=3;
+   }
+   if(step==3){
+    if(expected==1000000){finish(true);return;}
+    // Atomic replacement is how MyWM persists its config. The app watches
+    // it once, rather than reading this file on every wheel event.
+    QSaveFile file(config);if(!file.open(QIODevice::WriteOnly)||file.write("mouse_scroll_multiplier = 3.3\n")<0||!file.commit()){finish(false);return;}
+    phaseAt=clock->elapsed();step=4;return;
+   }
+   if(step==4){
+    auto probe=event(120,0);
+    if(physicalWheel.multiplier(&probe)!=3300000){if(clock->elapsed()-phaseAt>2000)finish(false);return;}
+    changeVolume(0);testWheelAngle=0;
+    for(int a:{1,8,41,95,251})send(video,a,0);
+    if(volume->value()!=5||testWheelAngle!=396){finish(false);return;}
+    send(video,120,70,Qt::ScrollUpdate);
+    if(volume->value()!=10){finish(false);return;}
+    send(video,0,20,Qt::ScrollUpdate);
+    finish(volume->value()==11);
+   }
+  });check->start(25);
+ }
  void queueSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
   const auto url=qEnvironmentVariable("MYVID_QUEUE_TEST_URL");
@@ -2717,6 +2821,7 @@ public:
   if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_LAYOUT_TEST")){layoutSelftest(file);return;}
+  if(qEnvironmentVariableIsSet("MYVID_WHEEL_TEST")){wheelSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_QUEUE_TEST_URL")){queueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_PREFS_TEST")){prefsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_CONTROL_TEST")){controlsSelftest(file);return;}
@@ -2769,11 +2874,16 @@ public:
     testKey(Qt::Key_Down);testKey(Qt::Key_Up);
     changeVolume(100);
     const int oldLines=QApplication::wheelScrollLines();QApplication::setWheelScrollLines(7);
-    auto wheelInput=[&](int angle,int pixel){QWheelEvent wheel(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);eventFilter(video?static_cast<QWidget*>(video):videoHost,&wheel);};
+    auto wheelInput=[&](int angle,int pixel){QWheelEvent wheel(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);wheel.ignore();QApplication::sendEvent(video?static_cast<QWidget*>(video):videoHost,&wheel);};
     wheelInput(120,70);const bool single=volume->value()==105;
     for(int i=0;i<3;++i)wheelInput(40,0);
     QApplication::setWheelScrollLines(oldLines);
     if(!single||volume->value()!=110){QCoreApplication::exit(6);return;}
+    changeVolume(0);
+    for(int i=0;i<20;++i)wheelInput(120,15);
+    if(volume->value()!=100){QCoreApplication::exit(6);return;}
+    for(int i=0;i<20;++i)wheelInput(-120,-15);
+    if(volume->value()!=0){QCoreApplication::exit(6);return;}
     changeVolume(250);if(volume->value()!=200){QCoreApplication::exit(6);return;}if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){setSubtitleScale(1.5);setSubtitlePosition(65);}
     setAudioDelay(250);cmd("set","saturation","15");cmd("seek","2","absolute+exact");controlModel.retryStart(5);speedTimer.start(100);
     check->stop();

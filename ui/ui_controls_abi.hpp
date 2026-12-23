@@ -48,7 +48,7 @@ public:
  bool hovered()const{return view().hovered;}
  static bool pointer(bool known,bool over,bool lower,bool moved,bool motion,bool activation){return my_ui_controls_pointer(known,over,lower,moved,motion,activation);}
  static int hideMs(){return my_ui_controls_hide_ms();}
- int wheel(int angle,int pixel,bool angleNull,int lines=0){return my_ui_controls_wheel(p,angle,pixel,angleNull,lines);}
+ int wheel(int angle,int pixel,bool angleNull,int factor=1000000){return my_ui_controls_wheel(p,angle,pixel,angleNull,factor);}
  uint8_t alt(bool isAlt,bool press,bool repeat){return my_ui_controls_alt(p,isAlt,press,repeat);}
  int project(Intent which,int backend,uint64_t now)const{return my_ui_controls_project(p,which,backend,now);}
  int immediate(Intent which,int backend,uint64_t now)const{return my_ui_controls_immediate(p,which,backend,now);}

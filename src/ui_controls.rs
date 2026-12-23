@@ -18,6 +18,7 @@ const DIRTY_VOLUME: u8 = 2;
 // Fixed point: 120 units/percentage point, 5/detent (120 angle units);
 // pixel-only drivers keep a smooth 1% per 20 px. No floating rounding drift.
 const WHEEL_SCALE: i64 = 120;
+const WHEEL_FACTOR_ONE: i64 = 1_000_000;
 const HIDE_MS: i32 = 1000;
 const SHOW: u8 = 1;
 const HIDE: u8 = 2;
@@ -61,6 +62,8 @@ struct Controls {
     hover: bool,
     alt_tap: bool,
     wheel_units: i64,
+    wheel_factor: i64,
+    wheel_fraction: i64,
     pause: Intent,
     mute: Intent,
     rate: i32,
@@ -77,6 +80,8 @@ impl Default for Controls {
             hover: false,
             alt_tap: false,
             wheel_units: 0,
+            wheel_factor: WHEEL_FACTOR_ONE,
+            wheel_fraction: 0,
             pause: Intent::default(),
             mute: Intent::default(),
             rate: 10,
@@ -145,18 +150,35 @@ impl Controls {
     ) -> bool {
         known && !over_bar && lower && ((movement && moved) || activation)
     }
-    fn wheel(&mut self, angle_y: i32, pixel_y: i32, angle_null: bool, _scroll_lines: i32) -> i32 {
+    fn wheel(&mut self, angle_y: i32, pixel_y: i32, angle_null: bool, factor: i32) -> i32 {
         // Prefer actual vertical angle events to pixel estimates. A
         // horizontal-only angle event must not consume a vertical wheel
         // fallback; angle_null describes the whole native angle vector.
         let units = if angle_y != 0 {
-            i64::from(angle_y) * 5
+            // Some compositors scale physical v120 before sending it to
+            // clients. The Qt adapter identifies the current source; divide
+            // only that angle stream, preserving its sub-unit remainder.
+            let factor = if (10_000..=20_000_000).contains(&factor) {
+                i64::from(factor)
+            } else {
+                WHEEL_FACTOR_ONE
+            };
+            if factor != self.wheel_factor {
+                self.wheel_factor = factor;
+                self.wheel_fraction = 0;
+            }
+            let numerator = i64::from(angle_y) * 5 * WHEEL_FACTOR_ONE + self.wheel_fraction;
+            self.wheel_fraction = numerator % factor;
+            numerator / factor
         } else if angle_null {
             i64::from(pixel_y) * 6
         } else {
             0
         };
         if units == 0 {
+            if (self.volume == MAX_VOLUME && angle_y > 0) || (self.volume == MIN_VOLUME && angle_y < 0) {
+                self.wheel_fraction = 0;
+            }
             return 0;
         }
         let total = self.wheel_units + units;
@@ -171,6 +193,7 @@ impl Controls {
         let next = self.volume + delta;
         if (next == MAX_VOLUME && total > 0) || (next == MIN_VOLUME && total < 0) {
             self.wheel_units = 0;
+            self.wheel_fraction = 0;
         }
         delta
     }
@@ -365,9 +388,9 @@ pub unsafe extern "C" fn my_ui_controls_wheel(
     angle: i32,
     pixel: i32,
     angle_null: u8,
-    lines: i32,
+    factor: i32,
 ) -> i32 {
-    unsafe { state(p) }.map_or(0, |s| s.wheel(angle, pixel, angle_null != 0, lines))
+    unsafe { state(p) }.map_or(0, |s| s.wheel(angle, pixel, angle_null != 0, factor))
 }
 #[no_mangle]
 pub unsafe extern "C" fn my_ui_controls_alt(p: *mut c_void, alt: u8, press: u8, repeat: u8) -> u8 {
@@ -612,12 +635,39 @@ mod tests {
         assert_eq!(s.project(1, 0, 31 + INTENT_NS), 0);
     }
     #[test]
+    fn scaled_physical_wheel_preserves_notches_and_fractional_deltas() {
+        let mut s = Controls::default();
+        s.set_volume(0);
+        for _ in 0..20 {
+            let delta = s.wheel(300, 40, false, 2_500_000);
+            assert_eq!(delta, 5);
+            s.set_volume(s.volume + delta);
+        }
+        assert_eq!(s.volume, 100);
+        for _ in 0..20 {
+            let delta = s.wheel(-300, -40, false, 2_500_000);
+            assert_eq!(delta, -5);
+            s.set_volume(s.volume + delta);
+        }
+        assert_eq!(s.volume, 0);
+        let mut partial = 0;
+        // 3.3x * 120 is 396. Irregular native packet boundaries must
+        // produce exactly 5 points, not five independent rounded deltas.
+        for angle in [1, 8, 41, 95, 251] {
+            partial += s.wheel(angle, 0, false, 3_300_000);
+        }
+        assert_eq!(partial, 5);
+        assert_eq!(s.wheel(120, 0, false, 1_000_000), 5);
+        assert_eq!(s.wheel(0, 20, true, 2_500_000), 1); // touchpad unchanged
+        assert_eq!(s.wheel(120, 0, false, 0), 5); // generic fallback
+    }
+    #[test]
     fn wheel_and_alt_are_bounded() {
         let mut s = Controls::default();
-        // Native text setting must not alter media wheel semantics.
-        for lines in [0, 1, 3, 5, 7, i32::MAX] {
-            assert_eq!(s.wheel(120, 0, false, lines), 5);
-            assert_eq!(s.wheel(-120, 0, false, lines), -5);
+        // Unknown/malformed factor values use the ordinary native angle.
+        for factor in [0, 1, 3, 5, 7, 1_000_000, i32::MAX] {
+            assert_eq!(s.wheel(120, 0, false, factor), 5);
+            assert_eq!(s.wheel(-120, 0, false, factor), -5);
         }
         assert_eq!(s.wheel(240, 1000, false, 7), 10); // no double count
         assert_eq!(s.wheel(0, 100, false, 7), 0); // horizontal angle only
