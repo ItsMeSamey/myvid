@@ -24,6 +24,7 @@ ap.add_argument("--baseline", action="store_true")
 ap.add_argument("--idle-only", action="store_true")
 ap.add_argument("--intel-idle", action="store_true")
 ap.add_argument("--native-host", action="store_true")
+ap.add_argument("--capture", action="store_true", help="capture the visible private player before and during an actual popup")
 args = ap.parse_args()
 rt = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]).resolve()
 ctl = pathlib.Path(os.environ["MYWM_FIXTURE_CTL"]).resolve()
@@ -84,6 +85,34 @@ def focus(id):
     subprocess.check_call([wheel, str(x+w//2), str(y+h//2), "1", "1"])
     time.sleep(.15)
 
+
+def capture_player(id, label):
+    x, y, w, h = wait(lambda: windows().get(id, {}).get("rect"))
+    cid = ipc("screenshot")["capture_id"]
+    path = pathlib.Path(wait(lambda: ipc("screenshot_result", capture_id=cid).get("path"))).resolve()
+    assert path.is_relative_to(rt.parent.resolve()), path
+    out = rt / (label + ".png")
+    subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1",
+                    "-i", str(path), "-vf", f"crop={w}:{h}:{x}:{y}", "-frames:v", "1", str(out)], check=True)
+    print("CAPTURE", label, out, [x, y, w, h], flush=True)
+
+
+def popup_capture(id):
+    if not args.capture:
+        return
+    # Keep only the latest real clipboard owner; equalize the tiling
+    # cohort across both variants, including the baseline's new window ID.
+    for old in processes[1:-1]:
+        if old.poll() is None:
+            old.terminate()
+            old.wait(timeout=3)
+    wait(lambda: sum(bool(visible(w)) for w in windows().values()) == 2)
+    focus(id)
+    time.sleep(1.1)
+    capture_player(id, "normal")
+    subprocess.check_call([wheel, "ctrl-shift-v"])
+    time.sleep(.6)
+    capture_player(id, "popup")
 
 def offer(text):
     before = set(windows())
@@ -192,6 +221,25 @@ def live_subsurfaces(text, parent):
     return sorted(s for s, p in created.values() if p == parent)
 
 
+def attached_buffer_shapes(text, surfaces):
+    # In this software-only fixture EGL and raster both present wl_shm
+    # buffers. Report observed current committed buffer capacities, not
+    # all allocated pool bytes, compositor imports or physical VRAM.
+    buffers, pending, current = {}, {}, {}
+    for line in text.splitlines():
+        if m := re.search(r"wl_shm_pool[@#]\d+\.create_buffer\(new id wl_buffer[@#](\d+), \d+, (\d+), (\d+), (\d+), (\d+)\)", line):
+            buffers[m[1]] = dict(width=int(m[2]), height=int(m[3]),
+                                 stride=int(m[4]), bytes=int(m[3])*int(m[4]),
+                                 format=int(m[5]))
+        if m := attach_re.search(line):
+            found = re.fullmatch(r"wl_buffer[@#](\d+)", m[2])
+            pending[m[1]] = buffers.get(found[1]) if found else None
+        if (m := commit_re.search(line)) and m[1] in pending:
+            current[m[1]] = pending.pop(m[1])
+        if m := re.search(r"wl_surface[@#](\d+)\.destroy\(", line):
+            current.pop(m[1], None)
+    return {s: current.get(s) for s in surfaces}
+
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -228,6 +276,12 @@ try:
     assert len(mapped) == 1, mapped
     initial_surface, (shell, top, _) = next(iter(mapped.items()))
     role = (initial_surface, shell, top)
+    idle_buffer = attached_buffer_shapes(log.read_text(errors="replace"), [initial_surface])
+    print("IDLE_COMMITTED_SHM", idle_buffer, flush=True)
+    if args.native_host:
+        # Wayland wl_shm ARGB8888 (0) is premultiplied alpha. The SHM
+        # backing store remains raster but must not lie about its blend.
+        assert idle_buffer[initial_surface]["format"] == 0, idle_buffer
     mark = len(log.read_text(errors="replace"))
     first_sample = sample_resources()
     if args.idle_only:
@@ -247,6 +301,8 @@ try:
         assert player.wait(timeout=5) == 0
         raise SystemExit(0)
     print("IDLE_MEMORY KiB", first_sample, "window", original, flush=True)
+    if args.capture:
+        capture_player(original["id"], "idle")
 
     # A rejected clipboard must not activate the hidden GL widget.
     offer("not a media URL")
@@ -282,6 +338,10 @@ try:
         assert number(stats(), "serial") == serial
         wait(lambda: number(stats(), "unique-swaps") > number(first, "unique-swaps") + 3)
         print("ACTIVE_MEMORY KiB", sample_resources(), "replacement window", replacement, flush=True)
+        active_trace = log.read_text(errors="replace")
+        surfaces = mapped_roles(active_trace)
+        print("ACTIVE_COMMITTED_SHM", attached_buffer_shapes(active_trace, surfaces), flush=True)
+        popup_capture(replacement["id"])
         call("org.mpris.MediaPlayer2.Quit")
         assert player.wait(timeout=5) == 0
         print("BASELINE native recreation detected", flush=True)
@@ -303,6 +363,8 @@ try:
         children = live_subsurfaces(active_trace, initial_surface)
         print("ACTIVE_MEMORY KiB", sample_resources(), "native children", children, flush=True)
         assert len(children) == int(args.native_host), children
+        print("ACTIVE_COMMITTED_SHM", attached_buffer_shapes(active_trace, [initial_surface, *children]), flush=True)
+        popup_capture(original["id"])
         endmark = len(log.read_text(errors="replace"))
         call("org.mpris.MediaPlayer2.Quit")
         assert player.wait(timeout=5) == 0
