@@ -17,6 +17,7 @@ pub struct CacheView {
     health:Option<&'static str>,
     view: View,
     projection:Projection,
+    seek_generation:Option<u64>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ impl CacheView {
             self.path.clear();
             self.path.push_str(path);
             self.next_sample = None;
+            self.seek_generation=None;
             self.classify(View::None);
         }
     }
@@ -80,6 +82,12 @@ impl CacheView {
         out: &mut impl PropertySink,
     ) {
         self.reset_source(epoch, serial, path);
+        let generation=playback.map(Playback::cache_seek_generation);
+        if self.seek_generation!=generation{
+            self.seek_generation=generation;
+            self.next_sample=None;
+            self.mark_missed();
+        }
         let now = Instant::now();
         if path.is_empty() {
             self.next_sample = None;

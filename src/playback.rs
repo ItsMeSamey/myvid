@@ -3403,6 +3403,7 @@ impl Playback {
             ""
         }
     }
+    pub(crate) fn cache_seek_generation(&self)->u64{self.seek_count}
     pub(crate) fn cache_probe(&self)->Option<Observation>{
         self.file.as_ref()?.cache_probe(self.position())
     }

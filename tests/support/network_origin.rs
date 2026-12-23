@@ -668,7 +668,7 @@ fn vbr_cache_timeline_follows_media_packets(){
     let field=|p:&Value,k:&str|p[k].as_str().unwrap().parse::<f64>().unwrap();
     let cutoff=packets.iter().filter(|p|field(p,"pts_time")<6.75)
         .map(|p|(field(p,"pos")+field(p,"size"))as usize).max().unwrap();
-    assert!(data.len()>16*1024*1024&&14.*cutoff as f64/data.len() as f64<3.5,
+    assert!(data.len()>16*1024*1024&&14.0*cutoff as f64/(data.len() as f64)<3.5,
         "fixture must expose byte/time mismatch and exceed cache: {} {cutoff}",data.len());
     let origin=Origin::new(data,cutoff);
     let player=Player::new();
