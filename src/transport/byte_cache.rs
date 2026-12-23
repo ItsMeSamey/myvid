@@ -250,17 +250,23 @@ impl ByteCache {
         pool().1.notify_all();
     }
 
-    pub(super) fn range_delivered(&self, generation: u64, offset: u64) {
+    // Whether the original sequential producer's grant can have changed.
+    // A far sparse range does not wake the unrelated prefix writer per block.
+    pub(super) fn range_delivered(&self, generation: u64, offset: u64) -> bool {
         let mut p = pool().0.lock().unwrap();
         let cursor = p.cursors.entry(self.id).or_default();
         if cursor.generation != generation {
-            return;
+            return false;
         }
+        let boundary=cursor.sequential.saturating_add(CURSOR_GUARD);
+        let grant_changed=(cursor.delivered>boundary)!=(offset>boundary)
+            || cursor.delivered.min(cursor.sequential)!=offset.min(cursor.sequential);
         self.cursor.store(offset, Ordering::Relaxed);
         cursor.delivered = offset;
         cursor.range_pin = Some((generation, offset));
         p.trim_reserve();
         pool().1.notify_all();
+        grant_changed
     }
 
     pub(super) fn range_finished(&self, generation: u64) {

@@ -1041,6 +1041,96 @@ mod tests {
     }
 
     #[test]
+    #[ignore="run with MYVID_COMPRESSED_CACHE_MIB=16 and one test thread"]
+    fn paused_local_reader_keeps_exact_single_origin_and_parks_prefetch() {
+        use std::{io::{Read,BufRead,BufReader},net::TcpListener,time::{Duration,Instant},os::fd::AsRawFd};
+        unsafe extern "C" {fn setsockopt(fd:i32,level:i32,name:i32,value:*const c_void,len:u32)->i32;}
+        let mib=1024*1024u64;let total=24*mib;
+        for known in [true,false] {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/movie",listener.local_addr().unwrap());
+            let origin=std::thread::spawn(move||{
+                let (mut stream,_)=listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
+                let mut request=Vec::new();
+                while !request.ends_with(b"\r\n\r\n")&&request.len()<16384{
+                    let mut b=[0];stream.read_exact(&mut b).unwrap();request.push(b[0]);
+                }
+                assert!(request.starts_with(b"GET /movie "));assert!(!request.windows(6).any(|v|v.eq_ignore_ascii_case(b"Range:")));
+                write!(stream,"HTTP/1.1 200 OK\r\nConnection: close\r\n").unwrap();
+                if known{write!(stream,"Content-Length: {total}\r\n").unwrap();}
+                stream.write_all(b"\r\n").unwrap();
+                // Distinct bytes across packet boundaries catch truncated,
+                // duplicated or skipped prefixes, not just a length match.
+                let mut block=[0u8;65536];
+                for part in 0..total/block.len() as u64{
+                    let base=part*block.len() as u64;
+                    for (i,b) in block.iter_mut().enumerate(){*b=((base+i as u64)%251) as u8;}
+                    stream.write_all(&block).unwrap();
+                }
+            });
+            let cache=progressive_ram(url).unwrap();
+            assert_eq!(cache.endpoint.cache.read_ahead(),12*mib);
+            let (host,path)=cache.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+            let mut client=TcpStream::connect(host).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+            // Small private receive window deterministically fills the
+            // sender's bounded TCP buffer while the demux consumer pauses.
+            let small=32768i32;
+            assert_eq!(unsafe{setsockopt(client.as_raw_fd(),1,8,(&small as *const i32).cast(),4)},0);
+            write!(client,"GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut reader=BufReader::new(client);
+            let mut header=String::new();
+            loop{let n=reader.read_line(&mut header).unwrap();assert!(n>0,"EOF in HTTP header");if header.ends_with("\r\n\r\n"){break;}}
+            assert!(header.starts_with("HTTP/1.1 200"));
+            assert_eq!(header.contains("Transfer-Encoding: chunked"),!known);
+            // Wait for actual cache backpressure, and then require a quiet
+            // cursor before sampling the waiting origin. This is not a
+            // sleep-only test: the writer positively entered its wait.
+            let until=Instant::now()+Duration::from_secs(5);
+            let (frontier,wakes)=loop{
+                let sample={let s=cache.endpoint.state.0.lock().unwrap();(s.writer_waiting,s.frontier,s.backpressure_wakes)};
+                if sample.0{
+                    std::thread::sleep(Duration::from_millis(100));
+                    let s=cache.endpoint.state.0.lock().unwrap();
+                    if s.writer_waiting&&s.frontier==sample.1&&s.backpressure_wakes==sample.2{break (s.frontier,s.backpressure_wakes);}
+                }
+                assert!(Instant::now()<until,"origin never parked under paused local reader");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            std::thread::sleep(Duration::from_millis(1500));
+            {
+                let s=cache.endpoint.state.0.lock().unwrap();
+                assert!(s.writer_waiting,"paused prefetch unexpectedly resumed");
+                assert_eq!(s.frontier,frontier);
+                assert_eq!(s.backpressure_wakes,wakes,"parked origin woke without demand");
+            }
+            // The same response must survive >1s of full socket, including
+            // complete unknown-length chunk framing and final terminator.
+            let large=1024*1024i32;
+            assert_eq!(unsafe{setsockopt(reader.get_ref().as_raw_fd(),1,8,(&large as *const i32).cast(),4)},0);
+            let mut pos=0u64;let mut block=[0u8;IO_BLOCK];let mut line=String::new();
+            loop{
+                let n=if known{reader.read(&mut block).unwrap()}else{
+                    line.clear();assert!(reader.read_line(&mut line).unwrap()>0,"missing chunk terminator");
+                    let n=usize::from_str_radix(line.trim_end_matches("\r\n"),16).unwrap();
+                    if n==0{line.clear();reader.read_line(&mut line).unwrap();assert_eq!(line,"\r\n");break;}
+                    assert!(n<=block.len());reader.read_exact(&mut block[..n]).unwrap();
+                    let mut crlf=[0;2];reader.read_exact(&mut crlf).unwrap();assert_eq!(&crlf,b"\r\n");n
+                };
+                if n==0{break;}
+                for (i,&b) in block[..n].iter().enumerate(){assert_eq!(b,((pos+i as u64)%251) as u8,"body byte {}",pos+i as u64);}
+                pos+=n as u64;
+            }
+            assert_eq!(pos,total,"paused response ended prematurely");
+            assert_eq!(reader.read(&mut block).unwrap(),0);
+            eprintln!("PAUSED_CACHE known={known} bytes={pos} stable_frontier={frontier} origin_backpressure_wakes_during_pause=0");
+            drop(cache);origin.join().unwrap();
+        }
+    }
+
+    #[test]
     fn dropping_cache_wakes_waiting_reader() {
         use std::{
             io::Read,
@@ -1858,7 +1948,9 @@ impl Progressive {
 impl Drop for Progressive {
     fn drop(&mut self) {
         self.endpoint.stop.store(true, Ordering::Release);
-        self.endpoint.state.1.notify_all();
+        // Serialize notification against an origin entering its wait.
+        // The atomic cancellation flag is checked while holding this lock.
+        {let _state=self.endpoint.state.0.lock();self.endpoint.state.1.notify_all();}
         if let Ok(hub) = cache_hub() {
             hub.routes.lock().unwrap().remove(&self.endpoint.cache.id());
         }
@@ -2192,7 +2284,7 @@ fn relay_random_range(
             let first=relay.pipe.0.lock().unwrap().admission==Admission::Pending;
             if first&&!relay.cache.range_verified(relay.generation,relay.client_start){return 0;}
             relay.committed=true;
-            if relay.current(){relay.transfer.0.lock().unwrap().range_health=RangeHealth::Active;}
+            if relay.current(){let mut s=relay.transfer.0.lock().unwrap();s.range_health=RangeHealth::Active;if s.writer_waiting{relay.transfer.1.notify_all();}}
             relay.pipe.0.lock().unwrap().admission=Admission::Accepted;
             relay.pipe.1.notify_all();
         } else if !relay.committed {
@@ -2480,7 +2572,10 @@ fn relay_random_range(
                     break;
                 }
                 pos += n as u64;
-                cache.range_delivered(generation, pos);
+                if cache.range_delivered(generation, pos) {
+                    let s=transfer.0.lock().unwrap();
+                    if s.writer_waiting{transfer.1.notify_all();}
+                }
                 pipe.0.lock().unwrap().delivered = pos;
                 pipe.1.notify_all();
             }
@@ -2522,6 +2617,9 @@ struct Transfer {
     identity_refused: bool,
     retrying:bool,
     range_health:RangeHealth,
+    writer_waiting:bool,
+    #[cfg(test)]
+    backpressure_wakes:u64,
 }
 type CacheState = (std::sync::Mutex<Transfer>, std::sync::Condvar);
 
@@ -2584,13 +2682,20 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         // origin has no declared length. A validated direct range is independent.
         while end > w.cache.sequential_limit(s.demand, w.read_ahead) {
             if w.stop.load(Ordering::Acquire) {
-                return 0;
+                s.writer_waiting=false;return 0;
             }
-            s = match w.state.1.wait_timeout(s, Duration::from_millis(100)) {
-                Ok((s, _)) => s,
+            // All changes to demand/current cursor and cancellation
+            // synchronize notifications with this state lock. A paused
+            // reader with a full future window need not wake every 100ms.
+            s.writer_waiting=true;
+            s = match w.state.1.wait(s) {
+                Ok(s) => s,
                 Err(_) => return 0,
             };
+            #[cfg(test)]
+            {s.backpressure_wakes+=1;}
         }
+        s.writer_waiting=false;
         if w.stop.load(Ordering::Acquire) {
             return 0;
         }
@@ -3023,6 +3128,25 @@ fn cache_hub() -> Result<&'static CacheHub, String> {
     .map_err(Clone::clone)
 }
 
+// A timeout is only backpressure, not a failed representation. Keep
+// advancing the exact bytes already accepted by the loopback socket.
+// std::io::Write::write_all handles successful short writes; this adapter
+// only waits through transient interruption while the reader still owns
+// its generation. BrokenPipe/Reset and cancellation stop promptly.
+struct CurrentWriter<'a,F>{stream:&'a mut TcpStream,current:&'a F}
+impl<F:Fn()->bool> Write for CurrentWriter<'_,F>{
+    fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+        use std::io::ErrorKind::*;
+        while (self.current)(){
+            match self.stream.write(bytes){
+                Err(e) if matches!(e.kind(),WouldBlock|TimedOut|Interrupted)=>continue,
+                result=>return result,
+            }
+        }
+        Err(std::io::Error::from(BrokenPipe))
+    }
+    fn flush(&mut self)->std::io::Result<()>{self.stream.flush()}
+}
 fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     use std::{io::Read, time::Duration};
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
@@ -3205,8 +3329,11 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
     };
-    if !head && file.is_none() {
-        cache.begin_read(generation, start);
+    if !head {
+        if file.is_none(){cache.begin_read(generation,start);}
+        // Both original prefetch and old waiting clients must observe a
+        // new reader even if its demanded offset did not increase.
+        let _state=state.0.lock().unwrap();state.1.notify_all();
     }
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
@@ -3294,7 +3421,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             return;
         }
     }
-    if stream.write_all(response.as_bytes()).is_err() || head || total == Some(0) {
+    if (CurrentWriter{stream:&mut stream,current:&current}).write_all(response.as_bytes()).is_err() || head || total == Some(0) {
         return;
     }
     let mut next_prefill_check=pos.saturating_add(1024*1024);
@@ -3344,7 +3471,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             if s.done {
                 if chunked && !s.failed && current() {
                     drop(s);
-                    let _ = stream.write_all(b"0\r\n\r\n");
+                    let _ = (CurrentWriter{stream:&mut stream,current:&current}).write_all(b"0\r\n\r\n");
                 }
                 return;
             }
@@ -3360,11 +3487,12 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             drop(state.1.wait_timeout(s, Duration::from_millis(100)).unwrap());
             continue;
         }
-        if (chunked && write!(stream, "{len:x}\r\n").is_err())
-            || stream.write_all(&buf[..len]).is_err()
-            || (chunked && stream.write_all(b"\r\n").is_err())
         {
-            break;
+            let mut writer=CurrentWriter{stream:&mut stream,current:&current};
+            if (chunked && write!(writer,"{len:x}\r\n").is_err())
+                || writer.write_all(&buf[..len]).is_err()
+                || (chunked && writer.write_all(b"\r\n").is_err())
+            {break;}
         }
         pos += len as u64;
         let mut s = state.0.lock().unwrap();
@@ -3372,9 +3500,9 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         // sequential producer download all skipped bytes.
         let sequential = pos <= s.frontier && pos > s.demand;
         let current = file.is_some() || cache.deliver_and_demand(generation, pos, sequential);
-        if sequential && current {
-            s.demand = pos;
-            state.1.notify_all();
+        if current {
+            if sequential{s.demand=pos;}
+            if sequential||(s.writer_waiting&&pos<=s.demand){state.1.notify_all();}
         }
     }
 }
