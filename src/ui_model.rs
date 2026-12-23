@@ -567,8 +567,16 @@ fn key_action(
     if popup_focus {
         return mk(if key == 0x01000000 { 1 } else { 0 }, 0);
     }
+    // Explicit Ctrl+Shift+V is the edit/forward-only dialog. A normal
+    // paste appends validated clipboard URLs without interrupting playback.
+    if key == 0x56 && mods == 3 {
+        return mk(if repeat { 99 } else { 2 }, 0);
+    }
+    if key == 0x56 && mods == 2 {
+        return mk(if repeat { 99 } else { 20 }, 0);
+    }
     match standard {
-        1 => return mk(2, 0),
+        1 => return mk(if repeat { 99 } else { 20 }, 0),
         2 => return mk(3, 0),
         3 => return mk(4, 0),
         _ => (),
@@ -659,6 +667,12 @@ mod key_tests {
         assert_eq!(f(0x20, 0, true, 0, false).action, 99);
         assert_eq!(f(0x4c, 2, false, 0, false).action, 2);
         assert_eq!(f(0x4c, 3, false, 0, false).action, 0);
+        assert_eq!(f(0x56, 2, false, 1, false).action, 20);
+        assert_eq!(f(0x56, 3, false, 1, false).action, 2);
+        assert_eq!(f(0x56, 3, false, 0, false).action, 2);
+        assert_eq!(f(0x56, 2, true, 1, false).action, 99);
+        assert_eq!(f(0x56, 2, false, 1, true).action, 0);
+        assert_eq!(f(0x56, 3, false, 1, true).action, 0);
         assert_eq!(f(0x51, 0, false, 1, true).action, 0);
         assert_eq!(f(0x01000000, 0, false, 0, true).action, 1);
         assert_eq!(f(0x01000000, 0, false, 0, false).action, 19);

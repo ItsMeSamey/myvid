@@ -18,7 +18,7 @@ const DIRTY_VOLUME: u8 = 2;
 // Fixed point: 120 units/percentage point, 5/detent (120 angle units);
 // pixel-only drivers keep a smooth 1% per 20 px. No floating rounding drift.
 const WHEEL_SCALE: i64 = 120;
-const HIDE_MS: i32 = 3000;
+const HIDE_MS: i32 = 1000;
 const SHOW: u8 = 1;
 const HIDE: u8 = 2;
 const STOP: u8 = 3;

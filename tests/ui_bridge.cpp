@@ -23,7 +23,7 @@ int main(){
      default:break;}
    return a;
  };
- assert(C::hideMs()==3000);
+ assert(C::hideMs()==1000);
  assert(event(C::Sync)==C::Arm);
  assert(event(C::Sync)==C::Keep); // snapshots don't extend timeout
  assert(ctrl.hover(true));
@@ -138,6 +138,9 @@ int main(){
  st=P::status(P::RestartRequired,P::Scanning,31);
  assert(st.kind==1&&!st.can_restart);
  assert(P::status(P::Healthy,P::None,31).kind==4);
+ assert(my_ui_key(0x56,2,0,1,0,0,0).action==20);
+ assert(my_ui_key(0x56,3,0,1,0,0,0).action==2);
+ assert(my_ui_key(0x56,2,0,1,1,1,0).action==0);
  assert(my_ui_key(0x20,0,0,0,1,1,0).action==0);
  assert(my_ui_key(0x20,0,1,0,0,0,0).action==99);
  assert(my_ui_key(0x01000000,0,0,0,1,1,1).action==1);

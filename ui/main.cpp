@@ -62,6 +62,36 @@ static qint64 myvidPerfMonotonicNs(){
   std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 static QString take(char* p){QString s=QString::fromUtf8(p);my_free(p);return s;}
+// Clipboard URLs are syntax-checked locally, never probed on the GUI thread.
+static QStringList clipboardSources(const QMimeData* mime){
+ QStringList out;QSet<QString> seen;
+ if(!mime)return out;
+ auto add=[&](const QUrl& url,bool local,const QString& original={}){
+  if(!url.isValid())return;
+  QString value;
+  if(local&&url.isLocalFile())value=url.toLocalFile();
+  else if((url.scheme()=="http"||url.scheme()=="https")&&!url.host().isEmpty())value=original.isEmpty()?QString::fromUtf8(url.toEncoded()):original;
+  if(!value.isEmpty()&&!value.contains(QChar::Null)&&!value.contains('\n')&&!value.contains('\r')&&!seen.contains(value)){seen.insert(value);out.append(value);}
+ };
+ // Prefer the original syntax of text URLs (including signatures/queries).
+ // MIME file selections also support paths containing spaces.
+ if(mime->hasUrls()){
+  for(const auto& url:mime->urls())add(url,true);
+ }
+ if(!out.isEmpty())return out;
+ const auto words=mime->text().split(QRegularExpression(QStringLiteral("\\s+")),Qt::SkipEmptyParts);
+ for(auto token:words){
+  // Only remove paired wrappers, never trim meaningful URL punctuation.
+  if(token.size()>2&&((token.front()=='<'&&token.back()=='>')||(token.front()=='"'&&token.back()=='"')||(token.front()=='\''&&token.back()=='\'')))token=token.mid(1,token.size()-2);
+  if(token.startsWith("www.",Qt::CaseInsensitive))token.prepend("https://");
+  const auto schemeEnd=token.indexOf("://");
+  if(schemeEnd<0)continue;
+  token=token.left(schemeEnd).toLower()+token.mid(schemeEnd);
+  if(!token.startsWith("http://")&&!token.startsWith("https://"))continue;
+  add(QUrl(token,QUrl::StrictMode),false,token);
+ }
+ return out;
+}
 static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false){
  auto program=std::make_unique<QOpenGLShaderProgram>();
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
@@ -1220,6 +1250,7 @@ class Window:public QMainWindow{
    case 17:setSpeed(action.amount);break;
    case 18:fullscreen();break;
    case 19:closeInline();break;
+   case 20:pasteClipboard();break;
    case 99:break;
    default:return false;
   }
@@ -1724,8 +1755,13 @@ class Window:public QMainWindow{
   if(video)video->setFocus();
   reveal();
  }
+ void pasteClipboard(){
+  const auto sources=clipboardSources(QApplication::clipboard()->mimeData());
+  if(sources.isEmpty()){showOsd(tr("No media URLs in clipboard"));return;}
+  enqueue(sources.join("\n"));
+ }
  void paste(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
+  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto* mime=QApplication::clipboard()->mimeData();const auto sources=clipboardSources(mime);auto text=new QPlainTextEdit(sources.isEmpty()?(mime?mime->text():QString{}):sources.join("\n"));text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
  }
  void refreshQueue(){
   if(!queueList)return;
@@ -2352,7 +2388,7 @@ public:
     move(video,top(120));
     const auto actual=seekView();my_ui_seek_requested(seekModel,123456,0,seekNow());
     const bool releasedSeekHolds=controlsHeld();my_ui_seek_requested(seekModel,actual.requestedTicket,actual.requestedPosition,seekNow());
-    if(releasedSeekHolds||controlModel.hovered()||!hideTimer.isActive()||hideTimer.remainingTime()<2850){finish(false);return;}
+    if(releasedSeekHolds||controlModel.hovered()||!hideTimer.isActive()||hideTimer.remainingTime()<UiControlsModel::hideMs()-150){finish(false);return;}
     step=3;started=elapsed->elapsed();return;
    }
    if(step==3){
@@ -2409,24 +2445,41 @@ public:
    if(step==0){
     if(!loadedSerial()||!video||video->presentedFrames()<2||get("time-pos").toDouble()<.2||!mediaBus||!mediaBus->ownsQueue)return;
     original=loadedSerial();initial=get("time-pos").toDouble();surface=video;
-    paste();
-    if(!inlinePopup){finish(false);return;}
-    auto* editor=inlinePopup->findChild<QPlainTextEdit*>();auto* buttons=inlinePopup->findChild<QDialogButtonBox*>();
-    if(!editor||!buttons){finish(false);return;}
-    editor->setPlainText(url);for(auto* button:buttons->buttons())if(buttons->buttonRole(button)==QDialogButtonBox::AcceptRole){button->click();break;}
+    QMimeData invalid;invalid.setText("ordinary prose and an invalid https:// link");
+    QMimeData local;local.setUrls({QUrl::fromLocalFile(file)});
+    QMimeData signedUrl;signedUrl.setText("https://example.com/a?sig=x%2Fy&amp=y");
+    if(!clipboardSources(&invalid).isEmpty()||clipboardSources(&local)!=QStringList{file}||clipboardSources(&signedUrl)!=QStringList{signedUrl.text()}){finish(false);return;}
+    QApplication::clipboard()->setText("https:// bad link");
+    QKeyEvent invalidPaste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+    eventFilter(video,&invalidPaste);
+    if(inlinePopup){finish(false);return;}
+    QApplication::clipboard()->setText(url+"\n"+url+" "+url+"?second=1");
+    QKeyEvent pasteKey(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+    eventFilter(video,&pasteKey);
+    if(inlinePopup){finish(false);return;}
     step=1;return;
    }
    if(loadedSerial()!=original||video!=surface||get("path")!=file||get("pause")=="yes"||!isVisible()){finish(false);return;}
-   if(step==1&&get("playlist-count")=="2"){
+   if(step==1&&get("playlist-count")=="3"){
     // Duplicate submission through the actual popup as well as D-Bus must
     // leave current playback and queue untouched.
-    paste();auto* editor=inlinePopup?inlinePopup->findChild<QPlainTextEdit*>():nullptr;auto* buttons=inlinePopup?inlinePopup->findChild<QDialogButtonBox*>():nullptr;if(!editor||!buttons){finish(false);return;}
+    QApplication::clipboard()->setText(url+"?third=1");
+    QKeyEvent dialogKey(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier|Qt::ShiftModifier);
+    eventFilter(video,&dialogKey);
+    auto* editor=inlinePopup?inlinePopup->findChild<QPlainTextEdit*>():nullptr;auto* buttons=inlinePopup?inlinePopup->findChild<QDialogButtonBox*>():nullptr;
+    if(!editor||!buttons||editor->toPlainText()!=url+"?third=1"){finish(false);return;}
+    step=3;duplicateAt=elapsed->elapsed();return;
+   }
+   if(step==3&&elapsed->elapsed()-duplicateAt>400){
+    if(get("playlist-count")!="3"||!inlinePopup){finish(false);return;}
+    auto* editor=inlinePopup->findChild<QPlainTextEdit*>();auto* buttons=inlinePopup->findChild<QDialogButtonBox*>();
+    if(!editor||!buttons){finish(false);return;}
     editor->setPlainText(url);for(auto* b:buttons->buttons())if(buttons->buttonRole(b)==QDialogButtonBox::AcceptRole){b->click();break;}
     child->start(QCoreApplication::applicationFilePath(),{url});duplicateAt=elapsed->elapsed();step=2;return;
    }
    if(step==2&&child->state()==QProcess::NotRunning&&elapsed->elapsed()-duplicateAt>400){
     int windows=0;for(auto* w:QApplication::topLevelWidgets())windows+=w->isVisible();
-    finish(child->exitStatus()==QProcess::NormalExit&&child->exitCode()==0&&windows==1&&get("time-pos").toDouble()>initial&&playlistSnapshot.size()==2&&playlistSnapshot[1].toObject()["title"]==url);
+    finish(child->exitStatus()==QProcess::NormalExit&&child->exitCode()==0&&windows==1&&get("time-pos").toDouble()>initial&&playlistSnapshot.size()==3&&playlistSnapshot[1].toObject()["title"]==url&&playlistSnapshot[2].toObject()["title"]==url+"?second=1");
    }
   });check->start(25);
  }
