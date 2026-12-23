@@ -130,6 +130,9 @@ fn signal_readiness(writer: &mut UnixStream) {
 
 #[no_mangle]
 pub extern "C" fn my_new() -> *mut c_void {
+    // Keep actionable FFmpeg warnings/errors; routine informational
+    // segment-opening messages can reveal complete signed media URLs.
+    ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Warning);
     let (tx, rx) = mpsc::channel();
     let (display_events, mut display_waker) = if std::env::var_os("MYVID_HEADLESS_TEST").is_none() {
         readiness_pair()
