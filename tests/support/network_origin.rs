@@ -636,3 +636,93 @@ fn unknown_length_chunked_transport_stream_pause_resume() {
     player.command("set","pause","yes");
     player.wait("unknown TS parked",|s|prop(s,"pause")=="yes");
 }
+
+/// A genuinely VBR source: six seconds of almost-free video, then noisy
+/// lossless frames. A byte-fraction stripe ends well before current playback
+/// even though the actual media packets are retained in the first GET.
+#[test]
+#[ignore = "requires private software controller and bounded isolated cache"]
+fn vbr_cache_timeline_follows_media_packets(){
+    if std::env::var_os("MYVID_VBR_MAP_CHILD").is_none(){
+        secure_test_audio();
+        let status=Command::new(std::env::current_exe().unwrap()).args([
+            "--exact","controller_tests::network_origin::vbr_cache_timeline_follows_media_packets","--ignored","--nocapture"
+        ]).env_remove("MYVID_HEADLESS_TEST").env("MYVID_HWDEC","software")
+          .env("MYVID_COMPRESSED_CACHE_MIB","16").env("MYVID_VBR_MAP_CHILD","1")
+          .stdin(Stdio::null()).status().unwrap();
+        assert!(status.success());return
+    }
+    let fixture=Fixtures::new();
+    let source=fixture.0.join("vbr-map.mp4");
+    fixture.ffmpeg(["-f","lavfi","-i","color=c=gray:s=640x360:r=24:d=6",
+        "-f","lavfi","-i","testsrc2=size=640x360:rate=24:duration=8,noise=alls=64:allf=t",
+        "-filter_complex_threads","1","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map","[v]","-c:v","libx264","-preset","ultrafast","-qp","0","-threads","1","-g","24",
+        "-keyint_min","24","-sc_threshold","0","-movflags","+faststart",source.to_str().unwrap()]);
+    let data=std::fs::read(&source).unwrap();
+    let p=Command::new("ffprobe").args(["-v","error","-select_streams","v:0","-show_packets",
+        "-show_entries","packet=pts_time,pos,size","-of","json",source.to_str().unwrap()]).output().unwrap();
+    assert!(p.status.success());
+    let probe:Value=serde_json::from_slice(&p.stdout).unwrap();
+    let packets=probe["packets"].as_array().unwrap();
+    let field=|p:&Value,k:&str|p[k].as_str().unwrap().parse::<f64>().unwrap();
+    let cutoff=packets.iter().filter(|p|field(p,"pts_time")<6.75)
+        .map(|p|(field(p,"pos")+field(p,"size"))as usize).max().unwrap();
+    assert!(data.len()>16*1024*1024&&14.*cutoff as f64/data.len() as f64<3.5,
+        "fixture must expose byte/time mismatch and exceed cache: {} {cutoff}",data.len());
+    let origin=Origin::new(data,cutoff);
+    let player=Player::new();
+    let renderer=Renderer(my_video_renderer_new(player.0,false));assert!(!renderer.0.is_null());
+    my_video_expect(player.0,true);player.open(&origin.url);
+    let ranges=|state:&Value|{
+        let count=prop(state,"cache-time-count").parse::<usize>().unwrap_or(0).min(8);
+        (0..count).filter_map(|i|{
+            let a=prop(state,&format!("cache-time-start-{i}")).parse::<f64>().ok()?;
+            let b=prop(state,&format!("cache-time-end-{i}")).parse::<f64>().ok()?;
+            Some((a,b))
+        }).collect::<Vec<_>>()
+    };
+    let contains=|rs:&[(f64,f64)],at:f64|rs.iter().any(|&(a,b)|a<=at&&at<=b);
+    let last=std::cell::Cell::new(0.0f64);
+    let playing=player.wait("VBR cache mapping while actual frames play",|s|{
+        if let Some(pts)=renderer.take(&player){last.set(pts);}
+        let at=prop(s,"time-pos").parse::<f64>().unwrap_or(0.);
+        last.get()>3.5&&at>3.5&&at<5.5&&prop(s,"cache-time-kind")=="mapped"
+            &&contains(&ranges(s),at)&&contains(&ranges(s),last.get())
+            &&prop(s,"cache-sample-stale")!="yes"
+            &&prop(s,"cache-media-packet-retained")=="yes"
+    });
+    let at=prop(&playing,"time-pos").parse::<f64>().unwrap();
+    let old_end=prop(&playing,"duration").parse::<f64>().unwrap()
+        *count(&playing,"cache-window-end-bytes") as f64/count(&playing,"cache-source-length-bytes") as f64;
+    assert!(old_end<at,"legacy byte fraction should misclassify this frame: {old_end} vs {at}");
+    eprintln!("VBR actual PTS={:.3} playhead={at:.3} mapped={:?}; old byte-fraction end={old_end:.3}",last.get(),ranges(&playing));
+    player.command("set","pause","yes");
+    let paused=player.wait("paused timestamp map",|s|{
+        renderer.take(&player);
+        prop(s,"pause")=="yes"&&contains(&ranges(s),prop(s,"time-pos").parse().unwrap_or(-1.))
+    });
+    let paused_at=prop(&paused,"time-pos").to_owned();
+    thread::sleep(Duration::from_millis(320));assert_eq!(prop(&player.snapshot(),"time-pos"),paused_at);
+    let gets=origin.gets.load(Ordering::Relaxed);
+    player.command("seek","1.25","absolute+exact");
+    let rewind=player.wait("warm backward timestamp map",|s|{
+        if let Some(pts)=renderer.take(&player){last.set(pts);}
+        prop(s,"seek-pending")!="yes"&&(last.get()-1.25).abs()<0.06&&contains(&ranges(s),last.get())
+            &&prop(s,"cache-sample-stale")!="yes"
+    });
+    assert_eq!(origin.gets.load(Ordering::Relaxed),gets,"warm rewind must use retained bytes");
+    assert!(contains(&ranges(&rewind),1.25));
+    // A verified cold seek replaces the sampled byte neighborhood. Old
+    // cached-time estimates must not remain at the former position.
+    origin.released.store(true,Ordering::Release);
+    player.command("seek","12.5","absolute+exact");
+    let cold=player.wait("cold seek reprojects actual media packet",|s|{
+        if let Some(pts)=renderer.take(&player){last.set(pts);}
+        prop(s,"seek-pending")!="yes"&&(last.get()-12.5).abs()<0.10&&contains(&ranges(s),last.get())
+            &&prop(s,"cache-sample-stale")!="yes"
+            &&count(s,"cache-window-start-bytes")>cutoff as u64
+    });
+    assert!(!contains(&ranges(&cold),1.25),"old sampled cache time leaked: {}",cold);
+    eprintln!("VBR cold PTS={:.3} mapped={:?}",last.get(),ranges(&cold));
+}

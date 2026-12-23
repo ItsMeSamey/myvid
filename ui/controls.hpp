@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #pragma once
 #include <QtWidgets>
 #include <QPainterPath>
@@ -160,6 +161,7 @@ class Timeline final : public QSlider {
  void* const model=my_ui_timeline_new();
  bool previewing=false,estimatedRanges=false,staleRanges=false,presentationEnabled=true;
  QString cacheHint;
+ QPair<double,double> currentPacket{0.,0.};uint8_t packetCache=0;
  QElapsedTimer clock;
  QTimer animation;
  QVector<QPair<double,double>> cacheRanges;
@@ -194,7 +196,11 @@ public:
   if(sample.changed||changed)update();
   if(sample.running)refreshAnimation();else animation.stop();
  }
- void setCacheRanges(const QVector<QPair<double,double>>& ranges,bool estimated=false){if(cacheRanges==ranges&&estimatedRanges==estimated&&!staleRanges)return;cacheRanges=ranges;estimatedRanges=estimated;staleRanges=false;update();}
+ void setCacheRanges(const std::array<QPair<double,double>,8>& ranges,int count,bool estimated=false,bool stale=false){
+  count=qBound(0,count,8);
+  if(cacheRanges.size()==count&&std::equal(cacheRanges.cbegin(),cacheRanges.cend(),ranges.begin())&&estimatedRanges==estimated&&staleRanges==stale)return;
+  cacheRanges.resize(count);std::copy_n(ranges.begin(),count,cacheRanges.begin());estimatedRanges=estimated;staleRanges=stale;update();
+ }
  void setCacheWindow(double first,double last,bool estimated=true,bool stale=false){
   if(!std::isfinite(first)||!std::isfinite(last)||last<=first){if(!cacheRanges.isEmpty()){cacheRanges.clear();update();}estimatedRanges=false;staleRanges=false;return;}
   if(estimatedRanges==estimated&&staleRanges==stale&&cacheRanges.size()==1&&cacheRanges.front()==QPair<double,double>(first,last))return;
@@ -202,6 +208,8 @@ public:
  }
  void setPreviewing(bool value){if(previewing==value)return;previewing=value;setAccessibleDescription(value?QString("Scrub preview; release to seek"):QString());refreshAnimation();update();}
  void setCacheHint(const QString& hint){if(cacheHint!=hint)cacheHint=hint;}
+ void setCurrentPacket(double first,double last,uint8_t state){currentPacket={first,last};packetCache=state;}
+
 protected:
  int at(qreal x)const{return my_ui_timeline_slider(model,double(track().fraction(x)),1);}
  void showEvent(QShowEvent* e)override{QSlider::showEvent(e);refreshAnimation();}
@@ -215,11 +223,14 @@ protected:
   QString state=cacheHint;
   if(duration>0&&!cacheRanges.isEmpty()){
    const bool retained=std::any_of(cacheRanges.begin(),cacheRanges.end(),[seconds](const auto& range){return std::isfinite(range.first)&&std::isfinite(range.second)&&range.first<=seconds&&seconds<=range.second;});
-   if(staleRanges){if(state.isEmpty()||state==tr("RAM cache")||state==tr("RAM cache (estimated timeline)"))state=tr("Cache sample delayed");}
-   else if(retained)state=estimatedRanges?tr("Estimated cache region (byte-based)"):tr("Cached");
-   else if(state.isEmpty()||state==tr("RAM cache")||state==tr("RAM cache (estimated timeline)"))state=estimatedRanges?tr("Outside estimated cache"):tr("Outside shown cache");
+   if(staleRanges){if(state.isEmpty()||state==tr("RAM cache")||state==tr("RAM cache (mapped timeline)"))state=tr("Cache sample delayed");}
+   else if(retained)state=estimatedRanges?tr("Mapped RAM cache (media timestamps)"):tr("Cached");
+   else if(state.isEmpty()||state==tr("RAM cache")||state==tr("RAM cache (mapped timeline)"))state=estimatedRanges?tr("Outside mapped cache; location unknown"):tr("Outside shown cache");
   }
   if(!state.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+state;
+  if(!staleRanges&&packetCache&&seconds>=currentPacket.first&&seconds<currentPacket.second)
+   note+=QString("\n")+(packetCache==1?tr("Playback packet: source bytes retained"):tr("Playback packet: source bytes no longer retained"));
+
   if(hint)hint(this,e->globalPosition().toPoint(),note);
  }
  void mouseReleaseEvent(QMouseEvent* e)override{

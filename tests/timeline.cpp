@@ -42,12 +42,29 @@ int main(int argc,char**argv){
  // Hover reports only a precise time and a useful, qualified cache state.
  QString hover;t.hint=[&](QWidget*,QPoint,const QString& text){hover=text;};
  auto move=[&](double seconds){QPointF point(7+800*seconds/10,10);QMouseEvent event(QEvent::MouseMove,point,point,Qt::NoButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(&t,&event);};
- t.setCacheWindow(1.25,4.75);t.setCacheHint("RAM cache");move(2.0);assert(hover=="0:02.000\nEstimated cache region (byte-based)");
- move(6.0);assert(hover=="0:06.000\nOutside estimated cache");t.setCacheHint("Reconnecting…");move(6.0);assert(hover=="0:06.000\nReconnecting…");
+ t.setCacheWindow(1.25,4.75);t.setCacheHint("RAM cache");move(2.0);assert(hover=="0:02.000\nMapped RAM cache (media timestamps)");
+ move(6.0);assert(hover=="0:06.000\nOutside mapped cache; location unknown");t.setCacheHint("Reconnecting…");move(6.0);assert(hover=="0:06.000\nReconnecting…");
  t.setCacheWindow(1.25,4.75,true,false);auto fresh=render();
  t.setCacheWindow(1.25,4.75,true,true);t.setCacheHint("Cache sample delayed");auto stale=render();
  assert(pixel(fresh,167,10)!=pixel(stale,167,10));move(2.0);assert(hover=="0:02.000\nCache sample delayed");
  t.setCacheWindow(0,10,false,false);t.setCacheHint("RAM cache");move(2.0);assert(hover=="0:02.000\nCached");
+ // Two disjoint timestamp-derived intervals; the playhead at 7.5s
+ // is independent of cache geometry. A VBR byte fraction must never
+ // paint the middle gap or imply raw retention of an evicted frame.
+ t.setPositionSeconds(7.5);t.setCacheWindow(0,0);auto noMap=render();
+ std::array<QPair<double,double>,8> mapped{};mapped[0]={1.25,2.5};mapped[1]={7.,8.};
+ t.setCacheRanges(mapped,2,true,false);auto mapImage=render();
+ assert(pixel(noMap,167,10)!=pixel(mapImage,167,10));
+ assert(pixel(noMap,627,10)!=pixel(mapImage,627,10));
+ assert(pixel(noMap,407,10)==pixel(mapImage,407,10));
+ assert(pixel(noMap,627,15)==pixel(mapImage,627,15));
+ t.setCacheHint("RAM cache (mapped timeline)");t.setCurrentPacket(7.4,7.6,1);move(7.5);
+ assert(hover=="0:07.500\nMapped RAM cache (media timestamps)\nPlayback packet: source bytes retained");
+ t.setCacheRanges(mapped,1,true,false);t.setCurrentPacket(7.4,7.6,2);auto evicted=render();move(7.5);
+ assert(pixel(noMap,627,10)==pixel(evicted,627,10));assert(pixel(noMap,607,10)==pixel(evicted,607,10));
+ assert(hover=="0:07.500\nOutside mapped cache; location unknown\nPlayback packet: source bytes no longer retained");
+ t.setCacheRanges(mapped,0,true,false);t.setCurrentPacket(0,0,0);t.setCacheHint("Cache bytes retained; timeline location unknown");move(7.5);
+ assert(hover=="0:07.500\nCache bytes retained; timeline location unknown");
  t.setCacheWindow(0,0);t.setCacheHint({});move(2.0);assert(hover=="0:02.000");
  t.setPlaybackSample(4.0,true,1);std::this_thread::sleep_for(300ms);
  assert(t.displayedSeconds()<=4.251); // no phantom advancement on stale sample

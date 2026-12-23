@@ -2392,7 +2392,7 @@ class Window:public QMainWindow{
     };
     announce("sid",previousSid,[this]{return tr("Subtitles");});announce("aid",previousAid,[this]{return tr("Audio");});announce("vid",previousVid,[this]{return tr("Video");});
    }
-   if(serial&&serial!=loadedSerial()){discardSubtitleSearch();physicalWheel.cancelDeferred();const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
+   if(serial&&serial!=loadedSerial()){discardSubtitleSearch();physicalWheel.cancelDeferred();const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setCurrentPacket(0,0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
   }
   if(seekView().requestedTicket){
    const auto ticket=get("seek-ticket").toULongLong();
@@ -2432,13 +2432,21 @@ class Window:public QMainWindow{
   const auto health=healthText=="retrying"?UiPresentationModel::Retrying:healthText=="restart-required"?UiPresentationModel::RestartRequired:UiPresentationModel::Healthy;
   const auto restart=restartText=="scanning"?UiPresentationModel::Scanning:restartText=="failed"?UiPresentationModel::Failed:UiPresentationModel::None;
   QString cacheState,cacheSummary;
-  const auto len=get("cache-source-length-bytes").toULongLong(),lo=get("cache-window-start-bytes").toULongLong(),hi=get("cache-window-end-bytes").toULongLong();
-  const auto cache=UiPresentationModel::cache(mode,health,restart,get("path").startsWith("http"),dur,len,lo,hi);
-  const bool stale=get("cache-sample-stale")=="yes",estimated=lo!=0||hi!=len;
-  seek->setCacheWindow(cache.left,cache.right,estimated,stale);
-  const int cacheKey=cache.kind|(stale?16:0)|(estimated?32:0);
-  if(lastCacheKind==cacheKey)cacheState=lastCacheState;else switch(cache.kind){
-   case 1:cacheState=stale?tr("Cache sample delayed"):estimated?tr("RAM cache (estimated timeline)"):tr("RAM cache");break;case 2:cacheState=tr("Cache location unknown");break;
+  static constexpr const char* starts[]={"cache-time-start-0","cache-time-start-1","cache-time-start-2","cache-time-start-3","cache-time-start-4","cache-time-start-5","cache-time-start-6","cache-time-start-7"};
+  static constexpr const char* ends[]={"cache-time-end-0","cache-time-end-1","cache-time-end-2","cache-time-end-3","cache-time-end-4","cache-time-end-5","cache-time-end-6","cache-time-end-7"};
+  std::array<QPair<double,double>,8> ranges{};int used=0;
+  const int mapCount=mode==UiPresentationModel::Ram?qBound(0,get("cache-time-count").toInt(),8):0;
+  for(int i=0;i<mapCount;++i){bool a=false,b=false;const double lo=get(starts[i]).toDouble(&a),hi=get(ends[i]).toDouble(&b);
+   if(a&&b&&std::isfinite(lo)&&std::isfinite(hi)&&lo>=0&&hi>lo&&hi<=dur)ranges[used++]={lo,hi};}
+  const bool stale=get("cache-sample-stale")=="yes",estimated=get("cache-time-kind")!="complete";
+  const auto cache=UiPresentationModel::cacheKind(mode,health,restart,get("path").startsWith("http"),used>0);
+  seek->setCacheRanges(ranges,used,estimated,stale);
+  const auto present=get("cache-media-packet-retained");bool packetStart=false,packetEnd=false;
+  const double ps=get("cache-media-packet-start").toDouble(&packetStart),pe=get("cache-media-packet-end").toDouble(&packetEnd);
+  seek->setCurrentPacket(ps,pe,packetStart&&packetEnd&&pe>ps?(present=="yes"?1:present=="no"?2:0):0);
+  const int cacheKey=cache|(stale?16:0)|(estimated?32:0);
+  if(lastCacheKind==cacheKey)cacheState=lastCacheState;else switch(cache){
+   case 1:cacheState=stale?tr("Cache sample delayed"):estimated?tr("RAM cache (mapped timeline)"):tr("RAM cache");break;case 2:cacheState=tr("Cache bytes retained; timeline location unknown");break;
    case 3:cacheState=tr("Adaptive stream");break;case 4:cacheState=tr("Extracted archive");break;
    case 5:cacheState=tr("Direct stream");break;case 6:cacheState=tr("Reconnecting…");break;
    case 7:cacheState=tr("Restart required");break;case 8:cacheState=tr("Restoring stream…");break;

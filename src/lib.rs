@@ -7,6 +7,7 @@ mod ui_model;
 mod ui_controls;
 mod adapter_notices;
 mod cache_view;
+mod cache_time;
 mod bookmarks;
 mod cuda_gl;
 mod native;
@@ -349,6 +350,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                     next.serial,
                     &p.loaded_path,
                     p.adapter.as_ref().map(|adapter| adapter.streams.as_ref()),
+                    Some(&p.engine),
                     &mut properties,
                 );
                 properties.finish(source_changed);

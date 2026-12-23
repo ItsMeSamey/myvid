@@ -25,15 +25,7 @@ pub struct TimeView {
     pub millis: u8,
     pub reserved: [u8; 5],
 }
-#[repr(C)]
-#[derive(Default, Debug)]
-pub struct CacheView {
-    pub left: f64,
-    pub right: f64,
-    pub kind: u8,
-    pub known: u8,
-    pub reserved: [u8; 6],
-}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct EffectBatch {
@@ -175,55 +167,12 @@ impl Presentation {
 }
 // Cache enum: none=0, ram=1, unknown ram=2, adaptive=3, zip=4, direct=5,
 // retry=6, restart-required=7, restoring=8.
-fn cache(
-    mode: u8,
-    health: u8,
-    restart: u8,
-    http: bool,
-    duration: f64,
-    len: u64,
-    start: u64,
-    end: u64,
-) -> CacheView {
-    let known =
-        mode == 1 && duration.is_finite() && duration > 0. && len > 0 && start < end && end <= len;
-    let kind = if restart == 1 {
-        8
-    } else if health == 2 {
-        7
-    } else if health == 1 {
-        6
-    } else {
-        match mode {
-            1 => {
-                if known {
-                    1
-                } else {
-                    2
-                }
-            }
-            2 => 3,
-            3 => 4,
-            4 if http => 5,
-            _ => 0,
-        }
-    };
-    CacheView {
-        left: if known {
-            duration * (start as f64 / len as f64)
-        } else {
-            0.
-        },
-        right: if known {
-            duration * (end as f64 / len as f64)
-        } else {
-            0.
-        },
-        kind,
-        known: u8::from(known),
-        reserved: [0; 6],
+fn cache_kind(mode:u8,health:u8,restart:u8,http:bool,mapped:bool)->u8{
+    if restart==1{8}else if health==2{7}else if health==1{6}else{
+        match mode{1=>if mapped{1}else{2},2=>3,3=>4,4 if http=>5,_=>0}
     }
 }
+
 // Status enum: empty=0, restoring=1, restart=2, retry=3, backend message=4,
 // ZIP CRC=5, preview=6, seeking=7, color warning=8.
 fn status(health: u8, restart: u8, facts: u8) -> StatusView {
@@ -360,17 +309,8 @@ pub unsafe extern "C" fn my_ui_presentation_effect_drain(p: *mut c_void) -> Effe
     unsafe { state(p) }.map_or_else(EffectBatch::default, |s| std::mem::take(&mut s.effects))
 }
 #[no_mangle]
-pub extern "C" fn my_ui_presentation_cache(
-    mode: u8,
-    health: u8,
-    restart: u8,
-    http: u8,
-    duration: f64,
-    len: u64,
-    start: u64,
-    end: u64,
-) -> CacheView {
-    cache(mode, health, restart, http != 0, duration, len, start, end)
+pub extern "C" fn my_ui_presentation_cache_kind(mode:u8,health:u8,restart:u8,http:u8,mapped:u8)->u8{
+    cache_kind(mode,health,restart,http!=0,mapped!=0)
 }
 #[no_mangle]
 pub extern "C" fn my_ui_presentation_status(health: u8, restart: u8, facts: u8) -> StatusView {
@@ -459,12 +399,11 @@ mod tests {
     }
     #[test]
     fn cache_and_status_priority() {
-        let c = cache(1, 0, 0, true, 100., 200, 20, 100);
-        assert_eq!((c.left, c.right, c.kind, c.known), (10., 50., 1, 1));
-        assert_eq!(cache(1, 0, 0, true, 100., 200, 100, 300).kind, 2);
-        assert_eq!(cache(1, 2, 1, true, 100., 200, 20, 100).kind, 8);
-        assert_eq!(cache(1, 2, 0, true, 100., 200, 20, 100).kind, 7);
-        assert_eq!(cache(0, 1, 0, false, 0., 0, 0, 0).kind, 6);
+        assert_eq!(cache_kind(1,0,0,true,true),1);
+        assert_eq!(cache_kind(1,0,0,true,false),2);
+        assert_eq!(cache_kind(1,2,1,true,true),8);
+        assert_eq!(cache_kind(1,2,0,true,true),7);
+        assert_eq!(cache_kind(0,1,0,false,false),6);
         for health in 0..3 {
             for restart in 0..3 {
                 for facts in 0..32 {

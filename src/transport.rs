@@ -1844,18 +1844,15 @@ impl Progressive {
         })
     }
     pub(crate) fn cache_stats(&self) -> Option<CacheStats> {
-        if self.endpoint.file.is_none() {
-            let state = self.endpoint.state.0.try_lock().ok()?;
-            let mut stats = self.endpoint.cache.stats()?;
-            stats.source_length = state
-                .length
-                .or_else(|| (state.done && !state.failed).then_some(state.frontier));
-            stats.strong_validator =
-                self.endpoint.seek_entity.get().is_some() && !state.identity_refused;
-            Some(stats)
-        } else {
-            None
-        }
+        self.cache_stats_with_probe(None).map(|(stats,_)|stats)
+    }
+    pub(crate) fn cache_stats_with_probe(&self,probe:Option<u64>)->Option<(CacheStats,Option<(u64,u64)>)>{
+        if self.endpoint.file.is_some(){return None}
+        let state = self.endpoint.state.0.try_lock().ok()?;
+        let (mut stats,media) = self.endpoint.cache.stats_with_probe(probe)?;
+        stats.source_length = state.length.or_else(||(state.done&&!state.failed).then_some(state.frontier));
+        stats.strong_validator=self.endpoint.seek_entity.get().is_some()&&!state.identity_refused;
+        Some((stats,media))
     }
 }
 impl Drop for Progressive {
@@ -2965,6 +2962,9 @@ pub(crate) fn unavailable_unverified_cut(path:&str,pos:u64)->bool {
     let Some(ep)=live_cache_route(path) else{return false;};
     let Ok(state)=ep.state.0.lock() else{return false;};
     !state.failed&&ep.unavailable_unverified_cut(pos,state.frontier,state.identity_refused)
+}
+pub(crate) fn is_ram_cache_route(path:&str)->bool {
+    live_cache_route(path).is_some()
 }
 pub(crate) fn take_cold_range_refusal(path:&str)->bool {
     live_cache_route(path).is_some_and(|ep|ep.cold_refused.swap(false,Ordering::AcqRel))

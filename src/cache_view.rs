@@ -1,5 +1,7 @@
 use crate::transport::{is_adaptive_manifest, CacheStats, Progressive};
 use crate::snapshot::PropertySink;
+use crate::cache_time::Projection;
+use crate::playback::Playback;
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -14,6 +16,7 @@ pub struct CacheView {
     stale: bool,
     health:Option<&'static str>,
     view: View,
+    projection:Projection,
 }
 
 #[derive(Default)]
@@ -32,6 +35,7 @@ impl CacheView {
         self.ram_id = None;
         self.stale = false;
         self.health=None;
+        self.projection=Projection::default();
     }
 
     fn reset_source(&mut self, epoch: u64, serial: u64, path: &str) {
@@ -72,6 +76,7 @@ impl CacheView {
         serial: u64,
         path: &str,
         streams: Option<&Mutex<Vec<Progressive>>>,
+        playback:Option<&Playback>,
         out: &mut impl PropertySink,
     ) {
         self.reset_source(epoch, serial, path);
@@ -94,7 +99,13 @@ impl CacheView {
                             self.classify(View::ExtractedZip);
                             true
                         } else {
-                            let sampled=self.record_ram(stream.cache_identity(),stream.cache_stats());
+                            let probe=playback.and_then(Playback::cache_probe);
+                            let sample=stream.cache_stats_with_probe(probe.map(|p|p.bytes.0));
+                            let sampled=self.record_ram(stream.cache_identity(),sample.map(|s|s.0));
+                            if let Some((stats,media))=sample{
+                                self.projection=playback.map_or_else(Projection::default,|p|
+                                    p.cache_projection(probe,stats.interval,media,stats.source_length));
+                            }
                             if let Some(health)=stream.transfer_health(){self.health=Some(health);}
                             sampled
                         }
@@ -115,6 +126,17 @@ impl CacheView {
             self.next_sample = Some(now + Duration::from_millis(if sampled {250} else {50}));
         }
         self.view.write(out);
+        if matches!(self.view,View::Ram(Some(_))){
+            const START:[&str;8]=["cache-time-start-0","cache-time-start-1","cache-time-start-2","cache-time-start-3","cache-time-start-4","cache-time-start-5","cache-time-start-6","cache-time-start-7"];
+            const END:[&str;8]=["cache-time-end-0","cache-time-end-1","cache-time-end-2","cache-time-end-3","cache-time-end-4","cache-time-end-5","cache-time-end-6","cache-time-end-7"];
+            let ranges=self.projection.ranges();out.put("cache-time-count",ranges.len());
+            if !ranges.is_empty(){out.put("cache-time-kind",if self.projection.complete{"complete"}else{"mapped"});}
+            for(i,range)in ranges.iter().enumerate(){out.put(START[i],range.start);out.put(END[i],range.end);}
+            if let Some((range,cached))=self.projection.current{
+                out.put("cache-media-packet-start",range.start);out.put("cache-media-packet-end",range.end);
+                out.put("cache-media-packet-retained",if cached{"yes"}else{"no"});
+            }
+        }
         if let Some(health)=self.health{out.put("cache-health", health);}
         if self.stale {
             out.put("cache-sample-stale", "yes");
@@ -238,14 +260,14 @@ mod tests {
     fn transitions_do_not_reuse_old_source_telemetry() {
         let mut view = CacheView::default();
         let mut out = HashMap::new();
-        view.update(1, 1, "https://example.invalid/video.m3u8", None, &mut out);
+        view.update(1, 1, "https://example.invalid/video.m3u8", None, None, &mut out);
         assert_eq!(out["cache-kind"], "adaptive");
         view.view = View::Ram(None);
         out.clear();
-        view.update(2, 1, "https://example.invalid/video.mp4", None, &mut out);
+        view.update(2, 1, "https://example.invalid/video.mp4", None, None, &mut out);
         assert_eq!(out["cache-kind"], "direct");
         out.clear();
-        view.update(2, 2, "/test/video.mp4", None, &mut out);
+        view.update(2, 2, "/test/video.mp4", None, None, &mut out);
         assert!(out.is_empty());
     }
 }

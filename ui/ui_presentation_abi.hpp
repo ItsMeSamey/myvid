@@ -3,10 +3,9 @@
 struct UiPrefsView { double scale;int32_t position,subDelay,audioDelay;uint8_t remaining,reserved[3]; };
 static_assert(sizeof(UiPrefsView)==24,"presentation prefs ABI");
 struct UiTimeView { double left,right;uint8_t dirty,negative,millis,reserved[5]; };
-struct UiCacheView { double left,right;uint8_t kind,known,reserved[6]; };
 struct UiEffectBatch { int32_t values[5];uint32_t mask; };
 struct UiStatusView { uint8_t kind,can_restart; };
-static_assert(sizeof(UiTimeView)==24&&sizeof(UiCacheView)==24&&sizeof(UiEffectBatch)==24&&sizeof(UiStatusView)==2,"presentation ABI");
+static_assert(sizeof(UiTimeView)==24&&sizeof(UiEffectBatch)==24&&sizeof(UiStatusView)==2,"presentation ABI");
 extern "C" {
  void* my_ui_presentation_new();
  void my_ui_presentation_drop(void*);
@@ -17,7 +16,7 @@ extern "C" {
  uint8_t my_ui_presentation_effect_set(void*,uint8_t,int32_t);
  int32_t my_ui_presentation_effect_value(void*,uint8_t,int32_t);
  UiEffectBatch my_ui_presentation_effect_drain(void*);
- UiCacheView my_ui_presentation_cache(uint8_t,uint8_t,uint8_t,uint8_t,double,uint64_t,uint64_t,uint64_t);
+ uint8_t my_ui_presentation_cache_kind(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t);
  UiStatusView my_ui_presentation_status(uint8_t,uint8_t,uint8_t);
 }
 class UiPresentationModel {
@@ -47,6 +46,6 @@ public:
  bool setEffect(uint8_t i,int v){return my_ui_presentation_effect_set(p,i,v);}
  int effect(uint8_t i,int fallback)const{return my_ui_presentation_effect_value(p,i,fallback);}
  UiEffectBatch drainEffects(){return my_ui_presentation_effect_drain(p);}
- static UiCacheView cache(CacheMode mode,Health health,Restart restart,bool http,double duration,uint64_t length,uint64_t start,uint64_t end){return my_ui_presentation_cache(mode,health,restart,http,duration,length,start,end);}
+ static uint8_t cacheKind(CacheMode mode,Health health,Restart restart,bool http,bool mapped){return my_ui_presentation_cache_kind(mode,health,restart,http,mapped);}
  static UiStatusView status(Health health,Restart restart,uint8_t facts){return my_ui_presentation_status(health,restart,facts);}
 };

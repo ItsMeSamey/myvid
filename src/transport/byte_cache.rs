@@ -420,6 +420,12 @@ impl ByteCache {
         at
     }
     pub(super) fn stats(&self) -> Option<CacheStats> {
+        self.stats_with_probe(None).map(|(stats,_)|stats)
+    }
+    // A media-packet byte position is not the AVIO transport cursor. Sample
+    // both under the same pool guard; only a positive byte hit can anchor
+    // the packet interval (unlike the cursor's exclusive-end fallback).
+    pub(super) fn stats_with_probe(&self,probe:Option<u64>)->Option<(CacheStats,Option<(u64,u64)>)>{
         let p = pool().0.try_lock().ok()?;
         let mut global = 0;
         let mut local = 0;
@@ -438,18 +444,17 @@ impl ByteCache {
             let (lo, hi) = (base + page.start as u64, base + page.end as u64);
             (lo..hi).contains(&at).then_some((lo, hi))
         };
-        let interval = lookup(cursor)
-            .or_else(|| cursor.checked_sub(1).and_then(lookup))
-            .map(|(mut lo, mut hi)| {
-                while let Some((previous, _)) = lo.checked_sub(1).and_then(lookup) {
-                    lo = previous;
-                }
-                while let Some((_, next)) = lookup(hi) {
-                    hi = next;
-                }
-                (lo, hi)
-            });
-        Some(CacheStats {
+        let expand=|(mut lo, mut hi)| {
+            while let Some((previous, _)) = lo.checked_sub(1).and_then(lookup) {lo = previous;}
+            while let Some((_, next)) = lookup(hi) {hi = next;}
+            (lo, hi)
+        };
+        let interval = lookup(cursor).or_else(||cursor.checked_sub(1).and_then(lookup)).map(expand);
+        let media=probe.and_then(|at|{
+            if let Some(window)=interval.filter(|&(lo,hi)|lo<=at&&at<hi){Some(window)}
+            else{lookup(at).map(expand)}
+        });
+        Some((CacheStats {
             allocated_bytes: global,
             limit_bytes: (p.limit * PAGE) as u64,
             reserve_bytes: global.saturating_sub((p.limit * PAGE) as u64),
@@ -464,7 +469,7 @@ impl ByteCache {
                 .get(&self.id)
                 .is_some_and(|cursor| cursor.recoverable),
             strong_validator: false,
-        })
+        },media))
     }
 }
 

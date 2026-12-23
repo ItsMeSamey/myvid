@@ -1,4 +1,5 @@
 use crate::snapshot::{List, PlaylistRow, Snapshot, PropertySink, replace_text};
+use crate::cache_time::{self,Bytes,IndexPoint,Observation,Observations,Projection};
 use crate::native::{
     decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
@@ -198,6 +199,7 @@ struct File {
     regular_local_mov: bool,
     progressive_mov: bool,
     indexed_container: bool,
+    cache_observations:Option<Observations>,
     video: Option<Video>,
     audio: Option<Audio>,
     subtitle: Option<Subtitle>,
@@ -219,6 +221,54 @@ struct File {
     title_is_metadata:bool,
 }
 impl File {
+    fn cache_track(&self)->Option<(usize,f64,Option<f64>)>{
+        if let Some(v)=self.video.as_ref().filter(|v|!v.attached_picture){
+            return Some((v.stream,v.time_base,(v.snap_cfr&&v.rate>0.).then_some(1./v.rate)));
+        }
+        self.audio.as_ref().map(|a|(a.stream,a.time_base,None))
+    }
+    fn observe_packet(&mut self,packet:&ffmpeg::Packet){
+        if self.cache_observations.is_none(){return}
+        let Some((stream,base,frame_duration))=self.cache_track()else{return};
+        if stream!=packet.stream()||!base.is_finite()||base<=0.{return}
+        let Some(pts)=packet.pts()else{return};
+        let duration=if packet.duration()>0{packet.duration() as f64*base}else if let Some(d)=frame_duration{d}else{return};
+        self.cache_observations.as_mut().unwrap().note(stream,packet.position(),packet.size(),pts as f64*base-self.start,duration);
+    }
+    fn cache_probe(&self,at:f64)->Option<Observation>{
+        let(stream,_,_)=self.cache_track()?;
+        self.cache_observations.as_ref()?.probe(stream,at)
+    }
+    fn cache_projection(&self,at:f64,probe:Option<Observation>,cursor:Option<Bytes>,media:Option<Bytes>,length:Option<u64>)->Projection{
+        if length.is_some_and(|len|len>0&&cursor==Some((0,len))){return Projection::whole(self.duration)}
+        let mut result=Projection::default();
+        let Some((stream,base,_))=self.cache_track()else{return result};
+        let Some(observed)=self.cache_observations.as_ref()else{return result};
+        let mut windows=[(0,0);2];let mut n=0;
+        for window in [cursor,media].into_iter().flatten(){
+            if !windows[..n].contains(&window){windows[n]=window;n+=1;}
+        }
+        let windows=&windows[..n];
+        observed.map(stream,windows,self.duration,&mut result);
+        result.current=probe.map(|p|(p.time,windows.iter().any(|&w|cache_time::contains(w,p.bytes))));
+        if self.indexed_container&&base.is_finite()&&base>0.{
+            if let Some(track)=self.input.stream(stream){
+                // FFmpeg owns and may mutate the index on demux calls. This
+                // read runs on the actor, between calls; no pointer escapes.
+                let raw=unsafe{track.as_ptr().cast_mut()};
+                let count=unsafe{ffmpeg::ffi::avformat_index_get_entries_count(raw)}.max(0) as usize;
+                for &window in windows{
+                    cache_time::map_index(count,|i|{
+                        let entry=unsafe{ffmpeg::ffi::avformat_index_get_entry(raw,i as i32).as_ref()}?;
+                        if entry.pos<0||entry.timestamp==ffmpeg::ffi::AV_NOPTS_VALUE{return None}
+                        Some(IndexPoint{pos:entry.pos as u64,time:entry.timestamp as f64*base-self.start})
+                    },window,at,self.duration,&mut result);
+                }
+            }
+        }
+        observed.reconcile(stream,windows,self.duration,&mut result);
+        result
+    }
     // FFmpeg owns this demux index. Only copy the keyframe identity; no
     // packet, index entry pointer or second index is retained by the actor.
     fn indexed_cut(&self, target: f64) -> Option<(i64, i64)> {
@@ -1841,6 +1891,7 @@ impl Playback {
             regular_local_mov,
             progressive_mov,
             indexed_container,
+            cache_observations:(!entry.direct&&!regular_local&&crate::transport::is_ram_cache_route(&entry.row.path)).then(Observations::default),
             video,
             audio,
             subtitle,
@@ -2951,6 +3002,7 @@ impl Playback {
                 }
                 match read {
                     Ok(()) => {
+                        file.observe_packet(&packet);
                         file.pending = Some(packet);
                         activity = true;
                     }
@@ -3351,6 +3403,13 @@ impl Playback {
             ""
         }
     }
+    pub(crate) fn cache_probe(&self)->Option<Observation>{
+        self.file.as_ref()?.cache_probe(self.position())
+    }
+    pub(crate) fn cache_projection(&self,probe:Option<Observation>,cursor:Option<Bytes>,media:Option<Bytes>,length:Option<u64>)->Projection{
+        self.file.as_ref().map_or_else(Projection::default,|file|file.cache_projection(self.position(),probe,cursor,media,length))
+    }
+
     pub(crate) fn write_properties(&self, p: &mut impl PropertySink) {
         for (key, val) in &self.controls { p.put(key, val); }
         let active = self.file.is_some();
