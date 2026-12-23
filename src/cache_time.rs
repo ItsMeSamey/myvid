@@ -160,6 +160,12 @@ mod tests{
         assert_eq!(out.ranges(),&[TimeRange{start:1.,end:3.}]);
         let mut evicted=Projection::default();map.map(2,&[(1_000_000,1_000_100)],3.,&mut evicted);
         assert_eq!(evicted.ranges(),&[TimeRange{start:2.,end:3.}]);assert!(!contains((1_000_000,1_000_100),p.bytes));
+        // A conservative index estimate must yield to an observed packet
+        // whose payload is absent. The playhead itself is not the RAM stripe.
+        let mut approximate=Projection::whole(3.);approximate.complete=false;
+        approximate.current=Some((p.time,false));
+        map.reconcile(2,&[(1_000_000,1_000_100)],3.,&mut approximate);
+        assert_eq!(approximate.ranges(),&[TimeRange{start:2.,end:3.}]);
         assert!(map.probe(2,3.1).is_none());assert!(map.probe(1,1.5).is_none());
         for i in 0..600{map.note(2,i,1,i as f64+5.,1.);}
         assert_eq!(map.points.len(),PACKETS);assert!(map.probe(2,1.5).is_none());

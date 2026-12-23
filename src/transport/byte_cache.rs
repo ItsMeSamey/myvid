@@ -515,6 +515,27 @@ mod tests {
     }
 
     #[test]
+    fn media_probe_samples_distinct_retained_island_not_socket_cursor(){
+        let cache=ByteCache::new();let stop=AtomicBool::new(false);
+        let remote=3*PAGE as u64+20;
+        assert!(cache.write_sequential(10,&[1;40],&stop));
+        assert!(cache.write_sequential(remote,&[2;60],&stop));
+        cache.begin_read(1,remote+10);
+        let sample=|at|{
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(1);
+            loop{if let Some(value)=cache.stats_with_probe(Some(at)){break value}
+                assert!(std::time::Instant::now()<deadline);std::thread::yield_now();}
+        };
+        let (stats,packet)=sample(10);
+        assert_eq!(stats.interval,Some((remote,remote+60)));
+        assert_eq!(packet,Some((10,50)));
+        // Media offsets require a positive byte hit, not the transport
+        // cursor's useful exclusive-end fallback.
+        assert_eq!(sample(50).1,None);assert_eq!(sample(remote+60).1,None);
+        assert_eq!(sample(remote+59).1,stats.interval);
+    }
+
+    #[test]
     fn delivered_cursor_and_sequential_demand_are_independent() {
         let cache = ByteCache::new();
         cache.begin_read(1, 0);
