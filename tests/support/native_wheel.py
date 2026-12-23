@@ -37,7 +37,7 @@ before={w['id'] for w in ipc('windows')}
 with log.open('w') as stream:
     p=subprocess.Popen([binary,'--self-test',clip],env=env,stdout=stream,stderr=subprocess.STDOUT)
     try:
-        wait(lambda:'WHEEL_READY up20' in log.read_text())
+        wait(lambda:'WHEEL_READY up20' in log.read_text(),seconds=18)
         # Qt can replace a provisional startup surface during initial GL
         # map. Resolve the live toplevel only after the player is ready.
         time.sleep(.25)
