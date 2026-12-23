@@ -1,4 +1,6 @@
-pkgname=myvid
+pkgname=itsmesamey.myvid
+# The old unnamespaced package owns the same executable paths.
+conflicts=('myvid')
 pkgver=0.1.0
 pkgrel=39
 pkgdesc='Lightweight Qt media player with streaming archive support'
@@ -21,7 +23,7 @@ check() {
   TMPDIR="$startdir/.tmp" cargo test --locked
   MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::warm_sparse_reader_replenishes_ahead_before_miss -- --ignored --test-threads=1
   bash packaging/check-linkage.sh build/myvid
-  test "$(build/myvid --version)" = "$pkgname $pkgver-$pkgrel"
+  test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel"
   python tests/native_decode.py
   python tests/streams.py
   tests/controller.sh
@@ -33,7 +35,7 @@ check() {
 package() {
   cd "$startdir"
   bash packaging/check-linkage.sh build/myvid
-  test "$(build/myvid --version)" = "$pkgname $pkgver-$pkgrel" || return 1
+  test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel" || return 1
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"
   install -Dm644 packaging/myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"

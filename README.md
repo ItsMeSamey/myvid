@@ -1,5 +1,7 @@
 # MyVid
 
+Arch/AUR package: `itsmesamey.myvid`. The executable remains `myvid`.
+
 Lightweight Linux video player with a native FFmpeg Rust backend and Qt UI.
 It uses bounded RAM caching for progressive HTTP media, supports native HLS
 and DASH, and plays local files and streaming ZIP archives. Hardware decoding
