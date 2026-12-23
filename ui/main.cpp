@@ -189,10 +189,11 @@ public:
   if(runtime.isEmpty()||name.isEmpty()||name.contains('/'))return;
   display=runtime+"/"+name;control=runtime+"/mywm-"+name+".ctl";
   if(!QFileInfo::exists(control))return;
-  request=std::make_unique<QFutureWatcher<int>>();
+  request=std::make_unique<QFutureWatcher<int>>();factor=0; // do not guess the first physical notch
   QObject::connect(request.get(),&QFutureWatcher<int>::finished,request.get(),[this]{
    const auto live=request->result();busy=false;
    // Failure is not a new setting. Retain a previously verified live value.
+   if(!live&&!factor)factor=one;
    if(live){factor=live;if(!watch){
     dir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm";file=dir+"/input.conf";
     parent=QFileInfo(dir).absolutePath();watch=std::make_unique<QFileSystemWatcher>();
@@ -1957,6 +1958,7 @@ class Window:public QMainWindow{
   if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
    reveal();auto w=static_cast<QWheelEvent*>(e);
    const int factor=physicalWheel.multiplier(w);
+   if(!factor){w->accept();return true;} // initial bounded authority query
    if(wheelTesting)testWheelAngle+=w->angleDelta().y();
    const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull(),factor);
    if(delta)changeVolume(volume->value()+delta);

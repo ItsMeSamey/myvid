@@ -50,7 +50,25 @@ with log.open('w') as stream:
             assert live()==factor/1_000_000
         subprocess.check_call([wheel,*point,'4','10'])
         wait(lambda:'WHEEL_READY down20' in log.read_text())
-        subprocess.check_call([wheel,*point,'5','10'])
+        if os.environ.get('MYVID_TEST_REJECTED_FILE')=='1':
+            # The real socket's pathname can be temporarily unavailable.
+            # A newly created same-UID listener is not the Wayland server.
+            ctl=pathlib.Path(os.environ['MYWM_FIXTURE_CTL'])
+            assert ctl.resolve().is_relative_to(rt.resolve()) and ctl.is_socket()
+            parked=ctl.with_suffix('.parked')
+            os.rename(ctl,parked)
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as fake:
+                    fake.bind(str(ctl));fake.listen(1)
+                    config.write_text('mouse_scroll_multiplier = 1\n')
+                    time.sleep(.65)
+                    subprocess.check_call([wheel,*point,'5','10'])
+                    wait(lambda:'WHEEL_NATIVE_RETURN angle=0 volume=0' in log.read_text())
+            finally:
+                ctl.unlink(missing_ok=True);os.rename(parked,ctl)
+            assert live()==factor/1_000_000
+        else:
+            subprocess.check_call([wheel,*point,'5','10'])
         if factor!=1_000_000:
             wait(lambda:'WHEEL_READY live3.3' in log.read_text())
             assert live()==factor/1_000_000
