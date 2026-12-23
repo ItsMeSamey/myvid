@@ -1,3 +1,8 @@
+mod ui_subsearch;
+mod ui_snapshot;
+mod ui_presentation;
+mod ui_model;
+mod ui_controls;
 mod adapter_notices;
 mod cache_view;
 mod bookmarks;
@@ -262,7 +267,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             };
             poll_player(&mut p);
             let sought = if p.engine.has_media() || p.adapter.is_none() {
-                if let Some(request) = out_seeks.take(p.engine.source_epoch()) {
+                if let Some(request) = out_seeks.take(p.engine.source_epoch(),p.engine.serial) {
                     let _interrupt = out_seeks.enable_io();
                     p.engine.apply_seek(request);
                     true
@@ -432,24 +437,19 @@ pub extern "C" fn my_seek(player: *mut c_void, amount: *const c_char, mode: *con
         return 0;
     };
     let source = front.revision.load(Ordering::Acquire);
-    let (position, duration) = front
-        .snapshot
-        .lock()
-        .ok()
-        .filter(|s| s.revision == source)
-        .map_or((0.0, 0.0), |s| {
-            let number = |key| {
-                s.properties
-                    .get(key)
-                    .and_then(|n| n.parse::<f64>().ok())
-                    .unwrap_or(0.0)
-            };
-            (number("time-pos"), number("duration"))
-        });
+    let Some((serial,position,duration)) = front.snapshot.lock().ok()
+        .filter(|s|s.revision==source && s.serial!=0 && s.properties.get("path").is_some_and(|p|!p.is_empty()))
+        .map(|s|{
+            let number=|key|s.properties.get(key).and_then(|n|n.parse::<f64>().ok()).unwrap_or(0.0);
+            (s.serial,number("time-pos"),number("duration"))
+        }) else { return 0; };
+    // If a source replacement was queued while copying the published row,
+    // don't establish any seek from its old duration/position.
+    if front.revision.load(Ordering::Acquire)!=source { return 0; }
     let Some((request, wake)) =
         front
             .seeks
-            .offer(source, number, &input(mode), position, duration, || {
+            .offer(source, serial, number, &input(mode), position, duration, || {
                 front.present_revision.fetch_add(1, Ordering::AcqRel);
                 if let Ok(mut bitmap) = front.bitmaps.lock() {
                     bitmap.take();
@@ -524,9 +524,9 @@ pub extern "C" fn my_prop(p: *mut c_void, k: *const c_char) -> *mut c_char {
             | "seek-frame-pts"
             | "seek-frame-epoch"
     ) {
+        if p.revision.load(Ordering::Acquire) != s.revision { return cs("").into_raw(); }
         let mut properties = s.properties.clone();
-        p.seeks
-            .project(p.revision.load(Ordering::Acquire), &mut properties);
+        p.seeks.project(s.revision, s.serial, &mut properties);
         return cs(properties.get(&key).map_or("", String::as_str)).into_raw();
     }
     cs(if key == "subtitle-source" {
@@ -545,8 +545,9 @@ fn snapshot_json(p: *mut c_void, known: Option<[u64; 2]>) -> *mut c_char {
     };
     // Hold the lock for the immutable Arc acquisition and small property
     // clone only, never while serializing a playlist or track list.
-    p.seeks
-        .project(p.revision.load(Ordering::Acquire), &mut snapshot.properties);
+    if p.revision.load(Ordering::Acquire) == snapshot.revision {
+        p.seeks.project(snapshot.revision, snapshot.serial, &mut snapshot.properties);
+    }
     CString::new(snapshot.encode(known))
         .expect("JSON escapes interior NUL")
         .into_raw()

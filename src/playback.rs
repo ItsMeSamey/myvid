@@ -1388,10 +1388,10 @@ impl Playback {
             self.restart_failed=true;self.status="Restart failed: the replacement stream is shorter".into();return;
         }
         let control=self.seek_control.clone();
-        let Some((request,_))=control.offer(self.epoch,target,"absolute+exact",target,0.0,||{}) else {
+        let Some((request,_))=control.offer(self.epoch,self.serial,target,"absolute+exact",target,0.0,||{}) else {
             self.restart_failed=true;self.status="Restart failed: could not establish a fresh target".into();return;
         };
-        if control.take(self.epoch).is_none(){self.restart_failed=true;return;}
+        if control.take(self.epoch,self.serial).is_none(){self.restart_failed=true;return;}
         // No input seek: decode/discard the new representation from the
         // beginning until its real PTS reaches the frozen previous position.
         self.invalidate_presented();self.floor=target;self.anchor=(Instant::now(),target);
@@ -1418,15 +1418,16 @@ impl Playback {
     }
     fn load_index_fresh(&mut self,index:usize,restore:bool){
         if index>=self.list.len(){return;}
+        let next_serial=self.serial.wrapping_add(1).max(1);
+        self.seek_control.begin_row(self.epoch,next_serial);
         self.stop();
-        self.seek_control.cancel_row(self.epoch);
         self.index = index;
         let saved=if restore{self.list[index].resume_at}else{0.0};
         // Establish the restore ticket before opening; a newer seek from the
         // UI while open blocks supersedes this ticket, not the reverse.
         let resume=if saved.is_finite()&&saved>0.05 {
             let control=self.seek_control.clone();
-            control.offer(self.epoch,saved,"absolute+exact",0.0,0.0,||{}).and_then(|(request,_)|{
+            control.offer(self.epoch,next_serial,saved,"absolute+exact",0.0,0.0,||{}).and_then(|(request,_)|{
                 control.take_row_restore(request).then_some(request)
             })
         }else{None};
@@ -1486,7 +1487,7 @@ impl Playback {
                 self.paused = false;
                 self.floor = 0.0;
                 self.anchor = (Instant::now(), 0.0);
-                self.serial = self.serial.wrapping_add(1);
+                self.serial = next_serial;
                 self.begin_preroll();
                 let external = self.list[index]
                     .external
@@ -2145,6 +2146,10 @@ impl Playback {
     }
     pub fn apply_seek(&mut self, request: SeekRequest) {
         if request.source != self.epoch || self.seek_control.newer_than(request) {
+            return;
+        }
+        if request.serial != self.serial {
+            self.seek_control.settle(request,Err(()));
             return;
         }
         self.checkpoint_current();

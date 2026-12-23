@@ -86,6 +86,15 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn list_revisions(&self)->[u64;2]{[self.tracks.revision,self.playlist.revision]}
+    pub(crate) fn encode_lists(&self,known:[u64;2],out:&mut Vec<u8>){
+        let [tr,pl]=self.list_revisions();
+        out.clear();
+        if known==[tr,pl]{return}
+        write!(out,"{{\"tracks_revision\":{},\"playlist_revision\":{}",tr,pl).unwrap();
+        self.append_lists(Some(known),out);
+        out.push(b'}');
+    }
     pub fn encode(&self, known: Option<[u64; 2]>) -> Vec<u8> {
         let mut out = Vec::with_capacity(4096);
         write!(out, "{{\"serial\":{},\"properties\":", self.serial).unwrap();
@@ -98,9 +107,14 @@ impl Snapshot {
             )
             .unwrap();
         }
+        self.append_lists(known,&mut out);
+        out.push(b'}');
+        out
+    }
+    fn append_lists(&self,known:Option<[u64;2]>,out:&mut Vec<u8>){
         if known.is_none_or(|v| v[0] != self.tracks.revision) {
             out.extend_from_slice(b",\"tracks\":");
-            serde_json::to_writer(&mut out, &*self.tracks).unwrap();
+            serde_json::to_writer(&mut *out, &*self.tracks).unwrap();
         }
         if known.is_none_or(|v| v[1] != self.playlist.revision) {
             out.extend_from_slice(b",\"playlist\":[");
@@ -109,9 +123,9 @@ impl Snapshot {
                     out.push(b',');
                 }
                 out.extend_from_slice(b"{\"filename\":");
-                serde_json::to_writer(&mut out, &*item.path).unwrap();
+                serde_json::to_writer(&mut *out, &*item.path).unwrap();
                 out.extend_from_slice(b",\"title\":");
-                serde_json::to_writer(&mut out, &*item.name).unwrap();
+                serde_json::to_writer(&mut *out, &*item.name).unwrap();
                 if item.provisional {
                     out.extend_from_slice(b",\"provisional\":true");
                 }
@@ -119,8 +133,6 @@ impl Snapshot {
             }
             out.push(b']');
         }
-        out.push(b'}');
-        out
     }
 }
 

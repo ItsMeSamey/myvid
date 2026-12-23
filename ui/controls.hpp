@@ -35,55 +35,55 @@ protected:
  }
 };
 
+// Stable GUI-thread ABI; model stays Rust-owned, Qt owns only view resources.
+struct TimelineSample { int32_t tick;uint8_t changed,running,reserved[2]; };
+struct TimelineView { double duration,position;int32_t interval,reserved; };
+static_assert(sizeof(TimelineSample)==8&&sizeof(TimelineView)==24,"timeline ABI");
+extern "C" {
+void* my_ui_timeline_new();
+void my_ui_timeline_drop(void*);
+uint8_t my_ui_timeline_duration(void*,double);
+int my_ui_timeline_rate(void*,double,double);
+int my_ui_timeline_slider(void*,double,uint8_t);
+double my_ui_timeline_seconds(void*,int,uint8_t);
+TimelineSample my_ui_timeline_sample(void*,double,uint8_t,double,uint64_t);
+TimelineView my_ui_timeline_view(void*,uint64_t,double,uint8_t);
+}
 class Timeline final : public QSlider {
  static constexpr int fineRange=1000000000;
- static constexpr double horizon=0.25;
- double duration=0,frameRate=0,frameTimeBase=0,anchor=0,rate=1;
- bool running=false,previewing=false,estimatedRanges=false;
+ void* const model=my_ui_timeline_new();
+ bool previewing=false,estimatedRanges=false;
  QString cacheHint;
- QElapsedTimer sampleAge;
+ QElapsedTimer clock;
  QTimer animation;
  QVector<QPair<double,double>> cacheRanges;
- double bounded(double seconds)const{return std::isfinite(seconds)?qBound(0.0,seconds,duration):0.0;}
- double positionNow()const{
-  if(!running||!sampleAge.isValid())return bounded(anchor);
-  return bounded(anchor+rate*qMin(horizon,double(sampleAge.nsecsElapsed())/1e9));
- }
- double snap(double seconds)const{
-  if(frameRate<=0||duration<=0)return bounded(seconds);
-  const double last=qMax(0.0,std::ceil(duration*frameRate)-1.0);
-  return bounded(qMin(std::round(bounded(seconds)*frameRate),last)/frameRate);
- }
+ uint64_t now()const{return uint64_t(clock.nsecsElapsed());}
+ TimelineView view(bool animation=false)const{return my_ui_timeline_view(model,now(),animation?qMax(0,width()-14)*devicePixelRatioF():0.,!animation||!isVisible()||isSliderDown()||previewing);}
  void refreshAnimation(){
-  const double pixelsPerMs=duration>0?qMax(0,width()-14)*rate*devicePixelRatioF()/(1000.0*duration):0.0;
-  if(!running||!isVisible()||isSliderDown()||previewing||!sampleAge.isValid()||sampleAge.nsecsElapsed()>=250000000||positionNow()>=duration||pixelsPerMs*250.0<0.25){animation.stop();return;}
-  const int interval=qBound(16,int(std::ceil(qMin(100.0,0.25/pixelsPerMs))),100);
+  const auto interval=view(true).interval;
+  if(!interval){animation.stop();return;}
   if(!animation.isActive()||animation.interval()!=interval)animation.start(interval);
  }
 public:
  std::function<void(QWidget*,QPoint,const QString&)> hint;
  explicit Timeline(QWidget* parent=nullptr):QSlider(Qt::Horizontal,parent){
-  setRange(0,fineRange);setFixedHeight(20);setMouseTracking(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);
+  clock.start();setRange(0,fineRange);setFixedHeight(20);setMouseTracking(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);
   animation.setTimerType(Qt::PreciseTimer);connect(&animation,&QTimer::timeout,this,[this]{update();refreshAnimation();});
  }
- void setDuration(double n){n=std::isfinite(n)?qMax(0.0,n):0.0;if(duration==n)return;duration=n;anchor=bounded(anchor);if(duration<=0){running=false;sampleAge.invalidate();}refreshAnimation();update();}
- void setFrameRate(double n,double timeBase=0){frameRate=std::isfinite(n)&&n>0&&n<=1000?n:0;frameTimeBase=std::isfinite(timeBase)&&timeBase>0?timeBase:0;setSingleStep(qBound(1,qRound(qMin(double(fineRange),frameRate>0&&duration>0?fineRange/(duration*frameRate):fineRange/qMax(1.0,duration))),fineRange));}
- int sliderForSeconds(double seconds)const{return duration>0?qBound(0,qRound(bounded(seconds)*fineRange/duration),fineRange):0;}
- double secondsForSlider(int n)const{return snap(duration*qBound(0,n,fineRange)/double(fineRange));}
- // The demuxer's actual timestamps may be quantized to milliseconds. Seek
- // just below the intended frame, never so far as to select its predecessor.
- double seekSecondsForSlider(int n)const{const double s=secondsForSlider(n);return frameRate>0?qMax(0.0,s-qMin(0.25/frameRate,frameTimeBase+0.000001)):s;}
- double displayedSeconds()const{return isSliderDown()?secondsForSlider(sliderPosition()):positionNow();}
- void setPositionSeconds(double seconds){
-  seconds=bounded(seconds);const bool changed=running||anchor!=seconds||(!isSliderDown()&&sliderPosition()!=sliderForSeconds(seconds));running=false;sampleAge.invalidate();animation.stop();anchor=seconds;
-  if(!isSliderDown()){QSignalBlocker block(this);setSliderPosition(sliderForSeconds(anchor));}
-  if(changed)update();
- }
+ ~Timeline()override{my_ui_timeline_drop(model);}
+ void setDuration(double n){if(my_ui_timeline_duration(model,n)){refreshAnimation();update();}}
+ void setFrameRate(double n,double timeBase=0){setSingleStep(my_ui_timeline_rate(model,n,timeBase));}
+ int sliderForSeconds(double seconds)const{return my_ui_timeline_slider(model,seconds,0);}
+ double secondsForSlider(int n)const{return my_ui_timeline_seconds(model,n,0);}
+ double seekSecondsForSlider(int n)const{return my_ui_timeline_seconds(model,n,1);}
+ double displayedSeconds()const{return isSliderDown()?secondsForSlider(sliderPosition()):view().position;}
+ void setPositionSeconds(double seconds){setPlaybackSample(seconds,false);}
  void setPlaybackSample(double seconds,bool playing,double speed=1){
-  seconds=bounded(seconds);playing=playing&&duration>0&&std::isfinite(speed)&&speed>0;
-  if(!playing){if(running||anchor!=seconds||sliderPosition()!=sliderForSeconds(seconds))setPositionSeconds(seconds);return;}
-  if(!running||anchor!=seconds||rate!=speed||!sampleAge.isValid()){anchor=seconds;rate=speed;running=true;sampleAge.start();if(!isSliderDown()){QSignalBlocker block(this);setSliderPosition(sliderForSeconds(seconds));}update();}
-  refreshAnimation();
+  const auto sample=my_ui_timeline_sample(model,seconds,playing,speed,now());
+  const bool changed=!isSliderDown()&&sliderPosition()!=sample.tick;
+  if(changed){QSignalBlocker block(this);setSliderPosition(sample.tick);}
+  if(sample.changed||changed)update();
+  if(sample.running)refreshAnimation();else animation.stop();
  }
  void setCacheRanges(const QVector<QPair<double,double>>& ranges,bool estimated=false){if(cacheRanges==ranges&&estimatedRanges==estimated)return;cacheRanges=ranges;estimatedRanges=estimated;update();}
  void setCacheWindow(double first,double last){
@@ -94,14 +94,14 @@ public:
  void setPreviewing(bool value){if(previewing==value)return;previewing=value;setAccessibleDescription(value?QString("Scrub preview; release to seek"):QString());refreshAnimation();update();}
  void setCacheHint(const QString& hint){if(cacheHint!=hint)cacheHint=hint;}
 protected:
- int at(qreal x)const{return sliderForSeconds(snap(duration*qBound(0.0,double((x-7.0)/qMax(1,width()-14)),1.0)));}
+ int at(qreal x)const{return my_ui_timeline_slider(model,double((x-7.0)/qMax(1,width()-14)),1);}
  void showEvent(QShowEvent* e)override{QSlider::showEvent(e);refreshAnimation();}
  void hideEvent(QHideEvent* e)override{animation.stop();QSlider::hideEvent(e);}
  void resizeEvent(QResizeEvent* e)override{QSlider::resizeEvent(e);refreshAnimation();}
  void mousePressEvent(QMouseEvent* e)override{if(e->button()!=Qt::LeftButton)return;animation.stop();setSliderDown(true);setSliderPosition(at(e->position().x()));}
  void mouseMoveEvent(QMouseEvent* e)override{
   const int tick=at(e->position().x());if(isSliderDown())setSliderPosition(tick);QString note;
-  const double seconds=secondsForSlider(tick);
+  const double seconds=secondsForSlider(tick),duration=view().duration;
   if(duration>0){const qint64 ms=qRound64(seconds*1000.0);note=ms>=3600000?QString("%1:%2:%3.%4").arg(ms/3600000).arg(ms/60000%60,2,10,QChar('0')).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0')):QString("%1:%2.%3").arg(ms/60000).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0'));}
   QString state=cacheHint;
   if(duration>0&&!cacheRanges.isEmpty()){
@@ -114,14 +114,15 @@ protected:
  }
  void mouseReleaseEvent(QMouseEvent* e)override{
   if(e->button()==Qt::LeftButton&&isSliderDown()){
-   setSliderPosition(at(e->position().x()));anchor=secondsForSlider(sliderPosition());running=false;sampleAge.invalidate();setSliderDown(false);update();
+   setSliderPosition(at(e->position().x()));my_ui_timeline_sample(model,secondsForSlider(sliderPosition()),0,1.,now());setSliderDown(false);update();
   }
  }
  void paintEvent(QPaintEvent*)override{
   QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);
-  const qreal w=qMax(1,width()-14),y=height()/2.0;auto x=[&](double seconds){return 7+w*(duration>0?bounded(seconds)/duration:0.0);};
+  const auto state=view();const auto duration=state.duration;
+  const qreal w=qMax(1,width()-14),y=height()/2.0;auto x=[&](double seconds){return 7+w*(duration>0&&std::isfinite(seconds)?qBound(0.,seconds,duration)/duration:0.0);};
   p.setBrush(palette().color(QPalette::Mid));p.drawRoundedRect(QRectF(7,y-2,w,4),2,2);
-  const auto center=QPointF(x(displayedSeconds()),y);
+  const auto center=QPointF(x(isSliderDown()?secondsForSlider(sliderPosition()):state.position),y);
   p.setBrush(palette().color(QPalette::Highlight));p.drawRoundedRect(QRectF(7,y-2,center.x()-7,4),2,2);
   auto retained=palette().color(QPalette::WindowText);retained.setAlpha(estimatedRanges?100:200);p.setBrush(retained);
   for(const auto& range:cacheRanges){if(!std::isfinite(range.first)||!std::isfinite(range.second)||range.second<=range.first)continue;const qreal a=x(range.first),b=x(range.second);if(b>a)p.drawRoundedRect(QRectF(a,y+3,b-a,3),1.5,1.5);}
