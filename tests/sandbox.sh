@@ -80,9 +80,11 @@ if [ "$mode" = wayland ]; then
     *) echo "Invalid private Weston output size" >&2; exit 2 ;;
   esac
   case "$shell" in kiosk|desktop) ;; *) echo "Invalid private Weston shell: $shell" >&2; exit 2 ;; esac
+  weston_debug=
+  if [ "${MYVID_TEST_WESTON_DEBUG:-0}" = 1 ]; then weston_debug=--debug; fi
   if command -v weston >/dev/null; then
     weston --backend=headless --renderer=gl --shell="$shell" --socket="$WAYLAND_DISPLAY" \
-      --width="$display_width" --height="$display_height" --no-config --idle-time=0 --log="$run/weston.log" >/dev/null 2>&1 &
+      --width="$display_width" --height="$display_height" $weston_debug --no-config --idle-time=0 --log="$run/weston.log" >/dev/null 2>&1 &
   elif [ -x "$root/.tmp/weston/usr/bin/weston" ]; then
     base="$root/.tmp/weston/usr"
     backend=$(find "$base/lib" -name headless-backend.so -print -quit)
@@ -95,7 +97,7 @@ if [ "$mode" = wayland ]; then
     env LD_LIBRARY_PATH="$base/lib:$base/lib/weston" \
       WESTON_MODULE_MAP="headless-backend.so=$backend;gl-renderer.so=$modules/gl-renderer.so;${shell}-shell.so=$base/lib/weston/${shell}-shell.so" \
       "$base/bin/weston" --backend=headless --renderer=gl --shell="$shell" --socket="$WAYLAND_DISPLAY" \
-      --width="$display_width" --height="$display_height" "$weston_config" --idle-time=0 --log="$run/weston.log" >/dev/null 2>&1 &
+      --width="$display_width" --height="$display_height" $weston_debug "$weston_config" --idle-time=0 --log="$run/weston.log" >/dev/null 2>&1 &
   else
     echo 'Missing test-only Weston; use system Weston or a verified local .tmp/weston extraction' >&2
     exit 2

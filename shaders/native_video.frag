@@ -278,9 +278,21 @@ void main() {
     vec2 pixel=floor(gl_FragCoord.xy);
     // Match MyWM's stationary, scalar interleaved gradient dither.
     // Precompensate the .42 video contribution through the theme frost tint.
-    float noise=interleavedNoise(pixel)-0.5;
-    float amplitude=mix(inside?0.75:1.5,1.5/0.42,coverage);
+    float random=interleavedNoise(pixel);
     float q=max(outputQuantization,1.0/1023.0);
+    // Quantize the unobstructed ambient margin with stationary stochastic
+    // rounding. A fractional output code f is represented by the upper
+    // adjacent code on f of the pixels and the lower code elsewhere. In
+    // particular, the former blackGate compressed the dither span to
+    // <1 LSB in dark gradients, leaving long perfectly flat code bands.
+    // Exact black remains exact, and each RGB channel shares one threshold.
+    // Keep the movie and Qt-composited overlays on their existing path.
+    if(!inside&&coverage<=0.0&&ambientStrength>0.0){
+        color=vec4(clamp(floor(clamp(c,0.0,1.0)/q+random)*q,0.0,1.0),1.0);
+        return;
+    }
+    float noise=random-0.5;
+    float amplitude=mix(inside?0.75:1.5,1.5/0.42,coverage);
     float blackGate=smoothstep(0.0,4.0*q,max(max(c.r,c.g),c.b));
     color=vec4(clamp(c+noise*amplitude*q*blackGate,0.0,1.0),1.0);
 }

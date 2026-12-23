@@ -116,6 +116,41 @@ int main(int argc,char** argv){
     fprintf(stderr,"ambient levels=%zu mean_quant_error=%.3f expected=%.3f\n",levels.size(),error,expected);
     if(levels.size()<2||std::abs(error)>.2)return 10;
     if(plain!=draw(false,8))return 11; // no temporal flicker
+    // Near-black gradients occupy only a handful of output codes.
+    // Measuring distinct levels at a bright row does not detect dark
+    // plateaus: every fractional row must represent its expected mean
+    // and no pixel may leave the two adjacent codes.
+    double darkSquared=0,darkMax=0;
+    int darkRows=0,darkFlat=0;
+    for(int code:{0,1,2,3,4,6,8,12,16}){
+        unsigned char pixel[]={static_cast<unsigned char>(code),static_cast<unsigned char>(code),static_cast<unsigned char>(code),255};
+        for(int i=0;i<2;++i){
+            gl->glBindTexture(GL_TEXTURE_2D,tex[i]);
+            gl->glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
+        }
+        const auto image=draw(false,8);
+        if(image!=draw(false,8))return 26;
+        const double extent=.2*H,feather=std::clamp(extent*.5,2.5,24.);
+        auto smooth=[](double d){d=std::clamp(d,0.,1.);return d*d*(3-2*d);};
+        for(int row=0;row<int(extent)-1;row++){
+            const double d=extent-row-.5;
+            const double expected=code*(1+(.8*floor-1)*smooth(d/extent)*smooth(d/feather));
+            int sum=0,minimum=255,maximum=0;
+            for(int x=20;x<W-20;++x){
+                QRgb value=image.pixel(x,H-1-row);
+                const int r=qRed(value);
+                if(qGreen(value)!=r||qBlue(value)!=r||r<std::floor(expected+.00001)||r>std::ceil(expected-.00001))return 27;
+                sum+=r;minimum=std::min(minimum,r);maximum=std::max(maximum,r);
+            }
+            const double mean=double(sum)/(W-40),error=std::abs(mean-expected);
+            darkMax=std::max(darkMax,error);darkSquared+=error*error;++darkRows;
+            if(std::abs(expected-std::round(expected))>.15&&minimum==maximum)++darkFlat;
+        }
+    }
+    fprintf(stderr,"dark ambient fractional-flat=%d worst row bias=%.5f RMSE=%.5f across %d rows\n",
+            darkFlat,darkMax,std::sqrt(darkSquared/darkRows),darkRows);
+    if(darkFlat||darkMax>.08||std::sqrt(darkSquared/darkRows)>.04)return 28;
+    for(int i=0;i<2;++i){unsigned char pixel[]={static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),255};gl->glBindTexture(GL_TEXTURE_2D,tex[i]);gl->glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);}
     // Corner pixel centers outside radius behave exactly as no popup, but
     // central pixels use blur. At larger physical radius the same inset
     // moves outside the rounded rectangle, covering high-DPI geometry.
