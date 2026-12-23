@@ -261,6 +261,8 @@ struct Entry {
     bookmark: Option<crate::bookmarks::Key>,
 }
 
+const UNVERIFIED_COLD_SEEK:&str="Cannot seek beyond buffered media: the server does not verify byte ranges";
+
 fn open_input(
     path: &str,
     direct: bool,
@@ -268,8 +270,6 @@ fn open_input(
     epoch: u64,
     seek: &Arc<SeekControl>,
 ) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
-    // Scope only actual FFmpeg opening/stream discovery, not user seeks.
-    let _probe=crate::transport::opening_probe(path);
     let mut options = ffmpeg::Dictionary::new();
     if direct || path.starts_with("https://") || path.starts_with("http://") {
         for (k, v) in [
@@ -1501,7 +1501,9 @@ impl Playback {
         }else{None};
         self.resume_ticket=resume.map(|r|r.ticket);
         self.force_rgba.store(false, Ordering::Relaxed);
+        crate::transport::take_cold_range_refusal(&self.list[index].row.path);
         let result = self.open(index);
+        let cold=crate::transport::take_cold_range_refusal(&self.list[index].row.path);
         if self.revision.load(Ordering::Relaxed) != self.epoch {
             return;
         }
@@ -1618,7 +1620,7 @@ impl Playback {
                 }
             }
             Err(e) => {
-                self.status = format!("Cannot open media: {e}");
+                self.status = if cold{"Cannot open media: required metadata is outside the buffer and the server does not verify byte ranges".into()}else{format!("Cannot open media: {e}")};
                 if let Some(request)=resume{self.seek_control.settle(request,Err(()));}
             },
         }
@@ -2277,6 +2279,25 @@ impl Playback {
             return;
         }
         self.checkpoint_current();
+        // If a settled indexed stream supplies an exact keyframe byte
+        // position, refuse an unavailable unverified cut before FFmpeg
+        // changes its packet/sample cursor or the decoder timeline.
+        if self.active_seek.is_none()&&self.scrub_preview.is_none(){
+            let unavailable=self.file.as_ref().and_then(|f|request.at(f.duration).and_then(|target|f.indexed_cut(target)))
+                .is_some_and(|(pos,_)|self.list.get(self.index).is_some_and(|entry|
+                    crate::transport::unavailable_unverified_cut(&entry.row.path,pos as u64)));
+            if unavailable{
+                if self.seek_control.newer_than(request){return;}
+                // The frontend already retired the previous presentation
+                // epoch when it accepted the ticket. Rebase frame delivery
+                // without touching the existing demux/decoder cursor.
+                self.invalidate_presented();
+                if self.resume_ticket==Some(request.ticket){self.paused=true;}
+                self.status=UNVERIFIED_COLD_SEEK.into();
+                self.seek_control.settle(request,Err(()));
+                return;
+            }
+        }
         if self.resume_ticket!=Some(request.ticket){self.resume_ticket=None;self.resume_scan=false;}
         self.restart_scan=None;self.restart_failed=false;
         let previous = self.active_seek.take();
@@ -2330,7 +2351,10 @@ impl Playback {
             self.retargetable_demux = can_retarget_again;
             return;
         }
-        match self.seek_with_kind(target, request.preview) {
+        if let Some(entry)=self.list.get(self.index){crate::transport::take_cold_range_refusal(&entry.row.path);}
+        let result=self.seek_with_kind(target, request.preview);
+        let cold=self.list.get(self.index).is_some_and(|entry|crate::transport::take_cold_range_refusal(&entry.row.path));
+        match result {
             Ok(()) if !self.seek_control.newer_than(request) => {
                 self.status.clear();
                 if seekable_video {
@@ -2353,8 +2377,8 @@ impl Playback {
                     // the wrong timeline; the next seek/resume starts fresh.
                     self.playback_error(e);
                 }
-                if self.resume_ticket==Some(request.ticket){self.paused=true;self.status=format!("Could not restore queued position: {e}");}
-                else{self.status = format!("Cannot seek: {e}");}
+                if self.resume_ticket==Some(request.ticket){self.paused=true;self.status=if cold{UNVERIFIED_COLD_SEEK.into()}else{format!("Could not restore queued position: {e}")};}
+                else{self.status = if cold{UNVERIFIED_COLD_SEEK.into()}else{format!("Cannot seek: {e}")};}
                 self.seek_control.settle(request, Err(()));
             }
         }
@@ -3121,6 +3145,7 @@ impl Playback {
             return;
         }
         let position = self.position();
+        let pending_seek=self.active_seek.is_some();
         self.release_preroll("failed");
         if self.restart_scan.take().is_some(){self.restart_failed=true;}
         self.resume_scan=false;
@@ -3146,7 +3171,8 @@ impl Playback {
                 a.track.cork(true);
             }
         }
-        self.status = format!("Playback failed: {e}");
+        let cold=self.list.get(self.index).is_some_and(|entry|crate::transport::take_cold_range_refusal(&entry.row.path));
+        self.status = if cold&&pending_seek{UNVERIFIED_COLD_SEEK.into()}else{format!("Playback failed: {e}")};
         self.anchor = (Instant::now(), position);
         self.paused = true;
     }

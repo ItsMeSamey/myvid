@@ -32,6 +32,9 @@ struct Origin {
 }
 impl Origin {
     fn new(bytes: Vec<u8>, cutoff: usize) -> Self {
+        Self::with_validator(bytes,cutoff,true)
+    }
+    fn with_validator(bytes: Vec<u8>, cutoff: usize, verified:bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/stall.mp4", listener.local_addr().unwrap());
@@ -78,6 +81,7 @@ impl Origin {
                                 &stop,
                                 &gets,
                                 &deny_new_gets,
+                                verified,
                             );
                         });
                     }
@@ -104,6 +108,7 @@ impl Origin {
         stop: &AtomicBool,
         gets: &AtomicUsize,
         deny_new_gets: &AtomicBool,
+        verified:bool,
     ) -> std::io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -147,8 +152,9 @@ impl Origin {
             write!(socket, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", bytes.len())?;
             return Ok(());
         }
-        write!(socket, "HTTP/1.1 {}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"network-pause-fixture\"\r\nConnection: close\r\n",
+        write!(socket, "HTTP/1.1 {}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
                if range.is_some() {"206 Partial Content"} else {"200 OK"}, end-start+1)?;
+        if verified{socket.write_all(b"ETag: \"network-pause-fixture\"\r\n")?;}
         if range.is_some() {
             write!(
                 socket,
@@ -504,6 +510,77 @@ fn backward_seek_uses_delivered_ram_without_origin_get() {
     assert!((1.245..1.285).contains(&pts));
     eprintln!("Previously delivered RAM seek landed at exact CPU PTS {pts:.3}s in {:.1}ms with zero new origin requests",
               requested.elapsed().as_secs_f64() * 1000.0);
+}
+
+#[test]
+#[ignore = "requires private muted audio and CPU renderer"]
+fn unverified_cold_seek_refuses_without_displacing_playback() {
+    if std::env::var_os("MYVID_NET_CACHE_CHILD").is_none(){
+        secure_test_audio();
+        let status=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","controller_tests::network_origin::unverified_cold_seek_refuses_without_displacing_playback","--ignored","--nocapture"])
+            .env_remove("MYVID_HEADLESS_TEST").env("MYVID_HWDEC","software").env("MYVID_NET_CACHE_CHILD","1")
+            .stdin(Stdio::null()).status().unwrap();
+        assert!(status.success());return;
+    }
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(),Ok("software"));
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(),Ok("1"));
+    let (bytes,cutoff)=network_fixture();
+    assert!(bytes.len()-cutoff>512*1024);
+    let origin=Origin::with_validator(bytes,cutoff,false);
+    let player=Player::new();
+    player.command("set","hwdec","no");
+    let renderer=Renderer(my_video_renderer_new(player.0,false));
+    assert!(!renderer.0.is_null());
+    my_video_expect(player.0,true);
+    player.open(&origin.url);
+    player.wait("unverified origin has actual PCM/video before blocked tail",|s|
+        renderer.take(&player).is_some_and(|pts|pts>0.5)&&
+        count(s,"played-audio-frames")>4800&&origin.blocked.load(Ordering::Acquire));
+    player.command("set","pause","yes");
+    let paused=player.wait("paused original timeline",|s|prop(s,"pause")=="yes");
+    let previous=prop(&paused,"time-pos").parse::<f64>().unwrap();
+    let ticket=count(&paused,"seek-ticket");
+    let start=Instant::now();
+    player.command("seek","8","absolute+exact");
+    let refused=player.wait("unbuffered unverified seek rejected with visible reason",|s|{
+        let raw=crate::my_poll(player.0);
+        let reason=!raw.is_null()&&unsafe{std::ffi::CStr::from_ptr(raw)}.to_string_lossy().contains("server does not verify byte ranges");
+        if !raw.is_null(){crate::my_free(raw);}
+        count(s,"seek-ticket")>ticket&&prop(s,"seek-outcome")=="failed"&&reason
+    });
+    assert!(start.elapsed()<Duration::from_secs(2),"cold refusal was not prompt");
+    assert_eq!(count(&refused,"seek-count"),count(&paused,"seek-count"),"cold seek changed demux");
+    assert!((prop(&refused,"time-pos").parse::<f64>().unwrap()-previous).abs()<0.1);
+    assert_eq!(origin.gets.load(Ordering::Acquire),1);
+    origin.released.store(true,Ordering::Release);
+    player.command("set","pause","no");
+    let advanced=player.wait("same original PCM/video resumes",|s|
+        renderer.take(&player).is_some_and(|pts|pts>previous+0.25)&&
+        count(s,"played-audio-frames")>count(&paused,"played-audio-frames")+4800);
+    assert_eq!(count(&advanced,"seek-count"),count(&paused,"seek-count"));
+    assert_eq!(origin.gets.load(Ordering::Acquire),1);
+    player.command("set","pause","yes");
+    let warm_paused=player.wait("paused restored presentation",|s|prop(s,"pause")=="yes");
+    let warm_ticket=count(&warm_paused,"seek-ticket");
+    player.command("seek","0.25","absolute+exact");
+    let warm=player.wait("subsequent cached seek presented exact frame",|s|
+        count(s,"seek-ticket")>warm_ticket&&prop(s,"seek-outcome")=="presented"&&
+        renderer.take(&player).is_some_and(|pts|(0.249..0.285).contains(&pts)));
+    let actual=prop(&warm,"seek-frame-pts").parse::<f64>().unwrap();
+    assert!((0.249..0.285).contains(&actual));
+    assert_eq!(origin.gets.load(Ordering::Acquire),1);
+    player.command("set","pause","no");
+    let deadline=Instant::now()+Duration::from_secs(12);
+    loop{
+        renderer.take(&player);
+        let state=player.snapshot();
+        if prop(&state,"playback-eof")=="yes"{break;}
+        assert!(Instant::now()<deadline,"original finite media did not drain to EOF: {state}");
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(origin.gets.load(Ordering::Acquire),1);
+    eprintln!("Unverified cold seek rejected promptly at {previous:.3}s; same one GET resumed and drained to EOF");
 }
 
 #[test]

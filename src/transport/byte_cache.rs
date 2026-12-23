@@ -397,6 +397,15 @@ impl ByteCache {
         count
     }
 
+    /// Admission needs only the first byte, not a walk over the full window.
+    pub(super) fn has_byte(&self,at:u64)->bool {
+        let base=at/PAGE as u64*PAGE as u64;
+        let offset=(at-base) as usize;
+        let p=pool().0.lock().unwrap();
+        p.index.get(&(self.id,base)).and_then(|&i|p.pages[i].as_ref())
+            .is_some_and(|page|(page.start..page.end).contains(&offset))
+    }
+
     /// Exclusive end of the contiguous interval starting at this cursor.
     /// Used once when admitting a new sparse HTTP reader, not per packet.
     pub(super) fn contiguous_end(&self,mut at:u64)->u64 {
