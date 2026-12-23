@@ -217,7 +217,11 @@ fn run_oracle(codec:&str) {
             "{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let record = stdout.lines().find_map(|s| s.strip_prefix(RESULT)).unwrap();
+        // Single-threaded libtest may print "test ... " before the
+        // receipt on the same line. Accept the marker, still require its
+        // complete JSON payload and report all output if it is missing.
+        let record = stdout.lines().find_map(|s| s.split_once(RESULT).map(|(_, record)| record))
+            .unwrap_or_else(|| panic!("missing NONREF receipt:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr)));
         serde_json::from_str::<Value>(record).unwrap()
     };
     let base = run(false, clip.to_str().unwrap());

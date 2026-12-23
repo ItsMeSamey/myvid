@@ -12,12 +12,14 @@
 #include <memory>
 #include <QtConcurrent>
 #include <QSet>
+#include <QScopedValueRollback>
 #include <functional>
 #include <clocale>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <utility>
 #include "controls.hpp"
 #include "ui_controls_abi.hpp"
@@ -806,35 +808,69 @@ protected:
 // Snapshot updates reuse the property table and its stable keys. The UI
 // receives a complete property object; stale conditional keys are removed.
 class PropertyCache {
- struct Value{QString text;quint64 seen=0;};QHash<QString,Value> data;quint64 generation=0,insertions=0,changes=0;
+ // The Rust reader owns one packed arena until the next successful read/drop. Qt
+ // records only requested keys and materializes their current text on
+ // demand. Never retain a raw pointer/QStringView in a widget.
+ struct Value{QString text;size_t index=0;quint64 seen=0,converted=0;};
+ mutable QHash<QString,Value> data;
+ UiPropertyView current{};
+ quint64 generation=0;
+ mutable quint64 insertions=0,changes=0;
+ QLatin1StringView keyAt(size_t n)const{
+  const auto& p=current.properties[n];return QLatin1StringView(current.text+p.keyOffset,qsizetype(p.keyLen));
+ }
+ QUtf8StringView valueAt(size_t n)const{
+  const auto& p=current.properties[n];return QUtf8StringView(current.text+p.valueOffset,qsizetype(p.valueLen));
+ }
 public:
+ // Called before the reader invalidates its arena and before reader drop.
+ // If the read fails, Rust preserves the previous arena so restoreView is safe.
+ UiPropertyView invalidateView(){return std::exchange(current,{});}
+ void restoreView(const UiPropertyView& previous){current=previous;}
  QString get(QLatin1StringView key)const{
 #ifdef Q_PROCESSOR_ARM
-  auto it=data.constFind(QString(key));
+  auto it=data.find(QString(key));
 #else
-  auto it=data.constFind(key);
+  auto it=data.find(key);
 #endif
-  return it==data.cend()?QString():it->text;
+  if(it==data.end()){
+   Value value;value.converted=generation;
+   if(current.valid)for(size_t n=0;n<current.count;++n)if(keyAt(n)==key){
+    value.index=n;value.seen=generation;value.text=QString::fromUtf8(valueAt(n));break;
+   }
+   // All current callers use a finite set of internal property roles.
+   // Bound future unknown/read-once names as well.
+   if(data.size()>=256)return value.text;
+   it=data.insert(QString(key),std::move(value));++insertions;
+  }else if(current.valid&&it->seen==generation&&it->converted!=generation){
+   const auto text=valueAt(it->index);
+   if(QStringView(it->text).compare(text)!=0){it->text=QString::fromUtf8(text);++changes;}
+   it->converted=generation;
+  }
+  return it->text;
  }
- void set(const QString& key,const QString& text){auto it=data.find(key);if(it==data.end()){data.insert(key,{text,generation});++insertions;}else if(it->text!=text){it->text=text;++changes;}}
- void update(const QJsonObject& values){++generation;for(auto i=values.begin();i!=values.end();++i){const auto key=i.key();auto it=data.find(key);if(it==data.end()){data.insert(key,{i.value().toString(),generation});++insertions;}else{it->seen=generation;const auto value=i.value().toString();if(it->text!=value){it->text=value;++changes;}}}
-  for(auto it=data.begin();it!=data.end();)if(it->seen!=generation)it=data.erase(it);else ++it;
+ void set(const QString& key,const QString& text){
+  auto it=data.find(key);
+  if(it==data.end()){data.insert(key,{text,0,generation,generation});++insertions;}
+  else{if(it->text!=text){it->text=text;++changes;}it->converted=generation;}
  }
  void update(const UiPropertyView& view){
-  ++generation;
+  ++generation;current=view;
   for(size_t n=0;n<view.count;++n){
-   const auto& item=view.properties[n];
-   const QLatin1StringView key(view.text+item.keyOffset,qsizetype(item.keyLen));
-   const QUtf8StringView text(view.text+item.valueOffset,qsizetype(item.valueLen));
+   const auto key=keyAt(n);
 #ifdef Q_PROCESSOR_ARM
    auto it=data.find(QString(key));
 #else
    auto it=data.find(key);
 #endif
-   if(it==data.end()){data.insert(QString(key),{QString::fromUtf8(text),generation});++insertions;}
-   else{it->seen=generation;if(QStringView(it->text).compare(text)!=0){it->text=QString::fromUtf8(text);++changes;}}
+   if(it==data.end())continue;
+   it->seen=generation;it->index=n;
+   // Avoid retaining an unusually long, no-longer-used caption/string.
+   if(it->text.size()>65536&&valueAt(n).size()<it->text.size()/4){it->text.clear();}
   }
-  for(auto it=data.begin();it!=data.end();)if(it->seen!=generation)it=data.erase(it);else ++it;
+  for(auto it=data.begin();it!=data.end();++it)if(it->seen!=generation){
+   if(!it->text.isNull()){it->text.clear();++changes;}it->converted=generation;
+  }
  }
  quint64 inserts()const{return insertions;}quint64 modified()const{return changes;}
 };
@@ -915,9 +951,9 @@ class Window:public QMainWindow{
   });
  }
 
- PropertyCache properties;void* const snapshotReader=my_ui_snapshot_new();
+ PropertyCache properties;void* const snapshotReader=my_ui_snapshot_new();bool ticking=false,tickPending=false;
  QString titleSource,captionSource,statusSource,statusBrief;QFont titleFont,statusFont;int titleWidth=-1,statusWidth=-1,lastRate=-1;
- QString cacheBack,cacheAhead,cacheSummaryText,lastCacheState,lastCacheSummary,lastColorWarning;QLocale cacheLocale;
+ QString cacheBack,cacheAhead,cacheSummaryText,lastCacheState,lastCacheSummary,lastColorWarning;int lastCacheKind=-1;QLocale cacheLocale;
  QJsonArray tracksSnapshot,playlistSnapshot;
  QSocketNotifier* idleUiEvents=nullptr;
  QPointer<QListWidget> queueList;
@@ -1191,7 +1227,7 @@ class Window:public QMainWindow{
   if(retireSurface)
    if(auto* native=windowHandle();native&&!native->isVisible())native->destroy();
  }
- void changeEvent(QEvent* e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::WindowStateChange){if(video)video->windowAvailabilityChanged();if(fullButton)fullButton->icon(isFullScreen()?"restore":"full");QTimer::singleShot(0,this,[this]{positionBar();});}}
+ void changeEvent(QEvent* e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::LanguageChange)lastCacheKind=-1;if(e->type()==QEvent::WindowStateChange){if(video)video->windowAvailabilityChanged();if(fullButton)fullButton->icon(isFullScreen()?"restore":"full");QTimer::singleShot(0,this,[this]{positionBar();});}}
  bool canHideControls(){
   uint8_t facts=(video?1:0)|(get("video-params/w").toInt()>0?2:0)|(get("vid")!="no"?4:0)
       |(!get("path").isEmpty()?8:0)|(get("idle-active")=="no"?16:0)
@@ -1587,16 +1623,28 @@ class Window:public QMainWindow{
   connect(down,&QFutureWatcher<QString>::finished,pop,[=,this]{download->setEnabled(true);search->setEnabled(true);const auto outcome=my_ui_sub_downloaded(session.get(),get("path").toUtf8().constData(),loadedSerial());previous->setEnabled(outcome&2);next->setEnabled(outcome&4);auto obj=QJsonDocument::fromJson(down->result().toUtf8()).object();auto file=obj.value("path").toString();if(!file.isEmpty()&&(outcome&8)&&my_sub_attach(p,file.toUtf8().constData(),sourceSerial)==0){message->setText("Downloaded; selecting subtitle");}else message->setText(file.isEmpty()?obj.value("error").toString():"Downloaded; media changed");});
   placePopup(pop,controlAnchor(subButton));QTimer::singleShot(0,pop,[search]{search->click();});
  }
- static QString stamp(double t){int n=qMax(0,int(t));return n>=3600?QString("%1:%2:%3").arg(n/3600).arg(n/60%60,2,10,QChar('0')).arg(n%60,2,10,QChar('0')):QString("%1:%2").arg(n/60).arg(n%60,2,10,QChar('0'));}
+ static QString stamp(double t){
+  const int n=qMax(0,int(t));char text[40];
+  const int len=n>=3600?std::snprintf(text,sizeof(text),"%d:%02d:%02d",n/3600,n/60%60,n%60):std::snprintf(text,sizeof(text),"%d:%02d",n/60,n%60);
+  return QString::fromLatin1(text,len);
+ }
  static QString timelineStamp(double t,double duration){
-  if(duration>0&&duration<60){const auto ms=qMax(qint64(0),qRound64(t*1000.0));return QString("%1:%2.%3").arg(ms/60000).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0'));}
+  if(duration>0&&duration<60){
+   const auto ms=qMax(qint64(0),qRound64(t*1000.0));char text[40];
+   const int len=std::snprintf(text,sizeof(text),"%lld:%02lld.%03lld",static_cast<long long>(ms/60000),static_cast<long long>(ms/1000%60),static_cast<long long>(ms%1000));
+   return QString::fromLatin1(text,len);
+  }
   return stamp(t);
  }
  void tick(){
+  if(ticking){tickPending=true;return;}
+  QScopedValueRollback<bool> guard(ticking,true);
+  const auto previousSid=get("sid"),previousAid=get("aid"),previousVid=get("vid");
+  const auto previous=properties.invalidateView();
   const auto transfer=my_ui_snapshot_read(p,snapshotReader,tracksRevision,playlistRevision);
+  if(!transfer.valid)properties.restoreView(previous);
   const auto msg=transfer.valid?QString::fromUtf8(transfer.text+transfer.statusOffset,qsizetype(transfer.statusLen)):QString();
   if(transfer.valid){
-   const auto previousSid=get("sid"),previousAid=get("aid"),previousVid=get("vid");
    properties.update(transfer);controlModel.snapshot();
    const auto snapshot=transfer.listLen?QJsonDocument::fromJson(
       QByteArray::fromRawData(transfer.lists,qsizetype(transfer.listLen))).object():QJsonObject{};
@@ -1608,14 +1656,14 @@ class Window:public QMainWindow{
    }
    const auto serial=quint64(transfer.serial);
    if(serial&&serial==loadedSerial()){
-    auto announce=[&](const char* key,const QString& previous,const QString& name){
+    auto announce=[&](const char* key,const QString& previous,auto name){
       const auto current=get(key);if(previous.isEmpty()||current.isEmpty()||current==previous)return;
       QString text=current=="no"?tr("Off"):current;
       for(auto item:tracksSnapshot){const auto t=item.toObject();const auto type=QString(key)=="sid"?"sub":QString(key)=="aid"?"audio":"video";
        if(t["type"]==type&&t["id"].toVariant().toString()==current){const auto label=t["title"].toString(),lang=t["lang"].toString();if(!label.isEmpty())text=label;else if(!lang.isEmpty())text=lang;break;}}
-      showOsd(name+": "+text);
+      showOsd(name()+": "+text);
     };
-    announce("sid",previousSid,tr("Subtitles"));announce("aid",previousAid,tr("Audio"));announce("vid",previousVid,tr("Video"));
+    announce("sid",previousSid,[this]{return tr("Subtitles");});announce("aid",previousAid,[this]{return tr("Audio");});announce("vid",previousVid,[this]{return tr("Video");});
    }
    if(serial&&serial!=loadedSerial()){const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
   }
@@ -1653,13 +1701,14 @@ class Window:public QMainWindow{
   QString cacheState,cacheSummary;
   const auto cache=UiPresentationModel::cache(mode,health,restart,get("path").startsWith("http"),dur,get("cache-source-length-bytes").toULongLong(),get("cache-window-start-bytes").toULongLong(),get("cache-window-end-bytes").toULongLong());
   seek->setCacheWindow(cache.left,cache.right);
-  switch(cache.kind){
+  if(lastCacheKind==cache.kind)cacheState=lastCacheState;else switch(cache.kind){
    case 1:cacheState=tr("RAM cache");break;case 2:cacheState=tr("Cache location unknown");break;
    case 3:cacheState=tr("Adaptive stream");break;case 4:cacheState=tr("Extracted archive");break;
    case 5:cacheState=tr("Direct stream");break;case 6:cacheState=tr("Reconnecting…");break;
    case 7:cacheState=tr("Restart required");break;case 8:cacheState=tr("Restoring stream…");break;
    default:break;
   }
+  lastCacheKind=cache.kind;
   if(mode==UiPresentationModel::Ram&&!get("cache-retained-backward-bytes").isEmpty()){
    const auto back=get("cache-retained-backward-bytes"),ahead=get("cache-retained-ahead-bytes");const QLocale locale;
    if(back!=cacheBack||ahead!=cacheAhead||locale!=cacheLocale){cacheBack=back;cacheAhead=ahead;cacheLocale=locale;cacheSummaryText=tr("%1 behind · %2 ahead").arg(locale.formattedDataSize(back.toLongLong()),locale.formattedDataSize(ahead.toLongLong()));}cacheSummary=cacheSummaryText;
@@ -1694,6 +1743,7 @@ class Window:public QMainWindow{
    const bool dormant=get("ui-dormant")=="yes"&&!ui.requestedTicket&&!ui.scrubbing;
    if(dormant)timer.stop();else if(!timer.isActive())timer.start(50);
   }
+  if(std::exchange(tickPending,false))QTimer::singleShot(0,this,[this]{tick();});
  }
 
 public:
@@ -1757,7 +1807,7 @@ public:
     out.insert("last-seek-ms",seekView().lastMs);out.insert("last-seek-outcome",lastSeekOutcome);out.insert("serial",qulonglong(loadedSerial()));out.insert("unique-paints",qulonglong(video?video->presentedFrames():0));out.insert("unique-swaps",qulonglong(video?video->actualSwaps():0));out.insert("last-frame-pts",video?video->presentedPts():0.0);out.insert("max-unique-swap-gap-ms",video?video->maximumUniqueSwapGapMs():0.0);return out;
    };});
  }
- ~Window()override{if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();my_ui_seek_drop(seekModel);my_ui_snapshot_drop(snapshotReader);}
+ ~Window()override{timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}
  void dragEnterEvent(QDragEnterEvent* e)override{if(e->mimeData()->hasUrls()||e->mimeData()->hasText())e->acceptProposedAction();}
  void dropEvent(QDropEvent* e)override{
   QStringList s;for(auto u:e->mimeData()->urls())s<<(u.isLocalFile()?u.toLocalFile():u.toString());
@@ -2205,9 +2255,30 @@ public:
     resize(1180,700);step=2;started=elapsed->elapsed();return;}
    if(step==2){if(elapsed->elapsed()-started<250)return;positionBar();
     if(!wideTitle||controlRow->indexOf(titleLabel)!=1||metaRow->indexOf(titleLabel)>=0){finish(false);return;}
-    PropertyCache cache;QJsonObject sample{{"path","file"},{"time-pos","12"},{"duration","80"}};cache.update(sample);
-    for(int i=0;i<100;++i)cache.update(sample);if(cache.inserts()!=3||cache.modified()!=0||cache.get(QLatin1StringView("path"))!="file"){finish(false);return;}
-    cache.set(QStringLiteral("time-pos"),QStringLiteral("30"));sample.remove("duration");cache.update(sample);if(cache.get(QLatin1StringView("time-pos"))!="12"||!cache.get(QLatin1StringView("duration")).isEmpty()){finish(false);return;}
+    PropertyCache cache;
+    // Test the actual packed view: unused diagnostics do not become
+    // QStrings, missing/evicted fields clear, raw bytes preserve Unicode.
+    const QByteArray bytes("pathfiletime-pos12duration80counter9001unicodea\0\xe6\x96\x87",51);
+    const std::array<UiProperty,5> records{{{0,4,4,4},{8,8,16,2},{18,8,26,2},{28,7,35,4},{39,7,46,5}}};
+    UiPropertyView sample{};sample.valid=1;sample.text=bytes.constData();sample.properties=records.data();sample.count=records.size();
+    cache.update(sample);
+    if(cache.inserts()!=0||cache.get(QLatin1StringView("path"))!="file"||cache.get(QLatin1StringView("time-pos"))!="12"||cache.get(QLatin1StringView("duration"))!="80"){finish(false);return;}
+    for(int i=0;i<100;++i){cache.invalidateView();cache.update(sample);if(cache.get(QLatin1StringView("path"))!="file"){finish(false);return;}}
+    if(cache.inserts()!=3||cache.modified()!=0){finish(false);return;}
+    cache.set(QStringLiteral("time-pos"),QStringLiteral("30"));
+    const auto prior=cache.invalidateView();cache.restoreView(prior); // failed read leaves previous arena untouched
+    if(cache.get(QLatin1StringView("counter"))!="9001"||cache.get(QLatin1StringView("time-pos"))!="30"){finish(false);return;}
+    cache.invalidateView();
+    const std::array<UiProperty,4> next{{records[0],records[1],records[3],records[4]}};
+    sample.properties=next.data();sample.count=next.size();cache.update(sample);
+    if(cache.get(QLatin1StringView("time-pos"))!="12"||!cache.get(QLatin1StringView("duration")).isEmpty()||cache.get(QLatin1StringView("unicode"))!=QString::fromUtf8("a\0\xe6\x96\x87",5)||cache.inserts()!=5){finish(false);return;}
+    for(int i=0;i<300;++i){const auto key=QByteArray("unknown-")+QByteArray::number(i);if(!cache.get(QLatin1StringView(key)).isEmpty()){finish(false);return;}}
+    if(cache.inserts()!=256){finish(false);return;}
+    // A nested tick must not mutate the borrowed view; multiple nested
+    // notifications coalesce into one deferred retry.
+    {QScopedValueRollback<bool> busy(ticking,true);tick();tick();if(!tickPending){finish(false);return;}}
+    tick();if(tickPending){finish(false);return;}
+    if(stamp(3661)!="1:01:01"||timelineStamp(1.234,10)!="0:01.234"||timelineStamp(-.5,10)!="0:00.000"||timelineStamp(59.9996,59.9999)!="1:00.000"){finish(false);return;}
     setSpeed(20);presentationModel.setRemaining(false);updateTimes(30,120);
     if(time->text()!="0:30"||endTime->text()!="2:00"){finish(false);return;}
     endTime->click();updateTimes(30,120);

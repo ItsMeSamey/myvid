@@ -1,8 +1,9 @@
 //! GUI-only snapshot transfer. Keep diagnostic JSON stable; hot UI properties
 //! use a reusable flat UTF-8 arena + offsets, with rare list revisions in JSON.
 //! FFI safety: the GUI thread exclusively owns a Reader; player remains live.
-//! Returned immutable byte/record slices are valid only until the next read
-//! or drop. Copy data before any possible re-entrant Qt event. Null is handled,
+//! Returned immutable byte/record slices are valid until the next successful
+//! read or drop. A failed read does not modify the reader. Copy data before
+//! any possible re-entrant Qt event. Null is handled,
 //! but the caller must not reuse/dereference a retired or foreign pointer.
 use crate::{frontend, snapshot::Snapshot, Ordering};
 use std::ffi::c_void;
@@ -135,12 +136,12 @@ pub unsafe extern "C" fn my_ui_snapshot_read(
     let Some(reader) = (unsafe { reader.cast::<Reader>().as_mut() }) else {
         return PropertyView::default();
     };
-    reader.clear();
     let known = [known_tracks, known_playlist];
     let (serial, revision, duration, changed) = {
         let Ok(s) = p.snapshot.lock() else {
             return PropertyView::default();
         };
+        reader.clear();
         let duration = reader.copy_properties(&s);
         // Clone only immutable Arc generations, not properties. List JSON
         // encoding stays outside the actor's snapshot lock.
@@ -418,6 +419,25 @@ fn new_seek_is_not_projected_into_old_published_source() {
     let view = unsafe { my_ui_snapshot_read(raw, reader, 0, 0) };
     assert_eq!(view.serial, 42);
     assert_eq!(unpack(&view)["seek-target"], "5");
+    // A failed read must not invalidate the prior immutable arena. The GUI
+    // temporarily detaches this view and restores it on failure.
+    let prior = unpack(&view);
+    let prior_lengths = unsafe {
+        let r = &*reader.cast::<Reader>();
+        (r.text.len(), r.properties.len(), r.lists.len())
+    };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = front.snapshot.lock().unwrap();
+        panic!("deliberate snapshot poison");
+    })).is_err());
+    let failed = unsafe { my_ui_snapshot_read(raw, reader, 0, 0) };
+    assert_eq!(failed.valid, 0);
+    assert_eq!(unsafe {
+        let r = &*reader.cast::<Reader>();
+        (r.text.len(), r.properties.len(), r.lists.len())
+    }, prior_lengths);
+    assert_eq!(unpack(&view), prior);
+
     eprintln!("COHERENT after next snapshot: new serial42/duration10 target5");
     unsafe {
         my_ui_snapshot_drop(reader);
