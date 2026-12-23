@@ -69,6 +69,7 @@ struct Player {
 enum Work {
     Open(String, bool, u64),
     Enqueue(String, bool, u64),
+    Restart{epoch:u64,serial:u64,target:f64},
     Command(String, String, String, Option<u64>),
     Loaded(u64),
     SubtitleAttach { path: String, serial: u64, epoch: u64 },
@@ -198,6 +199,10 @@ pub extern "C" fn my_new() -> *mut c_void {
                     if p.engine.source_epoch() == epoch && p.engine.source_current() {
                         enqueue_player(&mut p, &raw, forward);
                     }
+                    true
+                }
+                Ok(Work::Restart{epoch,serial,target}) => {
+                    if p.engine.source_epoch()==epoch&&p.engine.serial==serial&&p.engine.source_current(){restart_player(&mut p,target);}
                     true
                 }
                 Ok(Work::Command(a, b, c, epoch)) => {
@@ -600,8 +605,22 @@ pub extern "C" fn my_enqueue(p: *mut c_void, raw: *const c_char, forward: bool) 
     let Some(p) = frontend(p) else { return -1; };
     // Appending is not a source discontinuity. In particular, preserve
     // outstanding seeks, the current presentation and its compressed cache.
-    let epoch = p.revision.load(Ordering::Acquire);
+    let epoch=p.revision.load(Ordering::Acquire);
+    if epoch==0&&p.revision.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+        return p.tx.send(Work::Open(input(raw),forward,1)).map_or(-1,|_|0);
+    }
+    let epoch=p.revision.load(Ordering::Acquire);
     p.tx.send(Work::Enqueue(input(raw), forward, epoch)).map_or(-1, |_| 0)
+}
+#[no_mangle]
+pub extern "C" fn my_restart(p:*mut c_void)->c_int{
+    let Some(front)=frontend(p)else{return -1;};
+    let Ok(snapshot)=front.snapshot.lock()else{return -1;};
+    let failed=snapshot.properties.get("cache-health").is_some_and(|v|v=="restart-required")||
+        snapshot.properties.get("restart-state").is_some_and(|v|v=="failed");
+    if !failed||front.revision.load(Ordering::Acquire)!=snapshot.revision{return -1;}
+    let target=snapshot.properties.get("time-pos").and_then(|s|s.parse::<f64>().ok()).unwrap_or(0.0);
+    front.tx.send(Work::Restart{epoch:snapshot.revision,serial:snapshot.serial,target}).map_or(-1,|_|0)
 }
 fn cache_root() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("MYVID_CACHE_DIR") {
@@ -951,6 +970,25 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
         if replace { p.status = "Opening media...".into(); }
         return;
     }
+}
+
+fn restart_player(p:&mut Player,target:f64){
+    let Some(old)=p.engine.current_entry_path().map(str::to_owned) else{return;};
+    let Some(origin)=p.names.get(&old).cloned().filter(|s|s.starts_with("http://")||s.starts_with("https://")) else{return;};
+    let Some(adapter)=p.adapter.as_ref()else{return;};
+    let fresh=match transport::progressive_ram(origin.clone()){Ok(stream)=>stream,Err(e)=>{p.status=format!("Restart failed: {e}");return;}};
+    let path=fresh.url.clone();
+    // Preserve all queued routes, retiring only the failed current endpoint.
+    let retired={
+        let mut streams=adapter.streams.lock().unwrap();
+        let found=streams.iter().position(|s|s.url==old);
+        let retired=found.map(|i|streams.swap_remove(i));streams.push(fresh);retired
+    };
+    drop(retired);
+    p.names.remove(&old);p.names.insert(path.clone(),origin);
+    if let Some(subs)=p.subtitles.remove(&old){p.subtitles.insert(path.clone(),subs);}
+    for entry in &mut p.pending{if *entry==old{*entry=path.clone();}}
+    p.loaded_subs.clear();p.status.clear();p.engine.restart_active_path(&path,target);
 }
 
 fn attach_subs(p: &mut Player) {

@@ -1,6 +1,6 @@
 // Production player entry-point tests. Run with tests/controller.sh; the
 // harness supplies an isolated, muted Pulse sink and no desktop compositor.
-use super::{my_cmd, my_drop, my_free, my_new, my_open, my_enqueue, my_snapshot};
+use super::{my_cmd, my_drop, my_free, my_new, my_open, my_enqueue, my_restart, my_snapshot};
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -347,6 +347,64 @@ fn enqueue_preserves_playing_source_and_order_across_adapter_batches(){
     player.enqueue(c.to_str().unwrap());
     let reopened=player.wait("idle add starts fresh",|s|prop(s,"path")==c.to_str().unwrap()&&prop(s,"idle-active")=="no");
     assert_eq!(prop(&reopened,"playlist-count"),"1");
+}
+
+#[test]
+#[ignore="requires tests/controller.sh private muted audio and headless sandbox"]
+fn nonresumable_stream_restarts_only_on_command_at_previous_position(){
+    secure_test_audio();
+    for audio_only in [false,true]{verify_manual_restart(audio_only);}
+}
+fn verify_manual_restart(audio_only:bool){
+    let fixtures=Fixtures::new();
+    let stream=fixtures.0.join("restart.ts");
+    if audio_only{
+        fixtures.ffmpeg(["-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","9","-c:a","aac","-f","mpegts",stream.to_str().unwrap()]);
+    }else{
+        fixtures.ffmpeg(["-f","lavfi","-i","testsrc2=size=320x180:rate=24","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","9","-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac","-f","mpegts",stream.to_str().unwrap()]);
+    }
+    let queued=fixtures.clip("queued.mp4","160x90");
+    let data=std::fs::read(stream).unwrap();
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
+    let url=format!("http://{}/movie.ts",listener.local_addr().unwrap());
+    let (cut,wait)=mpsc::channel();let (accepted,seen)=mpsc::channel();
+    let worker=thread::spawn(move||{
+        for retry in [false,true]{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            let mut socket=loop{match listener.accept(){Ok((s,_))=>break s,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),Err(e)=>panic!("origin connection missing: {e}")}};
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request=Vec::new();while !request.ends_with(b"\r\n\r\n"){let mut b=[0];socket.read_exact(&mut b).unwrap();request.push(b[0]);}
+            let request=String::from_utf8(request).unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /movie.ts "));assert!(!request.contains("range:"));
+            accepted.send(retry).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+            let limit=if retry{data.len()}else{data.len()*2/3};
+            for chunk in data[..limit].chunks(32*1024){write!(socket,"{:x}\r\n",chunk.len()).unwrap();socket.write_all(chunk).unwrap();socket.write_all(b"\r\n").unwrap();}
+            if retry{socket.write_all(b"0\r\n\r\n").unwrap();}
+            else{wait.recv_timeout(Duration::from_secs(8)).unwrap();}
+        }
+    });
+    let player=Player::new();player.enqueue(&format!("{}\n{}",url,queued.to_str().unwrap()));
+    assert!(!seen.recv_timeout(TIMEOUT).unwrap());
+    let before=player.wait("initial media and queued file",|s|
+        (if audio_only{count(s,"played-audio-frames")>9600}else{count(s,"decoded-video-frames")>8})&&
+        prop(s,"time-pos").parse::<f64>().is_ok_and(|v|v>0.15)&&count(s,"playlist-count")==2);
+    cut.send(()).unwrap();
+    player.wait("non-resumable connection explicitly reports failure",|s|prop(s,"cache-health")=="restart-required");
+    assert!(seen.try_recv().is_err(),"nonresumable source restarted automatically");
+    player.command("set","pause","yes");let paused=player.wait("pause old timeline",|s|prop(s,"pause")=="yes");
+    let at=prop(&paused,"time-pos").parse::<f64>().unwrap();
+    assert!(at>0.05&&at<8.0,"target {at}");
+    assert_eq!(my_restart(player.0),0);
+    assert!(seen.recv_timeout(TIMEOUT).unwrap());
+    let recovered=player.wait("explicit restart decoded the old position",|s|serial(s)>serial(&before)&&prop(s,"restart-state").is_empty()&&prop(s,"pause")=="yes"&&prop(s,"seek-outcome")=="presented");
+    let actual=prop(&recovered,"time-pos").parse::<f64>().unwrap();
+    assert!(actual>=at-0.001&&actual-at<0.15,"expected {at}, got {actual}, audio_only={audio_only}");
+    println!("Forward-only restart audio_only={audio_only}: old={at:.3}, recovered={actual:.3}");
+    assert_eq!(count(&recovered,"playlist-count"),2);
+    assert_eq!(recovered["playlist"][1]["title"],queued.to_str().unwrap());
+    assert_ne!(prop(&recovered,"path"),prop(&before,"path"));
+    drop(player);worker.join().unwrap();
 }
 
 #[test]

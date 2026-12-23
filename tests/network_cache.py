@@ -337,6 +337,15 @@ fn main() {{
                     cache=pool("primary" if synthetic_source=="media" else "peer"), **process_usage(child.pid, owned_spool))
                 return new_gets
 
+            def refetched_requested_bytes(name):
+                # A verified producer may now proactively refill beyond a
+                # finite local response. That is not a cache miss: only an
+                # origin range overlapping the requested bytes is a refetch.
+                stage=report["stages"][name]
+                left,right=stage["offset"],stage["offset"]+stage["length"]
+                return any(r["status"]!=206 or r["if_range"]!=(ETAG if r["source"]=="media" else '"myvid-sensitive-range-peer-v1"')
+                           or (r["start"]<right and r["end"]>=left) for r in stage["new_gets"])
+
             if args.continuous:
                 read_until = (budget_mib+16)*MIB
                 start = 48*MIB if args.cold_continuous else 0
@@ -418,9 +427,10 @@ fn main() {{
                 report["issues"].append("cold miss did not use one verified nearby origin range")
             phase("warm_far", far+19, BLOCK+7)
             continuation = phase("warm_far_crosses_cache_end", far+2*BLOCK-16, 2*BLOCK)
-            if (len(continuation) != 1 or continuation[0]["start"] != far+2*BLOCK+19
-                or continuation[0]["if_range"] != ETAG or continuation[0]["status"] != 206):
-                report["issues"].append("warm sparse read did not resume exactly at cached range boundary")
+            previous=report["stages"]["warm_far"]["cache"]["interval"]
+            prior_end=int(previous.split("-")[1]) if previous!="none" else far+2*BLOCK+19
+            if any(r["status"]!=206 or r["if_range"]!=ETAG or r["start"]<prior_end for r in continuation):
+                report["issues"].append("warm sparse refill refetched previously retained bytes or lost its validator")
             # Recover immediately from a deliberately abandoned cold request.
             origin.hold_start = size - 8*MIB
             try:
@@ -460,12 +470,13 @@ fn main() {{
                     # already have prefetched a pressure range. Hits need no GET.
                     if any(r["status"] != 206 or r["if_range"] != ETAG for r in new):
                         report["issues"].append("pressure miss lacked exact origin validator")
-                if phase("pressure_warm_latest", starts[-1]+BLOCK, BLOCK):
+                phase("pressure_warm_latest", starts[-1]+BLOCK, BLOCK)
+                if refetched_requested_bytes("pressure_warm_latest"):
                     report["issues"].append("latest pressure range not retained")
                 evicted = False
                 for i, start in enumerate(starts[:3]):
                     new = phase(f"pressure_revisit_{i+1}", start, BLOCK)
-                    if new:
+                    if new and refetched_requested_bytes(f"pressure_revisit_{i+1}"):
                         if any(r["status"] != 206 or r["if_range"] != ETAG for r in new):
                             report["issues"].append("evicted data was not refetched from the verified validator")
                         evicted = True
@@ -478,7 +489,7 @@ fn main() {{
                 writes = [stage["kernel_write_bytes"] for stage in report["stages"].values()]
                 if initial["kernel_write_bytes"] != 0 or any(w != 0 for w in writes):
                     report["issues"].append("RAM-only no-disk-write claim unverified")
-                if report["stages"]["warm_far"]["new_gets"]:
+                if refetched_requested_bytes("warm_far"):
                     report["issues"].append("recent remote seek span not retained")
             if args.ram_only:
                 peer = checked_url(command("peer"))
@@ -490,8 +501,9 @@ fn main() {{
                 peer_before = pool()
                 phase("peer_prefix", 0, 2*BLOCK, peer, "peer")
                 assert phase("peer_cold", far, 2*BLOCK, peer, "peer")
-                if phase("peer_warm", far+47, BLOCK, peer, "peer"):
-                    report["issues"].append("peer cache unexpectedly reopened")
+                phase("peer_warm", far+47, BLOCK, peer, "peer")
+                if refetched_requested_bytes("peer_warm"):
+                    report["issues"].append("peer cache unexpectedly refetched requested bytes")
                 # Each source receipt takes a separate pool lock. Bracket the
                 # primary snapshot while the peer's background writer settles.
                 coherent = False

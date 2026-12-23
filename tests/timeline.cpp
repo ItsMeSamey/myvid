@@ -32,7 +32,10 @@ int main(int argc,char**argv){
  auto render=[&]{QImage img(t.size(),QImage::Format_ARGB32_Premultiplied);img.fill(Qt::transparent);t.render(&img);return img;};
  QImage blank=render();t.setCacheWindow(1.25,4.75);QImage retained=render();
  assert(blank.pixel(167,15)!=retained.pixel(167,15));assert(blank.pixel(567,15)==retained.pixel(567,15));
- t.setCacheWindow(7.0,8.0);t.setCacheWindow(0,0);
+ t.setCacheWindow(7.0,8.0);QImage moved=render();
+ assert(moved.pixel(167,15)==blank.pixel(167,15));
+ assert(moved.pixel(607,15)!=blank.pixel(607,15));
+ t.setCacheWindow(0,0);QImage cleared=render();assert(cleared==blank);
  t.setPlaybackSample(4.0,true,1);std::this_thread::sleep_for(300ms);
  assert(t.displayedSeconds()<=4.251); // no phantom advancement on stale sample
  return 0;

@@ -12,6 +12,7 @@ pub struct CacheView {
     path: String,
     ram_id: Option<u64>,
     stale: bool,
+    health:Option<&'static str>,
     view: View,
 }
 
@@ -30,6 +31,7 @@ impl CacheView {
         self.view = view;
         self.ram_id = None;
         self.stale = false;
+        self.health=None;
     }
 
     fn reset_source(&mut self, epoch: u64, serial: u64, path: &str) {
@@ -92,7 +94,9 @@ impl CacheView {
                             self.classify(View::ExtractedZip);
                             true
                         } else {
-                            self.record_ram(stream.cache_identity(), stream.cache_stats())
+                            let sampled=self.record_ram(stream.cache_identity(),stream.cache_stats());
+                            if let Some(health)=stream.transfer_health(){self.health=Some(health);}
+                            sampled
                         }
                     } else {
                         self.classify(direct());
@@ -111,6 +115,7 @@ impl CacheView {
             self.next_sample = Some(now + Duration::from_millis(if sampled {250} else {50}));
         }
         self.view.write(out);
+        if let Some(health)=self.health{out.insert("cache-health".into(),health.into());}
         if self.stale {
             out.insert("cache-sample-stale".into(), "yes".into());
         }

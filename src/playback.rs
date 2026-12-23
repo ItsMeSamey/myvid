@@ -1074,6 +1074,8 @@ pub struct Playback {
     visible_renderer: Arc<AtomicBool>,
     seek_control: Arc<SeekControl>,
     active_seek: Option<SeekRequest>,
+    restart_scan:Option<u64>,
+    restart_failed:bool,
     retargetable_demux: bool,
     scrub_preview: Option<ScrubPreview>,
     paused_target_ready: bool,
@@ -1169,6 +1171,8 @@ impl Playback {
             visible_renderer,
             seek_control: Arc::new(SeekControl::default()),
             active_seek: None,
+            restart_scan:None,
+            restart_failed:false,
             retargetable_demux: false,
             scrub_preview: None,
             paused_target_ready: false,
@@ -1220,6 +1224,7 @@ impl Playback {
     }
     pub fn stop(&mut self) {
         self.active_seek = None;
+        self.restart_scan=None;self.restart_failed=false;
         self.scrub_preview = None;
         self.pause_read_cut = None;
         self.paused_target_ready = false;
@@ -1336,6 +1341,39 @@ impl Playback {
         }
     }
 
+    pub(crate) fn current_entry_path(&self)->Option<&str>{self.list.get(self.index).map(|e|&*e.row.path)}
+    pub(crate) fn restart_active_path(&mut self,path:&str,target:f64) {
+        if !target.is_finite()||target<0.0{return;}
+        let index=self.index;
+        let Some(entry)=self.list.get_mut(index) else{return;};
+        if entry.row.provisional{return;}
+        let selections=["vid","aid","sid"].map(|key|(key,self.controls.get(key).cloned()));
+        entry.row.path=path.into();entry.direct=false;
+        self.playlist.replace_at(index,entry.row.clone());
+        self.load_index(index);
+        self.paused=true;self.anchor=(Instant::now(),0.0);
+        // Restore selected tracks while the new demuxer is still at zero.
+        if self.file.is_some(){
+            for (key,value) in selections{
+                if let Some(value)=value {if self.controls.get(key)!=Some(&value){let _=self.select(key,&value);}}
+            }
+        }
+        self.paused=true;self.anchor=(Instant::now(),target);
+        let Some(file)=self.file.as_ref() else{self.restart_failed=true;self.status="Restart failed: could not open the new stream".into();return;};
+        if file.duration>0.0&&target>file.duration+0.001{
+            self.restart_failed=true;self.status="Restart failed: the replacement stream is shorter".into();return;
+        }
+        let control=self.seek_control.clone();
+        let Some((request,_))=control.offer(self.epoch,target,"absolute+exact",target,0.0,||{}) else {
+            self.restart_failed=true;self.status="Restart failed: could not establish a fresh target".into();return;
+        };
+        if control.take(self.epoch).is_none(){self.restart_failed=true;return;}
+        // No input seek: decode/discard the new representation from the
+        // beginning until its real PTS reaches the frozen previous position.
+        self.invalidate_presented();self.floor=target;self.anchor=(Instant::now(),target);
+        self.active_seek=Some(request);self.restart_scan=Some(request.ticket);self.preroll=None;
+        self.status="Redownloading stream to the previous position…".into();
+    }
     pub fn load_index(&mut self, index: usize) {
         if index >= self.list.len() {
             return;
@@ -1883,6 +1921,7 @@ impl Playback {
             "set" => match b {
                 "pause" => {
                     let pause = c == "yes";
+                    if self.restart_scan.is_some()&&!pause{return Ok(());}
                     if pause != self.paused || (!pause && self.pause_read_cut.is_some()) {
                         let now = self.pause_read_cut.unwrap_or_else(|| self.position());
                         if !pause && self.pause_read_cut.is_some() {
@@ -2011,6 +2050,7 @@ impl Playback {
         if request.source != self.epoch || self.seek_control.newer_than(request) {
             return;
         }
+        self.restart_scan=None;self.restart_failed=false;
         let previous = self.active_seek.take();
         let Some(file) = self.file.as_ref() else {
             self.seek_control.settle(request, Err(()));
@@ -2156,6 +2196,7 @@ impl Playback {
         if self.paused && !warming {
             return Ok(());
         }
+        let restart_audio=self.restart_scan.is_some()&&file.video.as_ref().is_none_or(|v|v.attached_picture);
         let viewport = file
             .video
             .as_ref()
@@ -2196,7 +2237,7 @@ impl Playback {
                     }
                     activity = true;
                 }
-                if warming {
+                if warming&&!restart_audio {
                     if seeking.is_some_and(|s| s.preview)
                         && v.next.as_ref().is_some_and(|(frame, _)| frame.timestamp().or(frame.pts()).is_none())
                     {
@@ -2251,6 +2292,7 @@ impl Playback {
                         break;
                     }
                 }
+                if restart_audio{v.next.take();}
                 if v.next
                     .as_ref()
                     .is_some_and(|(_, pts)| *pts + 0.0001 < self.floor || *pts <= position + 0.003)
@@ -2307,10 +2349,13 @@ impl Playback {
                     file.deferred_video.clear();file.deferred_video_bytes=0;activity=true;
                 }
             }
-            if !warming {
+            if !warming||restart_audio {
                 if let Some(a) = file.audio.as_mut() {
                     activity |= a.receive(file.start, speed, pitch, gain, self.floor)?;
-                    if let Some((played, decoded)) = a.write(
+                    if restart_audio{
+                        if let Some((_,pts))=a.next.as_ref(){seek_result=Some(Ok(*pts));break;}
+                        if a.drained{seek_result=Some(Err(()));break;}
+                    }else if let Some((played, decoded)) = a.write(
                         !self.silent,
                         position - audio_delay,
                         0.055,
@@ -2324,7 +2369,10 @@ impl Playback {
                 }
                 if let Some(a) = file.external_audio.as_mut() {
                     activity |= a.track.receive(0.0, speed, pitch, gain, self.floor)?;
-                    if let Some((played, decoded)) = a.track.write(
+                    if restart_audio{
+                        if let Some((_,pts))=a.track.next.as_ref(){seek_result=Some(Ok(*pts));break;}
+                        if a.track.drained{seek_result=Some(Err(()));break;}
+                    }else if let Some((played, decoded)) = a.track.write(
                         !self.silent,
                         position - audio_delay,
                         0.055,
@@ -2511,7 +2559,7 @@ impl Playback {
                 if file.deferred_video.is_empty() {
                     if let Some(v) = file.video.as_mut() { v.finish_packets()?; }
                 }
-                if !warming && file.deferred_audio.is_empty() {
+                if (!warming||restart_audio) && file.deferred_audio.is_empty() {
                     if let Some(a) = file.audio.as_mut() {
                         a.finish_packets()?;
                     }
@@ -2519,7 +2567,7 @@ impl Playback {
             }
             if let Some(packet) = file.pending.take() {
                 let stream = packet.stream();
-                if warming {
+                if warming&&!restart_audio {
                     if let Some(audio) = file.audio.as_ref().filter(|a| a.stream == stream) {
                         let packet_bytes = packet_retained_bytes(&packet);
                         if seeking.is_some() {
@@ -2693,7 +2741,8 @@ impl Playback {
                 .as_ref()
                 .is_none_or(|a| a.end && a.track.drained && a.track.next.is_none())
         {
-            if file.duration == 0.0 || position + 0.03 >= file.duration {
+            if self.restart_scan.is_some(){if seek_result.is_none(){seek_result=Some(Err(()));}}
+            else if file.duration == 0.0 || position + 0.03 >= file.duration {
                 if self.index + 1 < self.list.len() {
                     self.load_index(self.index + 1);
                 } else {
@@ -2706,11 +2755,13 @@ impl Playback {
         if let (Some(request), Some(result)) = (seeking, seek_result) {
             if !self.seek_control.newer_than(request) {
                 self.active_seek = None;
+                let restarted=self.restart_scan.take()==Some(request.ticket);
                 match result {
                     Ok(pts) => {
                         self.floor = self.floor.max(pts);
                         self.anchor = (Instant::now(), pts);
                         self.paused_target_ready = self.paused;
+                        if restarted{self.status.clear();self.restart_failed=false;}
                         if request.preview {
                             self.scrub_preview = Some(ScrubPreview {
                                 target: request.at(self.file.as_ref().map_or(0.0, |f| f.duration)).unwrap_or(pts),
@@ -2723,7 +2774,7 @@ impl Playback {
                     }
                     Err(()) => {
                         self.anchor.0 = Instant::now();
-                        self.status = "The target contains no decodable video frame".into();
+                        self.status=if restarted{self.restart_failed=true;"Restart failed: the new stream ended before the target".into()}else{"The target contains no decodable video frame".into()};
                         self.seek_control.settle(request, Err(()));
                     }
                 }
@@ -2835,6 +2886,7 @@ impl Playback {
         }
         let position = self.position();
         self.release_preroll("failed");
+        if self.restart_scan.take().is_some(){self.restart_failed=true;}
         if let Some(request) = self.active_seek.take() {
             self.invalidate_presented();
             self.seek_control.settle(request, Err(()));
@@ -2895,6 +2947,8 @@ impl Playback {
             self.preroll_wait_ms.to_string(),
         );
         p.insert("time-pos".into(), self.position().to_string());
+        if self.restart_scan.is_some(){p.insert("restart-state".into(),"scanning".into());}
+        else if self.restart_failed{p.insert("restart-state".into(),"failed".into());}
         if self.discarded_caption_packets != 0 {
             p.insert("discarded-caption-packets".into(), self.discarded_caption_packets.to_string());
         }

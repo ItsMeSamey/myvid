@@ -222,28 +222,38 @@ fn main() {{
             if begin==self.stalled_at:
                 held_range.set()
                 gate.wait(8)
-            try:self.wfile.write(bytes(i%256 for i in range(begin,end+1)))
+            try:
+                # Exact patterned data, in bounded blocks: prefetch may now
+                # extend the validated range beyond the client's tiny read.
+                block=bytes(range(256))*256
+                while begin<=end:
+                    n=min(len(block),end-begin+1);shift=begin%256
+                    self.wfile.write((block[shift:]+block[:shift])[:n]);begin+=n
             except (BrokenPipeError,ConnectionResetError):pass
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),RandomSeek)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     cache=tmp/"random-cache"
-    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/media",str(cache)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env=os.environ|{"MYVID_COMPRESSED_CACHE_MIB":"16"})
     try:
         url=p.stdout.readline().strip()
         start,end=(48*(1<<20))+37,(48*(1<<20))+292
         req=urllib.request.Request(url,headers={"Range":f"bytes={start}-{end}"})
         with urllib.request.urlopen(req,timeout=3) as r:
             assert r.status==206 and r.read()==bytes(i%256 for i in range(start,end+1))
-        assert RandomSeek.requests==[(None,None),(f"bytes={start}-{end}",'"RandomExact"')]
-        assert not cache.exists() and stats(p)[3]<=len(RandomSeek.payload)+(end-start+1)
-        print("PASS far precise range seek skips 48 MiB of undelivered prefix without a spool")
+        prefetch_end=end+12*(1<<20)
+        assert RandomSeek.requests==[(None,None),(f"bytes={start}-{prefetch_end}",'"RandomExact"')]
+        deadline=time.monotonic()+4
+        while stats(p)[3]<12*(1<<20) and time.monotonic()<deadline:time.sleep(.01)
+        assert 12*(1<<20)<=stats(p)[3]<=16*(1<<20) and not cache.exists()
+        print("PASS far precise range seek skips 48 MiB of undelivered prefix and prefetches within RAM budget")
         RandomSeek.changed=True
         with urllib.request.urlopen(req,timeout=3) as r:
             assert r.read()==bytes(i%256 for i in range(start,end+1))
         assert len(RandomSeek.requests)==2
         print("PASS validated far-range rewind is served entirely from RAM even when the origin changes")
-        start+=1<<20
-        end+=1<<20
+        # Test a genuinely cold byte outside the prefetched window.
+        start+=14*(1<<20)
+        end+=14*(1<<20)
         req=urllib.request.Request(url,headers={"Range":f"bytes={start}-{end}"})
         try:
             urllib.request.urlopen(req,timeout=3).read()
@@ -284,7 +294,7 @@ fn main() {{
             except http.client.IncompleteRead as error:assert not error.partial
             else:raise AssertionError("superseded far relay was retained")
             assert len([r for r,_ in RandomSeek.requests if r is None])==1
-            assert not cache.exists() and stats(p)[3]<=len(RandomSeek.payload)+2*256
+            assert not cache.exists() and stats(p)[3]<=16*(1<<20)
             print(f"PASS far-to-far replacement retires idle relay and returns new exact bytes in {elapsed*1000:.0f} ms")
         finally:old.close()
 

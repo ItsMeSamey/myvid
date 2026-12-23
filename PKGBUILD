@@ -1,6 +1,6 @@
 pkgname=myvid
 pkgver=0.1.0
-pkgrel=34
+pkgrel=35
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -19,6 +19,7 @@ check() {
   cd "$startdir"
   mkdir -p "$startdir/.tmp"
   TMPDIR="$startdir/.tmp" cargo test --locked
+  MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::warm_sparse_reader_replenishes_ahead_before_miss -- --ignored --test-threads=1
   bash packaging/check-linkage.sh build/myvid
   test "$(build/myvid --version)" = "$pkgname $pkgver-$pkgrel"
   python tests/native_decode.py

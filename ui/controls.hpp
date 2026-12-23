@@ -116,7 +116,7 @@ protected:
   const auto center=QPointF(x(displayedSeconds()),y);
   p.setBrush(palette().color(QPalette::Highlight));p.drawRoundedRect(QRectF(7,y-2,center.x()-7,4),2,2);
   auto retained=palette().color(QPalette::WindowText);retained.setAlpha(estimatedRanges?100:200);p.setBrush(retained);
-  for(const auto& range:cacheRanges){if(!std::isfinite(range.first)||!std::isfinite(range.second)||range.second<=range.first)continue;const qreal a=x(range.first),b=x(range.second);if(b>a)p.drawRect(QRectF(a,y+4,b-a,2));}
+  for(const auto& range:cacheRanges){if(!std::isfinite(range.first)||!std::isfinite(range.second)||range.second<=range.first)continue;const qreal a=x(range.first),b=x(range.second);if(b>a)p.drawRoundedRect(QRectF(a,y+3,b-a,3),1.5,1.5);}
   p.setBrush(palette().color(QPalette::Highlight));
   if(previewing){p.setPen(QPen(palette().color(QPalette::Highlight),2));p.setBrush(palette().color(QPalette::Window));p.drawEllipse(center,5,5);}
   else{const auto radius=underMouse()||isSliderDown()?6:4;p.drawEllipse(center,radius,radius);}
