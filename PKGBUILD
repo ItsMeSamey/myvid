@@ -2,7 +2,7 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=58
+pkgrel=59
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
