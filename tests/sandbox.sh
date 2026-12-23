@@ -75,6 +75,7 @@ if [ "$mode" = wayland ]; then
   unset MYVID_HEADLESS_TEST
   shell=${MYVID_WESTON_SHELL:-kiosk}
   case "${MYVID_TEST_WESTON_SIZE:-1280x800}" in
+    640x480) display_width=640; display_height=480 ;;
     1280x800) display_width=1280; display_height=800 ;;
     1920x1080) display_width=1920; display_height=1080 ;;
     *) echo "Invalid private Weston output size" >&2; exit 2 ;;
