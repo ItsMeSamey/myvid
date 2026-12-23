@@ -2,7 +2,7 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=54
+pkgrel=55
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -32,6 +32,7 @@ check() {
   tests/timeline.sh
   tests/ui_bridge.sh
   tests/wheel_ui.sh build/myvid
+  LIBGL_ALWAYS_SOFTWARE=1 MYVID_HWDEC=software CUDA_VISIBLE_DEVICES=-1 LP_NUM_THREADS=1 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json tests/sandbox.sh wayland python tests/rate_ui.py --binary build/myvid --fps 24
   tests/backdrop.sh
   tests/ambient_shader.sh
   tests/area_yuv.sh software
