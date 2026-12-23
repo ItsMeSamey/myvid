@@ -1,6 +1,6 @@
 pkgname=myvid
 pkgver=0.1.0
-pkgrel=29
+pkgrel=30
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'

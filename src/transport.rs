@@ -458,6 +458,20 @@ fn extract_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Telemetry intentionally uses try_lock in production so the GUI can
+    // never block on transport writes. Parallel unit tests share the pool;
+    // wait for a coherent sample, then assert its actual contents.
+    fn coherent_cache_stats(cache: &Progressive) -> CacheStats {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if let Some(stats) = cache.cache_stats() {
+                return stats;
+            }
+            assert!(std::time::Instant::now() < deadline, "cache stats remained contended");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn dormant_routes_share_one_hub_and_start_no_writer() {
         let routes: Vec<_> = (0..256)
@@ -467,9 +481,7 @@ mod tests {
         assert!(routes.iter().all(|route| route.url.starts_with(base)
             && route.endpoint.begin.lock().unwrap().is_some()
             && !route.endpoint.state.0.lock().unwrap().admitted
-            && route
-                .cache_stats()
-                .is_some_and(|s| s.source_allocated_bytes == 0)));
+            && coherent_cache_stats(route).source_allocated_bytes == 0));
         let (_, id) = routes[0].url.rsplit_once('/').unwrap();
         let id = id.parse::<u64>().unwrap();
         drop(routes);
@@ -758,7 +770,7 @@ mod tests {
             let response = local_request(&cache.url, "Range: bytes=524288-524290\r\n");
             if accepted {
                 assert!(response.ends_with("\r\n\r\nxyz"));
-                assert!(cache.cache_stats().is_some_and(|s| s.range_verified));
+                assert!(coherent_cache_stats(&cache).range_verified);
                 assert!(local_request(&cache.url, "Range: bytes=524288-524290\r\n")
                     .ends_with("\r\n\r\nxyz"));
             } else {

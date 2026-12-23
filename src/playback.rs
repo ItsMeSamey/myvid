@@ -4,6 +4,7 @@ use crate::native::{
 };
 use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
+mod dash_io;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -270,12 +271,13 @@ fn open_input(
         || !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file());
     let revision = Arc::clone(revision);
     let seek = Arc::clone(seek);
-    ffmpeg::format::input_with_interrupt_and_dictionary(
-        path,
-        move || revision.load(Ordering::Acquire) != epoch
-            || (interrupt_for_seek && (seek.interrupted(epoch) || seek.interrupt_pause_read())),
-        options,
-    )
+    let interrupt = move || revision.load(Ordering::Acquire) != epoch
+        || (interrupt_for_seek && (seek.interrupted(epoch) || seek.interrupt_pause_read()));
+    if dash_io::candidate(path, direct) {
+        dash_io::open(path, interrupt, options)
+    } else {
+        ffmpeg::format::input_with_interrupt_and_dictionary(path, interrupt, options)
+    }
 }
 
 fn read_pack(
@@ -284,8 +286,9 @@ fn read_pack(
     seek: &SeekControl,
 ) -> (Result<(), ffmpeg::Error>, bool) {
     let read = seek.begin_pause_read();
+    dash_io::begin(input);
     let result = packet.read(input);
-    (result, read.fired())
+    (dash_io::finish(input, result), read.fired())
 }
 
 /// The interrupt may leave FFmpeg's AVIO read side marked EOF/EXIT. A
@@ -1553,7 +1556,8 @@ impl Playback {
         };
         let abs = ((at + file.start) * 1_000_000.0) as i64;
         clear_interrupted_io(&mut file.input);
-        if preview {
+        dash_io::begin(&file.input);
+        let demux_seek = if preview {
             let v = file.video.as_ref().filter(|v| v.time_base.is_finite() && v.time_base > 0.0)
                 .ok_or(ffmpeg::Error::StreamNotFound)?;
             let ts = ((at + file.start) / v.time_base) as i64;
@@ -1561,12 +1565,11 @@ impl Playback {
                 ffmpeg::ffi::av_seek_frame(file.input.as_mut_ptr(), v.stream as i32, ts,
                     ffmpeg::ffi::AVSEEK_FLAG_BACKWARD)
             };
-            if result < 0 {
-                return Err(result.into());
-            }
+            if result < 0 { Err(result.into()) } else { Ok(()) }
         } else {
-            file.input.seek(abs, ..abs.saturating_add(1))?;
-        }
+            file.input.seek(abs, ..abs.saturating_add(1))
+        };
+        dash_io::finish(&file.input, demux_seek)?;
         self.pause_read_cut = None;
         self.seek_count = self.seek_count.saturating_add(1);
         self.paused_target_ready = false;
@@ -2057,6 +2060,12 @@ impl Playback {
                 // A refused seek must not leave an old preview generation
                 // active. Let the original timeline produce fresh frames.
                 self.invalidate_presented();
+                if self.file.as_ref().is_some_and(|f| dash_io::enabled(&f.input)) {
+                    // DASH may have partially moved its fragment state
+                    // during a failed seek. Stop instead of publishing from
+                    // the wrong timeline; the next seek/resume starts fresh.
+                    self.playback_error(e);
+                }
                 self.status = format!("Cannot seek: {e}");
                 self.seek_control.settle(request, Err(()));
             }
@@ -2802,11 +2811,31 @@ impl Playback {
         {
             return;
         }
+        let position = self.position();
+        self.release_preroll("failed");
         if let Some(request) = self.active_seek.take() {
+            self.invalidate_presented();
             self.seek_control.settle(request, Err(()));
         }
+        self.retargetable_demux = false;
+        self.scrub_preview = None;
+        self.paused_target_ready = false;
+        if let Some(file) = self.file.as_mut() {
+            if dash_io::enabled(&file.input) {
+                // A child error may be swallowed by the demuxer after
+                // incrementing its segment index. Do not resume that parser
+                // state until an explicit seek has realigned the timeline.
+                self.pause_read_cut = Some(position);
+            }
+            if let Some(a) = file.audio.as_mut() {
+                a.cork(true);
+            }
+            if let Some(a) = file.external_audio.as_mut() {
+                a.track.cork(true);
+            }
+        }
         self.status = format!("Playback failed: {e}");
-        self.anchor = (Instant::now(), self.position());
+        self.anchor = (Instant::now(), position);
         self.paused = true;
     }
     pub fn subtitle_path(&self) -> &str {

@@ -22,7 +22,8 @@ uniform vec2 targetPixels;
 uniform float overlayRadiusPx;
 uniform float outputQuantization;
 uniform vec4 sourceRect;
-uniform int historyPass;
+uniform int historyPass; // 0 presentation, 1 raw history, 2 half-texel phase grid
+uniform int backdropPhase;
 uniform int preserveMargins;
 uniform float historyAlpha;
 uniform vec2 backdropTexel;
@@ -56,15 +57,27 @@ vec3 sourceVideo(vec2 p) {
     return yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale);
 }
 vec3 video(vec2 p) { return adjusted(sourceVideo(p)); }
-vec3 softSample(vec2 p) {
+vec3 softRaw(vec2 p) {
     vec2 halfTexel=backdropTexel*0.5;
     vec3 c=vec3(0);
-    // A wider separable-style nine tap kernel on the tiny history, no new buffer.
+    // Reference convolution. Used by the tiny phase-grid pass, or directly
+    // on devices without a renderable/filterable half-float target.
     for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
         float weight=float((2-abs(x))*(2-abs(y)))/16.0;
         c+=texture(backdrop,clamp(p+vec2(x,y)*backdropTexel*1.5,halfTexel,1.0-halfTexel)).rgb*weight;
     }
-    return adjusted(c);
+    return c;
+}
+vec3 softSample(vec2 p) {
+    // The reference convolution is bilinear between successive half-texel
+    // boundaries. A 2x grid with a one-texel halo on each side represents
+    // it exactly (up to texture precision), reducing 9 visible-pixel
+    // fetches to 1. Use the raw history if the optional target is unsupported.
+    if(backdropPhase!=0){
+        vec2 grid=(2.0*(p/backdropTexel+1.0)+0.5)/vec2(textureSize(backdrop,0));
+        return adjusted(texture(backdrop,grid).rgb);
+    }
+    return adjusted(softRaw(p));
 }
 // The Qt panel has an 8 logical-pixel radius. Match it in physical
 // framebuffer pixels, including fractional DPR and subpixel edge coverage.
@@ -82,7 +95,13 @@ float interleavedNoise(vec2 pixel) {
     return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
 }
 void main() {
-    if(historyPass!=0){
+    if(historyPass==2){
+        // Pixel centers correspond to raw-history coordinates -1,-.5,...,
+        // width+1. Include the clamped halo so interpolation stays exact.
+        vec2 p=((gl_FragCoord.xy-0.5)*0.5-1.0)*backdropTexel;
+        color=vec4(softRaw(p),1.0);return;
+    }
+    if(historyPass==1){
         vec3 sum=vec3(0);
         for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
             vec2 p=clamp(uv+vec2(x,y)*backdropTexel*0.4,vec2(0),vec2(1));
@@ -101,7 +120,7 @@ void main() {
     }
     // Reuse the same tiny-history blur sample for a margin and an overlay.
     vec3 soft=vec3(0.0);
-    if(!inside || coverage>0.0) soft=softSample(edge);
+    if((!inside && ambientStrength>0.0) || coverage>0.0) soft=softSample(edge);
     vec3 c;
     if(inside) c=video(p);
     else {

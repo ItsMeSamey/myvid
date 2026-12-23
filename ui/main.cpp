@@ -83,8 +83,14 @@ struct MeasureStage {
 class NativeSurface {
 public:
  void* renderer=nullptr;
- std::unique_ptr<QOpenGLFramebufferObject> history; QElapsedTimer ambientClock;
- bool resetHistory=false, clearFrame=false, haveFrame=false, dirty=true, importBusy=false, historySampled=false;
+ std::unique_ptr<QOpenGLFramebufferObject> history,phaseGrid; QElapsedTimer ambientClock;
+ bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, historySampled=false;
+ bool phaseDirty=true,phaseUnavailable=false;
+ // Exact phase-grid convolution remains available for A/B profiling.
+ // On the RTX 3050, 4K paired tests showed no speedup (slightly more
+ // CPU/paint time), so retain the faster single-pass reference by default.
+ const bool phaseEnabled=qgetenv("MYVID_EFFECT_PHASE")=="1";
+ quint64 historyUpdates=0,phaseBuilds=0,phasePaints=0;
  QRect popupRegion,tooltipRegion; int strip=0; bool ambient=true;
  NativeFrameInfo info{};
  quint64 uploads=0;
@@ -213,27 +219,36 @@ public:
   NativeSubtitleInfo nextSubtitle{};
   if(renderer&&!clearing)my_video_subtitle(renderer,&nextSubtitle);
   if(nextSubtitle.id!=subtitleId)uploadSubtitle(gl,nextSubtitle);
-  if((std::exchange(dirty,false)||advanced||clearing)&&haveFrame)drawHistory(gl,program,vao);
+  if(haveFrame){
+   if(!ambient&&!strip&&popupRegion.isEmpty()&&tooltipRegion.isEmpty()){
+    if(history||phaseGrid)clearEffects();
+   }else if(advanced||resetHistory||!history){
+    drawHistory(gl,program,vao);
+   }
+  }
   return advanced;
  }
  void reclaimIdle(QOpenGLExtraFunctions* gl){
   if(renderer){my_video_release_textures(renderer);my_video_reclaim_idle(renderer);}
   if(planes[0])gl->glDeleteTextures(3,planes);
   planes[0]=planes[1]=planes[2]=0;
-  clearSubtitle(gl,true);history.reset();ambientClock.invalidate();haveFrame=false;
+  clearSubtitle(gl,true);clearEffects();haveFrame=false;
  }
  void cleanup(QOpenGLExtraFunctions* gl){
-  reclaimIdle(gl);
+  reclaimIdle(gl);phaseUnavailable=false;
   if(renderer){my_video_renderer_drop(renderer);renderer=nullptr;}
  }
+ void clearEffects(){
+  phaseGrid.reset();history.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;
+ }
  void drawHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao){
-  if(resetHistory){history.reset();ambientClock.invalidate();resetHistory=false;}
+  if(resetHistory)clearEffects();
   int w=info.width,h=info.height;
-  if(!ambient&&!strip&&popupRegion.isEmpty()&&tooltipRegion.isEmpty()){history.reset();ambientClock.invalidate();return;}
-  // Sample the video directly into one tiny temporal history; no scratch copy.
+  // Keep the raw temporal history for MPRIS artwork and the reference blur.
+  // Geometry changes do not feed another sample into this temporal filter.
   QSize tiny(qBound(1,(w+47)/48,80),qBound(1,(h+47)/48,45));
   bool fresh=!history||history->size()!=tiny;
-  if(fresh){QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
+  if(fresh){phaseGrid.reset();phaseDirty=true;QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
   if(!history->isValid())return;
   if(fresh){
    gl->glBindTexture(GL_TEXTURE_2D,history->texture());
@@ -249,7 +264,49 @@ public:
   effect.setUniformValue("historyPass",1);effect.setUniformValue("historyAlpha",fresh?1.f:alpha);
   effect.setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();gl->glDisable(GL_BLEND);historySampled=info.dma_buf!=0;
-
+  ++historyUpdates;phaseDirty=true;
+ }
+ bool preparePhaseGrid(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool visible){
+  if(!visible||!phaseEnabled||phaseUnavailable||!history||!history->isValid())return false;
+  const QSize grid(history->width()*2+5,history->height()*2+5);
+  if(!phaseGrid||phaseGrid->size()!=grid){
+   // GL 3+/ES 3+ guarantee linear half-float texture sampling; an ES
+   // device may still lack a half-float color-renderable attachment.
+   if(QOpenGLContext::currentContext()->format().majorVersion()<3){phaseUnavailable=true;return false;}
+   gl->glActiveTexture(GL_TEXTURE3);
+   QOpenGLFramebufferObjectFormat format;format.setInternalTextureFormat(GL_RGBA16F);
+   phaseGrid=std::make_unique<QOpenGLFramebufferObject>(grid,format);
+   GLint type=0,r=0,g=0,b=0;
+   if(phaseGrid->isValid()){
+    gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());
+    gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE,&type);
+    gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,&r);
+    gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,&g);
+    gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,&b);
+   }
+   if(!phaseGrid->isValid()||type!=GL_FLOAT||r!=16||g!=16||b!=16){
+    phaseGrid.reset();phaseUnavailable=true;
+    if(qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused phase grid unavailable; reference convolution\n");
+    return false;
+   }
+   gl->glBindTexture(GL_TEXTURE_2D,phaseGrid->texture());
+   gl->glBindSampler(3,0);
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+   phaseDirty=true;
+   if(qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused phase grid %dx%d, %d bytes\n",grid.width(),grid.height(),grid.width()*grid.height()*8);
+  }
+  if(phaseDirty){
+   gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
+   gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+   gl->glActiveTexture(GL_TEXTURE3);gl->glBindSampler(3,0);gl->glBindTexture(GL_TEXTURE_2D,history->texture());
+   effect.bind();effect.setUniformValue("historyPass",2);effect.setUniformValue("backdrop",3);
+   effect.setUniformValue("backdropTexel",QVector2D(1.f/history->width(),1.f/history->height()));
+   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
+   phaseDirty=false;++phaseBuilds;
+  }
+  ++phasePaints;
+  return true;
  }
 
 };
@@ -411,7 +468,7 @@ public:
  uint64_t staleSeekPaints()const{return rejectedSeekSwaps;}
 
  bool colorAdjustmentsUnavailable()const{return activeAdjustments&&presentationNeutral&&adjustedAttempted&&!adjustedPresentation;}
- void resetAmbient(){renderer.resetHistory=true;renderer.dirty=true;update();}
+ void resetAmbient(){renderer.resetHistory=true;update();}
  void clearVideo(){pendingSwapEpoch=0;renderer.clearFrame=true;requestPaint();}
  void setAdjustment(const QByteArray& key,int value){
   const int old=adjustments.value(key);
@@ -420,12 +477,12 @@ public:
   if(value)adjustments.insert(key,value);else adjustments.remove(key);
   adjustmentsDirty=true;update();
  }
- void setAmbient(bool on){if(renderer.ambient!=on){renderer.ambient=on;renderer.dirty=true;update();}}
+ void setAmbient(bool on){if(renderer.ambient!=on){renderer.ambient=on;update();}}
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;update();}}
- void blurPopup(QRect r){if(renderer.popupRegion!=r){renderer.popupRegion=r;renderer.dirty=true;update();}}
- void blurTooltip(QRect r){if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;renderer.dirty=true;update();}}
+ void blurPopup(QRect r){if(renderer.popupRegion!=r){renderer.popupRegion=r;update();}}
+ void blurTooltip(QRect r){if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;update();}}
  QRect tooltipBlurGeometry()const{return renderer.tooltipRegion;}
- void blurStrip(int h){if(renderer.strip!=h){renderer.strip=h;renderer.dirty=true;update();}}
+ void blurStrip(int h){if(renderer.strip!=h){renderer.strip=h;update();}}
  void initializeGL()override{
   aboutToDestroy=connect(context(),&QOpenGLContext::aboutToBeDestroyed,this,[this]{releaseGl();},Qt::DirectConnection);
   presentation=fusedProgram(context(),true);
@@ -462,10 +519,14 @@ public:
    double fittedW=qMin(double(width()),height()*ar),fittedH=qMin(double(height()),width()/ar);
    QVector4D rect(float((width()-fittedW)/2/width()),float((height()-fittedH)/2/height()),float(fittedW/width()),float(fittedH/height()));
    auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
+   const QRect widgetRect(0,0,width(),height());
+   const bool softVisible=(renderer.ambient&&(fittedW<width()||fittedH<height()))||
+       renderer.popupRegion.intersects(widgetRect)||renderer.tooltipRegion.intersects(widgetRect)||renderer.strip>0;
+   const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible);
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
-   auto history=renderer.history.get();bind(3,history?history->texture():0);
+   auto history=renderer.history.get();bind(3,phase?renderer.phaseGrid->texture():history?history->texture():0);
    if(activeAdjustments&&presentationNeutral&&!adjustedAttempted){
     adjustedAttempted=true;
     adjustedPresentation=fusedProgram(context());
@@ -474,7 +535,7 @@ public:
    auto* drawProgram=activeAdjustments&&adjustedPresentation?adjustedPresentation.get():presentation.get();
    const bool drawsAdjustments=!presentationNeutral||drawProgram==adjustedPresentation.get();
    drawProgram->bind();renderer.bindVideo(*drawProgram,gl);
-   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("preserveMargins",0);
+   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("backdropPhase",phase?1:0);drawProgram->setUniformValue("preserveMargins",0);
    drawProgram->setUniformValue("backdrop",3);drawProgram->setUniformValue("videoRect",rect);
    drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
    if(renderer.subtitleId){
@@ -508,6 +569,9 @@ public:
  }
  QJsonObject graphicsMetrics()const{
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
+      {"history_updates",qint64(renderer.historyUpdates)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
+      {"phase_grid_paints",qint64(renderer.phasePaints)},
+      {"phase_grid_bytes",renderer.phaseGrid?renderer.phaseGrid->width()*renderer.phaseGrid->height()*8:0},
       {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
       {"prepare",renderer.prepareCost.json()},{"upload",renderer.uploadCost.json()},
       {"paint",paintCost.json()},{"swap_cadence",swapCadence.json()}};
