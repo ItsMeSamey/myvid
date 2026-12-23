@@ -908,6 +908,70 @@ mod tests {
     }
 
     #[test]
+    #[ignore="run with MYVID_COMPRESSED_CACHE_MIB=16 and one test thread"]
+    fn warm_rewind_bounds_original_future_without_discarding_forward_bytes() {
+        use std::{io::Read, net::TcpListener, time::{Duration, Instant}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/movie",listener.local_addr().unwrap());
+        let (release,wait)=std::sync::mpsc::channel();
+        let mib=1024*1024u64;
+        let total=24*mib;
+        let server=std::thread::spawn(move|| {
+            let (mut stream,_)=listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len()<16384 {
+                let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            // No validator: these unread forward bytes cannot be safely
+            // recovered from an unrelated representation/range later.
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n").unwrap();
+            let block=[b'x';65536];
+            for _ in 0..9*mib/block.len() as u64 {stream.write_all(&block).unwrap();}
+            if wait.recv_timeout(Duration::from_secs(5)).is_err(){return}
+            for _ in 0..(total-9*mib)/block.len() as u64 {
+                if stream.write_all(&block).is_err(){break}
+            }
+        });
+        let cache=progressive_ram(url).unwrap();
+        assert_eq!(cache.endpoint.cache.read_ahead(),12*mib);
+        let read=|lo:u64,hi:u64|{
+            let response=local_request(&cache.url,&format!("Range: bytes={lo}-{}\r\n",hi-1));
+            let body=response.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(body.len() as u64,hi-lo);assert!(body.bytes().all(|b|b==b'x'));
+        };
+        read(0,8*mib);
+        // Finish an actual finite warm backwards read before releasing
+        // the original origin, so the old 8MiB high-water mark is stale.
+        read(4*mib-4096,4*mib);
+        assert_eq!(cache.endpoint.state.0.lock().unwrap().demand,8*mib);
+        assert_eq!(coherent_cache_stats(&cache).cursor,4*mib);
+        release.send(()).unwrap();
+        let until=Instant::now()+Duration::from_secs(4);
+        while cache.endpoint.state.0.lock().unwrap().frontier < 16*mib-IO_BLOCK as u64 {
+            assert!(Instant::now()<until,"original did not refill rewind future");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(cache.endpoint.state.0.lock().unwrap().frontier<=16*mib,
+                "stale sequential high-water mark overfilled current reader's future");
+        assert!(cache.endpoint.cache.contiguous_end(4*mib)>=16*mib-IO_BLOCK as u64);
+        let stats=coherent_cache_stats(&cache);
+        assert!(!stats.range_verified);
+        assert!(stats.source_allocated_bytes<=16*mib);
+        // Existing forward bytes remain available; consumption resumes
+        // through the original GET instead of discarding/restarting it.
+        read(4*mib,12*mib);
+        let until=Instant::now()+Duration::from_secs(4);
+        while cache.endpoint.state.0.lock().unwrap().frontier < total-IO_BLOCK as u64 {
+            assert!(Instant::now()<until,"original producer failed to resume");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(cache);server.join().unwrap();
+    }
+
+    #[test]
     fn dropping_cache_wakes_waiting_reader() {
         use std::{
             io::Read,
@@ -2451,10 +2515,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         }
         // Only a real sequential reader grants read-ahead, even when the
         // origin has no declared length. A validated direct range is independent.
-        while end
-            > s.demand
-                .saturating_add(w.cache.sequential_read_ahead(s.demand, w.read_ahead))
-        {
+        while end > w.cache.sequential_limit(s.demand, w.read_ahead) {
             if w.stop.load(Ordering::Acquire) {
                 return 0;
             }

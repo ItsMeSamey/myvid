@@ -1429,8 +1429,9 @@ class Window:public QMainWindow{
   const auto cache=get("cache-kind");
   const auto len=get("cache-source-length-bytes").toULongLong();
   const auto low=get("cache-window-start-bytes").toULongLong(),high=get("cache-window-end-bytes").toULongLong();
-  const double guess=duration>0?double(len)*seek->secondsForSlider(position)/duration:0.0;
-  const bool likelyWarm=cache=="ram"&&len>0&&high>low&&guess>=double(low)&&guess<double(high);
+  // Byte offsets cannot classify a VBR timeline target as warm. Only
+  // a complete, current RAM window proves every target's source bytes.
+  const bool likelyWarm=cache=="ram"&&get("cache-sample-stale")!="yes"&&len>0&&low==0&&high==len;
   const bool remote=cache=="ram"||cache=="direct"||cache=="adaptive";
   const auto delay=my_ui_seek_preview(seekModel,position,seekNow(),remote,likelyWarm);
   if(!video||get("video-params/w").toInt()<=0)return;
@@ -2207,16 +2208,19 @@ class Window:public QMainWindow{
   const auto health=healthText=="retrying"?UiPresentationModel::Retrying:healthText=="restart-required"?UiPresentationModel::RestartRequired:UiPresentationModel::Healthy;
   const auto restart=restartText=="scanning"?UiPresentationModel::Scanning:restartText=="failed"?UiPresentationModel::Failed:UiPresentationModel::None;
   QString cacheState,cacheSummary;
-  const auto cache=UiPresentationModel::cache(mode,health,restart,get("path").startsWith("http"),dur,get("cache-source-length-bytes").toULongLong(),get("cache-window-start-bytes").toULongLong(),get("cache-window-end-bytes").toULongLong());
-  seek->setCacheWindow(cache.left,cache.right);
-  if(lastCacheKind==cache.kind)cacheState=lastCacheState;else switch(cache.kind){
-   case 1:cacheState=tr("RAM cache");break;case 2:cacheState=tr("Cache location unknown");break;
+  const auto len=get("cache-source-length-bytes").toULongLong(),lo=get("cache-window-start-bytes").toULongLong(),hi=get("cache-window-end-bytes").toULongLong();
+  const auto cache=UiPresentationModel::cache(mode,health,restart,get("path").startsWith("http"),dur,len,lo,hi);
+  const bool stale=get("cache-sample-stale")=="yes",estimated=lo!=0||hi!=len;
+  seek->setCacheWindow(cache.left,cache.right,estimated,stale);
+  const int cacheKey=cache.kind|(stale?16:0)|(estimated?32:0);
+  if(lastCacheKind==cacheKey)cacheState=lastCacheState;else switch(cache.kind){
+   case 1:cacheState=stale?tr("Cache sample delayed"):estimated?tr("RAM cache (estimated timeline)"):tr("RAM cache");break;case 2:cacheState=tr("Cache location unknown");break;
    case 3:cacheState=tr("Adaptive stream");break;case 4:cacheState=tr("Extracted archive");break;
    case 5:cacheState=tr("Direct stream");break;case 6:cacheState=tr("Reconnecting…");break;
    case 7:cacheState=tr("Restart required");break;case 8:cacheState=tr("Restoring stream…");break;
    default:break;
   }
-  lastCacheKind=cache.kind;
+  lastCacheKind=cacheKey;
   if(mode==UiPresentationModel::Ram&&!get("cache-retained-backward-bytes").isEmpty()){
    const auto back=get("cache-retained-backward-bytes"),ahead=get("cache-retained-ahead-bytes");const QLocale locale;
    if(back!=cacheBack||ahead!=cacheAhead||locale!=cacheLocale){cacheBack=back;cacheAhead=ahead;cacheLocale=locale;cacheSummaryText=tr("%1 behind · %2 ahead").arg(locale.formattedDataSize(back.toLongLong()),locale.formattedDataSize(ahead.toLongLong()));}cacheSummary=cacheSummaryText;

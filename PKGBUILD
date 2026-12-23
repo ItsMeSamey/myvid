@@ -22,6 +22,7 @@ check() {
   mkdir -p "$startdir/.tmp"
   TMPDIR="$startdir/.tmp" cargo test --locked
   MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::warm_sparse_reader_replenishes_ahead_before_miss -- --ignored --test-threads=1
+  MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::warm_rewind_bounds_original_future_without_discarding_forward_bytes -- --ignored --test-threads=1
   bash packaging/check-linkage.sh build/myvid
   test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel"
   python tests/native_decode.py
@@ -37,6 +38,7 @@ check() {
 }
 package() {
   cd "$startdir"
+  MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::warm_rewind_bounds_original_future_without_discarding_forward_bytes -- --ignored --test-threads=1
   bash packaging/check-linkage.sh build/myvid
   test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel" || return 1
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"

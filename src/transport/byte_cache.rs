@@ -281,13 +281,18 @@ impl ByteCache {
         pool().0.lock().unwrap().future()
     }
 
-    pub(super) fn sequential_read_ahead(&self, demand: u64, normal: u64) -> u64 {
-        if self.cursor.load(Ordering::Relaxed) > demand.saturating_add(CURSOR_GUARD) {
+    pub(super) fn sequential_limit(&self, demand: u64, normal: u64) -> u64 {
+        let cursor = self.cursor.load(Ordering::Relaxed);
+        if cursor > demand.saturating_add(CURSOR_GUARD) {
             // A sparse reader is active elsewhere. Do not let the old
             // sequential origin compete for the current range's history.
-            CURSOR_GUARD
+            demand.saturating_add(CURSOR_GUARD)
         } else {
-            normal
+            // Sequential demand is a high-water mark, not the current
+            // reader position after a warm rewind. Never download new
+            // bytes beyond that reader's future budget; keep all already
+            // retained (including nonrecoverable unread) data untouched.
+            cursor.min(demand).saturating_add(normal)
         }
     }
 
@@ -517,6 +522,26 @@ mod tests {
         assert_eq!(c.delivered, 0);
         assert_eq!(c.sequential, 20);
         assert_eq!(c.sequential_waiting, Some(30));
+    }
+
+    #[test]
+    fn sequential_grant_follows_rewound_reader_and_bounds_sparse_origin() {
+        let cache = ByteCache::new();
+        let mib = 1024 * 1024;
+        let future = 96 * mib;
+        cache.begin_read(1, 0);
+        assert!(cache.deliver_and_demand(1, 40 * mib, true));
+        assert_eq!(cache.sequential_limit(40 * mib, future), 136 * mib);
+        cache.begin_read(2, 16 * mib);
+        assert_eq!(cache.sequential_limit(40 * mib, future), 112 * mib);
+        assert!(cache.deliver_and_demand(2, 20 * mib, false));
+        assert_eq!(cache.sequential_limit(40 * mib, future), 116 * mib);
+        cache.begin_read(3, 100 * mib);
+        assert_eq!(cache.sequential_limit(40 * mib, future), 41 * mib);
+        // Forward-only consumption explicitly increases the grant when
+        // requesting an uncached byte, never for a distant sparse range.
+        assert!(cache.sequential_demand(3, 100 * mib));
+        assert_eq!(cache.sequential_limit(100 * mib, future), 196 * mib);
     }
 
     #[test]

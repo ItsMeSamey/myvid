@@ -72,7 +72,7 @@ TimelineView my_ui_timeline_view(void*,uint64_t,double,uint8_t);
 class Timeline final : public QSlider {
  static constexpr int fineRange=1000000000;
  void* const model=my_ui_timeline_new();
- bool previewing=false,estimatedRanges=false,presentationEnabled=true;
+ bool previewing=false,estimatedRanges=false,staleRanges=false,presentationEnabled=true;
  QString cacheHint;
  QElapsedTimer clock;
  QTimer animation;
@@ -107,11 +107,11 @@ public:
   if(sample.changed||changed)update();
   if(sample.running)refreshAnimation();else animation.stop();
  }
- void setCacheRanges(const QVector<QPair<double,double>>& ranges,bool estimated=false){if(cacheRanges==ranges&&estimatedRanges==estimated)return;cacheRanges=ranges;estimatedRanges=estimated;update();}
- void setCacheWindow(double first,double last){
-  if(!std::isfinite(first)||!std::isfinite(last)||last<=first){if(!cacheRanges.isEmpty()){cacheRanges.clear();update();}estimatedRanges=false;return;}
-  if(estimatedRanges&&cacheRanges.size()==1&&cacheRanges.front()==QPair<double,double>(first,last))return;
-  estimatedRanges=true;cacheRanges.resize(1);cacheRanges[0]={first,last};update();
+ void setCacheRanges(const QVector<QPair<double,double>>& ranges,bool estimated=false){if(cacheRanges==ranges&&estimatedRanges==estimated&&!staleRanges)return;cacheRanges=ranges;estimatedRanges=estimated;staleRanges=false;update();}
+ void setCacheWindow(double first,double last,bool estimated=true,bool stale=false){
+  if(!std::isfinite(first)||!std::isfinite(last)||last<=first){if(!cacheRanges.isEmpty()){cacheRanges.clear();update();}estimatedRanges=false;staleRanges=false;return;}
+  if(estimatedRanges==estimated&&staleRanges==stale&&cacheRanges.size()==1&&cacheRanges.front()==QPair<double,double>(first,last))return;
+  estimatedRanges=estimated;staleRanges=stale;cacheRanges.resize(1);cacheRanges[0]={first,last};update();
  }
  void setPreviewing(bool value){if(previewing==value)return;previewing=value;setAccessibleDescription(value?QString("Scrub preview; release to seek"):QString());refreshAnimation();update();}
  void setCacheHint(const QString& hint){if(cacheHint!=hint)cacheHint=hint;}
@@ -128,8 +128,9 @@ protected:
   QString state=cacheHint;
   if(duration>0&&!cacheRanges.isEmpty()){
    const bool retained=std::any_of(cacheRanges.begin(),cacheRanges.end(),[seconds](const auto& range){return std::isfinite(range.first)&&std::isfinite(range.second)&&range.first<=seconds&&seconds<=range.second;});
-   if(retained)state=estimatedRanges?tr("Likely cached"):tr("Cached");
-   else if(state.isEmpty()||state==tr("RAM cache"))state=tr("Outside shown cache");
+   if(staleRanges){if(state.isEmpty()||state==tr("RAM cache")||state==tr("RAM cache (estimated timeline)"))state=tr("Cache sample delayed");}
+   else if(retained)state=estimatedRanges?tr("Estimated cache region (byte-based)"):tr("Cached");
+   else if(state.isEmpty()||state==tr("RAM cache")||state==tr("RAM cache (estimated timeline)"))state=estimatedRanges?tr("Outside estimated cache"):tr("Outside shown cache");
   }
   if(!state.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+state;
   if(hint)hint(this,e->globalPosition().toPoint(),note);
@@ -146,7 +147,7 @@ protected:
   p.setBrush(palette().color(QPalette::Mid));p.drawRoundedRect(QRectF(7,y-2,w,4),2,2);
   const auto center=QPointF(x(isSliderDown()?secondsForSlider(sliderPosition()):state.position),y);
   p.setBrush(palette().color(QPalette::Highlight));p.drawRoundedRect(QRectF(7,y-2,center.x()-7,4),2,2);
-  auto retained=palette().color(QPalette::WindowText);retained.setAlpha(estimatedRanges?100:200);p.setBrush(retained);
+  auto retained=palette().color(QPalette::WindowText);retained.setAlpha(staleRanges?50:estimatedRanges?100:200);p.setBrush(retained);
   for(const auto& range:cacheRanges){if(!std::isfinite(range.first)||!std::isfinite(range.second)||range.second<=range.first)continue;const qreal a=x(range.first),b=x(range.second);if(b>a)p.drawRoundedRect(QRectF(a,y+3,b-a,3),1.5,1.5);}
   p.setBrush(palette().color(QPalette::Highlight));
   if(previewing){p.setPen(QPen(palette().color(QPalette::Highlight),2));p.setBrush(palette().color(QPalette::Window));p.drawEllipse(center,5,5);}
