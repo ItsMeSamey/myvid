@@ -35,6 +35,7 @@
 #include "backdrop.hpp"
 #include "stack_filter.hpp"
 #include "theme.hpp"
+#include "wheel_peer.hpp"
 #include "mpris.hpp"
 #ifndef MYVID_BUILD_VERSION
 #define MYVID_BUILD_VERSION "dev"
@@ -138,13 +139,9 @@ class PhysicalWheelScale {
   QDeadlineTimer deadline(500);
   Socket wayland,ipc;ucred wl{},ctl{};
   if(!connectTo(wayland,display,deadline,wl)||!connectTo(ipc,control,deadline,ctl)||wl.pid!=ctl.pid)return {};
-  // Match the actual display server, not inherited desktop environment
-  // labels or a similarly-named file belonging to another compositor.
-  auto executable=QFileInfo(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(wl.pid))).fileName();
-  // Kernel appends this exact suffix when pacman replaces a running
-  // executable. The two verified live socket peers still identify MyWM.
-  if(executable.endsWith(" (deleted)"))executable.chop(10);
-  if(executable!="mywm")return {};
+  // Process identity is checked only here in the asynchronous authority
+  // lookup; the wheel event path never reads /proc or a configuration file.
+  if(!mywmWheelPeer(wl,ctl))return {};
   const Result unavailable{true,0};
   constexpr char request[]="{\"action\":\"settings\"}\n";
   qsizetype sent=0;
