@@ -140,12 +140,22 @@ struct Audio {
     adjusted: Vec<u8>,
     next_at: Option<f64>,
     next: Option<(std::ops::Range<usize>, f64)>,
+    next_rate: f64,
+    rate_drain: bool,
+    processor_has_output: bool,
     sealed: bool,
     drained: bool,
     sink: Option<RealtimeAudioSink>,
+    sink_creations: u64,
     reconnect_audio_at: Option<Instant>,
     audio_not_writable_since: Option<Instant>,
     last_write: Option<(Instant, f64)>,
+}
+struct AudioWrite {
+    played: u64,
+    decoded: u64,
+    start: f64,
+    rate: f64,
 }
 pub struct BitmapCue {
     pub id: u64,
@@ -490,9 +500,13 @@ impl Audio {
             adjusted: Vec::new(),
             next_at: None,
             next: None,
+            next_rate: 1.0,
+            rate_drain: false,
+            processor_has_output: false,
             sealed: false,
             drained: false,
             sink: None,
+            sink_creations: 0,
             reconnect_audio_at: None,
             audio_not_writable_since: None,
             last_write: None,
@@ -509,6 +523,31 @@ impl Audio {
         if self.next.is_some() || self.drained {
             return Ok(false);
         }
+        // Finish the old rate's delayed samples before feeding a new graph.
+        // Never interpret pending PCM using a newly requested rate, and
+        // never discard a graph solely because the speed slider moved.
+        let desired_stretch = pitch && (speed - 1.0).abs() > 1e-8;
+        let (speed, stretch) = self.format
+            // Atempo can buffer several codec packets before its first
+            // output. Coalesce requests during that initial window rather
+            // than repeatedly destructing short, still-unproductive graphs.
+            .filter(|_| !self.processor_has_output && !self.rate_drain)
+            .map_or((speed, desired_stretch), |old| (old.3, old.4));
+        if let Some(old) = self.format {
+            if self.rate_drain || (old.3 - speed).abs() > 1e-8 || old.4 != stretch {
+                self.rate_drain = true;
+                let bytes = self.process_pcm(false, gain)?;
+                if bytes != 0 {
+                    self.stage_pcm(bytes, floor, old.3);
+                    return Ok(true);
+                }
+                self.processor = None;
+                self.format = None;
+                self.rate_drain = false;
+                self.processor_has_output = false;
+                self.adjusted.clear();
+            }
+        }
         let decoded = match self.decoder.receive_frame(&mut self.decoded) {
             Ok(()) => true,
             Err(ffmpeg::Error::Eof) => false,
@@ -522,7 +561,6 @@ impl Audio {
                 .or(self.decoded.pts())
                 .map(|n| n as f64 * self.time_base - start)
                 .unwrap_or_else(|| self.next_at.unwrap_or(floor));
-            let stretch = pitch && (speed - 1.0).abs() > 1e-8;
             let format = Some((
                 self.decoded.format(),
                 self.decoded.channel_layout(),
@@ -531,14 +569,20 @@ impl Audio {
                 stretch,
             ));
             if self.format != format {
+                // After draining a rate-only change the preceding output
+                // horizon is continuous; only an actual timestamp jump
+                // or non-rate format replacement needs a fresh anchor.
+                let continuous = self.format.is_none()
+                    && self.next_at.is_some_and(|at| (at - input_at).abs() <= 0.5);
                 self.processor = Some(if stretch {
                     AudioProcessor::Stretch(AtempoPcm::from_frame(&self.decoded, speed)?)
                 } else {
                     AudioProcessor::Resample(AudioPcm::from_frame(&self.decoded, speed)?)
                 });
-                self.adjusted = Vec::new();
+                self.adjusted.clear();
                 self.format = format;
-                self.next_at = Some(input_at);
+                self.processor_has_output = false;
+                if !continuous { self.next_at = Some(input_at); }
             } else if let Some(at) = self.next_at {
                 // True stream discontinuities restart the timestamp anchor;
                 // small packet rounding and filter delay stay continuous.
@@ -549,7 +593,18 @@ impl Audio {
         } else {
             self.drained = true;
         }
-        let byte_count = match self.processor.as_mut() {
+        let byte_count = self.process_pcm(decoded, gain)?;
+        self.processor_has_output |= byte_count != 0;
+        if decoded {
+            // Resampling consumed the samples, or atempo acquired its own
+            // AVBuffer refs. Do not pin the codec output while pacing Pulse.
+            unsafe { ffmpeg::ffi::av_frame_unref(self.decoded.as_mut_ptr()) };
+        }
+        self.stage_pcm(byte_count, floor, speed);
+        Ok(decoded || self.next.is_some())
+    }
+    fn process_pcm(&mut self, decoded: bool, gain: f32) -> Result<usize, ffmpeg::Error> {
+        Ok(match self.processor.as_mut() {
             Some(AudioProcessor::Resample(pcm)) => {
                 pcm.set_gain(gain);
                 let bytes = if decoded {
@@ -577,30 +632,26 @@ impl Audio {
                 out.len()
             }
             None => 0,
-        };
-        if decoded {
-            // Resampling consumed the samples, or atempo acquired its own
-            // AVBuffer refs. Do not pin the codec output while pacing Pulse.
-            unsafe { ffmpeg::ffi::av_frame_unref(self.decoded.as_mut_ptr()) };
-        }
+        })
+    }
+    fn stage_pcm(&mut self, byte_count: usize, floor: f64, rate: f64) {
         let start = self.next_at.unwrap_or(floor);
-        let seconds_per_sample = speed / 48_000.0;
+        let seconds_per_sample = rate / 48_000.0;
         self.next_at = Some(start + (byte_count / 8) as f64 * seconds_per_sample);
         let skip = ((floor - start).max(0.0) / seconds_per_sample).ceil() as usize;
         let skip = skip.min(byte_count / 8) * 8;
         if skip < byte_count {
+            self.next_rate = rate;
             self.next = Some((skip..byte_count, start + ((skip / 8) as f64) * seconds_per_sample));
         }
-        Ok(decoded || self.next.is_some())
     }
     fn write(
         &mut self,
         enabled: bool,
         at: f64,
         lead: f64,
-        speed: f64,
         _measure_clock: bool,
-    ) -> Result<Option<(u64, u64)>, ffmpeg::Error> {
+    ) -> Result<Option<AudioWrite>, ffmpeg::Error> {
         let Some((_, pts)) = self.next.as_ref() else {
             return Ok(None);
         };
@@ -610,6 +661,8 @@ impl Audio {
         let Some((range, pts)) = self.next.as_mut() else {
             return Ok(None);
         };
+        let start = *pts;
+        let rate = self.next_rate;
         // The only pending PCM is the processor's current output. The
         // range is advanced by accepted sample frames, retaining no copies.
         let bytes = match self.processor.as_ref() {
@@ -620,21 +673,22 @@ impl Audio {
         let remaining = (bytes.len() / 8) as u64;
         if !enabled {
             self.next = None;
-            return Ok(Some((0, remaining)));
+            return Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }));
         }
         let now = Instant::now();
         if self.reconnect_audio_at.is_some_and(|retry| now < retry) {
             self.next = None;
-            return Ok(Some((0, remaining)));
+            return Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }));
         }
         if self.sink.is_none() {
             self.sink = RealtimeAudioSink::new().ok();
+            if self.sink.is_some() { self.sink_creations=self.sink_creations.saturating_add(1); }
         }
         match self.sink.as_mut().ok_or(()).and_then(|sink| sink.try_write(bytes)) {
             Ok(n @ 1..) => {
                 self.audio_not_writable_since = None;
                 let played = (n / 8) as u64;
-                let end = *pts + played as f64 * speed / 48_000.0;
+                let end = *pts + played as f64 * rate / 48_000.0;
                 // Track the accepted media horizon even when expensive Pulse
                 // latency diagnostics are disabled. A stalled demux must not
                 // run the video clock ahead of audio that has actually arrived.
@@ -644,18 +698,18 @@ impl Audio {
                 if range.is_empty() {
                     self.next = None;
                 }
-                Ok(Some((played, played)))
+                Ok(Some(AudioWrite { played, decoded: played, start, rate }))
             }
             Ok(0) if now.duration_since(*self.audio_not_writable_since.get_or_insert(now))
                 < Duration::from_secs(2) => {
-                if at - *pts < 0.090 * speed {
+                if at - *pts < 0.090 * rate {
                     return Ok(None);
                 }
                 // A connecting or full Pulse stream is not a failed stream.
                 // Discard only the stale PCM: reconnecting here can keep
                 // late/interleaved audio from ever completing its handshake.
                 self.next = None;
-                Ok(Some((0, remaining)))
+                Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }))
             }
             // Recover from genuine errors or a daemon that has accepted no
             // samples for a bounded interval of continuously active playback.
@@ -665,16 +719,16 @@ impl Audio {
                 self.last_write = None;
                 self.reconnect_audio_at = Some(now + Duration::from_millis(250));
                 self.next = None;
-                Ok(Some((0, remaining)))
+                Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }))
             }
         }
     }
-    fn cork(&mut self, paused: bool) {
+    fn cork(&mut self, paused: bool) -> bool {
         self.audio_not_writable_since = None;
         self.last_write = None;
-        if self.sink.as_mut().is_some_and(|sink| sink.cork(paused).is_err()) {
-            self.sink = None;
-        }
+        let failed = self.sink.as_mut().is_some_and(|sink| sink.cork(paused).is_err());
+        if failed { self.sink = None; }
+        failed
     }
 
     fn drop_output(&mut self) {
@@ -687,6 +741,9 @@ impl Audio {
         self.processor = None;
         self.format = None;
         self.next_at = None;
+        self.next_rate = 1.0;
+        self.rate_drain = false;
+        self.processor_has_output = false;
         self.drained = false;
     }
     fn reset(&mut self) -> Result<(), ffmpeg::Error> {
@@ -1132,6 +1189,69 @@ struct PresentationPreroll {
     submitted: bool,
 }
 
+// The requested speed is a UI property. Audible rate changes begin at
+// the media PTS of the first accepted new-rate PCM, after the previously
+// queued/filter-delayed old-rate samples. Only rate boundaries are stored:
+// no duplicate PCM, no GPU frames and no extra decode queue.
+const MAX_RATE_CUTS: usize = 8;
+#[derive(Debug)]
+struct RateClock {
+    rate: f64,
+    cuts: VecDeque<(f64, f64)>,
+}
+impl Default for RateClock {
+    fn default() -> Self { Self { rate: 1.0, cuts: VecDeque::new() } }
+}
+impl RateClock {
+    fn reset(&mut self, rate: f64) {
+        self.rate = rate;
+        self.cuts.clear();
+    }
+    fn tail_rate(&self) -> f64 {
+        self.cuts.back().map_or(self.rate, |cut| cut.1)
+    }
+    fn can_admit(&self, rate: f64) -> bool {
+        (rate - self.tail_rate()).abs() < 1e-8 || self.cuts.len() < MAX_RATE_CUTS
+    }
+    fn sample(&self, mut position: f64, mut wall: f64) -> (f64, f64, usize) {
+        let mut rate = self.rate;
+        let mut consumed = 0;
+        for &(at, next) in &self.cuts {
+            let wait = (at - position).max(0.0) / rate;
+            if wall < wait { break; }
+            wall -= wait;
+            position = position.max(at);
+            rate = next;
+            consumed += 1;
+        }
+        (position + wall * rate, rate, consumed)
+    }
+    fn advance(&mut self, anchor: &mut (Instant, f64), now: Instant) -> (f64, f64) {
+        let (position, rate, consumed) = self.sample(anchor.1,
+            now.saturating_duration_since(anchor.0).as_secs_f64());
+        if consumed != 0 {
+            self.cuts.drain(..consumed);
+            self.rate = rate;
+            *anchor = (now, position);
+        }
+        (position, rate)
+    }
+    fn admit(&mut self, anchor: &mut (Instant, f64), at: f64, rate: f64, now: Instant) {
+        if (rate - self.tail_rate()).abs() < 1e-8 || !at.is_finite() { return; }
+        let (position, _) = self.advance(anchor, now);
+        // Never retroactively change the rate of an already presented
+        // interval. Late/device-recovery PCM may already be due.
+        let at = at.max(position).max(self.cuts.back().map_or(position, |cut| cut.0));
+        if self.cuts.is_empty() && at <= position {
+            *anchor = (now, position);
+            self.rate = rate;
+        } else if let Some(last) = self.cuts.back_mut().filter(|last| last.0 == at) {
+            last.1 = rate;
+        } else if self.cuts.len() < MAX_RATE_CUTS {
+            self.cuts.push_back((at, rate));
+        }
+    }
+}
 pub struct Playback {
     file: Option<File>,
     list: Vec<Entry>,
@@ -1189,6 +1309,7 @@ pub struct Playback {
     visibility_seen:bool,
     ended: bool,
     anchor: (Instant, f64),
+    rate_clock: RateClock,
     floor: f64,
     headless: bool,
     silent: bool,
@@ -1295,6 +1416,7 @@ impl Playback {
             visibility_seen:false,
             ended: false,
             anchor: (Instant::now(), 0.0),
+            rate_clock: RateClock::default(),
             floor: 0.0,
             headless,
             silent: (headless || quiet) && !isolated,
@@ -1325,6 +1447,8 @@ impl Playback {
         self.paused = true;
         self.ended = false;
         self.anchor = (Instant::now(), 0.0);
+        let rate = self.num("speed", 1.0);
+        self.rate_clock.reset(rate);
         self.subtitle_warning.clear();
         self.subtitle.clear();
         self.publish_bitmap(None);
@@ -1729,19 +1853,14 @@ impl Playback {
             .filter(|v| v.is_finite())
             .unwrap_or(default)
     }
+    fn clock_running(&self) -> bool {
+        !self.paused && !self.hidden_hold && !self.ended && self.preroll.is_none()
+            && self.active_seek.is_none() && self.scrub_preview.is_none()
+    }
     fn unclamped_position(&self) -> f64 {
-        self.anchor.1
-            + if self.paused
-                || self.hidden_hold
-                || self.ended
-                || self.preroll.is_some()
-                || self.active_seek.is_some()
-                || self.scrub_preview.is_some()
-            {
-                0.0
-            } else {
-                self.anchor.0.elapsed().as_secs_f64() * self.num("speed", 1.0)
-            }
+        if self.clock_running() {
+            self.rate_clock.sample(self.anchor.1, self.anchor.0.elapsed().as_secs_f64()).0
+        } else { self.anchor.1 }
     }
     fn position(&self) -> f64 {
         let base = self.unclamped_position();
@@ -1872,6 +1991,8 @@ impl Playback {
         file.eof = false;
         self.ended = false;
         self.anchor = (Instant::now(), at);
+        let rate = self.num("speed", 1.0);
+        self.rate_clock.reset(rate);
         self.floor = if preview { f64::NEG_INFINITY } else { at };
         self.begin_preroll();
         Ok(())
@@ -1986,6 +2107,11 @@ impl Playback {
             self.publish_bitmap(None);
         }
         self.controls.insert(key.into(), id.into());
+        if kind == ffmpeg::media::Type::Audio {
+            self.anchor = (Instant::now(), position);
+            let rate = self.num("speed", 1.0);
+            self.rate_clock.reset(rate);
+        }
         if position > 0.05 && id != "no" {
             let _ = self.seek(position);
         }
@@ -2159,14 +2285,16 @@ impl Playback {
                             self.paused_target_ready = false;
                         }
                         self.paused = pause;
+                        let mut sink_failed = false;
                         if let Some(file) = self.file.as_mut() {
                             if let Some(audio) = file.audio.as_mut() {
-                                audio.cork(pause);
+                                sink_failed |= audio.cork(pause);
                             }
                             if let Some(audio) = file.external_audio.as_mut() {
-                                audio.track.cork(pause);
+                                sink_failed |= audio.track.cork(pause);
                             }
                         }
+                        if sink_failed { let rate=self.num("speed", 1.0);self.rate_clock.reset(rate); }
                     }
                 }
                 "vid" | "aid" | "sid" => self.select_user(b, c)?,
@@ -2193,12 +2321,20 @@ impl Playback {
                     if (speed - self.num("speed", 1.0)).abs() < 1e-8 {
                         return Ok(());
                     }
-                    let now = self.position();
-                    self.anchor = (Instant::now(), now);
+                    let position = self.position();
+                    let old_audio = !self.silent && !self.ended && self.active_seek.is_none()
+                        && self.preroll.is_none()
+                        && self.file.as_ref().and_then(|f| f.external_audio.as_ref().map(|a| &a.track).or(f.audio.as_ref()))
+                            .is_some_and(|a| a.processor.is_some() || a.next.is_some() || a.last_write.is_some());
                     self.controls.insert(b.into(), speed.to_string());
-                    if self.file.is_some() {
-                        let _ = self.seek(now);
+                    if !old_audio {
+                        // No audible old-rate PCM owns this interval.
+                        self.anchor = (Instant::now(), position);
+                        self.rate_clock.reset(speed);
                     }
+                    // Otherwise the normal decoder/pump drains old-rate
+                    // PCM and admits the new rate at its first audible
+                    // media boundary. No seek, flush, epoch or preroll.
                 }
                 "sub-delay" | "sub-visibility" => {
                     if b=="sub-delay" && !c.parse::<f64>().is_ok_and(|v|v.is_finite()) {
@@ -2415,13 +2551,17 @@ impl Playback {
         }
         let seeking = self.active_seek;
         let warming = self.preroll.is_some() || seeking.is_some();
+        if self.clock_running() {
+            self.rate_clock.advance(&mut self.anchor, Instant::now());
+        }
         let mut position = self.position();
         let mut overwrite_clock = if !warming
             && !self.paused
             && !self.visible_renderer.load(Ordering::Acquire)
             && self.file.as_ref().is_some_and(|f|f.duration>0.0&&position>=f.duration)
         { self.unclamped_position() } else { position };
-        let speed = self.num("speed", 1.0);
+        let requested_speed = self.num("speed", 1.0);
+        let speed = self.rate_clock.rate;
         let pitch = self
             .controls
             .get("audio-pitch-correction")
@@ -2597,37 +2737,47 @@ impl Playback {
             }
             if !warming||restart_audio {
                 if let Some(a) = file.audio.as_mut() {
-                    activity |= a.receive(file.start, speed, pitch, gain, self.floor)?;
+                    activity |= a.receive(file.start, requested_speed, pitch, gain, self.floor)?;
                     if restart_audio{
                         if let Some((_,pts))=a.next.as_ref(){seek_result=Some(Ok(*pts));break;}
                         if a.drained{seek_result=Some(Err(()));break;}
-                    }else if let Some((played, decoded)) = a.write(
-                        !self.silent,
-                        position - audio_delay,
-                        0.055,
-                        speed,
-                        self.audio_clock_probe.enabled,
-                    )? {
-                        self.audio_frames += played;
-                        self.decoded_audio_frames += decoded;
-                        activity = true;
+                    }else if self.silent || self.rate_clock.can_admit(a.next_rate) {
+                        if let Some(write) = a.write(!self.silent, position-audio_delay, 0.055,
+                            self.audio_clock_probe.enabled)? {
+                            self.audio_frames += write.played;
+                            self.decoded_audio_frames += write.decoded;
+                            if write.played != 0 {
+                                self.rate_clock.admit(&mut self.anchor, write.start+audio_delay,
+                                    write.rate, Instant::now());
+                            } else if !self.silent && a.sink.is_none() {
+                                let (at, _) = self.rate_clock.advance(&mut self.anchor, Instant::now());
+                                self.anchor = (Instant::now(), at);
+                                self.rate_clock.reset(requested_speed);
+                            }
+                            activity = true;
+                        }
                     }
                 }
                 if let Some(a) = file.external_audio.as_mut() {
-                    activity |= a.track.receive(0.0, speed, pitch, gain, self.floor)?;
+                    activity |= a.track.receive(0.0, requested_speed, pitch, gain, self.floor)?;
                     if restart_audio{
                         if let Some((_,pts))=a.track.next.as_ref(){seek_result=Some(Ok(*pts));break;}
                         if a.track.drained{seek_result=Some(Err(()));break;}
-                    }else if let Some((played, decoded)) = a.track.write(
-                        !self.silent,
-                        position - audio_delay,
-                        0.055,
-                        speed,
-                        self.audio_clock_probe.enabled,
-                    )? {
-                        self.audio_frames += played;
-                        self.decoded_audio_frames += decoded;
-                        activity = true;
+                    }else if self.silent || self.rate_clock.can_admit(a.track.next_rate) {
+                        if let Some(write) = a.track.write(!self.silent, position-audio_delay, 0.055,
+                            self.audio_clock_probe.enabled)? {
+                            self.audio_frames += write.played;
+                            self.decoded_audio_frames += write.decoded;
+                            if write.played != 0 {
+                                self.rate_clock.admit(&mut self.anchor, write.start+audio_delay,
+                                    write.rate, Instant::now());
+                            } else if !self.silent && a.track.sink.is_none() {
+                                let (at, _) = self.rate_clock.advance(&mut self.anchor, Instant::now());
+                                self.anchor = (Instant::now(), at);
+                                self.rate_clock.reset(requested_speed);
+                            }
+                            activity = true;
+                        }
                     }
                     if a.end {
                         a.track.finish_packets()?;
@@ -2772,8 +2922,8 @@ impl Playback {
                         .and_then(|a|a.last_write.map(|(_,p)|p+audio_delay));
                     if let Some(horizon)=video_end.into_iter().chain(audio_end).reduce(f64::max) {
                         let now=Instant::now();
-                        let at_read=self.anchor.1+before.saturating_duration_since(self.anchor.0).as_secs_f64()*speed;
-                        let after=self.anchor.1+now.saturating_duration_since(self.anchor.0).as_secs_f64()*speed;
+                        let at_read=self.rate_clock.sample(self.anchor.1,before.saturating_duration_since(self.anchor.0).as_secs_f64()).0;
+                        let after=self.rate_clock.sample(self.anchor.1,now.saturating_duration_since(self.anchor.0).as_secs_f64()).0;
                         let resume=at_read.max(horizon).min(after);
                         let lost_wall=(after-resume)/speed;
                         if lost_wall>=0.050 {
@@ -2938,15 +3088,20 @@ impl Playback {
                 break;
             }
         }
-        self.audio_clock_probe.observe(
-            file.external_audio
-                .as_ref()
-                .map(|a| &a.track)
-                .or(file.audio.as_ref()),
-            self.anchor,
-            speed,
-            audio_delay,
-        );
+        let audio = file.external_audio.as_ref().map(|a| &a.track).or(file.audio.as_ref());
+        if !warming && !self.paused && audio.is_some_and(|a| a.drained && a.next.is_none())
+            && self.rate_clock.can_admit(requested_speed)
+        {
+            // Audio ended before a video tail, or the requested rate
+            // changed after the last frame was decoded.
+            let end=audio.and_then(|a|a.last_write.map(|(_,end)|end+audio_delay)).unwrap_or(position);
+            self.rate_clock.admit(&mut self.anchor,end,requested_speed,Instant::now());
+        }
+        // A single-rate Pulse latency estimate is valid only when no mixed
+        // rate boundary is queued. Diagnostics stay passive.
+        if self.rate_clock.cuts.is_empty() && (self.rate_clock.rate-requested_speed).abs()<1e-8 {
+            self.audio_clock_probe.observe(audio,self.anchor,self.rate_clock.rate,audio_delay);
+        }
         if let Some(track)=file.external_subtitle.as_mut().map(|s|&mut s.track).or(file.subtitle.as_mut()){
             if !self.paused {track.prune(position,sub_position);}
         }
@@ -3224,6 +3379,15 @@ impl Playback {
         p.put("rebuffer-wall-ms", self.rebuffer_wall_ms);
         let probe = &self.audio_clock_probe;
         if probe.enabled {
+            p.put("effective-speed", self.rate_clock.sample(self.anchor.1,
+                if self.clock_running(){self.anchor.0.elapsed().as_secs_f64()}else{0.0}).1);
+            p.put("audio-rate-boundaries", self.rate_clock.cuts.len());
+            if let Some(a)=self.file.as_ref().and_then(|f|f.external_audio.as_ref().map(|a|&a.track).or(f.audio.as_ref())){
+                p.put("audio-sink-creations",a.sink_creations);
+                if let Some(index)=a.sink.as_ref().and_then(|sink|sink.underflow_index()){
+                    p.put("audio-underflow-index",index);
+                }
+            }
             p.put("audio-clock-samples", probe.samples);
             if probe.samples > 0 {
                 for (key, value) in [
@@ -3372,6 +3536,32 @@ impl Playback {
 #[cfg(test)]
 mod presentation_preroll_tests {
     use super::*;
+
+    #[test]
+    fn rate_clock_keeps_old_pcm_slope_until_each_audible_boundary() {
+        let mut clock=RateClock::default();
+        let now=Instant::now();
+        let mut anchor=(now,10.0);
+        clock.admit(&mut anchor,10.1,2.0,now);
+        clock.admit(&mut anchor,10.3,0.5,now+Duration::from_millis(20));
+        let near=|x:f64,y:f64|assert!((x-y).abs()<1e-8,"{x} != {y}");
+        near(clock.sample(10.0,0.05).0,10.05);
+        near(clock.sample(10.0,0.15).0,10.2);
+        near(clock.sample(10.0,0.25).0,10.325);
+        let (position,rate)=clock.advance(&mut anchor,now+Duration::from_millis(250));
+        near(position,10.325);near(rate,0.5);assert!(clock.cuts.is_empty());
+        // A late cut cannot re-time already presented media.
+        clock.admit(&mut anchor,10.0,1.5,now+Duration::from_millis(270));
+        near(anchor.1,10.335);near(clock.rate,1.5);
+        near(clock.sample(anchor.1,0.0).0,anchor.1); // pause anchor
+        near(clock.sample(anchor.1,0.04).0,10.395);
+        clock.reset(0.75);assert!(clock.cuts.is_empty());near(clock.rate,0.75);
+        for i in 0..MAX_RATE_CUTS {
+            clock.admit(&mut anchor,20.0+i as f64,if i%2==0{1.0}else{2.0},now+Duration::from_millis(270));
+        }
+        assert_eq!(clock.cuts.len(),MAX_RATE_CUTS);
+        assert!(clock.can_admit(2.0));assert!(!clock.can_admit(1.0));
+    }
 
     #[test]
     fn english_language_tags_are_exact_and_case_insensitive() {

@@ -31,6 +31,7 @@ extern "C" {
     fn pa_stream_writable_size(stream: *const Pulse) -> usize;
     fn pa_stream_write(stream: *mut Pulse, data: *const c_void, len: usize, free: Option<unsafe extern "C" fn(*mut c_void)>, offset: i64, seek_mode: i32) -> i32;
     fn pa_stream_get_latency(stream: *mut Pulse, latency: *mut u64, negative: *mut i32) -> i32;
+    fn pa_stream_get_underflow_index(stream: *const Pulse) -> i64;
     fn pa_stream_cork(stream: *mut Pulse, paused: i32,
         callback: Option<unsafe extern "C" fn(*mut Pulse, i32, *mut c_void)>,
         userdata: *mut c_void) -> *mut Pulse;
@@ -139,6 +140,12 @@ impl RealtimeAudioSink {
                 _ => Ok(()),
             }
         }
+    }
+
+    /// Passive test diagnostic, no round trip or callback allocation.
+    pub(crate) fn underflow_index(&self) -> Option<i64> {
+        let stream=self.stream?.as_ptr();
+        Some(unsafe { pa_stream_get_underflow_index(stream) })
     }
 
     pub(crate) fn latency_us(&self) -> Result<u64, ()> {

@@ -2068,3 +2068,127 @@ fn genuine_hidden_actor_preserves_audio_and_holds_video_only_clock() {
     assert_eq!(prop(&player.snapshot(),"pause"),"yes");
     eprintln!("HIDDEN_ACTOR PASS audio clock/PCM/EOF, one parked frame, video-only hold, hidden seek and explicit pause");
 }
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and software presentation"]
+fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
+    const TEST:&str="controller_tests::live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence";
+    if std::env::var_os("MYVID_RATE_CONTINUITY_CHILD").is_none(){
+        secure_test_audio();
+        let out=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",TEST,"--ignored","--nocapture"])
+            .env_remove("MYVID_HEADLESS_TEST").env("MYVID_RATE_CONTINUITY_CHILD","1")
+            .env("MYVID_AUDIO_CLOCK_DIAGNOSTICS","1").env("MYVID_HWDEC","software").output().unwrap();
+        eprint!("{}",String::from_utf8_lossy(&out.stdout));eprint!("{}",String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(),"live rate continuity subprocess failed");return;
+    }
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(),Ok("1"));
+    assert_eq!(std::env::var("PULSE_SINK").as_deref(),Ok("myvid_null"));
+    use crate::native_bridge::{my_video_renderer_new,my_video_renderer_drop,my_video_next,PlaybackRenderer,PlaybackFrameInfo};
+    struct Render(*mut PlaybackRenderer);
+    impl Drop for Render{fn drop(&mut self){unsafe{my_video_renderer_drop(self.0)}}}
+    impl Render {
+        fn take(&self,p:&Player)->Option<(f64,u64)>{
+            let mut info=std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+            let r=unsafe{my_video_next(self.0,info.as_mut_ptr())};assert!(r>=0);
+            if r==1{let i=unsafe{info.assume_init()};assert_eq!(i.software,1);
+                assert!(crate::my_video_presented(p.0,i.epoch));Some((i.pts,i.epoch))}
+            else{None}
+        }
+    }
+    let fixtures=Fixtures::new();
+    for fps in [24,60] {
+        let path=fixtures.0.join(format!("rate-{fps}.mp4"));
+        fixtures.ffmpeg(["-f","lavfi","-i",&format!("testsrc2=size=160x90:rate={fps}"),
+            "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","12",
+            "-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",path.to_str().unwrap()]);
+        let player=Player::new();let render=Render(my_video_renderer_new(player.0,false));
+        assert!(!render.0.is_null());
+        crate::my_video_expect(player.0,true);player.open(path.to_str().unwrap());
+        let mut frames=Vec::<(f64,u64)>::new();
+        let pump=|frames:&mut Vec<(f64,u64)>|{if let Some(f)=render.take(&player){frames.push(f);}};
+        let wait=|frames:&mut Vec<(f64,u64)>,ready:&dyn Fn(&Value)->bool|{
+            let deadline=Instant::now()+TIMEOUT;
+            loop {pump(frames);let state=player.snapshot();if ready(&state){return state;}
+                assert!(Instant::now()<deadline,"rate wait: {state}");thread::sleep(Duration::from_millis(2));}
+        };
+        let base=wait(&mut frames,&|s|count(s,"played-audio-frames")>16_000&&count(s,"dequeued-video-frames")>8);
+        let epoch=frames.last().unwrap().1;let first=frames.len()-1;
+        let seeks=count(&base,"seek-count");let invalidated=count(&base,"invalidated-video-frames");
+        let dropped=count(&base,"dropped-video-frames");let sink=count(&base,"audio-sink-creations");
+        assert_eq!(sink,1);
+        let underflow=prop(&base,"audio-underflow-index").to_owned();
+        let discarded=count(&base,"decoded-audio-frames").saturating_sub(count(&base,"played-audio-frames"));
+        let mut played=count(&base,"played-audio-frames");let mut last_write=Instant::now();
+        let mut max_gap=Duration::ZERO;
+        // Normal changes, a rapid slider burst within one filter startup,
+        // both faster and slower than 1x, then return to normal.
+        let start=Instant::now();let schedule=[
+            (0,"1.5"),(300,"0.75"),(600,"2"),(900,"0.5"),(1200,"1.2"),
+            (1220,"1.8"),(1240,"0.6"),(1260,"1.4"),(1500,"1"),(1800,"1.25"),(2100,"1")
+        ];
+        let mut i=0;let mut sample=Instant::now();
+        while start.elapsed()<Duration::from_millis(2550){
+            pump(&mut frames);
+            while i<schedule.len()&&start.elapsed()>=Duration::from_millis(schedule[i].0){
+                player.command("set","speed",schedule[i].1);i+=1;
+            }
+            if sample.elapsed()>=Duration::from_millis(10){
+                let s=player.snapshot();let n=count(&s,"played-audio-frames");
+                assert_eq!(count(&s,"seek-count"),seeks,"rate triggered a demux seek: {s}");
+                assert_eq!(count(&s,"invalidated-video-frames"),invalidated,"rate invalidated decoded output: {s}");
+                assert_eq!(count(&s,"dropped-video-frames"),dropped,"rate lost a due frame: {s}");
+                assert_eq!(count(&s,"audio-sink-creations"),sink,"rate replaced Pulse stream: {s}");
+                assert_eq!(prop(&s,"pause"),"no");
+                assert!(n>=played);
+                if n>played{max_gap=max_gap.max(last_write.elapsed());played=n;last_write=Instant::now();}
+                assert!(last_write.elapsed()<Duration::from_millis(160),"rate stopped accepting PCM: {s}");
+                sample=Instant::now();
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(i,schedule.len());
+        let settled=wait(&mut frames,&|s|prop(s,"speed")=="1"&&prop(s,"effective-speed")=="1"&&count(s,"audio-rate-boundaries")==0);
+        assert_eq!(count(&settled,"seek-count"),seeks);
+        assert_eq!(count(&settled,"audio-sink-creations"),sink);
+        assert_eq!(count(&settled,"decoded-audio-frames").saturating_sub(count(&settled,"played-audio-frames")),discarded,
+            "rate discarded generated PCM: {settled}");
+        if !underflow.is_empty(){
+            assert_eq!(prop(&settled,"audio-underflow-index"),underflow,"private Pulse reported a new underflow");
+        }
+        assert!(max_gap<Duration::from_millis(160),"rate starved PCM writes: {max_gap:?}");
+        assert!(frames.len()>first+fps as usize);
+        for pair in frames[first..].windows(2){
+            assert_eq!(pair[0].1,epoch);assert_eq!(pair[1].1,epoch);
+            assert!(((pair[1].0-pair[0].0)-1.0/fps as f64).abs()<0.001,"missing/duplicated frame at rate transition: {pair:?}");
+        }
+        eprintln!("RATE_CONTINUITY {fps}fps {} exact adjacent frames, max PCM-write gap {max_gap:?}, sink={sink}, underflow={underflow}, seek/invalidated/dropped unchanged",frames.len()-first);
+
+        // Explicit pause freezes the clock and PCM. A rate update while
+        // paused is deferred through the old audible tail on resume.
+        player.command("set","pause","yes");
+        let paused=wait(&mut frames,&|s|prop(s,"pause")=="yes");
+        player.command("set","speed","1.5");
+        let changed=wait(&mut frames,&|s|prop(s,"speed")=="1.5");
+        thread::sleep(Duration::from_millis(100));
+        let still=player.snapshot();
+        assert_eq!(prop(&still,"time-pos"),prop(&paused,"time-pos"));
+        assert_eq!(count(&still,"played-audio-frames"),count(&changed,"played-audio-frames"));
+        assert_eq!(count(&still,"seek-count"),seeks);
+        player.command("set","pause","no");
+        let resumed=wait(&mut frames,&|s|prop(s,"pause")=="no"&&prop(s,"effective-speed")=="1.5"&&count(s,"played-audio-frames")>count(&still,"played-audio-frames")+3000);
+        assert_eq!(count(&resumed,"seek-count"),seeks);
+        assert_eq!(count(&resumed,"audio-sink-creations"),sink);
+        // An explicit seek supersedes pending rate boundaries. The newest
+        // requested speed applies to that fresh media generation, not the
+        // previous PCM's cut. Only the explicit seek may change the epoch.
+        player.command("set","speed","0.8");
+        player.command("seek","5.0","absolute+exact");
+        player.command("set","speed","1.25");
+        let sought=wait(&mut frames,&|s|count(s,"seek-count")>seeks&&prop(s,"seek-outcome")=="presented"&&prop(s,"speed")=="1.25");
+        assert_eq!(count(&sought,"seek-count"),seeks+1);
+        assert_ne!(count(&sought,"seek-frame-epoch"),epoch);
+        let final_state=wait(&mut frames,&|s|prop(s,"effective-speed")=="1.25"&&count(s,"played-audio-frames")>count(&sought,"played-audio-frames")+3000);
+        assert_eq!(count(&final_state,"seek-count"),seeks+1);
+    }
+}

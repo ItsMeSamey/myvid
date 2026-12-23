@@ -655,7 +655,7 @@ impl AtempoPcm {
         Ok(())
     }
 
-    /// EOF only; callers discard the graph on seek, pause flush or track/rate changes.
+    /// EOF or an orderly rate transition; seek/track replacement discards stale graphs.
     pub fn finish(&mut self) -> Result<(), ffmpeg::Error> {
         if self.finished {
             return Ok(());
