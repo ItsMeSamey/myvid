@@ -2985,7 +2985,7 @@ public:
     focusChecked=true;step=0;return;
    }
    if(step==1){
-    if(visualExposed||video->presentationDemand())return;
+    if(visualExposed||video->presentationDemand()||get("video-present-queue-limit")!="1")return;
     if((external||!video->hiddenReleaseDeferred())&&(video->hasHiddenRecreatableStorage()||video->hiddenVisualReclaims()<=reclaims||(video->hasVisualPlanes()&&!video->hiddenAuthoritativeStill()))){fail("app-owned visual resources retained");return;}
     if(timer.interval()!=250){fail("hidden UI cadence");return;}
     frames=video->presentedFrames();swaps=video->actualSwaps();history=video->effectHistoryUpdates();
@@ -2996,7 +2996,7 @@ public:
     if(now-started<650)return;
     if(visualExposed||(!video->hiddenReleaseDeferred()&&video->hasVisualPlanes())||video->presentedFrames()!=frames||video->actualSwaps()!=swaps||video->effectHistoryUpdates()!=history){fail("hidden visual work");return;}
     if(get("time-pos").toDouble()<pos+.25||get("played-audio-frames").toULongLong()<=pcm+8000){if(now-started<1500)return;fail("hidden audio stalled");return;}
-    if(get("dropped-video-frames").toULongLong()!=drops){fail("hidden fake drops");return;}
+    if(get("dropped-video-frames").toULongLong()!=drops){fprintf(stderr,"hidden drops before=%llu after=%llu queue-limit=%s\n",static_cast<unsigned long long>(drops),static_cast<unsigned long long>(get("dropped-video-frames").toULongLong()),qPrintable(get("video-present-queue-limit")));fail("hidden fake drops");return;}
     if(!mediaBus||mediaBus->values("org.mpris.MediaPlayer2.Player").value("Position").toLongLong()<qlonglong((pos+.25)*1000000)){fail("hidden MPRIS position");return;}
     target=qMin(get("duration").toDouble()-2.,get("time-pos").toDouble()+1.2);
     if(!(target>0)){fail("fixture too short");return;}
@@ -3069,7 +3069,7 @@ public:
    }
    if(step==14){
     if(now-started>3000){fail("hidden EOF setup");return;}
-    if(visualExposed||get("pause")!="no")return;
+    if(visualExposed||get("pause")!="no"||get("video-present-queue-limit")!="1")return;
     frames=video->presentedFrames();swaps=video->actualSwaps();drops=get("dropped-video-frames").toULongLong();
     target=get("duration").toDouble()-.8;
     if(!(target>1)){fail("hidden EOF fixture");return;}
