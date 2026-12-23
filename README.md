@@ -5,6 +5,12 @@ It uses bounded RAM caching for progressive HTTP media, supports native HLS
 and DASH, and plays local files and streaming ZIP archives. Hardware decoding
 uses CUDA or VAAPI when available, with software fallback.
 
+Ctrl+V adds URLs to the current queue without interrupting playback. Opening
+HTTP(S) URLs from another process also forwards them to the running player.
+For video, pointer motion in the lower half reveals the controls; hovering
+keeps them visible, otherwise they hide after three seconds, even when paused.
+Upper-half pointer motion does not reveal or extend their display.
+
 ## Subtitles
 
 Open **Subtitles → Download subtitles**. MyVid searches OpenSubtitles REST v1

@@ -647,7 +647,8 @@ class Window:public QMainWindow{
  DesktopTheme& theme;FrostHints* hints=nullptr;bool ambient=true;bool altTap=false;QMenuBar* detailed=nullptr;
  void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status,*titleLabel;IconButton *play,*mute,*fullButton=nullptr,*tuneButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr; QHash<QByteArray,int> pendingEffects; QTimer effectTimer; int audioDelayMs=0;QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; QElapsedTimer volumeIntent,seekIntent,pauseIntent,muteIntent; uint64_t requestedSeekTicket=0; double requestedSeekPosition=0; bool seeking=false;double wheelRemainder=0; int speedTenths=10,speedRetries=0,lastSubPos=-1; int subtitlePosition=100,subtitleDelayMs=0; double subtitleScale=0.85;
  bool explicitStopRequested=false;double lastSeekMs=0;QString lastSeekOutcome;
- QPointF lastControlPointer;bool controlPointerKnown=false;
+ QPointF lastControlPointer;bool controlPointerKnown=false,controlsHovered=false;
+ static constexpr int controlsTimeoutMs=3000;
  QTimer scrubTimer; QElapsedTimer lastScrubOffer;
  uint64_t scrubSerial=0,scrubTicket=0;
  int scrubPosition=0,lastScrubPosition=-1; double scrubOrigin=0;
@@ -874,31 +875,55 @@ class Window:public QMainWindow{
    if(auto* native=windowHandle();native&&!native->isVisible())native->destroy();
  }
  void changeEvent(QEvent* e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::WindowStateChange){if(video)video->windowAvailabilityChanged();if(fullButton)fullButton->icon(isFullScreen()?"restore":"full");QTimer::singleShot(0,this,[this]{positionBar();});}}
- bool canHideControls(){return video&&!audioOnly&&get("video-params/w").toInt()>0&&get("vid")!="no"&&get("idle-active")=="no"&&get("pause")=="no"&&!get("path").isEmpty();}
- void reveal(){if(bar->isHidden()){bar->show();positionBar();}videoHost->unsetCursor();if(canHideControls())hideTimer.start(3000);else hideTimer.stop();}
+ bool canHideControls(){return video&&!audioOnly&&get("video-params/w").toInt()>0&&get("vid")!="no"&&get("idle-active")=="no"&&!get("path").isEmpty();}
+ bool controlsHeld()const{
+  // A released seek can take time to resolve remotely; it must not pin
+  // the controller open. Only actual interaction/hover/popup holds it.
+  return controlsHovered||seeking||seek->isSliderDown()||volume->isSliderDown()||
+         inlinePopup||QApplication::activePopupWidget()||QApplication::activeModalWidget();
+ }
+ void armControlsTimeout(){
+  if(canHideControls()&&!bar->isHidden()&&!controlsHeld())hideTimer.start(controlsTimeoutMs);
+  else hideTimer.stop();
+ }
+ void reveal(){
+  if(bar->isHidden()){
+   bar->show();positionBar();
+   controlsHovered=controlPointerKnown&&bar->geometry().contains(lastControlPointer.toPoint());
+  }
+  videoHost->unsetCursor();armControlsTimeout();
+ }
  void syncControlVisibility(){
   if(!canHideControls()){
    if(bar->isHidden())reveal();else hideTimer.stop();
-  }else if(!bar->isHidden()&&!hideTimer.isActive()){
-   // A timer can expire before media metadata arrives or while paused.
-   // Resumption through MPRIS/backend must arm it without mouse movement.
-   hideTimer.start(3000);
-  }
+  }else if(bar->isHidden()||controlsHeld())hideTimer.stop();
+  else if(!hideTimer.isActive())hideTimer.start(controlsTimeoutMs);
+ }
+ void setControlsHovered(bool hovered){
+  if(controlsHovered==hovered)return;
+  controlsHovered=hovered;
+  // In particular, leaving a stationary hover gets the full timeout.
+  armControlsTimeout();
+ }
+ void controlPointer(QWidget* widget,const QPointF &local,bool movement,bool activation){
+  const QPointF point=widget->mapTo(videoHost,local);
+  const bool moved=!controlPointerKnown||point!=lastControlPointer;
+  lastControlPointer=point;controlPointerKnown=videoHost->rect().contains(point.toPoint());
+  const bool overBar=controlPointerKnown&&!bar->isHidden()&&bar->geometry().contains(point.toPoint());
+  setControlsHovered(overBar);
+  // The top half is a dead zone. Enter and synthetic duplicate motion do
+  // not reveal the controls, including following a bar hide/resize.
+  if(!overBar&&controlPointerKnown&&point.y()>=videoHost->height()/2.0&&
+      ((movement&&moved)||activation))reveal();
  }
  void autoHide(){
   if(!canHideControls()){syncControlVisibility();return;}
-  if(bar->isHidden())return;
-  if(seeking||requestedSeekTicket||seek->isSliderDown()||volume->isSliderDown()||
-     (bar->underMouse()&&QApplication::mouseButtons()!=Qt::NoButton)||
-     inlinePopup||QApplication::activePopupWidget()||QApplication::activeModalWidget()){
-   hideTimer.start(1000);return;
-  }
-  // Stationary hover is not an interaction. Hiding the bar can generate
-  // a synthetic Enter on the video underneath, which must not reveal it.
+  if(bar->isHidden()||controlsHeld()){hideTimer.stop();return;}
   if(hints)hints->hideTip();
   if(auto focus=QApplication::focusWidget();focus&&bar->isAncestorOf(focus)){
    if(video)video->setFocus();else videoHost->setFocus();
   }
+  controlsHovered=false;
   bar->hide();positionBar();if(isFullScreen())videoHost->setCursor(Qt::BlankCursor);
  }
  void filePanel(int kind){
@@ -943,7 +968,7 @@ class Window:public QMainWindow{
   int y=qMax(0,qRound((bottom-sampleSubtitle->height())*subtitlePosition/100.0));
   int center=videoHost->width()/2;if(inlinePopup&&inlinePopup->geometry().intersects(QRect(center-sampleSubtitle->width()/2,y,sampleSubtitle->width(),sampleSubtitle->height())))center=inlinePopup->x()/2;sampleSubtitle->move(qMax(0,center-sampleSubtitle->width()/2),y);sampleSubtitle->raise();if(inlinePopup)inlinePopup->raise();if(hints)hints->raiseTip();
  }
- void closeInline(){if(hints)hints->hideTip();if(inlinePopup){auto p=inlinePopup;inlinePopup=nullptr;p->close();}if(video)video->blurPopup({});updateSample();if(canHideControls()&&!bar->isHidden())hideTimer.start(3000);else hideTimer.stop();}
+ void closeInline(){if(hints)hints->hideTip();if(inlinePopup){auto p=inlinePopup;inlinePopup=nullptr;p->close();}if(video)video->blurPopup({});updateSample();armControlsTimeout();}
  void preparePopup(QWidget* pop){
   if(pop->property("myvidPopupPolished").toBool())return;
   if(pop->parentWidget()!=videoHost||pop->isWindow())pop->setParent(videoHost,Qt::Widget);
@@ -979,7 +1004,7 @@ class Window:public QMainWindow{
    if(wanted.isValid())pop->resize(wanted);
   }
   reveal();auto a=videoHost->mapFromGlobal(anchor);pop->move(qBound(0,a.x()-pop->width()/2,qMax(0,videoHost->width()-pop->width())),qBound(0,qMin(a.y(),videoHost->height()-(bar->isVisible()?bar->height():0))-pop->height()-8,qMax(0,videoHost->height()-pop->height())));
-  inlinePopup=pop;pop->show();pop->raise();if(video)video->blurPopup(pop->geometry());updateSample();
+  inlinePopup=pop;pop->show();pop->raise();if(video)video->blurPopup(pop->geometry());updateSample();armControlsTimeout();
  }
 
  void tracks(QMenu* menu,const QString& type,const char* property){
@@ -1091,13 +1116,19 @@ class Window:public QMainWindow{
   const auto controlWidget=qobject_cast<QWidget*>(o);
   const bool onControls=controlWidget&&(controlWidget==bar||bar->isAncestorOf(controlWidget));
   if(o==video||o==videoHost||onControls){
-   if(e->type()==QEvent::MouseMove||e->type()==QEvent::MouseButtonPress||e->type()==QEvent::MouseButtonRelease||e->type()==QEvent::MouseButtonDblClick){
-    const auto point=static_cast<QMouseEvent*>(e)->globalPosition();
-    const bool movement=e->type()==QEvent::MouseMove;
-    if(!movement||!controlPointerKnown||point!=lastControlPointer)reveal();
-    lastControlPointer=point;controlPointerKnown=true;
-   }else if(onControls&&e->type()==QEvent::KeyPress)reveal();
+   const auto type=e->type();
+   if(type==QEvent::MouseMove||type==QEvent::MouseButtonPress||type==QEvent::MouseButtonRelease||type==QEvent::MouseButtonDblClick){
+    controlPointer(controlWidget,static_cast<QMouseEvent*>(e)->position(),type==QEvent::MouseMove,type!=QEvent::MouseMove);
+   }else if(type==QEvent::Enter){
+    // A visible bar receives Enter even with no subsequent mouse move.
+    // Conversely entering the bare video cannot reveal a hidden bar.
+    if(auto* enter=dynamic_cast<QEnterEvent*>(e))
+     controlPointer(controlWidget,enter->position(),false,false);
+   }else if(type==QEvent::Leave&&(o==bar||o==videoHost)){
+    controlPointerKnown=false;setControlsHovered(false);
+   }else if(onControls&&type==QEvent::KeyPress)reveal();
   }
+  if(o==this&&e->type()==QEvent::WindowDeactivate){controlPointerKnown=false;setControlsHovered(false);}
   if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
    reveal();auto w=static_cast<QWheelEvent*>(e);
    double lines=w->angleDelta().y()/120.0*QApplication::wheelScrollLines();
@@ -1149,7 +1180,8 @@ class Window:public QMainWindow{
   if(!headless&&!video){
    video=new Video(p,videoHost);video->setAmbient(ambient);video->setMouseTracking(true);video->installEventFilter(this);videoHost->layout()->addWidget(video);video->show();positionBar();bar->raise();
   }
-  if(video)video->setFocus();reveal();
+  if(video)video->setFocus();
+  reveal();
  }
  void paste(){
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,QCursor::pos());text->setFocus();
@@ -1328,7 +1360,7 @@ public:
   button("open","Open files",[this]{files();});button("link","Add URLs to queue (Ctrl+V)",[this]{paste();});button("prev","Previous",[this]{cmd("playlist-prev","force");});play=button("play","Play / pause (Space)",[this]{togglePause();});button("next","Next",[this]{cmd("playlist-next","force");});time=new QLabel("0:00 / 0:00");time->setObjectName("time");row->addWidget(time);row->addStretch();
   mute=button("volume","Mute / unmute (M)",[this]{toggleMute();});volume=new QSlider(Qt::Horizontal);volume->setRange(0,200);volume->setValue(100);volume->setToolTip("Volume: 100%");volume->installEventFilter(this);bar->installEventFilter(this);volume->setFixedWidth(78);volume->setFocusPolicy(Qt::NoFocus);row->addWidget(volume);
   queueButton=button("queue","Queue",[this]{queue();});button("sub","Subtitles",[this]{showMenuPanel(subtitleMenu(),QCursor::pos());});tuneButton=button("tune","Video adjustments",[this]{adjustments();});fullButton=button("full","Fullscreen (F)",[this]{fullscreen();});auto more=button("more","More options",[this]{contextMenu(QCursor::pos());});Q_UNUSED(more);
-  effectTimer.setSingleShot(true);effectTimer.setInterval(16);connect(&effectTimer,&QTimer::timeout,this,[this]{auto batch=std::exchange(pendingEffects,{});for(auto i=batch.begin();i!=batch.end();++i)cmd("set",i.key().constData(),QString::number(i.value()));});setCentralWidget(root);bar->show();QTimer::singleShot(0,this,[this]{positionBar();});videoHost->setMouseTracking(true);hideTimer.setSingleShot(true);connect(&hideTimer,&QTimer::timeout,this,[this]{autoHide();});
+  effectTimer.setSingleShot(true);effectTimer.setInterval(16);connect(&effectTimer,&QTimer::timeout,this,[this]{auto batch=std::exchange(pendingEffects,{});for(auto i=batch.begin();i!=batch.end();++i)cmd("set",i.key().constData(),QString::number(i.value()));});setCentralWidget(root);bar->show();QTimer::singleShot(0,this,[this]{positionBar();});videoHost->setMouseTracking(true);hideTimer.setSingleShot(true);hideTimer.setTimerType(Qt::PreciseTimer);connect(&hideTimer,&QTimer::timeout,this,[this]{autoHide();});
   bar->setMouseTracking(true);for(auto child:bar->findChildren<QWidget*>()){child->setMouseTracking(true);child->installEventFilter(this);}
   scrubTimer.setSingleShot(true);
   connect(&scrubTimer,&QTimer::timeout,this,[this]{offerScrub();});
@@ -1671,13 +1703,20 @@ public:
  void controlsSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(84);return;}
   changeVolume(5);open(file);
+  if(qEnvironmentVariableIsSet("MYVID_CONTROL_TEST_FULLSCREEN"))fullscreen();
   auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
   connect(check,&QTimer::timeout,this,[this,check,elapsed,step=0,started=qint64{0}]()mutable{
    auto finish=[&](bool ok){
-    fprintf(stderr,"CONTROLS_SELFTEST %s step=%d\n",ok?"PASS":"FAIL",step);
+    fprintf(stderr,"CONTROLS_SELFTEST %s step=%d hovered=%d timer=%d visible=%d\n",ok?"PASS":"FAIL",step,controlsHovered,hideTimer.remainingTime(),bar->isVisible());
     check->stop();QCoreApplication::exit(ok?0:85);
    };
-   if(elapsed->elapsed()>8000){finish(false);return;}
+   auto move=[&](QWidget* target,QPoint point){
+    QMouseEvent event(QEvent::MouseMove,QPointF(point),target->mapToGlobal(point),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+    QApplication::sendEvent(target,&event);
+   };
+   auto top=[&](int x){return QPoint(x,video->height()/4);};
+   auto bottom=[&]{return QPoint(video->width()/2,video->height()*2/3);};
+   if(elapsed->elapsed()>14000){finish(false);return;}
    if(step==0){
     if(!canHideControls()||!video||video->presentedFrames()<2)return;
     const std::unique_ptr<QMenu> options(optionsMenu()),subtitles(subtitleMenu());
@@ -1690,43 +1729,72 @@ public:
     }
     for(auto a:subtitles->actions())reset|=a->text()=="Reset subtitle delay";
     if(!reset){finish(false);return;}
-    // Exercise an expired pre-play timer and a pointer parked on the bar.
-    const QPoint at=bar->rect().center();
-    QMouseEvent move(QEvent::MouseMove,QPointF(at),bar->mapToGlobal(at),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
-    eventFilter(bar,&move);
-    hideTimer.stop();syncControlVisibility();
-    if(!hideTimer.isActive()||hideTimer.interval()!=3000||bar->isHidden()){finish(false);return;}
-    // Use the real timeout path without requiring a long movie fixture.
-    hideTimer.start(40);step=1;started=elapsed->elapsed();return;
+    move(video,top(40));hideTimer.start(40);step=1;started=elapsed->elapsed();return;
    }
    if(step==1){
     if(!bar->isHidden()){if(elapsed->elapsed()-started>1000)finish(false);return;}
-    QEvent enter(QEvent::Enter);eventFilter(video,&enter);
-    if(!bar->isHidden()){finish(false);return;}
-    // Backend-originated pause/resume (no direct reveal call).
-    cmd("set","pause","yes");step=2;return;
+    // Moving in the top half, even across multiple positions, does nothing.
+    move(video,top(80));move(video,top(100));
+    QEnterEvent enter(QPointF(top(100)),QPointF(top(100)),video->mapToGlobal(top(100)));
+    QApplication::sendEvent(video,&enter);
+    if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+    move(video,bottom());
+    if(bar->isHidden()||!hideTimer.isActive()||hideTimer.interval()!=controlsTimeoutMs){finish(false);return;}
+    // Enter a real child of the visible control bar and remain entirely still.
+    move(play,play->rect().center());
+    if(!controlsHovered||hideTimer.isActive()){finish(false);return;}
+    step=2;started=elapsed->elapsed();return;
    }
    if(step==2){
-    if(get("pause")!="yes")return;
-    if(bar->isHidden()||hideTimer.isActive()){finish(false);return;}
-    cmd("set","pause","no");step=3;return;
+    if(bar->isHidden()||hideTimer.isActive()||!controlsHovered){finish(false);return;}
+    if(elapsed->elapsed()-started<3200)return;
+    // Leaving into the top half starts a fresh full timeout, then top-half
+    // motion must not keep it alive. A pending released seek is not a hold.
+    move(video,top(120));
+    const auto actualTicket=requestedSeekTicket;requestedSeekTicket=123456;
+    const bool releasedSeekHolds=controlsHeld();requestedSeekTicket=actualTicket;
+    if(releasedSeekHolds||controlsHovered||!hideTimer.isActive()||hideTimer.remainingTime()<2850){finish(false);return;}
+    step=3;started=elapsed->elapsed();return;
    }
    if(step==3){
-    if(!canHideControls())return;
-    if(!hideTimer.isActive()||bar->isHidden()){finish(false);return;}
-    contextMenu(videoHost->mapToGlobal(videoHost->rect().center()));
-    hideTimer.start(40);step=4;started=elapsed->elapsed();return;
+    const auto age=elapsed->elapsed()-started;
+    if(age<2750){
+     move(video,top(120+int(age%100)));
+     if(bar->isHidden()||!hideTimer.isActive()){finish(false);return;}
+     return;
+    }
+    if(!bar->isHidden()){if(age>3500)finish(false);return;}
+    move(video,top(240));if(!bar->isHidden()){finish(false);return;}
+    cmd("set","pause","yes");step=4;return;
    }
    if(step==4){
-    if(elapsed->elapsed()-started<100)return;
+    if(get("pause")!="yes")return;
+    if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+    move(video,bottom());
+    if(bar->isHidden()||!hideTimer.isActive()){finish(false);return;}
+    hideTimer.start(40);step=8;started=elapsed->elapsed();return;
+   }
+   if(step==8){
+    if(!bar->isHidden()){if(elapsed->elapsed()-started>1000)finish(false);return;}
+    cmd("set","pause","no");step=5;return;
+   }
+   if(step==5){
+    if(get("pause")!="no"||!canHideControls())return;
+    if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+    contextMenu(videoHost->mapToGlobal(videoHost->rect().center()));
+    if(!inlinePopup||hideTimer.isActive()){finish(false);return;}
+    step=6;started=elapsed->elapsed();return;
+   }
+   if(step==6){
+    if(elapsed->elapsed()-started<150)return;
     if(!inlinePopup||bar->isHidden()){finish(false);return;}
-    closeInline();hideTimer.start(40);step=5;started=elapsed->elapsed();return;
+    closeInline();hideTimer.start(40);step=7;started=elapsed->elapsed();return;
    }
    if(!bar->isHidden()){if(elapsed->elapsed()-started>1000)finish(false);return;}
-   const QPoint at=video->rect().center();
-   QMouseEvent move(QEvent::MouseMove,QPointF(at),video->mapToGlobal(at),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
-   eventFilter(video,&move);finish(!bar->isHidden()&&hideTimer.isActive());
-  });check->start(30);
+   // The pointer has not moved since the paused interaction. A same-point
+   // synthetic event must not re-open the overlay after a popup closes.
+   move(video,bottom()+QPoint(20,0));finish(!bar->isHidden()&&hideTimer.isActive());
+  });check->start(25);
  }
  void queueSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
