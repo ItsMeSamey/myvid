@@ -1090,11 +1090,15 @@ mod tests {
             // Wait for actual cache backpressure, and then require a quiet
             // cursor before sampling the waiting origin. This is not a
             // sleep-only test: the writer positively entered its wait.
-            let until=Instant::now()+Duration::from_secs(5);
+            let until=Instant::now()+Duration::from_secs(12);
+            let initial_timeouts=LOCAL_WRITE_TIMEOUTS.load(Ordering::Relaxed);
             let (frontier,wakes)=loop{
                 let sample={let s=cache.endpoint.state.0.lock().unwrap();(s.writer_waiting,s.frontier,s.backpressure_wakes)};
-                if sample.0{
-                    std::thread::sleep(Duration::from_millis(100));
+                if sample.0&&LOCAL_WRITE_TIMEOUTS.load(Ordering::Relaxed)>initial_timeouts{
+                    // The TCP peer may still acknowledge a small queued tail
+                    // after an initial cache park. Require a real blocked
+                    // write and a whole socket-timeout interval of stability.
+                    std::thread::sleep(Duration::from_millis(1100));
                     let s=cache.endpoint.state.0.lock().unwrap();
                     if s.writer_waiting&&s.frontier==sample.1&&s.backpressure_wakes==sample.2{break (s.frontier,s.backpressure_wakes);}
                 }
@@ -3152,13 +3156,19 @@ fn cache_hub() -> Result<&'static CacheHub, String> {
 // std::io::Write::write_all handles successful short writes; this adapter
 // only waits through transient interruption while the reader still owns
 // its generation. BrokenPipe/Reset and cancellation stop promptly.
+#[cfg(test)]
+static LOCAL_WRITE_TIMEOUTS:AtomicU64=AtomicU64::new(0);
 struct CurrentWriter<'a,F>{stream:&'a mut TcpStream,current:&'a F}
 impl<F:Fn()->bool> Write for CurrentWriter<'_,F>{
     fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
         use std::io::ErrorKind::*;
         while (self.current)(){
             match self.stream.write(bytes){
-                Err(e) if matches!(e.kind(),WouldBlock|TimedOut|Interrupted)=>continue,
+                Err(e) if matches!(e.kind(),WouldBlock|TimedOut|Interrupted)=>{
+                    #[cfg(test)]
+                    if matches!(e.kind(),WouldBlock|TimedOut){LOCAL_WRITE_TIMEOUTS.fetch_add(1,Ordering::Relaxed);}
+                    continue
+                },
                 result=>return result,
             }
         }
