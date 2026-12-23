@@ -1046,7 +1046,7 @@ mod tests {
         use std::{io::{Read,BufRead,BufReader},net::TcpListener,time::{Duration,Instant},os::fd::AsRawFd};
         unsafe extern "C" {fn setsockopt(fd:i32,level:i32,name:i32,value:*const c_void,len:u32)->i32;}
         let mib=1024*1024u64;let total=24*mib;
-        for known in [true,false] {
+        for (known,cancel) in [(true,false),(false,false),(true,true)] {
             let listener=TcpListener::bind("127.0.0.1:0").unwrap();
             let url=format!("http://{}/movie",listener.local_addr().unwrap());
             let origin=std::thread::spawn(move||{
@@ -1067,7 +1067,9 @@ mod tests {
                 for part in 0..total/block.len() as u64{
                     let base=part*block.len() as u64;
                     for (i,b) in block.iter_mut().enumerate(){*b=((base+i as u64)%251) as u8;}
-                    stream.write_all(&block).unwrap();
+                    if stream.write_all(&block).is_err(){
+                        assert!(cancel,"origin failed before full response");return
+                    }
                 }
             });
             let cache=progressive_ram(url).unwrap();
@@ -1105,6 +1107,23 @@ mod tests {
                 assert!(s.writer_waiting,"paused prefetch unexpectedly resumed");
                 assert_eq!(s.frontier,frontier);
                 assert_eq!(s.backpressure_wakes,wakes,"parked origin woke without demand");
+            }
+            if cancel {
+                // Keep the old response alive but unread: cancellation must
+                // wake both the parked origin and the blocked local writer.
+                let endpoint=cache.endpoint.clone();
+                let started=Instant::now();drop(cache);
+                let s=endpoint.state.0.lock().unwrap();
+                let (s,_)=endpoint.state.1.wait_timeout_while(s,Duration::from_secs(3),|s|!s.done).unwrap();
+                assert!(s.done&&!s.writer_waiting,"cancelled origin remained parked");
+                drop(s);
+                let mut buf=[0u8;IO_BLOCK];let mut delivered=0u64;
+                loop{let n=reader.read(&mut buf).unwrap();if n==0{break}delivered+=n as u64;}
+                assert!(delivered<total,"cancelled local reader kept sending full origin");
+                assert!(started.elapsed()<Duration::from_secs(4),"cancel blocked: {:?}",started.elapsed());
+                origin.join().unwrap();
+                eprintln!("PAUSED_CACHE cancelled parked origin and socket in {:?}",started.elapsed());
+                continue;
             }
             // The same response must survive >1s of full socket, including
             // complete unknown-length chunk framing and final terminator.
