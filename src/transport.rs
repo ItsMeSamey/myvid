@@ -675,6 +675,103 @@ mod tests {
     }
 
     #[test]
+    fn date_validator_requires_unambiguous_old_modification() {
+        let lm = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let date = "Sun, 06 Nov 1994 08:50:37 GMT";
+        let old_enough = |tag: Option<&str>, dates: &[&str], modified: &[&str]| {
+            let mut headers = ResponseValidators::default();
+            if let Some(tag) = tag {
+                headers.record("etag", tag);
+            }
+            for date in dates {
+                headers.record("date", date);
+            }
+            for lm in modified {
+                headers.record("last-modified", lm);
+            }
+            matches!(headers.strong(), Some(RangeValidator::Modified(_)))
+        };
+        assert!(old_enough(None, &[date], &[lm]));
+        assert!(!old_enough(None, &["Sun, 06 Nov 1994 08:50:36 GMT"], &[lm]));
+        assert!(!old_enough(None, &[date, date], &[lm]));
+        assert!(!old_enough(None, &[date], &[lm, lm]));
+        assert!(!old_enough(Some("W/\"weak\""), &[date], &[lm]));
+        assert!(!old_enough(None, &["Mon, 06 Nov 1994 08:50:37 GMT"], &[lm]));
+        assert!(!old_enough(
+            None,
+            &[date],
+            &["Sun, 31 Feb 1994 08:49:37 GMT"]
+        ));
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(http_date("Tue, 29 Feb 2000 00:00:00 GMT"), Some(951782400));
+    }
+
+    #[test]
+    fn cold_range_accepts_only_matching_strong_date_validator() {
+        use std::{io::Read, net::TcpListener, time::Duration};
+        let lm = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let date = "Sun, 06 Nov 1994 08:50:37 GMT";
+        for (modified, accepted) in [(lm, true), ("Sun, 06 Nov 1994 08:49:36 GMT", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/sample", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let origin = std::thread::spawn(move || {
+                let accept = || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(e) => panic!("expected origin request: {e}"),
+                        }
+                    }
+                };
+                let request = |stream: &mut std::net::TcpStream| {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 16384 {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        bytes.push(byte[0]);
+                    }
+                    String::from_utf8(bytes).unwrap()
+                };
+                let mut first = accept();
+                assert!(request(&mut first).starts_with("GET /sample "));
+                write!(first, "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nDate: {date}\r\nLast-Modified: {lm}\r\n\r\n0").unwrap();
+                let mut range = accept();
+                let req = request(&mut range).to_ascii_lowercase();
+                assert!(req.contains("range: bytes=524288-524290\r\n"));
+                assert!(req.contains(&format!("if-range: {}\r\n", lm.to_ascii_lowercase())));
+                write!(range, "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 524288-524290/1048576\r\nDate: {date}\r\nLast-Modified: {modified}\r\nConnection: close\r\n\r\nxyz").unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            });
+            let cache = progressive_ram(url).unwrap();
+            let response = local_request(&cache.url, "Range: bytes=524288-524290\r\n");
+            if accepted {
+                assert!(response.ends_with("\r\n\r\nxyz"));
+                assert!(cache.cache_stats().is_some_and(|s| s.range_verified));
+                assert!(local_request(&cache.url, "Range: bytes=524288-524290\r\n")
+                    .ends_with("\r\n\r\nxyz"));
+            } else {
+                assert!(response.starts_with("HTTP/1.1 502"));
+                assert!(!response.contains("xyz"));
+            }
+            drop(cache);
+            release.send(()).unwrap();
+            origin.join().unwrap();
+        }
+    }
+
+    #[test]
     fn dropping_cache_wakes_waiting_reader() {
         use std::{
             io::Read,
@@ -1464,7 +1561,14 @@ impl Progressive {
 
     pub(crate) fn cache_stats(&self) -> Option<CacheStats> {
         if self.endpoint.file.is_none() {
-            self.endpoint.cache.stats()
+            let state = self.endpoint.state.0.try_lock().ok()?;
+            let mut stats = self.endpoint.cache.stats()?;
+            stats.source_length = state
+                .length
+                .or_else(|| (state.done && !state.failed).then_some(state.frontier));
+            stats.strong_validator =
+                self.endpoint.seek_entity.get().is_some() && !state.identity_refused;
+            Some(stats)
         } else {
             None
         }
@@ -1523,8 +1627,142 @@ fn parse_range(raw: &str) -> Result<ByteRange, ()> {
 #[derive(Clone)]
 struct SeekEntity {
     url: CString,
-    tag: String,
+    validator: RangeValidator,
     length: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RangeValidator {
+    Tag(String),
+    Modified(String),
+}
+
+impl RangeValidator {
+    fn value(&self) -> &str {
+        match self {
+            Self::Tag(s) | Self::Modified(s) => s,
+        }
+    }
+}
+
+#[derive(Default)]
+enum HeaderValue {
+    #[default]
+    Missing,
+    Single(String),
+    Ambiguous,
+}
+
+impl HeaderValue {
+    fn record(&mut self, value: &str) {
+        *self = if matches!(self, Self::Missing) && value.len() <= 1024 {
+            Self::Single(value.to_owned())
+        } else {
+            Self::Ambiguous
+        };
+    }
+
+    fn value(&self) -> Option<&str> {
+        match self {
+            Self::Single(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResponseValidators {
+    tag: HeaderValue,
+    modified: HeaderValue,
+    date: HeaderValue,
+}
+
+impl ResponseValidators {
+    fn record(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("etag") {
+            self.tag.record(value);
+        } else if name.eq_ignore_ascii_case("last-modified") {
+            self.modified.record(value);
+        } else if name.eq_ignore_ascii_case("date") {
+            self.date.record(value);
+        }
+    }
+
+    fn strong(&self) -> Option<RangeValidator> {
+        if !matches!(self.tag, HeaderValue::Missing) {
+            // Never substitute a date for a weak or ambiguous entity tag.
+            let tag = self.tag.value()?;
+            return strong_tag(tag).then(|| RangeValidator::Tag(tag.to_owned()));
+        }
+        let modified = self.modified.value()?;
+        let modified_at = http_date(modified)?;
+        let response_at = http_date(self.date.value()?)?;
+        // RFC 9110 section 8.8.2.2: a recipient may treat Last-Modified
+        // as strong when the stored Date is at least 60 seconds later.
+        (response_at - modified_at >= 60).then(|| RangeValidator::Modified(modified.to_owned()))
+    }
+}
+
+fn http_date(value: &str) -> Option<i64> {
+    // Accept only the unambiguous IMF-fixdate form emitted by HTTP/1.1.
+    // Legacy/malformed forms conservatively disable date-based seeking.
+    let b = value.as_bytes();
+    if b.len() != 29
+        || &b[3..5] != b", "
+        || b[7] != b' '
+        || b[11] != b' '
+        || b[16] != b' '
+        || b[19] != b':'
+        || b[22] != b':'
+        || &b[25..] != b" GMT"
+    {
+        return None;
+    }
+    let n = |a: usize, z: usize| -> Option<i64> {
+        b[a..z].iter().try_fold(0i64, |v, c| {
+            c.is_ascii_digit().then(|| v * 10 + i64::from(*c - b'0'))
+        })
+    };
+    let day = n(5, 7)?;
+    let month = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ]
+    .iter()
+    .position(|m| &b[8..11] == *m)?;
+    let year = n(12, 16)?;
+    let (hour, minute, second) = (n(17, 19)?, n(20, 22)?, n(23, 25)?);
+    if year < 1970 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let prior_leaps = |y: i64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+    let months = [
+        31,
+        if leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > months[month] {
+        return None;
+    }
+    let days = 365 * (year - 1970) + prior_leaps(year) - prior_leaps(1970)
+        + months[..month].iter().sum::<i64>()
+        + day
+        - 1;
+    if &b[..3] != [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"][(days as usize + 4) % 7]
+    {
+        return None;
+    }
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 fn strong_tag(s: &str) -> bool {
@@ -1576,20 +1814,35 @@ fn relay_random_range(
     cache: &ByteCache,
 ) -> RandomRead {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::{sync::Condvar, time::Duration};
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Admission {
+        Pending,
+        Accepted,
+        Refused,
+        Failed,
+    }
+    struct Pipe {
+        admission: Admission,
+        frontier: u64,
+        delivered: u64,
+        done: bool,
+    }
     struct Relay<'a> {
         entity: &'a SeekEntity,
-        stream: &'a mut std::net::TcpStream,
         cache: &'a ByteCache,
-        response: &'a str,
         stop: &'a AtomicBool,
         seek_generation: &'a AtomicU64,
+        cancelled: &'a AtomicBool,
+        pipe: &'a (Mutex<Pipe>, Condvar),
+        read_ahead: u64,
         generation: u64,
         expected: (u64, u64, u64),
         remaining: u64,
         status: u16,
         length: Option<u64>,
         range: Option<(u64, u64, u64)>,
-        tag_matches: Option<bool>,
+        validators: ResponseValidators,
         invalid: bool,
         committed: bool,
         refused_range: bool,
@@ -1598,6 +1851,7 @@ fn relay_random_range(
     impl Relay<'_> {
         fn current(&self) -> bool {
             !self.stop.load(Ordering::Acquire)
+                && !self.cancelled.load(Ordering::Acquire)
                 && self.seek_generation.load(Ordering::Acquire) == self.generation
         }
     }
@@ -1628,7 +1882,7 @@ fn relay_random_range(
                 .unwrap_or(0);
             relay.length = None;
             relay.range = None;
-            relay.tag_matches = None;
+            relay.validators = ResponseValidators::default();
             relay.invalid = false;
         } else if line == "\r\n" {
             if (100..200).contains(&relay.status) || relay.committed {
@@ -1638,7 +1892,7 @@ fn relay_random_range(
                 || relay.invalid
                 || relay.length != Some(relay.remaining)
                 || relay.range != Some(relay.expected)
-                || relay.tag_matches != Some(true)
+                || relay.validators.strong().as_ref() != Some(&relay.entity.validator)
             {
                 // A matching full response can only mean Range was ignored;
                 // a changed validator, redirect or mismatched 206 cannot
@@ -1646,15 +1900,19 @@ fn relay_random_range(
                 relay.refused_range = relay.status == 200
                     && !relay.invalid
                     && relay.length == Some(relay.entity.length)
-                    && relay.tag_matches == Some(true);
+                    && relay.validators.strong().as_ref() == Some(&relay.entity.validator);
                 return 0;
             }
-            relay.committed = true;
-            if !relay.response.is_empty()
-                && relay.stream.write_all(relay.response.as_bytes()).is_err()
+            if !relay.current()
+                || !relay
+                    .cache
+                    .range_verified(relay.generation, relay.expected.0)
             {
                 return 0;
             }
+            relay.committed = true;
+            relay.pipe.0.lock().unwrap().admission = Admission::Accepted;
+            relay.pipe.1.notify_all();
         } else if !relay.committed {
             if let Some((name, value)) = line.split_once(':') {
                 let value = value.trim();
@@ -1667,11 +1925,10 @@ fn relay_random_range(
                     let range = response_range(value);
                     relay.invalid |= relay.range.is_some() || range.is_none();
                     relay.range = range;
-                } else if name.eq_ignore_ascii_case("etag") {
-                    relay.invalid |= relay.tag_matches.is_some();
-                    relay.tag_matches = Some(strong_tag(value) && value == relay.entity.tag);
                 } else if name.eq_ignore_ascii_case("content-encoding") {
                     relay.invalid |= !value.eq_ignore_ascii_case("identity");
+                } else {
+                    relay.validators.record(name, value);
                 }
             }
         }
@@ -1685,28 +1942,30 @@ fn relay_random_range(
         }
         let start = relay.expected.1 + 1 - relay.remaining;
         let bytes = std::slice::from_raw_parts(data, len);
-        // Bytes are admitted only after positive exact 206/representation
-        // proof. Both relayed bytes and ordinary reads share the same pool.
-        relay.cache.write(start, bytes);
-        let mut pending = bytes;
-        while !pending.is_empty() {
+        let end = start + len as u64;
+        let mut pipe = relay.pipe.0.lock().unwrap();
+        while end > pipe.delivered.saturating_add(relay.read_ahead) {
             if !relay.current() {
                 return 0;
             }
-            match relay.stream.write(pending) {
-                Ok(0) => return 0,
-                Ok(n) => pending = &pending[n..],
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return 0,
-            }
+            pipe = relay
+                .pipe
+                .1
+                .wait_timeout(pipe, Duration::from_millis(100))
+                .unwrap()
+                .0;
         }
-        relay.cache.delivered(start + len as u64);
+        if !relay.current() {
+            return 0;
+        }
+        drop(pipe);
+        // Same bounded pool as ordinary reads. Publish the frontier only
+        // after the exact validated bytes are available; no second payload queue.
+        if !relay.cache.write_sequential(start, bytes, relay.cancelled) {
+            return 0;
+        }
+        relay.pipe.0.lock().unwrap().frontier = end;
+        relay.pipe.1.notify_all();
         relay.activity = std::time::Instant::now();
         relay.remaining -= len as u64;
         len
@@ -1714,116 +1973,216 @@ fn relay_random_range(
     let Some(url) = entity.url.to_str().ok() else {
         return RandomRead::Sequential;
     };
-    let Some(tag) = CString::new(format!("If-Range: {}", entity.tag)).ok() else {
+    let Some(tag) = CString::new(format!("If-Range: {}", entity.validator.value())).ok() else {
         return RandomRead::Sequential;
     };
     let Some(range) = CString::new(format!("{start}-{end}")).ok() else {
         return RandomRead::Sequential;
     };
-    let headers_list =
-        CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
-    let Ok(curl) = Curl::new(url) else {
-        return RandomRead::Sequential;
-    };
-    if headers_list.0.is_null() {
-        return RandomRead::Sequential;
-    }
     // Keep superseding a relay quick even if its old local socket is idle
     // and full. An unchanged paused client can resume the same transfer.
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
-    let mut relay = Relay {
-        entity,
-        stream,
-        cache,
-        response,
-        stop,
-        seek_generation,
-        generation,
-        expected: (start, end, entity.length),
-        remaining: end - start + 1,
-        status: 0,
-        length: None,
-        range: None,
-        tag_matches: None,
-        invalid: false,
-        committed: false,
-        refused_range: false,
-        activity: std::time::Instant::now(),
-    };
-    let ptr = (&mut relay as *mut Relay<'_>).cast::<c_void>();
-    curl.long(52, 0); // The exact effective URL was already proven by the original GET.
-    curl.long(43, 0);
-    // Open/idle availability remains bounded, but a paused reader does
-    // not impose a wall-clock deadline on the duration of a valid body.
-    curl.long(20, 0);
-    let setup = unsafe {
-        curl_easy_setopt(curl.0, 10007, range.as_ptr())
-            | curl_easy_setopt(curl.0, 10023, headers_list.0)
-            | curl_easy_setopt(
-                curl.0,
-                20079,
-                headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
-            )
-            | curl_easy_setopt(curl.0, 10029, ptr)
-            | curl_easy_setopt(
-                curl.0,
-                20011,
-                write as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
-            )
-            | curl_easy_setopt(curl.0, 10001, ptr)
-            | curl_easy_setopt(
-                curl.0,
-                20219,
-                progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
-            )
-            | curl_easy_setopt(curl.0, 10057, ptr)
-    };
-    if setup != 0 {
-        return RandomRead::Sequential;
-    }
-    // Unlike easy_perform's idle progress callbacks, this also observes
-    // supersession within one short poll when the origin sends nothing.
-    let multi = unsafe { curl_multi_init() };
-    if multi.is_null() {
-        return RandomRead::Sequential;
-    }
-    unsafe {
-        if curl_multi_add_handle(multi, curl.0) != 0 {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    let cancelled = AtomicBool::new(false);
+    let pipe = (
+        Mutex::new(Pipe {
+            admission: Admission::Pending,
+            delivered: start,
+            frontier: start,
+            done: false,
+        }),
+        Condvar::new(),
+    );
+    let current =
+        || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
+    let run = || -> Admission {
+        let headers_list =
+            CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
+        let Ok(curl) = Curl::new(url) else {
+            return Admission::Failed;
+        };
+        if headers_list.0.is_null() {
+            return Admission::Failed;
+        }
+        let mut relay = Relay {
+            entity,
+            cache,
+            stop,
+            seek_generation,
+            cancelled: &cancelled,
+            pipe: &pipe,
+            read_ahead: cache.read_ahead(),
+            generation,
+            expected: (start, end, entity.length),
+            remaining: end - start + 1,
+            status: 0,
+            length: None,
+            range: None,
+            validators: ResponseValidators::default(),
+            invalid: false,
+            committed: false,
+            refused_range: false,
+            activity: std::time::Instant::now(),
+        };
+        let ptr = (&mut relay as *mut Relay<'_>).cast::<c_void>();
+        curl.long(52, 0); // The exact effective URL was already proven by the original GET.
+        curl.long(43, 0);
+        // Open/idle availability remains bounded, but a paused reader does
+        // not impose a wall-clock deadline on the duration of a valid body.
+        curl.long(20, 0);
+        let setup = unsafe {
+            curl_easy_setopt(curl.0, 10007, range.as_ptr())
+                | curl_easy_setopt(curl.0, 10023, headers_list.0)
+                | curl_easy_setopt(
+                    curl.0,
+                    20079,
+                    headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                )
+                | curl_easy_setopt(curl.0, 10029, ptr)
+                | curl_easy_setopt(
+                    curl.0,
+                    20011,
+                    write as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                )
+                | curl_easy_setopt(curl.0, 10001, ptr)
+                | curl_easy_setopt(
+                    curl.0,
+                    20219,
+                    progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+                )
+                | curl_easy_setopt(curl.0, 10057, ptr)
+        };
+        if setup != 0 {
+            return Admission::Failed;
+        }
+        // Unlike easy_perform's idle progress callbacks, this also observes
+        // supersession within one short poll when the origin sends nothing.
+        let multi = unsafe { curl_multi_init() };
+        if multi.is_null() {
+            return Admission::Failed;
+        }
+        unsafe {
+            if curl_multi_add_handle(multi, curl.0) != 0 {
+                curl_multi_cleanup(multi);
+                return Admission::Failed;
+            }
+            let mut running = 0;
+            while relay.current() {
+                if curl_multi_perform(multi, &mut running) != 0
+                    || running == 0
+                    || relay.activity.elapsed() >= std::time::Duration::from_secs(30)
+                    || curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut())
+                        != 0
+                {
+                    break;
+                }
+            }
+            curl_multi_remove_handle(multi, curl.0);
             curl_multi_cleanup(multi);
+        }
+        if relay.committed {
+            Admission::Accepted
+        } else if relay.refused_range {
+            Admission::Refused
+        } else {
+            Admission::Failed
+        }
+    };
+    let result = std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("myvid-range-origin".into())
+            .spawn_scoped(scope, || {
+                let admission = run();
+                let mut p = pipe.0.lock().unwrap();
+                p.admission = admission;
+                p.done = true;
+                pipe.1.notify_all();
+            });
+        if worker.is_err() {
             return RandomRead::Sequential;
         }
-        let mut running = 0;
-        while !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation
-        {
-            if curl_multi_perform(multi, &mut running) != 0
-                || running == 0
-                || relay.activity.elapsed() >= std::time::Duration::from_secs(30)
-                || curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut()) != 0
-            {
-                break;
+        // Always signal cancellation before the scoped producer joins.
+        let mut consume = || {
+            let mut p = pipe.0.lock().unwrap();
+            while current() && p.admission == Admission::Pending {
+                p = pipe
+                    .1
+                    .wait_timeout(p, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
             }
-        }
-        curl_multi_remove_handle(multi, curl.0);
-        curl_multi_cleanup(multi);
-    }
-    let _ = relay
-        .stream
-        .set_write_timeout(Some(std::time::Duration::from_secs(1)));
-    if !relay.current() || relay.committed {
-        return RandomRead::Finished;
-    }
-    if relay.refused_range {
-        known_unsupported.store(true, Ordering::Release);
-        return RandomRead::Sequential;
-    }
-    // Returning an honest failure here avoids silently changing the entity
-    // or restarting the original GET after a mismatched 206.
-    if !response.is_empty() {
-        let _ = relay.stream.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-    }
-    RandomRead::Finished
+            if !current() {
+                return RandomRead::Finished;
+            }
+            match p.admission {
+                Admission::Refused => {
+                    known_unsupported.store(true, Ordering::Release);
+                    return RandomRead::Sequential;
+                }
+                Admission::Failed | Admission::Pending => {
+                    drop(p);
+                    if !response.is_empty() {
+                        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    return RandomRead::Finished;
+                }
+                Admission::Accepted => {}
+            }
+            drop(p);
+            let send = |stream: &mut std::net::TcpStream, mut bytes: &[u8]| {
+                while current() && !bytes.is_empty() {
+                    match stream.write(bytes) {
+                        Ok(0) => return false,
+                        Ok(n) => bytes = &bytes[n..],
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => return false,
+                    }
+                }
+                bytes.is_empty()
+            };
+            if !send(stream, response.as_bytes()) {
+                return RandomRead::Finished;
+            }
+            let mut pos = start;
+            let mut buf = [0u8; IO_BLOCK];
+            while current() && pos <= end {
+                let mut p = pipe.0.lock().unwrap();
+                while current() && p.frontier <= pos && !p.done {
+                    p = pipe
+                        .1
+                        .wait_timeout(p, Duration::from_millis(100))
+                        .unwrap()
+                        .0;
+                }
+                let len = buf.len().min(p.frontier.saturating_sub(pos) as usize);
+                drop(p);
+                if !current() || len == 0 {
+                    break;
+                }
+                let n = cache.read(pos, &mut buf[..len]);
+                if n == 0 || !send(stream, &buf[..n]) {
+                    break;
+                }
+                pos += n as u64;
+                cache.range_delivered(generation, pos);
+                pipe.0.lock().unwrap().delivered = pos;
+                pipe.1.notify_all();
+            }
+            RandomRead::Finished
+        };
+        let result = consume();
+        cancelled.store(true, Ordering::Release);
+        pipe.1.notify_all();
+        result
+    });
+    cache.range_finished(generation);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    result
 }
 
 const CACHE_READ_AHEAD: u64 = 8 * 1024 * 1024;
@@ -1858,20 +2217,20 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         stop: Arc<AtomicBool>,
         status: u16,
         length: Option<u64>,
-        response_tag: Option<String>,
-        response_tag_seen: bool,
+        validators: ResponseValidators,
         content_range: Option<(u64, u64, u64)>,
         encoded: bool,
         bad_headers: bool,
         started: bool,
         resume_from: Option<u64>,
-        original_tag: Option<String>,
+        original_validator: Option<RangeValidator>,
         original_url: Option<CString>,
         seek_entity: Arc<std::sync::OnceLock<SeekEntity>>,
         handle: usize,
         last_activity: std::time::Instant,
         stalled: bool,
         ready: bool,
+        read_ahead: u64,
     }
 
     unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
@@ -1898,7 +2257,10 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         }
         // Only a real sequential reader grants read-ahead, even when the
         // origin has no declared length. A validated direct range is independent.
-        while end > s.demand.saturating_add(CACHE_READ_AHEAD) {
+        while end
+            > s.demand
+                .saturating_add(w.cache.sequential_read_ahead(s.demand, w.read_ahead))
+        {
             if w.stop.load(Ordering::Acquire) {
                 return 0;
             }
@@ -1912,7 +2274,12 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         }
         let offset = s.frontier;
         drop(s);
-        w.cache.write(offset, std::slice::from_raw_parts(data, len));
+        if !w
+            .cache
+            .write_sequential(offset, std::slice::from_raw_parts(data, len), &w.stop)
+        {
+            return 0;
+        }
         s = match w.state.0.lock() {
             Ok(s) => s,
             Err(_) => return 0,
@@ -1942,8 +2309,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             w.length = None;
-            w.response_tag = None;
-            w.response_tag_seen = false;
+            w.validators = ResponseValidators::default();
             w.content_range = None;
             w.encoded = false;
             w.bad_headers = false;
@@ -1977,22 +2343,23 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                     || state.frontier != start
                     || w.content_range != Some((start, total - 1, total))
                     || w.length != Some(total - start)
-                    || w.response_tag.as_ref() != w.original_tag.as_ref()
+                    || w.validators.strong().as_ref() != w.original_validator.as_ref()
                     || w.original_url.as_deref() != Some(url)
                 {
                     state.identity_refused = true;
                     return 0;
                 }
+                w.cache.range_recovered();
             } else {
                 if w.status != 200 || w.started || w.content_range.is_some() {
                     return 0;
                 }
-                w.original_tag = w.response_tag.take();
+                w.original_validator = w.validators.strong();
                 w.original_url = Some(url.to_owned());
-                if let Some((tag, length)) = w.original_tag.as_ref().zip(w.length) {
+                if let Some((validator, length)) = w.original_validator.as_ref().zip(w.length) {
                     let _ = w.seek_entity.set(SeekEntity {
                         url: url.to_owned(),
-                        tag: tag.clone(),
+                        validator: validator.clone(),
                         length,
                     });
                 }
@@ -2013,14 +2380,10 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                     let range = response_range(value);
                     w.bad_headers |= range.is_none() || w.content_range.is_some();
                     w.content_range = range;
-                } else if name.eq_ignore_ascii_case("etag") {
-                    // An ambiguous validator can never prove byte identity.
-                    // A complete initial 200 can still be played sequentially.
-                    w.response_tag =
-                        (!w.response_tag_seen && strong_tag(value)).then(|| value.into());
-                    w.response_tag_seen = true;
                 } else if name.eq_ignore_ascii_case("content-encoding") {
                     w.encoded |= !value.eq_ignore_ascii_case("identity");
+                } else {
+                    w.validators.record(name, value);
                 }
             }
         }
@@ -2046,20 +2409,20 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         stop: stop.clone(),
         status: 0,
         length: None,
-        response_tag: None,
-        response_tag_seen: false,
+        validators: ResponseValidators::default(),
         content_range: None,
         encoded: false,
         bad_headers: false,
         started: false,
         resume_from: None,
-        original_tag: None,
+        original_validator: None,
         original_url: None,
         seek_entity: Arc::clone(&seek_entity),
         handle: 0,
         last_activity: std::time::Instant::now(),
         stalled: false,
         ready: false,
+        read_ahead: cache.read_ahead(),
     };
     let begin = Box::new(move || {
         let result: Result<(), String> = (|| {
@@ -2097,11 +2460,11 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
 
                 if let Some(offset) = writer.resume_from {
                     let etag = writer
-                        .original_tag
+                        .original_validator
                         .as_ref()
                         .ok_or("Missing strong validator")?;
-                    let entry =
-                        CString::new(format!("If-Range: {etag}")).map_err(|e| e.to_string())?;
+                    let entry = CString::new(format!("If-Range: {}", etag.value()))
+                        .map_err(|e| e.to_string())?;
                     headers.0 = unsafe { curl_slist_append(std::ptr::null_mut(), entry.as_ptr()) };
                     let range = CString::new(format!("{offset}-")).map_err(|e| e.to_string())?;
                     if headers.0.is_null()
@@ -2134,7 +2497,7 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                 let offset = state.frontier;
                 if !(matches!(result, 18 | 28 | 55 | 56 | 92) || result == 42 && writer.stalled)
                     || !writer.ready
-                    || writer.original_tag.is_none()
+                    || writer.original_validator.is_none()
                     || offset == 0
                     || offset >= total
                     || writer
@@ -2433,6 +2796,9 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
     };
+    if !head && file.is_none() {
+        cache.begin_read(generation, start);
+    }
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
     let relay = |pos, end, stream: &mut std::net::TcpStream, header: &str| {
@@ -2529,6 +2895,20 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
                 let _ = relay(pos, end, &mut stream, "");
                 return;
             }
+            if pos > s.frontier.saturating_add(DIRECT_GAP)
+                && seek_entity.get().is_some()
+                && !range_unsupported.load(Ordering::Acquire)
+                && !s.identity_refused
+            {
+                // A warm sparse seek may consume its cached bytes first.
+                // Continue from that exact range boundary, not the distant
+                // original prefix, after the local window is exhausted.
+                drop(s);
+                if matches!(relay(pos, end, &mut stream, ""), RandomRead::Finished) {
+                    return;
+                }
+                s = state.0.lock().unwrap();
+            }
             if s.done {
                 if chunked && !s.failed && current() {
                     drop(s);
@@ -2536,9 +2916,14 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
                 }
                 return;
             }
+            if file.is_none() {
+                cache.sequential_waiting(generation, pos);
+            }
             if pos > s.demand {
-                s.demand = pos;
-                state.1.notify_all();
+                if file.is_some() || cache.sequential_demand(generation, pos) {
+                    s.demand = pos;
+                    state.1.notify_all();
+                }
             }
             drop(state.1.wait_timeout(s, Duration::from_millis(100)).unwrap());
             continue;
@@ -2551,14 +2936,16 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         }
         pos += len as u64;
         if file.is_none() {
-            cache.delivered(pos);
+            cache.delivered(generation, pos);
         }
         let mut s = state.0.lock().unwrap();
         // Consuming a far sparse range must not make the original
         // sequential producer download all skipped bytes.
         if pos <= s.frontier && pos > s.demand {
-            s.demand = pos;
-            state.1.notify_all();
+            if file.is_some() || cache.sequential_demand(generation, pos) {
+                s.demand = pos;
+                state.1.notify_all();
+            }
         }
     }
 }

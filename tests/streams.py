@@ -156,7 +156,7 @@ fn main() {{
 
     class Prefetch(http.server.BaseHTTPRequestHandler):
         calls=0
-        size=12*(1<<20)
+        size=100*(1<<20)
         block=bytes(range(256))*256
         def log_message(self,*_):pass
         def do_GET(self):
@@ -175,7 +175,7 @@ fn main() {{
         assert Prefetch.calls==0 and stats(p)[2:4]==[0,0] and not cache.exists()
         with urllib.request.urlopen(urllib.request.Request(url,method="HEAD"),timeout=5) as r:
             assert int(r.headers["Content-Length"])==Prefetch.size
-        limit=8*(1<<20)
+        limit=96*(1<<20)
         deadline=time.monotonic()+4
         while stats(p)[3]<limit-65536 and time.monotonic()<deadline:time.sleep(.01)
         idle=stats(p)[3]
@@ -189,7 +189,7 @@ fn main() {{
         with urllib.request.urlopen(req,timeout=5) as r:
             assert r.status==206 and r.read()==bytes(v%256 for v in range(start,Prefetch.size))
         assert Prefetch.calls==1
-        print("PASS idle cache allocates and fetches nothing until a reader; 8 MiB bounded prefetch and tail follow one upstream GET")
+        print("PASS idle cache allocates and fetches nothing until a reader; 96 MiB bounded prefetch and tail follow one upstream GET")
     finally:p.terminate();p.wait();server.shutdown()
 
     # A verified range must complete before the source supplies its

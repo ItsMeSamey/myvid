@@ -1,13 +1,14 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Condvar, Mutex, OnceLock,
     },
 };
 
 const PAGE: usize = 64 * 1024;
-const DEFAULT_MIB: usize = 64;
+const DEFAULT_MIB: usize = 128;
+const RESERVE_PAGES: usize = 8 * 1024 * 1024 / PAGE;
 const CURSOR_GUARD: u64 = 1024 * 1024;
 type Key = (u64, u64); // source identity, aligned absolute offset
 
@@ -22,37 +23,129 @@ struct Page {
 struct Pool {
     pages: Vec<Option<Page>>,
     index: HashMap<Key, usize>,
-    cursors: HashMap<u64, u64>,
+    cursors: HashMap<u64, Cursor>,
     limit: usize,
     tick: u64,
+}
+
+#[derive(Default)]
+struct Cursor {
+    generation: u64,
+    delivered: u64,
+    sequential: u64,
+    recoverable: bool,
+    range_pin: Option<(u64, u64)>,
+    sequential_waiting: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CacheStats {
     pub(crate) allocated_bytes: u64,
     pub(crate) limit_bytes: u64,
+    pub(crate) reserve_bytes: u64,
+    pub(crate) reserve_limit_bytes: u64,
     pub(crate) source_allocated_bytes: u64,
     pub(crate) source_valid_bytes: u64,
     pub(crate) cursor: u64,
     pub(crate) interval: Option<(u64, u64)>,
+    pub(crate) source_length: Option<u64>,
+    pub(crate) range_verified: bool,
+    pub(crate) strong_validator: bool,
 }
 
-fn pool() -> &'static Mutex<Pool> {
-    static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+fn pool() -> &'static (Mutex<Pool>, Condvar) {
+    static POOL: OnceLock<(Mutex<Pool>, Condvar)> = OnceLock::new();
     POOL.get_or_init(|| {
         let mib = std::env::var("MYVID_COMPRESSED_CACHE_MIB")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(DEFAULT_MIB)
             .clamp(16, 128);
-        Mutex::new(Pool {
-            pages: Vec::new(),
-            index: HashMap::new(),
-            cursors: HashMap::new(),
-            limit: mib * 1024 * 1024 / PAGE,
-            tick: 0,
-        })
+        (
+            Mutex::new(Pool {
+                pages: Vec::new(),
+                index: HashMap::new(),
+                cursors: HashMap::new(),
+                limit: mib * 1024 * 1024 / PAGE,
+                tick: 0,
+            }),
+            Condvar::new(),
+        )
     })
+}
+
+impl Pool {
+    fn future(&self) -> u64 {
+        ((self.limit * 3 / 4) * PAGE) as u64
+    }
+
+    fn eviction_rank(&self, page: &Page) -> u8 {
+        let Some(cursor) = self.cursors.get(&page.key.0) else {
+            return 0;
+        };
+        let (lo, hi) = (page.key.1, page.key.1.saturating_add(PAGE as u64));
+        if cursor
+            .range_pin
+            .is_some_and(|(_, at)| hi > at && lo < at.saturating_add(self.future()))
+        {
+            return 3;
+        }
+        if !cursor.recoverable && hi > cursor.sequential {
+            // Unread forward-only data cannot be recovered by range requests.
+            // Backpressure the writer rather than evict it under global pressure.
+            return 3;
+        }
+        let history = (self.limit * PAGE) as u64 - self.future();
+        if hi > cursor.delivered.saturating_sub(history)
+            && lo < cursor.delivered.saturating_add(self.future())
+        {
+            return 1;
+        }
+        0
+    }
+
+    fn victim(&self) -> Option<usize> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let page = slot.as_ref()?;
+                let rank = self.eviction_rank(page);
+                (rank < 3).then_some((i, rank, page.touched))
+            })
+            .min_by_key(|(_, rank, touched)| (*rank, *touched))
+            .map(|(i, _, _)| i)
+    }
+
+    fn free_slot(&mut self) -> usize {
+        if self.index.len() < self.pages.len() {
+            return self.pages.iter().position(Option::is_none).unwrap();
+        }
+        let i = self.pages.len();
+        self.pages.push(None);
+        i
+    }
+
+    fn trim_reserve(&mut self) {
+        while self.index.len() > self.limit {
+            let Some(i) = self.victim() else { break };
+            let page = self.pages[i].take().unwrap();
+            self.index.remove(&page.key);
+        }
+    }
+
+    fn needs_reserve(&self, id: u64, base: u64) -> bool {
+        // Emergency capacity is for a reader waiting on a byte, never
+        // speculative prefetch. Allow the following page for a callback
+        // that spans a page boundary before its frontier can be published.
+        self.cursors.get(&id).is_some_and(|cursor| {
+            cursor
+                .range_pin
+                .map(|(_, at)| at)
+                .or(cursor.sequential_waiting)
+                .is_some_and(|at| base <= at.saturating_add(PAGE as u64))
+        })
+    }
 }
 
 pub(super) struct ByteCache {
@@ -75,16 +168,128 @@ impl ByteCache {
         self.id
     }
 
-    pub(super) fn delivered(&self, cursor: u64) {
-        let previous = self.cursor.swap(cursor, Ordering::Relaxed);
-        if previous == 0 || previous / PAGE as u64 != cursor / PAGE as u64 {
-            pool().lock().unwrap().cursors.insert(self.id, cursor);
+    pub(super) fn begin_read(&self, generation: u64, offset: u64) {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        if generation >= cursor.generation {
+            cursor.generation = generation;
+            cursor.delivered = offset;
+            cursor.range_pin = None;
+            cursor.sequential_waiting = None;
+            self.cursor.store(offset, Ordering::Relaxed);
+            p.trim_reserve();
+            pool().1.notify_all();
         }
     }
 
-    pub(super) fn write(&self, mut offset: u64, mut bytes: &[u8]) {
-        let mut p = pool().lock().unwrap();
+    pub(super) fn delivered(&self, generation: u64, offset: u64) {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        if cursor.generation == generation {
+            cursor.delivered = offset;
+            self.cursor.store(offset, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn sequential_demand(&self, generation: u64, offset: u64) -> bool {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        if cursor.generation != generation {
+            return false;
+        }
+        cursor.sequential = cursor.sequential.max(offset);
+        if cursor.sequential_waiting.is_some_and(|at| offset > at) {
+            cursor.sequential_waiting = None;
+        }
+        p.trim_reserve();
+        pool().1.notify_all();
+        true
+    }
+
+    pub(super) fn sequential_waiting(&self, generation: u64, offset: u64) {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        if cursor.generation == generation {
+            cursor.sequential_waiting = Some(offset);
+            pool().1.notify_all();
+        }
+    }
+
+    pub(super) fn range_verified(&self, generation: u64, offset: u64) -> bool {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        if cursor.generation != generation {
+            return false;
+        }
+        self.cursor.store(offset, Ordering::Relaxed);
+        cursor.recoverable = true;
+        cursor.delivered = offset;
+        cursor.range_pin = Some((generation, offset));
+        p.trim_reserve();
+        pool().1.notify_all();
+        true
+    }
+
+    pub(super) fn range_recovered(&self) {
+        let mut p = pool().0.lock().unwrap();
+        p.cursors.entry(self.id).or_default().recoverable = true;
+        p.trim_reserve();
+        pool().1.notify_all();
+    }
+
+    pub(super) fn range_delivered(&self, generation: u64, offset: u64) {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        if cursor.generation != generation {
+            return;
+        }
+        self.cursor.store(offset, Ordering::Relaxed);
+        cursor.delivered = offset;
+        cursor.range_pin = Some((generation, offset));
+        p.trim_reserve();
+        pool().1.notify_all();
+    }
+
+    pub(super) fn range_finished(&self, generation: u64) {
+        let mut p = pool().0.lock().unwrap();
+        if let Some(cursor) = p.cursors.get_mut(&self.id) {
+            if cursor
+                .range_pin
+                .is_some_and(|(owner, _)| owner == generation)
+            {
+                cursor.range_pin = None;
+            }
+        }
+        p.trim_reserve();
+        pool().1.notify_all();
+    }
+
+    pub(super) fn read_ahead(&self) -> u64 {
+        pool().0.lock().unwrap().future()
+    }
+
+    pub(super) fn sequential_read_ahead(&self, demand: u64, normal: u64) -> u64 {
+        if self.cursor.load(Ordering::Relaxed) > demand.saturating_add(CURSOR_GUARD) {
+            // A sparse reader is active elsewhere. Do not let the old
+            // sequential origin compete for the current range's history.
+            CURSOR_GUARD
+        } else {
+            normal
+        }
+    }
+
+    pub(super) fn write_sequential(
+        &self,
+        mut offset: u64,
+        mut bytes: &[u8],
+        stop: &AtomicBool,
+    ) -> bool {
+        let mut p = pool().0.lock().unwrap();
+        p.cursors.entry(self.id).or_default();
         while !bytes.is_empty() {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
             let base = offset / PAGE as u64 * PAGE as u64;
             let start = (offset - base) as usize;
             let count = bytes.len().min(PAGE - start);
@@ -95,29 +300,29 @@ impl ByteCache {
             let i = if let Some(&i) = p.index.get(&key) {
                 i
             } else {
-                let i = if let Some(i) = p.pages.iter().position(Option::is_none) {
-                    i
-                } else if p.pages.len() < p.limit {
-                    let i = p.pages.len();
-                    p.pages.push(None);
-                    i
+                let i = if p.index.len() < p.limit {
+                    p.free_slot()
                 } else {
-                    p.pages
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, slot)| {
-                            let page = slot.as_ref().unwrap();
-                            // Prefer keeping recently served near-cursor bytes
-                            // over another endpoint's speculative read-ahead.
-                            // If all are protected, the same LRU limit applies.
-                            let protected = p
-                                .cursors
-                                .get(&page.key.0)
-                                .is_some_and(|cursor| page.key.1.abs_diff(*cursor) <= CURSOR_GUARD);
-                            (protected, page.touched)
-                        })
-                        .unwrap()
-                        .0
+                    let old = base
+                        .checked_sub((p.limit * PAGE) as u64)
+                        .and_then(|base| p.index.get(&(self.id, base)).copied())
+                        .filter(|i| p.eviction_rank(p.pages[*i].as_ref().unwrap()) == 0);
+                    if let Some(i) = old.or_else(|| p.victim()) {
+                        i
+                    } else if p.index.len() < p.limit + RESERVE_PAGES
+                        && p.needs_reserve(self.id, base)
+                    {
+                        // Only allocate the emergency reserve if every normal
+                        // page is pinned by an incomplete, unread transfer.
+                        p.free_slot()
+                    } else {
+                        p = pool()
+                            .1
+                            .wait_timeout(p, std::time::Duration::from_millis(100))
+                            .unwrap()
+                            .0;
+                        continue;
+                    }
                 };
                 // Re-use the evicted memory. Even temporary replacement cannot
                 // allocate above the hard process-wide payload ceiling.
@@ -152,12 +357,13 @@ impl ByteCache {
             bytes = &bytes[count..];
             offset += count as u64;
         }
+        true
     }
 
     pub(super) fn read(&self, offset: u64, target: &mut [u8]) -> usize {
         let base = offset / PAGE as u64 * PAGE as u64;
         let start = (offset - base) as usize;
-        let mut p = pool().lock().unwrap();
+        let mut p = pool().0.lock().unwrap();
         let Some(&i) = p.index.get(&(self.id, base)) else {
             return 0;
         };
@@ -174,7 +380,7 @@ impl ByteCache {
     }
 
     pub(super) fn stats(&self) -> Option<CacheStats> {
-        let p = pool().try_lock().ok()?;
+        let p = pool().0.try_lock().ok()?;
         let mut global = 0;
         let mut local = 0;
         let mut valid = 0;
@@ -206,17 +412,25 @@ impl ByteCache {
         Some(CacheStats {
             allocated_bytes: global,
             limit_bytes: (p.limit * PAGE) as u64,
+            reserve_bytes: global.saturating_sub((p.limit * PAGE) as u64),
+            reserve_limit_bytes: (RESERVE_PAGES * PAGE) as u64,
             source_allocated_bytes: local,
             source_valid_bytes: valid,
             cursor,
             interval,
+            source_length: None,
+            range_verified: p
+                .cursors
+                .get(&self.id)
+                .is_some_and(|cursor| cursor.recoverable),
+            strong_validator: false,
         })
     }
 }
 
 impl Drop for ByteCache {
     fn drop(&mut self) {
-        let mut p = pool().lock().unwrap();
+        let mut p = pool().0.lock().unwrap();
         let p = &mut *p;
         p.cursors.remove(&self.id);
         p.index.retain(|(source, _), i| {
@@ -227,5 +441,78 @@ impl Drop for ByteCache {
                 true
             }
         });
+        pool().1.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superseded_reader_cannot_move_cursor_or_clear_new_pin() {
+        let cache = ByteCache::new();
+        cache.begin_read(1, 0);
+        assert!(cache.range_verified(1, 100));
+        cache.begin_read(2, 1000);
+        assert!(cache.range_verified(2, 1000));
+        cache.range_delivered(1, 150);
+        cache.delivered(1, 200);
+        cache.range_finished(1);
+        cache.begin_read(1, 0);
+        assert!(!cache.sequential_demand(1, 500));
+        assert!(!cache.range_verified(1, 0));
+        let p = pool().0.lock().unwrap();
+        let cursor = p.cursors.get(&cache.id).unwrap();
+        assert_eq!(cursor.delivered, 1000);
+        assert_eq!(cursor.range_pin, Some((2, 1000)));
+        assert_eq!(cache.cursor.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn reserve_only_admits_waiting_readers_and_releases_consumed_pages() {
+        let mut p = Pool {
+            pages: Vec::new(),
+            index: HashMap::new(),
+            cursors: HashMap::new(),
+            limit: 2,
+            tick: 0,
+        };
+        for id in 1..=3 {
+            p.cursors.insert(id, Cursor::default());
+        }
+        for id in 1..=2 {
+            let i = p.free_slot();
+            let key = (id, 0);
+            p.pages[i] = Some(Page {
+                key,
+                data: Box::new([0; PAGE]),
+                start: 0,
+                end: PAGE,
+                touched: id,
+            });
+            p.index.insert(key, i);
+        }
+        assert!(p.victim().is_none());
+        assert!(!p.needs_reserve(3, 0));
+        p.cursors.get_mut(&3).unwrap().sequential_waiting = Some(0);
+        assert!(p.needs_reserve(3, 0));
+        assert!(!p.needs_reserve(3, 4 * PAGE as u64));
+        let i = p.free_slot();
+        let key = (3, 0);
+        p.pages[i] = Some(Page {
+            key,
+            data: Box::new([0; PAGE]),
+            start: 0,
+            end: PAGE,
+            touched: 3,
+        });
+        p.index.insert(key, i);
+        p.trim_reserve();
+        assert_eq!(p.index.len(), 3);
+        p.cursors.get_mut(&3).unwrap().sequential = PAGE as u64;
+        p.trim_reserve();
+        assert_eq!(p.index.len(), 2);
+        assert!(p.index.contains_key(&(1, 0)) && p.index.contains_key(&(2, 0)));
     }
 }

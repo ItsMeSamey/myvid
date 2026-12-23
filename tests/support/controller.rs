@@ -520,7 +520,7 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
     player.command("set", "pause", "yes");
     player.wait("paused for approximate drag", |state| prop(state, "pause") == "yes");
     let preview_start = Instant::now();
-    player.command("seek", "75", "absolute-percent+preview");
+    player.command("seek", "13.500000000", "absolute+preview");
     let preview = player.wait("a keyframe preview", |state| prop(state, "seek-outcome") == "preview");
     let preview_ticket = count(&preview, "seek-ticket");
     let preview_epoch = count(&preview, "seek-frame-epoch");
@@ -536,7 +536,7 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
     assert!((13.49..13.55).contains(&prop(&preview, "seek-target").parse().unwrap()));
     assert_eq!(prop(&preview, "pause"), "yes");
 
-    player.command("seek", "80", "absolute-percent+exact");
+    player.command("seek", "14.400000000", "absolute+exact");
     let exact = player.wait("a separate accurate release", |state| {
         prop(state, "seek-outcome") == "presented" && count(state, "seek-ticket") > preview_ticket
     });
@@ -876,6 +876,24 @@ fn latest_seek_interrupts_a_real_blocked_range_and_delivers_exact_frame() {
         "Superseded blocked origin range at byte {blocked_offset}, ticket {first}; {last} delivered actual exact PTS {pts:.3} in {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
     );
+    // The first range was cancelled before any target body was delivered.
+    // Revisit it, then seek inside the retained bytes. Both must publish
+    // an actual frame, rather than merely acknowledge a transport response.
+    for (kind, target) in [("cold", 56.2_f64), ("warm", 56.53_f64)] {
+        let began = Instant::now();
+        let ticket = seek(&target.to_string());
+        let landed = player.wait("exact network seek", |s| {
+            count(s, "seek-ticket") == ticket && prop(s, "seek-outcome") == "presented"
+        });
+        let pts = prop(&landed, "seek-frame-pts").parse::<f64>().unwrap();
+        assert!(pts >= target - 0.0001 && pts <= target + 1.0 / 30.0 + 0.0001, "{landed}");
+        let mut frame = std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+        assert_eq!(unsafe { my_video_next(renderer.0, frame.as_mut_ptr()) }, 1);
+        let frame = unsafe { frame.assume_init() };
+        assert!((frame.pts - pts).abs() < 0.0001);
+        eprintln!("Actual {kind} network exact seek {target:.3} → {pts:.3}: {:.1} ms",
+            began.elapsed().as_secs_f64() * 1000.0);
+    }
 }
 
 #[test]

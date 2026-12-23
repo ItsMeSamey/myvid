@@ -99,6 +99,8 @@ struct Video {
     next: Option<(ffmpeg::frame::Video, f64)>,
     receive_scratch: Option<ffmpeg::frame::Video>,
     rate: f64,
+    snap_cfr: bool,
+    snap_last_pts: Option<f64>,
     next_pts: f64,
     last_due_pts: Option<f64>,
     sealed: bool,
@@ -168,6 +170,7 @@ struct File {
     start: f64,
     regular_local: bool,
     regular_local_mov: bool,
+    indexed_container: bool,
     video: Option<Video>,
     audio: Option<Audio>,
     subtitle: Option<Subtitle>,
@@ -191,7 +194,7 @@ impl File {
     // FFmpeg owns this demux index. Only copy the keyframe identity; no
     // packet, index entry pointer or second index is retained by the actor.
     fn indexed_cut(&self, target: f64) -> Option<(i64, i64)> {
-        if !self.regular_local {
+        if !self.regular_local && !self.indexed_container {
             return None;
         }
         let video = self.video.as_ref()?;
@@ -312,6 +315,9 @@ fn avc_packet_is_wholly_early(packet: &ffmpeg::Packet, cutoff_ticks: i64) -> boo
 impl Video {
     fn new(stream: ffmpeg::Stream, hw: &str) -> Result<Self, ffmpeg::Error> {
         let rate = f64::from(stream.avg_frame_rate());
+        let nominal_rate = f64::from(stream.rate());
+        let snap_cfr = rate.is_finite() && rate > 0.0 && nominal_rate.is_finite()
+            && (rate - nominal_rate).abs() <= rate * 0.000001;
         let attached_picture = stream.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC);
         let params = stream.parameters();
         let progressive_avc1 = unsafe {
@@ -336,6 +342,8 @@ impl Video {
             corruption: VideoCorruption::default(),
             next: None,
             receive_scratch: None,
+            snap_cfr: snap_cfr && !attached_picture,
+            snap_last_pts: None,
             next_pts: 0.0,
             last_due_pts: None,
             sealed: false,
@@ -369,6 +377,7 @@ impl Video {
     fn end_nonref_prefix(&mut self) {
         self.nonref_prefix_open = false;
         if self.nonref_decoder_active {
+            self.snap_last_pts = None;
             unsafe {
                 (*self.decoder.as_mut_ptr()).skip_frame = ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT;
             }
@@ -392,6 +401,19 @@ impl Video {
                     .or(frame.pts())
                     .map(|n| n as f64 * self.time_base - start)
                     .unwrap_or(self.next_pts);
+                // Only offer nominal frame snapping when real timestamps agree
+                // with the CFR grid. Variable-rate or offset inputs keep exact
+                // timestamp seeking instead of inventing a frame index.
+                if self.snap_cfr {
+                    let tol = self.time_base.max(0.000001) * 1.1;
+                    let period = self.rate.recip();
+                    if !pts.is_finite() || (pts - (pts / period).round() * period).abs() > tol
+                        || (!self.nonref_decoder_active && self.snap_last_pts.is_some_and(|last| ((pts - last) - period).abs() > tol))
+                    {
+                        self.snap_cfr = false;
+                    }
+                    self.snap_last_pts = Some(pts);
+                }
                 self.next_pts = pts + 1.0 / self.rate;
                 self.backend = match frame.format() {
                     ffmpeg::format::Pixel::CUDA => "cuda",
@@ -1453,6 +1475,10 @@ impl Playback {
             && std::fs::metadata(&*entry.row.path).is_ok_and(|m| m.is_file());
         let regular_local_mov =
             regular_local && input.format().name().split(',').any(|format| format == "mov");
+        // A stable container's demux index belongs to this opened input
+        // even when its bytes arrive through the progressive HTTP adapter.
+        // Adaptive stream indexes are discontinuous; do not extend reuse there.
+        let indexed_container = input.format().name().split(',').any(|f| matches!(f,"matroska" | "webm" | "mov"));
         let hls_interleave=entry.direct&&input.format().name().split(',').any(|f|f=="hls");
         Ok(File {
             input,
@@ -1460,6 +1486,7 @@ impl Playback {
             start,
             regular_local,
             regular_local_mov,
+            indexed_container,
             video,
             audio,
             subtitle,
@@ -1556,6 +1583,7 @@ impl Playback {
             v.corruption.consecutive = 0;
             v.next = None;
             v.next_pts = at;
+            v.snap_last_pts = None;
             v.last_due_pts = None;
             v.sealed = false;
             v.drained = false;
@@ -1984,7 +2012,8 @@ impl Playback {
             && file.external_audio.is_none()
             && file.external_subtitle.is_none();
         let from_preview = reuse_allowed && self.scrub_preview.as_ref().is_some_and(|p| {
-            p.pts + 0.0001 < target && file.same_seek_cut(p.target, target)
+            p.pts + 0.0001 < target && (file.regular_local || target - p.pts <= 8.0)
+                && file.same_seek_cut(p.target, target)
         });
         let from_pending = reuse_allowed
             && file.regular_local
@@ -2913,7 +2942,13 @@ impl Playback {
         if let Some(f) = self.file.as_ref() {
             p.insert("duration".into(), f.duration.to_string());
             p.insert("media-title".into(), f.title.clone());
-            if let Some(v)=f.video.as_ref(){p.insert("video-fps".into(),v.rate.to_string());}
+            if let Some(v)=f.video.as_ref(){
+                p.insert("video-fps".into(),v.rate.to_string());
+                if v.snap_cfr && v.snap_last_pts.is_some() {
+                    p.insert("video-frame-snap-fps".into(),v.rate.to_string());
+                    p.insert("video-frame-timebase".into(),v.time_base.to_string());
+                }
+            }
             p.insert("track-list/count".into(), f.tracks.len().to_string());
             if self.buffer_diagnostics {
                 p.insert("video-compressed-queued-bytes".into(),f.deferred_video_bytes.to_string());

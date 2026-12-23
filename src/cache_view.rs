@@ -90,12 +90,25 @@ impl View {
         for (key, bytes) in [
             ("cache-global-allocated-bytes", s.allocated_bytes),
             ("cache-global-limit-bytes", s.limit_bytes),
+            ("cache-global-reserve-bytes", s.reserve_bytes),
+            ("cache-global-reserve-limit-bytes", s.reserve_limit_bytes),
             ("cache-source-allocated-bytes", s.source_allocated_bytes),
             ("cache-source-valid-bytes", s.source_valid_bytes),
             ("cache-cursor-bytes", s.cursor),
         ] {
             out.insert(key.into(), bytes.to_string());
         }
+        if let Some(length) = s.source_length {
+            out.insert("cache-source-length-bytes".into(), length.to_string());
+        }
+        out.insert(
+            "cache-range-verified".into(),
+            if s.range_verified { "yes" } else { "no" }.into(),
+        );
+        out.insert(
+            "cache-strong-validator".into(),
+            if s.strong_validator { "yes" } else { "no" }.into(),
+        );
         if let Some((lo, hi)) = s
             .interval
             .filter(|(lo, hi)| *lo <= s.cursor && s.cursor <= *hi)
@@ -124,27 +137,41 @@ mod tests {
         View::Ram(Some(CacheStats {
             allocated_bytes: 256,
             limit_bytes: 1024,
+            reserve_bytes: 0,
+            reserve_limit_bytes: 128,
             source_allocated_bytes: 128,
             source_valid_bytes: 70,
             cursor: 75,
             interval: Some((50, 100)),
+            source_length: Some(200),
+            range_verified: true,
+            strong_validator: true,
         }))
         .write(&mut out);
         assert_eq!(out["cache-source-valid-bytes"], "70");
         assert_eq!(out["cache-retained-backward-bytes"], "25");
         assert_eq!(out["cache-retained-ahead-bytes"], "25");
+        assert_eq!(out["cache-source-length-bytes"], "200");
+        assert_eq!(out["cache-range-verified"], "yes");
+        assert_eq!(out["cache-strong-validator"], "yes");
         assert!(!out.contains_key("demuxer-cache-time"));
         out.clear();
         View::Ram(Some(CacheStats {
             allocated_bytes: 256,
             limit_bytes: 1024,
+            reserve_bytes: 0,
+            reserve_limit_bytes: 128,
             source_allocated_bytes: 128,
             source_valid_bytes: 70,
             cursor: 75,
             interval: Some((80, 100)),
+            source_length: None,
+            range_verified: false,
+            strong_validator: false,
         }))
         .write(&mut out);
         assert!(!out.contains_key("cache-retained-backward-bytes"));
+        assert!(!out.contains_key("cache-source-length-bytes"));
     }
 
     #[test]

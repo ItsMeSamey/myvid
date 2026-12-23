@@ -112,7 +112,7 @@ impl SeekControl {
             ticket,
             source,
             target,
-            preview: mode == "absolute-percent+preview",
+            preview: matches!(mode, "absolute+preview" | "absolute-percent+preview"),
         };
         let signal = !state.wake;
         state.wake = true;

@@ -179,15 +179,19 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stall-ms", type=int, default=300, choices=range(25, 1001), metavar="25..1000")
     p.add_argument("--pause-ms", type=int, default=500, choices=range(100, 2001), metavar="100..2000")
-    p.add_argument("--ram-budget-mib", type=int, metavar="16..64", choices=range(16,65),
-                   help="Process-wide budget under test; omit for the default 64 MiB pool.")
+    p.add_argument("--ram-budget-mib", type=int, metavar="16..128", choices=range(16,129),
+                   help="Process-wide budget under test; omit for the default 128 MiB pool.")
     p.add_argument("--transport-source", type=Path, default=ROOT/"src/transport.rs",
                    help="Production transport.rs from the pinned source checkout.")
     p.add_argument("--continuous", action="store_true",
                    help="Measure the one-source contiguous window (separate from pressure/reconnect cases).")
+    p.add_argument("--cold-continuous", action="store_true",
+                   help="Measure pause/read-ahead after a far validated range seek.")
     p.add_argument("--close-idle", action="store_true", help="Drop the initial connection at its prefix and verify continuation.")
     p.add_argument("--ram-only", action="store_true", help="Require no spool allocation, kernel write, or repeated warm GET.")
     args = p.parse_args()
+    if args.cold_continuous:
+        args.continuous = True
     if args.ram_budget_mib is not None and not args.ram_only:
         p.error("--ram-budget-mib requires --ram-only")
     if args.continuous and (not args.ram_only or args.close_idle):
@@ -264,9 +268,10 @@ fn main() {{
 ''')
     subprocess.run(["rustc", "--edition=2021", "-Awarnings", "-C", "opt-level=2",
                     str(harness), "-o", str(binary)], check=True)
-    budget_mib = args.ram_budget_mib or 64
+    budget_mib = args.ram_budget_mib or 128
+    ahead_budget = budget_mib*MIB//BLOCK*3//4*BLOCK
     size, prefix = min(512, max(64, 7*budget_mib + 32)) * MIB, 4 * MIB
-    origin = Origin(size, size if args.continuous else prefix, args.stall_ms/1000)
+    origin = Origin(size, size if args.continuous and not args.cold_continuous else prefix, args.stall_ms/1000)
     origin.close_initial_at_prefix = args.close_idle
     server = threading.Thread(target=origin.serve_forever, daemon=True)
     server.start()
@@ -334,11 +339,13 @@ fn main() {{
 
             if args.continuous:
                 read_until = (budget_mib+16)*MIB
+                start = 48*MIB if args.cold_continuous else 0
                 began = time.monotonic()
-                with opener.open(url, timeout=4) as res:
-                    if res.status != 200 or int(res.headers["Content-Length"]) != size:
+                req = urllib.request.Request(url, headers={"Range":f"bytes={start}-"}) if start else url
+                with opener.open(req, timeout=4) as res:
+                    if res.status != (206 if start else 200) or int(res.headers["Content-Length"]) != size-start:
                         raise AssertionError("continuous playback route lost exact representation")
-                    for offset in range(0, read_until, MIB):
+                    for offset in range(start, start+read_until, MIB):
                         if res.read(MIB) != data_at(offset, MIB):
                             raise AssertionError(f"wrong bytes in continuous reader at {offset}")
                     report["continuous_mib_per_second"] = round(read_until/MIB/(time.monotonic()-began),2)
@@ -355,7 +362,7 @@ fn main() {{
                             bounds = (left,cursor,right)
                             settled = settled+1 if bounds == last_bounds else 0
                             last_bounds = bounds
-                            if settled >= 12 and right-cursor >= 8*MIB-4*BLOCK:
+                            if settled >= 12 and right-cursor >= ahead_budget-4*BLOCK:
                                 break
                         time.sleep(.01)
                     left, right = map(int, stats["interval"].split("-"))
@@ -364,9 +371,15 @@ fn main() {{
                                                 behind_bytes=cursor-left, ahead_bytes=right-cursor,
                                                 **process_usage(child.pid, spool))
                     if (stats["allocated_bytes"] != budget_mib*MIB or
-                        not 8*MIB-4*BLOCK <= right-cursor <= 8*MIB or
-                        not (budget_mib-8)*MIB-4*BLOCK <= cursor-left <= (budget_mib-8)*MIB+4*BLOCK):
+                        not ahead_budget-4*BLOCK <= right-cursor <= ahead_budget or
+                        not budget_mib*MIB-ahead_budget-4*BLOCK <= cursor-left <= budget_mib*MIB-ahead_budget+4*BLOCK):
                         report["issues"].append("contiguous history/ahead not at advertised bounded window")
+                    if start:
+                        if phase("cold_continuous_warm_forward", cursor+BLOCK, BLOCK):
+                            report["issues"].append("prefetched future range reopened after cold seek")
+                        if any(r["method"]=="GET" and r["range"] is None and r["sent"]>prefix
+                               for r in origin.requests()):
+                            report["issues"].append("cold range consumed original skipped prefix")
                     warm = phase("continuous_warm_backward", left+BLOCK, BLOCK)
                     if warm:
                         report["issues"].append("oldest retained continuous history reopened")
@@ -393,7 +406,9 @@ fn main() {{
                     report["issues"].append("post-pause reconnect lacked exact continuous validator")
             if phase("resume_warm_continuation", 2 * MIB, BLOCK):
                 report["issues"].append("warm continuation contacted upstream")
-            if phase("warm_backward", 193, 2*BLOCK+17):
+            # After reconnect the delivered cursor may lie just beyond the
+            # four-MiB history in a 16-MiB override. Test inside that history.
+            if phase("warm_backward", MIB+193, 2*BLOCK+17):
                 report["issues"].append("cached backward seek contacted upstream")
             far = 48 * MIB + 113
             misses = phase("cold_far", far, 2*BLOCK+19)
@@ -402,6 +417,10 @@ fn main() {{
                     or far-misses[0]["start"] >= MIB):
                 report["issues"].append("cold miss did not use one verified nearby origin range")
             phase("warm_far", far+19, BLOCK+7)
+            continuation = phase("warm_far_crosses_cache_end", far+2*BLOCK-16, 2*BLOCK)
+            if (len(continuation) != 1 or continuation[0]["start"] != far+2*BLOCK+19
+                or continuation[0]["if_range"] != ETAG or continuation[0]["status"] != 206):
+                report["issues"].append("warm sparse read did not resume exactly at cached range boundary")
             # Recover immediately from a deliberately abandoned cold request.
             origin.hold_start = size - 8*MIB
             try:
