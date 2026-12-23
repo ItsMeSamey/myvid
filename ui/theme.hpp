@@ -2,16 +2,18 @@
 #include <QtWidgets>
 #include <memory>
 
-// Qt's configured platform theme owns the live application palette/icons.
-// Only a standalone session without a platform theme needs a KDE settings
-// fallback; never install an application-specific light/dark palette.
+// Qt's configured platform theme owns the live application palette.
+// An installed, explicitly configured KDE icon theme takes precedence over
+// GTK's Wayland fallback icon name. Only a standalone session may read KDE
+// palette roles; never install an application-specific light/dark palette.
 class DesktopTheme final : public QObject {
  std::unique_ptr<QFileSystemWatcher> watcher;
  std::unique_ptr<QTimer> debounce;
- QString path,dir,nativeIcons;
+ QStringList configDirs;
+ QString path;
  QPalette native,stylePalette;
  QFont styleFont;
- bool applied=false,styleQueued=false,styleRefreshing=false;
+ bool applied=false,styleQueued=false,styleRefreshing=false,paletteFallback=false,iconOverride=false;
  void scheduleStyles(){
   if(styleRefreshing||styleQueued||(qApp->palette()==stylePalette&&qApp->font()==styleFont))return;
   styleQueued=true;
@@ -31,13 +33,52 @@ class DesktopTheme final : public QObject {
   });
  }
  void paths(){
-  if(QFileInfo::exists(dir)&&!watcher->directories().contains(dir))watcher->addPath(dir);
-  if(QFileInfo::exists(path)&&!watcher->files().contains(path))watcher->addPath(path);
+  for(const auto& dir:configDirs){
+   const auto file=QDir(dir).filePath("kdeglobals");
+   if(QFileInfo(dir).isDir()&&!watcher->directories().contains(dir))watcher->addPath(dir);
+   if(QFileInfo(file).isFile()&&!watcher->files().contains(file))watcher->addPath(file);
+  }
+ }
+ QString configuredIcons()const{
+  auto roots=QIcon::themeSearchPaths();
+  for(const auto& root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))
+   if(!roots.contains(root))roots.append(root);
+  for(const auto& dir:configDirs){
+   const auto file=QDir(dir).filePath("kdeglobals");
+   if(!QFileInfo(file).isReadable())continue;
+   QSettings settings(file,QSettings::IniFormat);settings.sync();
+   const auto name=settings.value("Icons/Theme").toString().trimmed();
+   if(name.isEmpty())continue;
+   if(name=="."||name==".."||name.contains('/')||name.contains('\\'))return {};
+   for(const auto& root:roots)if(QFileInfo(QDir(root).filePath(name+"/index.theme")).isFile()){
+    if(roots!=QIcon::themeSearchPaths())QIcon::setThemeSearchPaths(roots);
+    return name;
+   }
+   return {}; // Invalid explicit preference: native fallback.
+  }
+  return {};
+ }
+ void applyIcons(){
+  const auto before=QIcon::themeName(),configured=configuredIcons();
+  if(!configured.isEmpty()){
+   if(!iconOverride||before!=configured)QIcon::setThemeName(configured);
+   iconOverride=true;
+  }else if(iconOverride){
+   QIcon::setThemeName({});iconOverride=false;
+  }
+  if(before==QIcon::themeName())return;
+  // Native icon engines re-resolve with the new theme key. Repaint the
+  // existing controls/menus exactly on a real icon theme transition.
+  for(auto* widget:QApplication::allWidgets())if(qobject_cast<QAbstractButton*>(widget)){
+   QEvent changed(QEvent::ThemeChange);QCoreApplication::sendEvent(widget,&changed);widget->update();
+  }
  }
  void apply(){
+  applyIcons();
+  paths(); // system settings may be atomically replaced
+  if(!paletteFallback)return;
   auto palette=native;
   bool colors=false,window=false,foreground=false;
-  QString icons=nativeIcons;
   if(QFileInfo(path).isReadable()){
    QSettings settings(path,QSettings::IniFormat);settings.sync();
    auto read=[&](const QString& key,QPalette::ColorRole role){
@@ -58,7 +99,6 @@ class DesktopTheme final : public QObject {
    read("Colors:Selection/BackgroundNormal",QPalette::Highlight);
    read("Colors:Selection/ForegroundNormal",QPalette::HighlightedText);
    read("Colors:View/ForegroundLink",QPalette::Link);
-   const auto systemIcons=settings.value("Icons/Theme").toString();if(!systemIcons.isEmpty())icons=systemIcons;
   }
   // The frost border and subtle hover tones are relative to the actual
   // system colors, never a guessed fixed palette. If no readable window
@@ -70,8 +110,6 @@ class DesktopTheme final : public QObject {
   }
   if((colors||applied)&&qApp->palette()!=palette)qApp->setPalette(palette);
   applied=colors;
-  if(QIcon::themeName()!=icons)QIcon::setThemeName(icons);
-  paths(); // system settings may be atomically replaced
  }
 public:
  // Connect once after the application's initial style setup. The native
@@ -82,12 +120,13 @@ public:
   QObject::connect(qApp,&QGuiApplication::fontChanged,this,[this]{scheduleStyles();});
  }
  DesktopTheme(){
-  if(!qEnvironmentVariable("QT_QPA_PLATFORMTHEME").isEmpty())return;
   const auto desktop=qEnvironmentVariable("XDG_CURRENT_DESKTOP").toLower();
-  if(!desktop.isEmpty()&&!desktop.split(':').contains("mywm"))return;
-  dir=QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
-  if(dir.isEmpty()||!QFileInfo::exists(dir))return;
-  path=QDir(dir).filePath("kdeglobals");native=qApp->palette();nativeIcons=QIcon::themeName();
+  paletteFallback=qEnvironmentVariable("QT_QPA_PLATFORMTHEME").isEmpty()&&
+   (desktop.isEmpty()||desktop.split(':').contains("mywm"));
+  configDirs=QStandardPaths::standardLocations(QStandardPaths::GenericConfigLocation);
+  const auto dir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+  if(!dir.isEmpty())path=QDir(dir).filePath("kdeglobals");
+  native=qApp->palette();
   watcher=std::make_unique<QFileSystemWatcher>();debounce=std::make_unique<QTimer>();debounce->setSingleShot(true);
   QObject::connect(debounce.get(),&QTimer::timeout,this,[this]{apply();});
   auto changed=[this]{debounce->start(100);};

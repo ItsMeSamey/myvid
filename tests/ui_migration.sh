@@ -33,6 +33,12 @@ for theme in fallback native; do
   mkdir -p "$XDG_CONFIG_HOME/myvid"
   printf "[General]\ntheme=light\n" >"$XDG_CONFIG_HOME/myvid/myvid.conf"
   printf "[Colors:Window]\nBackgroundNormal=30,45,85\nForegroundNormal=245,245,245\n" >"$XDG_CONFIG_HOME/kdeglobals"
+  # Installed native themes are optional for normal playback. On Breeze
+  # desktops additionally prove the explicit configured icon preference.
+  if [ -f /usr/share/icons/breeze-dark/index.theme ] && [ -f /usr/share/icons/breeze/index.theme ]; then
+   printf "[Icons]\nTheme=breeze-dark\n" >>"$XDG_CONFIG_HOME/kdeglobals"
+   export MYVID_TEST_SYSTEM_ICONS=1
+  fi
   export XDG_CURRENT_DESKTOP=mywm MYVID_SYSTEM_THEME_TEST="$1"
   if [ "$1" = native ]; then export QT_QPA_PLATFORMTHEME=gtk3; else unset QT_QPA_PLATFORMTHEME; fi
   exec "$2" --self-test "$3"

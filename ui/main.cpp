@@ -2007,7 +2007,7 @@ class Window:public QMainWindow{
  }
  QMenu* subtitleMenu(){
   auto menu=new QMenu(this);menu->setProperty("myvidSubtitleMenu",true);tracks(menu,"sub","sid");menu->addSeparator();
-  menu->addAction(QIcon::fromTheme("preferences-desktop-font"),tr("Subtitle appearance…"),this,[this]{subtitleSettings();});
+  menu->addAction(QIcon::fromTheme("font-symbolic",QIcon::fromTheme("preferences-desktop-font")),tr("Subtitle appearance…"),this,[this]{subtitleSettings();});
   menu->addAction(tr("Download subtitles…"),this,[this]{subtitles();})->setProperty("myvidSymbol",1);
   menu->addAction(tr("Add subtitle file…"),this,[this]{addSub();})->setProperty("myvidSymbol",2);
   return menu;
@@ -2022,7 +2022,7 @@ class Window:public QMainWindow{
  void speedMenu(){
   auto menu=new QMenu(this);auto group=new QActionGroup(menu);group->setExclusive(true);
   for(double rate:{0.5,0.8,1.0,1.2,1.5,2.0,2.2,2.5,3.0,4.0}){auto a=menu->addAction(QString::number(rate)+"×",this,[this,rate]{setSpeed(qRound(rate*10));});a->setCheckable(true);a->setChecked(qAbs(controlModel.speed()/10.0-rate)<0.01);group->addAction(a);}
-  menu->addSeparator();menu->addAction(QIcon::fromTheme("preferences-system"),tr("Custom playback speed…"),this,[this]{speedSettings();});showMenuPanel(menu,controlAnchor(speedButton));
+  menu->addSeparator();menu->addAction(QIcon::fromTheme("preferences-system-symbolic",QIcon::fromTheme("preferences-system")),tr("Custom playback speed…"),this,[this]{speedSettings();});showMenuPanel(menu,controlAnchor(speedButton));
  }
  void contextMenu(QPoint pos){
   showMenuPanel(optionsMenu(),pos);
@@ -3038,10 +3038,12 @@ public:
  void systemThemeSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(88);return;}
   const bool fallback=qEnvironmentVariable("MYVID_SYSTEM_THEME_TEST")=="fallback";
+  const bool icons=qEnvironmentVariable("MYVID_TEST_SYSTEM_ICONS")=="1";
+  if(icons&&QIcon::themeName()!="breeze-dark"){fprintf(stderr,"SYSTEM_THEME initial icons mismatch: %s\n",qPrintable(QIcon::themeName()));QCoreApplication::exit(97);return;}
   const QColor first(30,45,85),second(231,235,239),text(28,33,39);
   if((qApp->palette().color(QPalette::Window)==first)!=fallback){fprintf(stderr,"SYSTEM_THEME initial authority mismatch\n");QCoreApplication::exit(97);return;}
   changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
-  connect(check,&QTimer::timeout,this,[this,check,elapsed,fallback,second,text,step=0,changedAt=qint64{},panel=QPointer<QWidget>{},oldBar=QImage{},oldPopup=QImage{}]()mutable{
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,fallback,icons,second,text,step=0,changedAt=qint64{},panel=QPointer<QWidget>{},oldBar=QImage{},oldPopup=QImage{}]()mutable{
    auto finish=[&](bool ok){fprintf(stderr,"SYSTEM_THEME %s mode=%s step=%d\n",ok?"PASS":"FAIL",fallback?"standalone":"native",step);check->stop();QCoreApplication::exit(ok?0:97);};
    if(elapsed->elapsed()>10000){finish(false);return;}
    if(step==0){
@@ -3055,9 +3057,10 @@ public:
     const QString runtime=qEnvironmentVariable("XDG_RUNTIME_DIR");
     if(runtime.isEmpty()||!QDir::cleanPath(config).startsWith(QFileInfo(runtime).absolutePath()+"/")){finish(false);return;}
     QSaveFile settings(QDir(config).filePath("kdeglobals"));
-    const QByteArray palette=fallback?
+    QByteArray palette=fallback?
       "[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n":
       "[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n";
+    if(icons)palette.append("[Icons]\nTheme=breeze\n");
     if(!settings.open(QIODevice::WriteOnly)||settings.write(palette)!=palette.size()||!settings.commit()){finish(false);return;}
     if(!fallback){auto p=qApp->palette();p.setColor(QPalette::Window,second);p.setColor(QPalette::WindowText,text);p.setColor(QPalette::Highlight,QColor(78,112,148));qApp->setPalette(p);}
     step=1;changedAt=elapsed->elapsed();return;
@@ -3070,6 +3073,18 @@ public:
    if(!panel||inlinePopup!=panel||qApp->palette().color(QPalette::Window)!=second||bar->palette().color(QPalette::WindowText)!=text||panel->palette().color(QPalette::WindowText)!=text||
       tint.red()!=second.red()||tint.green()!=second.green()||tint.blue()!=second.blue()||tint.alpha()!=148||!barChanged||!popupChanged){
     fprintf(stderr,"SYSTEM_THEME palette=%s barText=%s popupText=%s tint=%s/%d changed=%d/%d samePanel=%d\n",qPrintable(qApp->palette().color(QPalette::Window).name()),qPrintable(bar->palette().color(QPalette::WindowText).name()),qPrintable(panel?panel->palette().color(QPalette::WindowText).name():QStringLiteral("none")),qPrintable(tint.name()),tint.alpha(),barChanged,popupChanged,int(panel&&inlinePopup==panel));finish(false);return;}
+   if(icons&&step==1){
+    if(QIcon::themeName()!="breeze"){fprintf(stderr,"SYSTEM_THEME changed icons mismatch: %s\n",qPrintable(QIcon::themeName()));finish(false);return;}
+    const auto config=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    QSaveFile settings(QDir(config).filePath("kdeglobals"));
+    const QByteArray data=(fallback?QByteArray("[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n"):QByteArray("[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n"))+"[Icons]\nTheme=myvid-invalid-fixture-theme\n";
+    if(!settings.open(QIODevice::WriteOnly)||settings.write(data)!=data.size()||!settings.commit()){finish(false);return;}
+    step=2;changedAt=elapsed->elapsed();return;
+   }
+   if(icons){
+    const auto resolved=QIcon::themeName();QIcon::setThemeName({});
+    if(resolved!=QIcon::themeName()||resolved=="myvid-invalid-fixture-theme"){finish(false);return;}
+   }
    closeInline();auto menu=optionsMenu();const auto actions=menu->actions();const bool overridePresent=std::any_of(actions.begin(),actions.end(),[](QAction* a){return a->text()==tr("Theme");});delete menu;
    finish(!overridePresent&&video->testPresentation());
   });check->start(25);

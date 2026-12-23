@@ -26,7 +26,7 @@ protected:
 
 class IconButton final : public QAbstractButton {
  QString glyph;QIcon folderIcon;
- void refreshFolderIcon(){if(glyph=="open"){folderIcon=QIcon::fromTheme("folder-open");if(folderIcon.isNull())folderIcon=QIcon::fromTheme("document-open");}}
+ void refreshFolderIcon(){if(glyph=="open"){folderIcon=QIcon::fromTheme("folder-open-symbolic");if(folderIcon.isNull())folderIcon=QIcon::fromTheme("folder-open");if(folderIcon.isNull())folderIcon=QIcon::fromTheme("document-open");}}
  static QPainterPath trianglePath(qreal x,bool right){
   QPainterPath path;path.moveTo(x,5);path.lineTo(x+(right?11:-11),12);path.lineTo(x,19);path.closeSubpath();return path;
  }
