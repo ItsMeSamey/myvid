@@ -57,3 +57,12 @@ and healthy DASH VOD. Compressed HLS video packet lookahead is capped without
 adding decoded frame surfaces. FFmpeg 9.1's stalled DASH child cancellation
 limitation remains upstream; healthy DASH is tested without deliberate
 post-header body stalls.
+
+## License
+
+Original MyVid source code and documentation are licensed under [MIT](LICENSE).
+Third-party code and libraries retain their respective licenses; see
+[THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES). MyVid's MIT license does not grant
+rights to private credentials or third-party service keys. Redistribution of
+binaries linked against GPL-enabled FFmpeg is subject to the applicable GPL
+requirements; see [FFmpeg licensing](https://ffmpeg.org/legal.html).

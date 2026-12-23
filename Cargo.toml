@@ -2,6 +2,7 @@
 name = "myvid"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 exclude = ["src/subtitles_credentials.rs"]
 [lib]
 crate-type = ["staticlib"]
