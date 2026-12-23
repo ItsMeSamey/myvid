@@ -141,8 +141,19 @@ int main(int argc,char** argv){
     int changedTotal=0,maxDelta=0;
     const Adjust settings[]={{},{27,-13,40,0,0},{0,0,0,-91,0},{0,0,0,0,82},{-19,22,-37,51,-77},{100,-100,-100,-100,100},{-100,100,100,100,-100}};
     for(int layout:{0,1})for(bool popup:{false,true})for(bool history:{false,true}) for(size_t n=0;n<std::size(settings);++n){
-        auto old=draw(oldShader,layout,popup,history,settings[n]),now=draw(n==0?newShader:adjustedShader,layout,popup,history,settings[n]);
+        // New ambience, prefilter and gradient noise intentionally differ
+        // from the old visual effect. Keep specialization equivalence against
+        // the current full-color shader, and independently guard decoded
+        // pixels away from effects against the pinned legacy shader.
+        auto old=draw(adjustedShader,layout,popup,history,settings[n]),now=draw(n==0?newShader:adjustedShader,layout,popup,history,settings[n]);
         if(old.isNull()||now.isNull())return 8;
+        if(!history&&!popup){
+            auto legacy=draw(oldShader,layout,false,false,settings[n]);if(legacy.isNull())return 8;
+            for(int y=H/4;y<H*3/4;++y)for(int x=0;x<W;++x){
+                const auto a=legacy.pixelColor(x,y),b=now.pixelColor(x,y);
+                if(qMax(qMax(qAbs(a.red()-b.red()),qAbs(a.green()-b.green())),qAbs(a.blue()-b.blue()))>2)return 12;
+            }
+        }
         int changed=0,peak=0;
         for(int y=0;y<H;++y)for(int x=0;x<W;++x){
             auto a=old.pixelColor(x,y),b=now.pixelColor(x,y);
@@ -163,7 +174,7 @@ int main(int argc,char** argv){
         const bool neutral=wanted==Adjust{};
         const bool upload=!neutral&&dirty;
         auto image=draw(neutral?newShader:adjustedShader,1,true,false,wanted,0,upload);
-        auto expected=draw(neutral?newShader:oldShader,1,true,false,wanted);
+        auto expected=draw(neutral?newShader:adjustedShader,1,true,false,wanted);
         if(upload){++adjustWrites;dirty=false;applied=wanted;}
         if(image!=expected||(!neutral&&applied!=wanted))return 10;
     }

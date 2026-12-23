@@ -20,6 +20,7 @@
 #include <cstring>
 #include <utility>
 #include "controls.hpp"
+#include "backdrop.hpp"
 #include "theme.hpp"
 #include "mpris.hpp"
 #ifndef MYVID_BUILD_VERSION
@@ -91,15 +92,18 @@ struct MeasureStage {
 class NativeSurface {
 public:
  void* renderer=nullptr;
- std::unique_ptr<QOpenGLFramebufferObject> history,phaseGrid; QElapsedTimer ambientClock;
+ std::unique_ptr<QOpenGLFramebufferObject> history,phaseGrid,prefilter; QElapsedTimer ambientClock;
  bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, historySampled=false;
  bool phaseDirty=true,phaseUnavailable=false;
  // Exact phase-grid convolution remains available for A/B profiling.
  // On the RTX 3050, 4K paired tests showed no speedup (slightly more
  // CPU/paint time), so retain the faster single-pass reference by default.
  const bool phaseEnabled=qgetenv("MYVID_EFFECT_PHASE")=="1";
- quint64 historyUpdates=0,phaseBuilds=0,phasePaints=0;
- QRect popupRegion,tooltipRegion,osdRegion; int strip=0; bool ambient=true;
+ quint64 historyUpdates=0,phaseBuilds=0,phasePaints=0,historyUpload=0;
+ bool wasSoftVisible=false,historyFiltered=false,prefilterUnavailable=false,historyFull=false;
+ std::array<QRect,11> historyRects{};QRegion historyCoverage;
+ quint64 historyCells=0,prefilterCells=0;
+ std::array<QRect,4> popupRegions{};QRect tooltipRegion,osdRegion; int strip=0; bool ambient=true;
  NativeFrameInfo info{};
  quint64 uploads=0;
  MeasuredStage prepareCost,uploadCost;
@@ -190,7 +194,7 @@ public:
   gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,GLuint(unpack));
   subtitleId=next.id;subtitleRect=QVector4D(next.x,next.y,next.w,next.h);
  }
- bool updateTextures(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& program,QOpenGLVertexArrayObject& vao,bool profile){
+ bool updateTextures(QOpenGLExtraFunctions* gl,bool profile){
   importBusy=false;historySampled=false;
   const bool clearing=std::exchange(clearFrame,false);
   if(clearing){haveFrame=false;resetHistory=true;}
@@ -224,13 +228,6 @@ public:
   NativeSubtitleInfo nextSubtitle{};
   if(renderer&&!clearing)my_video_subtitle(renderer,&nextSubtitle);
   if(nextSubtitle.id!=subtitleId)uploadSubtitle(gl,nextSubtitle);
-  if(haveFrame){
-   if(!ambient&&!strip&&popupRegion.isEmpty()&&tooltipRegion.isEmpty()&&osdRegion.isEmpty()){
-    if(history||phaseGrid)clearEffects();
-   }else if(advanced||resetHistory||!history){
-    drawHistory(gl,program,vao);
-   }
-  }
   return advanced;
  }
  void reclaimIdle(QOpenGLExtraFunctions* gl){
@@ -244,10 +241,50 @@ public:
   if(renderer){my_video_renderer_drop(renderer);renderer=nullptr;}
  }
  void clearEffects(){
-  phaseGrid.reset();history.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;
+  phaseGrid.reset();history.reset();prefilter.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;historyUpload=0;wasSoftVisible=false;historyFull=false;historyRects={};historyCoverage=QRegion();
  }
- void drawHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao){
-  if(resetHistory)clearEffects();
+ void updateHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool advanced,bool visible,const QRectF& fitted,QSize viewport){
+  if(visible){
+   const QSize tiny(qBound(1,(int(info.width)+47)/48,80),qBound(1,(int(info.height)+47)/48,45));
+   std::array<QRect,11> requested{};unsigned count=0;
+   auto add=[&](QRectF screen){
+    screen=screen.intersected(QRectF(QPointF(),QSizeF(viewport)));if(screen.isEmpty()||count>=requested.size())return;
+    const auto x=[&](qreal v){return qBound(0.,(v-fitted.left())/fitted.width(),1.)*tiny.width();};
+    const auto y=[&](qreal v){return (1.-qBound(0.,(v-fitted.top())/fitted.height(),1.))*tiny.height();};
+    // Three history texels cover the interpolation and the spatial blur
+    // halo. Only the union of regions actually sampled is integrated.
+    const int l=qFloor(x(screen.left()))-3,r=qCeil(x(screen.right()))+3;
+    const int b=qFloor(y(screen.bottom()))-3,t=qCeil(y(screen.top()))+3;
+    requested[count++]=QRect(l,b,r-l,t-b).intersected(QRect(QPoint(),tiny));
+   };
+   if(ambient){
+    add(QRectF(0,0,viewport.width(),fitted.top()));
+    add(QRectF(0,fitted.bottom(),viewport.width(),viewport.height()-fitted.bottom()));
+    add(QRectF(0,fitted.top(),fitted.left(),fitted.height()));
+    add(QRectF(fitted.right(),fitted.top(),viewport.width()-fitted.right(),fitted.height()));
+   }
+   for(auto rect:popupRegions)add(rect);
+   add(tooltipRegion);add(osdRegion);if(strip)add(QRect(0,viewport.height()-strip,viewport.width(),strip));
+   if(requested!=historyRects){historyRects=requested;historyCoverage=QRegion();for(auto r:requested)if(!r.isEmpty())historyCoverage+=r;resetHistory=true;}
+   if((!wasSoftVisible&&historyUpload!=uploads)||(!historyFiltered&&!prefilterUnavailable))resetHistory=true;
+   const bool overlay=strip>0||!tooltipRegion.isEmpty()||!osdRegion.isEmpty()||std::any_of(popupRegions.begin(),popupRegions.end(),[](const QRect& r){return !r.isEmpty();});
+   if(advanced||resetHistory||!history)drawHistory(gl,effect,vao,true,historyCoverage,!overlay);
+  }else{
+   // Keep one artwork-sized sample for the current source. Do not run
+   // the temporal filter on every frame when no output pixel needs it.
+   if(resetHistory||!history)drawHistory(gl,effect,vao,false);
+   if(phaseGrid){phaseGrid.reset();phaseDirty=true;}
+  }
+  wasSoftVisible=visible;
+ }
+ void drawHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool spatial=true,const QRegion& coverage={},bool temporal=true){
+  auto drawRegions=[&](int factor){vao.bind();
+    if(coverage.isEmpty()){gl->glDisable(GL_SCISSOR_TEST);gl->glDrawArrays(GL_TRIANGLES,0,3);}
+    else{gl->glEnable(GL_SCISSOR_TEST);for(const auto& r:coverage){gl->glScissor(r.x()*factor,r.y()*factor,r.width()*factor,r.height()*factor);gl->glDrawArrays(GL_TRIANGLES,0,3);}gl->glDisable(GL_SCISSOR_TEST);}
+    vao.release();
+  };
+  const bool reset=std::exchange(resetHistory,false);
+  if(reset)ambientClock.invalidate();
   int w=info.width,h=info.height;
   // Keep the raw temporal history for MPRIS artwork and the reference blur.
   // Geometry changes do not feed another sample into this temporal filter.
@@ -255,21 +292,44 @@ public:
   bool fresh=!history||history->size()!=tiny;
   if(fresh){phaseGrid.reset();phaseDirty=true;QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
   if(!history->isValid())return;
+  const QSize preSize(tiny.width()*6,tiny.height()*6);
+  if(spatial&&!prefilterUnavailable&&(!prefilter||prefilter->size()!=preSize)){
+   QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);
+   prefilter=std::make_unique<QOpenGLFramebufferObject>(preSize,fmt);
+   if(!prefilter->isValid()){prefilter.reset();prefilterUnavailable=true;}
+   else{gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);}
+  }
+  const bool filtered=spatial&&prefilter&&prefilter->isValid();
   if(fresh){
    gl->glBindTexture(GL_TEXTURE_2D,history->texture());
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
   }
   if(fresh&&qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused history %dx%d, <= %d bytes; video %dx%d\n",tiny.width(),tiny.height(),tiny.width()*tiny.height()*8,w,h);
+  if(filtered){
+   gl->glBindFramebuffer(GL_FRAMEBUFFER,prefilter->handle());gl->glViewport(0,0,preSize.width(),preSize.height());
+   gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+   effect.bind();bindVideo(effect,gl);effect.setUniformValue("historyPass",3);
+   gl->glUniform2i(effect.uniformLocation("framePixels"),w,h);gl->glUniform2i(effect.uniformLocation("prefilterPixels"),preSize.width(),preSize.height());
+   drawRegions(6);effect.release();
+  }
   gl->glBindFramebuffer(GL_FRAMEBUFFER,history->handle());gl->glViewport(0,0,tiny.width(),tiny.height());
   gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-  float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(0.001,ambientClock.restart()/1000.0,1.0)/0.35)):1.f;if(!ambientClock.isValid())ambientClock.start();
-  if(fresh)gl->glDisable(GL_BLEND);else{gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);}
-  effect.bind();bindVideo(effect,gl);
-  effect.setUniformValue("historyPass",1);effect.setUniformValue("historyAlpha",fresh?1.f:alpha);
+  float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(0.001,ambientClock.restart()/1000.0,1.0)/0.20)):1.f;if(!ambientClock.isValid())ambientClock.start();
+  // Like the compositor, controls blur the current scene, not colors
+  // accumulated from a previous cut. Only the free-standing ambience glows.
+  if(!temporal)alpha=1.f;
+  if(fresh||reset||!temporal)gl->glDisable(GL_BLEND);else{gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);}
+  effect.bind();
+  effect.setUniformValue("prefilterEnabled",filtered?1:0);
+  if(filtered){gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());gl->glUniform2i(effect.uniformLocation("prefilterPixels"),preSize.width(),preSize.height());}
+  else bindVideo(effect,gl);
+  effect.setUniformValue("historyPass",1);effect.setUniformValue("historyAlpha",fresh||reset?1.f:alpha);
   effect.setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
-  vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();gl->glDisable(GL_BLEND);historySampled=info.dma_buf!=0;
-  ++historyUpdates;phaseDirty=true;
+  drawRegions(1);effect.release();gl->glDisable(GL_BLEND);historySampled=info.dma_buf!=0;
+  quint64 cells=0;if(coverage.isEmpty())cells=quint64(tiny.width())*tiny.height();else for(auto r:coverage)cells+=quint64(r.width())*r.height();
+  historyCells+=cells;if(filtered)prefilterCells+=cells*36;
+  ++historyUpdates;historyUpload=uploads;historyFiltered=filtered;historyFull=coverage.isEmpty();phaseDirty=true;
  }
  bool preparePhaseGrid(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool visible){
   if(!visible||!phaseEnabled||phaseUnavailable||!history||!history->isValid())return false;
@@ -484,7 +544,7 @@ public:
  }
  void setAmbient(bool on){if(renderer.ambient!=on){renderer.ambient=on;update();}}
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;update();}}
- void blurPopup(QRect r){if(renderer.popupRegion!=r){renderer.popupRegion=r;update();}}
+ void blurPopups(const std::array<QRect,4>& regions){if(renderer.popupRegions!=regions){renderer.popupRegions=regions;update();}}
  void blurTooltip(QRect r){if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;update();}}
  void blurOsd(QRect r){if(renderer.osdRegion!=r){renderer.osdRegion=r;update();}}
  QRect tooltipBlurGeometry()const{return renderer.tooltipRegion;}
@@ -506,7 +566,7 @@ public:
  void paintGL()override{
   MeasureStage measure(profile?&paintCost:nullptr);
   auto gl=context()->extraFunctions();
-  bool advanced=presentation&&renderer.updateTextures(gl,*presentation,presentationVao,profile);
+  bool advanced=presentation&&renderer.updateTextures(gl,profile);
   if(renderer.importBusy){
    if(!importRetry.isActive())importRetry.start(2);
    return;
@@ -524,9 +584,11 @@ public:
    QVector4D rect(float((width()-fittedW)/2/width()),float((height()-fittedH)/2/height()),float(fittedW/width()),float(fittedH/height()));
    auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
    const QRect widgetRect(0,0,width(),height());
-   const bool marginVisible=renderer.ambient&&(fittedW<width()||fittedH<height());
-   const bool overlayVisible=renderer.popupRegion.intersects(widgetRect)||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
+   const bool marginVisible=renderer.ambient&&((width()-fittedW)*devicePixelRatioF()>0.5||(height()-fittedH)*devicePixelRatioF()>0.5);
+   const bool popupVisible=std::any_of(renderer.popupRegions.begin(),renderer.popupRegions.end(),[&](const QRect& r){return r.intersects(widgetRect);});
+   const bool overlayVisible=popupVisible||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
    const bool softVisible=marginVisible||overlayVisible;
+   renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size());
    const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible);
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
@@ -546,7 +608,9 @@ public:
     bind(4,renderer.subtitleTexture);
     drawProgram->setUniformValue("subtitleRect",renderer.subtitleRect);
    }
-   drawProgram->setUniformValue("overlayRect",region(renderer.popupRegion));drawProgram->setUniformValue("tooltipRect",region(renderer.tooltipRegion));drawProgram->setUniformValue("osdRect",region(renderer.osdRegion));drawProgram->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
+   drawProgram->setUniformValue("overlayRect",region(renderer.popupRegions[0]));
+   drawProgram->setUniformValue("nestedOverlay1",region(renderer.popupRegions[1]));drawProgram->setUniformValue("nestedOverlay2",region(renderer.popupRegions[2]));drawProgram->setUniformValue("nestedOverlay3",region(renderer.popupRegions[3]));
+   int popups=0;for(const auto& r:renderer.popupRegions)if(!r.isEmpty())++popups;drawProgram->setUniformValue("popupCount",popups);drawProgram->setUniformValue("tooltipRect",region(renderer.tooltipRegion));drawProgram->setUniformValue("osdRect",region(renderer.osdRegion));drawProgram->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
    drawProgram->setUniformValue("targetPixels",QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
    drawProgram->setUniformValue("overlayRadiusPx",float(8.0*devicePixelRatioF()));
    drawProgram->setUniformValue("outputQuantization",outputQuantization);
@@ -573,7 +637,7 @@ public:
  }
  QJsonObject graphicsMetrics()const{
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
-      {"history_updates",qint64(renderer.historyUpdates)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
+      {"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
       {"phase_grid_paints",qint64(renderer.phasePaints)},
       {"phase_grid_bytes",renderer.phaseGrid?renderer.phaseGrid->width()*renderer.phaseGrid->height()*8:0},
       {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
@@ -585,9 +649,16 @@ public:
   // Never force a full-widget paint/readback to make background MPRIS art.
   if(!context()||!renderer.haveFrame||!renderer.history||!renderer.history->isValid())return {};
   makeCurrent();
+  // Refresh one tiny sample for artwork on demand when effects have been
+  // dormant, rather than filtering every hidden playback frame.
+  if(presentation&&(!renderer.historyFull||renderer.historyUpload!=renderer.uploads)&&my_video_surface_current(renderer.renderer,renderer.info.epoch)){
+   renderer.resetHistory=true;renderer.drawHistory(context()->extraFunctions(),*presentation,presentationVao,false);
+   if(renderer.historySampled)my_video_sampled(renderer.renderer);
+  }
   QImage image=renderer.history->toImage();
   doneCurrent();return image;
  }
+ quint64 effectHistoryUpdates()const{return renderer.historyUpdates;}
  GLuint videoPlaneName()const{return renderer.planes[0];}
  unsigned confirmedIdleReclaims()const{return idleReclaims;}
  uint64_t presentedFrames()const{return uniquePaints;}
@@ -605,7 +676,7 @@ public:
   return colored>10&&bounded;
  }
 };
-static QColor frostTint(const QPalette& p){auto c=p.color(QPalette::Window);c.setAlpha(205);return c;}
+static QColor frostTint(const QPalette& p){auto c=p.color(QPalette::Window);c.setAlpha(148);return c;}
 static QColor frostStroke(const QPalette& p){auto c=p.color(QPalette::Mid);c.setAlpha(100);return c;}
 static void frostPanel(QPainter& painter,const QRect& rect,const QPalette& palette){
  painter.setRenderHint(QPainter::Antialiasing);painter.setBrush(frostTint(palette));painter.setPen(frostStroke(palette));painter.drawRoundedRect(QRectF(rect).adjusted(.5,.5,-.5,-.5),8,8);
@@ -674,7 +745,7 @@ protected:
 };
 class Window:public QMainWindow{
  DesktopTheme& theme;FrostHints* hints=nullptr;bool ambient=true;bool altTap=false;QMenuBar* detailed=nullptr;
- void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr;bool wideTitle=false,remainingTime=false;IconButton *play,*mute,*fullButton=nullptr,*tuneButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*linkButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow;FrostLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QHash<QByteArray,int> pendingEffects; QTimer effectTimer; int audioDelayMs=0;QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; QElapsedTimer volumeIntent,seekIntent,pauseIntent,muteIntent; uint64_t requestedSeekTicket=0; double requestedSeekPosition=0; bool seeking=false;double wheelRemainder=0; int speedTenths=10,speedRetries=0,lastSubPos=-1; int subtitlePosition=100,subtitleDelayMs=0; double subtitleScale=0.85;
+ void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr;bool wideTitle=false,remainingTime=false;IconButton *play,*mute,*fullButton=nullptr,*tuneButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*linkButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow;FrostLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QHash<QByteArray,int> pendingEffects; QTimer effectTimer; int audioDelayMs=0;QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; QElapsedTimer volumeIntent,seekIntent,pauseIntent,muteIntent; uint64_t requestedSeekTicket=0; double requestedSeekPosition=0; bool seeking=false;double wheelRemainder=0; int speedTenths=10,speedRetries=0,lastSubPos=-1; int subtitlePosition=100,subtitleDelayMs=0; double subtitleScale=0.85;
  bool explicitStopRequested=false;double lastSeekMs=0;QString lastSeekOutcome;
  QPointF lastControlPointer;bool controlPointerKnown=false,controlsHovered=false;
  static constexpr int controlsTimeoutMs=3000;
@@ -718,8 +789,29 @@ class Window:public QMainWindow{
   return properties.value(key);
  }
  QPoint controlAnchor(QWidget* w)const{return w?w->mapToGlobal(QPoint(w->width()/2,0)):videoHost->mapToGlobal(QPoint(videoHost->width()/2,videoHost->height()-bar->height()));}
- void placeOsd(){if(!osdLabel||osdLabel->isHidden())return;osdLabel->adjustSize();osdLabel->move(qMax(0,(videoHost->width()-osdLabel->width())/2),16);osdLabel->raise();if(video)video->blurOsd(osdLabel->geometry());}
- void clearOsd(){osdTimer.stop();if(osdLabel)osdLabel->hide();if(video)video->blurOsd({});}
+ void placeOsd(){if(!osdLabel||osdLabel->isHidden())return;osdLabel->adjustSize();osdLabel->move(qMax(0,(videoHost->width()-osdLabel->width())/2),16);osdLabel->raise();if(hints)hints->raiseTip();if(video)video->blurOsd(osdLabel->geometry());refreshStackBlur();}
+ void clearOsd(){osdTimer.stop();if(osdLabel)osdLabel->hide();if(video)video->blurOsd({});refreshStackBlur();}
+ void refreshStackBlur(){
+  if(!bar||!videoHost)return;
+  std::array<QRect,4> regions{};unsigned i=0;
+  QList<QWidget*> layers;if(liveSubtitle)layers.append(liveSubtitle);if(sampleSubtitle)layers.append(sampleSubtitle);layers.append(bar);
+  for(const auto& popup:popupStack)if(popup){layers.append(popup);if(i<regions.size()&&popup->isVisible())regions[i++]=popup->geometry();}
+  if(osdLabel)layers.append(osdLabel);
+  if(video)video->blurPopups(regions);
+  const QRect tip=hints?hints->visibleRect():QRect();
+  for(int j=0;j<layers.size();++j){
+   auto* lower=layers[j];auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());
+   QPainterPath overlap;
+   if(lower->isVisible()){
+    auto add=[&](QRect rect){if(rect.isEmpty()||!rect.intersects(lower->geometry()))return;QPainterPath path;path.addRoundedRect(QRectF(rect.translated(-lower->pos())),8,8);overlap=overlap.united(path);};
+    for(int k=j+1;k<layers.size();++k)if(layers[k]->isVisible())add(layers[k]->geometry());
+    add(tip);
+    if(!overlap.isEmpty()){QPainterPath bounds;bounds.addRect(QRectF(lower->rect()));overlap=overlap.intersected(bounds);}
+   }
+   if(!overlap.isEmpty()&&!effect&&!lower->graphicsEffect()){effect=new OverlapBlur(lower);lower->setGraphicsEffect(effect);}
+   if(effect)effect->setOverlap(overlap);
+  }
+ }
  void showOsd(const QString& message){if(!osdLabel||message.isEmpty()||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||get("path").isEmpty())return;osdLabel->setText(message.left(180));osdLabel->show();placeOsd();osdTimer.start(1500);}
  void updateTimes(double at,double duration){
   const auto left=timelineStamp(at,duration);const double rate=qMax(0.01,speedTenths/10.0);
@@ -843,7 +935,7 @@ class Window:public QMainWindow{
  bool handleKey(QKeyEvent* e){
   auto focus=QApplication::focusWidget();
   if(inlinePopup&&focus&&inlinePopup->isAncestorOf(focus)){
-   if(e->key()==Qt::Key_Escape){closeInline();return true;}
+   if(e->key()==Qt::Key_Escape){closeTopPopup();return true;}
    return false;
   }
   if(e->matches(QKeySequence::Paste)){paste();return true;}
@@ -923,7 +1015,20 @@ class Window:public QMainWindow{
   auto emphasis=new QWidget;auto emph=new QHBoxLayout(emphasis);emph->setContentsMargins(0,0,0,0);emph->addWidget(bold);emph->addWidget(italic);emph->addStretch();
   auto fg=new QPushButton(subtitleForeground.name()),bg=new QPushButton(subtitleBackground.name());auto opacity=new QSlider(Qt::Horizontal);opacity->setRange(0,255);opacity->setValue(subtitleBgAlpha);
   auto colors=new QWidget;auto cr=new QHBoxLayout(colors);cr->setContentsMargins(0,0,0,0);cr->addWidget(fg);cr->addWidget(bg);
-  auto color=[this](QPushButton* btn,QColor* value){connect(btn,&QPushButton::clicked,btn,[this,btn,value]{auto dialog=new QColorDialog(*value,this);dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setWindowModality(Qt::WindowModal);connect(dialog,&QColorDialog::colorSelected,btn,[this,btn,value](const QColor& c){*value=c;btn->setText(c.name());subtitleStyleChanged();});dialog->open();});};
+  auto color=[this](QPushButton* btn,QColor* value){connect(btn,&QPushButton::clicked,btn,[this,btn,value]{
+   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);
+   auto hex=new QLineEdit(value->name());form->addRow(tr("Color (hex)"),hex);
+   auto swatch=new QLabel;swatch->setMinimumHeight(26);form->addRow(tr("Preview"),swatch);
+   auto red=new QSlider(Qt::Horizontal),green=new QSlider(Qt::Horizontal),blue=new QSlider(Qt::Horizontal);
+   for(auto slider:{red,green,blue}){slider->setRange(0,255);slider->setMinimumWidth(160);}
+   form->addRow(tr("Red"),red);form->addRow(tr("Green"),green);form->addRow(tr("Blue"),blue);
+   auto sync=[=](const QColor& c){if(!c.isValid())return;QSignalBlocker r(red),g(green),b(blue);red->setValue(c.red());green->setValue(c.green());blue->setValue(c.blue());swatch->setStyleSheet("background:"+c.name()+";border-radius:5px;");};
+   sync(*value);connect(hex,&QLineEdit::textEdited,pop,[=](const QString& t){sync(QColor(t));});
+   for(auto slider:{red,green,blue})connect(slider,&QSlider::valueChanged,pop,[=]{QColor c(red->value(),green->value(),blue->value());hex->setText(c.name());sync(c);});
+   auto buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);form->addRow(buttons);
+   connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeTopPopup();});connect(buttons,&QDialogButtonBox::accepted,pop,[this,btn,value,hex]{QColor c(hex->text());if(!c.isValid()){hex->setFocus();return;}*value=c;btn->setText(c.name());subtitleStyleChanged();closeTopPopup();});
+   placePopup(pop,btn->mapToGlobal(QPoint(btn->width()/2,0)),true);
+  });};
   color(fg,&subtitleForeground);color(bg,&subtitleBackground);
   connect(fonts,&QFontComboBox::currentFontChanged,pop,[this](const QFont& f){subtitleFamily=f.family();subtitleStyleChanged();});
   connect(bold,&QCheckBox::toggled,pop,[this](bool on){subtitleBold=on;subtitleStyleChanged();});
@@ -943,7 +1048,7 @@ class Window:public QMainWindow{
   placePopup(pop,controlAnchor(subButton));
   if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{auto preview=sampleSubtitle->isVisible()?sampleSubtitle:liveSubtitle;if(!preview->isVisible()){QCoreApplication::exit(9);return;}pos->setValue(100);int before=preview->y();size->setValue(150);pos->setValue(65);if(preview->y()>=before){QCoreApplication::exit(9);return;}preview->grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));delay->setValue(0.2);style->setChecked(true);closeInline();});
  }
- void positionBar(){if(!bar)return;updateTitle();bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();if(inlinePopup)inlinePopup->raise();if(hints)hints->raiseTip();if(video)video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,videoHost->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}updateSample();placeOsd();}
+ void positionBar(){if(!bar)return;updateTitle();bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(hints)hints->raiseTip();if(video)video->blurStrip(bar->isVisible()?bar->height():0);int subPos=qMin(subtitlePosition,bar->isVisible()?qBound(50,100-qCeil(100.0*bar->height()/qMax(1,videoHost->height()))-2,100):100);if(subPos!=lastSubPos){lastSubPos=subPos;cmd("set","sub-pos",QString::number(subPos));}updateSample();placeOsd();refreshStackBlur();}
  void resizeEvent(QResizeEvent* e)override{if(inlinePopup)closeInline();QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
  void fullscreen(){bool enter=!isFullScreen();if(enter){setWindowState((windowState()&~Qt::WindowMinimized)|Qt::WindowFullScreen);showFullScreen();}else{setWindowState(windowState()&~Qt::WindowFullScreen);showNormal();}if(fullButton)fullButton->icon(enter?"restore":"full");reveal();positionBar();}
  void setVisible(bool visible)override{
@@ -1052,7 +1157,18 @@ class Window:public QMainWindow{
   int center=videoHost->width()/2;if(inlinePopup&&inlinePopup->geometry().intersects(QRect(center-sampleSubtitle->width()/2,y,sampleSubtitle->width(),sampleSubtitle->height())))center=inlinePopup->x()/2;sampleSubtitle->move(qMax(0,center-sampleSubtitle->width()/2),y);sampleSubtitle->raise();if(inlinePopup)inlinePopup->raise();if(hints)hints->raiseTip();
  }
  void setKeyboardMenuRow(QPushButton* next){if(keyboardMenuRow==next)return;if(keyboardMenuRow){keyboardMenuRow->setProperty("myvidKeyboardCurrent",false);keyboardMenuRow->update();}keyboardMenuRow=next;if(next){next->setProperty("myvidKeyboardCurrent",true);next->update();}}
- void closeInline(){setKeyboardMenuRow(nullptr);if(hints)hints->hideTip();if(inlinePopup){auto p=inlinePopup;inlinePopup=nullptr;p->close();}if(video)video->blurPopup({});updateSample();armControlsTimeout();}
+ void closeTopPopup(){
+  setKeyboardMenuRow(nullptr);if(hints)hints->hideTip();
+  if(!popupStack.isEmpty()){auto top=popupStack.takeLast();if(top)top->close();}
+  inlinePopup=popupStack.isEmpty()?QPointer<QWidget>{}:popupStack.last();
+  if(inlinePopup){inlinePopup->raise();if(auto* first=inlinePopup->findChild<QPushButton*>())first->setFocus(Qt::PopupFocusReason);}
+  refreshStackBlur();updateSample();armControlsTimeout();
+ }
+ void closeInline(){
+  setKeyboardMenuRow(nullptr);if(hints)hints->hideTip();inlinePopup=nullptr;
+  while(!popupStack.isEmpty()){auto popup=popupStack.takeLast();if(popup)popup->close();}
+  refreshStackBlur();updateSample();armControlsTimeout();
+ }
  void preparePopup(QWidget* pop){
   if(pop->property("myvidPopupPolished").toBool())return;
   if(pop->parentWidget()!=videoHost||pop->isWindow())pop->setParent(videoHost,Qt::Widget);
@@ -1078,8 +1194,9 @@ class Window:public QMainWindow{
   if(pop->layout())pop->layout()->activate();
   pop->setProperty("myvidPopupPolished",true);
  }
- void placePopup(QWidget* pop,QPoint anchor){
-  closeInline();preparePopup(pop);
+ void placePopup(QWidget* pop,QPoint anchor,bool nested=false){
+  if(!nested)closeInline();else if(popupStack.size()>=4)closeTopPopup();
+  preparePopup(pop);
   // The QWidget is a videoHost child; use the polished layout's real
   // natural size instead of a pre-style or top-level size hint.
   if(auto layout=pop->layout()){
@@ -1088,7 +1205,7 @@ class Window:public QMainWindow{
    if(wanted.isValid())pop->resize(wanted);
   }
   reveal();auto a=videoHost->mapFromGlobal(anchor);pop->move(qBound(0,a.x()-pop->width()/2,qMax(0,videoHost->width()-pop->width())),qBound(0,qMin(a.y(),videoHost->height()-(bar->isVisible()?bar->height():0))-pop->height()-8,qMax(0,videoHost->height()-pop->height())));
-  inlinePopup=pop;pop->show();pop->raise();if(video)video->blurPopup(pop->geometry());updateSample();armControlsTimeout();
+  popupStack.append(pop);inlinePopup=pop;pop->show();pop->raise();refreshStackBlur();updateSample();armControlsTimeout();
  }
 
  void tracks(QMenu* menu,const QString& type,const char* property){
@@ -1108,7 +1225,7 @@ class Window:public QMainWindow{
   QPushButton* back=nullptr;
   if(menu!=root){
    back=new MenuRow(QIcon::fromTheme("go-previous"),tr("Back"));makeRow(back);layout->addWidget(back);
-   connect(back,&QPushButton::clicked,pop,[=,this]{showMenuPanel(root,anchor,root);});
+   connect(back,&QPushButton::clicked,pop,[this]{closeTopPopup();});
   }
   auto scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
   scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -1135,7 +1252,9 @@ class Window:public QMainWindow{
   const int scrollbar=overflows?scroll->verticalScrollBar()->sizeHint().width():0;
   scroll->setFixedSize(qMin(qMax(120,videoHost->width()-28),qMax(230,natural.width()+scrollbar)),
       qMin(natural.height(),available));
-  root->setParent(pop,Qt::Widget);root->hide();placePopup(pop,anchor);
+  const bool nested=menu!=root;
+  if(!nested){root->setParent(pop,Qt::Widget);root->hide();}
+  placePopup(pop,nested?anchor+QPoint(12,0):anchor,nested);
   if(!choices.isEmpty())choices.first()->setFocus(Qt::PopupFocusReason);
  }
  QMenu* subtitleMenu(){
@@ -1181,7 +1300,7 @@ class Window:public QMainWindow{
    if(row&&row->property("myvidMenuRow").toBool()&&inlinePopup->isAncestorOf(row)){
     const auto key=static_cast<QKeyEvent*>(e);
     const auto code=key->key();
-    if(code==Qt::Key_Escape){closeInline();return true;}
+    if(code==Qt::Key_Escape){closeTopPopup();return true;}
     if(code==Qt::Key_Up||code==Qt::Key_Down||code==Qt::Key_Home||code==Qt::Key_End||code==Qt::Key_Tab||code==Qt::Key_Backtab){
      QList<QPushButton*> enabled;
      for(auto candidate:inlinePopup->findChildren<QPushButton*>())
@@ -1471,7 +1590,7 @@ public:
   time=new QLabel("0:00");time->setObjectName("time");time->setMinimumWidth(40);timeline->addWidget(time);
   seek=new Timeline;timeline->addWidget(seek,1);
   endTime=new QPushButton("0:00");endTime->setObjectName("timeEnd");endTime->setFlat(true);endTime->setCursor(Qt::PointingHandCursor);endTime->setToolTip(tr("Toggle total / remaining time"));connect(endTime,&QPushButton::clicked,this,[this]{remainingTime=!remainingTime;updateTimes(seek->displayedSeconds(),get("duration").toDouble());if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue("remainingTime",remainingTime);});timeline->addWidget(endTime);
-  controls->addLayout(timeline);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};
+  controls->addLayout(timeline);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);refreshStackBlur();});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};
   controlRow=new QHBoxLayout;controlRow->setSpacing(4);controls->addLayout(controlRow);
   leftControls=new QWidget(bar);rightControls=new QWidget(bar);auto left=new QHBoxLayout(leftControls),right=new QHBoxLayout(rightControls);for(auto g:{left,right}){g->setContentsMargins(0,0,0,0);g->setSpacing(3);}
   controlRow->addWidget(leftControls);controlRow->addStretch(1);controlRow->addWidget(rightControls);
@@ -2001,7 +2120,34 @@ public:
     const double actual=get("time-pos").toDouble();finish(restartButton->isHidden()&&get("pause")=="yes"&&actual>=target-.001&&actual-target<.15);}
   });check->start(25);
  }
+ void blurSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(92);return;}
+  changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,step=0,started=qint64{},raw=quint64{},frames=quint64{}]()mutable{
+   auto finish=[&](bool ok){fprintf(stderr,"BLUR_SELFTEST %s step=%d history=%llu\n",ok?"PASS":"FAIL",step,static_cast<unsigned long long>(video?video->effectHistoryUpdates():0));check->stop();QCoreApplication::exit(ok?0:93);};
+   if(elapsed->elapsed()>7000){finish(false);return;}
+   if(step==0){if(!canHideControls()||!video||video->presentedFrames()<20||elapsed->elapsed()<1800)return;
+    // The one-shot artwork sample has already run; test invisible steady
+    // playback rather than classify an explicit artwork request as blur.
+    ambient=false;video->setAmbient(false);controlsHovered=false;hideTimer.stop();bar->hide();positionBar();step=1;started=elapsed->elapsed();return;}
+   if(step==1&&elapsed->elapsed()-started>200){raw=video->effectHistoryUpdates();frames=video->presentedFrames();step=2;started=elapsed->elapsed();return;}
+   if(step==2&&elapsed->elapsed()-started>700){
+    fprintf(stderr,"hidden history %llu -> %llu, frames %llu -> %llu\n",static_cast<unsigned long long>(raw),static_cast<unsigned long long>(video->effectHistoryUpdates()),static_cast<unsigned long long>(frames),static_cast<unsigned long long>(video->presentedFrames()));
+    if(video->effectHistoryUpdates()!=raw||video->presentedFrames()<=frames+3){finish(false);return;}
+    auto lower=new QWidget(videoHost);lower->setAttribute(Qt::WA_DeleteOnClose);auto layout=new QVBoxLayout(lower);for(int i=0;i<6;++i)layout->addWidget(new QLabel(QString("Underlying layer %1").arg(i)));
+    placePopup(lower,controlAnchor(nullptr));auto upper=new QWidget(videoHost);upper->setAttribute(Qt::WA_DeleteOnClose);auto grid=new QVBoxLayout(upper);grid->addWidget(new QLabel("Upper popup"));grid->addWidget(new QPushButton("Apply"));placePopup(upper,controlAnchor(nullptr),true);
+    if(popupStack.size()!=2||!lower->isVisible()||!upper->isVisible()||!lower->geometry().intersects(upper->geometry())){finish(false);return;}
+    auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||!effect->isEnabled()){finish(false);return;}
+    step=3;started=elapsed->elapsed();return;}
+   if(step==3&&elapsed->elapsed()-started>250){
+    auto* lower=popupStack.first().data();auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||effect->builds()==0){finish(false);return;}
+    const auto size=effect->sampleSize();if(size.width()>192||size.height()>128){finish(false);return;}
+    closeTopPopup();if(popupStack.size()!=1||effect->isEnabled()||!effect->sampleSize().isEmpty()){finish(false);return;}
+    closeInline();finish(popupStack.isEmpty());}
+  });check->start(25);
+ }
  void selftest(const QString& file,qint64 processStartedNs){
+  if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_LAYOUT_TEST")){layoutSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_QUEUE_TEST_URL")){queueSelftest(file);return;}

@@ -16,6 +16,8 @@ uniform vec3 yuvOffset;
 uniform vec3 yuvScale;
 uniform vec4 videoRect; // normalized destination x,y,width,height
 uniform vec4 overlayRect;
+uniform vec4 nestedOverlay1,nestedOverlay2,nestedOverlay3;
+uniform int popupCount;
 uniform vec4 tooltipRect;
 uniform vec4 osdRect;
 uniform vec4 stripRect;
@@ -23,7 +25,10 @@ uniform vec2 targetPixels;
 uniform float overlayRadiusPx;
 uniform float outputQuantization;
 uniform vec4 sourceRect;
-uniform int historyPass; // 0 presentation, 1 raw history, 2 half-texel phase grid
+uniform int historyPass; // 0 presentation, 1 raw history, 2 half-texel phase grid, 3 area prefilter
+uniform ivec2 framePixels;
+uniform ivec2 prefilterPixels;
+uniform int prefilterEnabled;
 uniform int backdropPhase;
 uniform int preserveMargins;
 uniform float historyAlpha;
@@ -105,13 +110,44 @@ void main() {
         vec2 p=((gl_FragCoord.xy-0.5)*0.5-1.0)*backdropTexel;
         color=vec4(softRaw(p),1.0);return;
     }
-    if(historyPass==1){
-        vec3 sum=vec3(0);
-        for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
-            vec2 p=clamp(uv+vec2(x,y)*backdropTexel*0.4,vec2(0),vec2(1));
-            sum+=sourceVideo(p);
+    if(historyPass==3){
+        // Exact rectangular area integration with 2x2 bilinear pairs.
+        // Partition integer source pixels, including odd dimensions.
+        ivec2 cell=ivec2(gl_FragCoord.xy);
+        ivec2 lo=cell*framePixels/prefilterPixels;
+        ivec2 hi=(cell+ivec2(1))*framePixels/prefilterPixels;
+        ivec2 span=hi-lo;
+        vec3 acc=vec3(0);
+        for(int y=0;y<span.y;y+=2)for(int x=0;x<span.x;x+=2){
+            ivec2 pairSize=min(ivec2(2),span-ivec2(x,y));
+            vec2 at=(vec2(lo+ivec2(x,y))+.5*vec2(pairSize))/vec2(framePixels);
+            acc+=sourceVideo(at)*float(pairSize.x*pairSize.y);
         }
-        color=vec4(sum/9.0,historyAlpha);return;
+        ivec2 maxBin=(framePixels+prefilterPixels-ivec2(1))/prefilterPixels;
+        float norm=float(maxBin.x*maxBin.y);
+        // Preserve area weights through the second bilinear stage.
+        color=vec4(acc/norm,float(span.x*span.y)/norm);return;
+    }
+    if(historyPass==1){
+        vec3 result=vec3(0);
+        if(prefilterEnabled!=0){
+            vec4 sum=vec4(0);
+            vec2 base=6.0*floor(gl_FragCoord.xy);
+            for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+                vec2 at=(base+vec2(2*x+1,2*y+1))/vec2(prefilterPixels);
+                sum+=texture(backdrop,at);
+            }
+            result=sum.rgb/max(sum.a,0.00001);
+        }else{
+            // Bounded fallback if a half-float source-prefilter cannot
+            // be allocated. Also sufficient for one-shot MPRIS artwork.
+            for(int y=0;y<6;y++)for(int x=0;x<6;x++){
+                vec2 at=clamp(uv+(vec2(x,y)+.5-3.0)*backdropTexel/6.0,vec2(0),vec2(1));
+                result+=sourceVideo(at);
+            }
+            result/=36.0;
+        }
+        color=vec4(result,historyAlpha);return;
     }
     vec2 p=(uv-videoRect.xy)/videoRect.zw;
     vec2 edge=clamp(p,0.0,1.0);
@@ -120,7 +156,11 @@ void main() {
     if(overlayStrength>0.0) {
         coverage=max(max(rectangularCoverage(overlayRect,overlayRadiusPx),
                          rectangularCoverage(tooltipRect,overlayRadiusPx)),
-                     max(rectangularCoverage(stripRect,0.0),rectangularCoverage(osdRect,overlayRadiusPx)))*overlayStrength;
+                     max(rectangularCoverage(stripRect,0.0),rectangularCoverage(osdRect,overlayRadiusPx)));
+        if(popupCount>1)coverage=max(coverage,rectangularCoverage(nestedOverlay1,overlayRadiusPx));
+        if(popupCount>2)coverage=max(coverage,rectangularCoverage(nestedOverlay2,overlayRadiusPx));
+        if(popupCount>3)coverage=max(coverage,rectangularCoverage(nestedOverlay3,overlayRadiusPx));
+        coverage*=overlayStrength;
     }
     // Reuse the same tiny-history blur sample for a margin and an overlay.
     vec3 soft=vec3(0.0);
@@ -131,9 +171,20 @@ void main() {
         c=vec3(0.0);
         if(ambientStrength>0.0){
             vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(0.5),p)),vec2(0.00001));
-            vec2 distance=abs(p-edge)*videoRect.zw/margin;
-            float falloff=1.0-smoothstep(0.0,1.0,max(distance.x,distance.y));
-            c=soft*ambientStrength*falloff*falloff;
+            vec2 delta=abs(p-edge)*videoRect.zw;
+            float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);
+            vec2 dp=delta*targetPixels, mp=margin*targetPixels;
+            float d=max(dp.x,dp.y);
+            float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
+            // Narrow canvas margins clip a visible glow instead of fading
+            // prematurely. Larger margins have a longer, gentle falloff.
+            float floorGain=mix(0.90,0.35,smoothstep(12.0,96.0,extent));
+            c=soft*ambientStrength*mix(1.0,floorGain,smoothstep(0.0,1.0,t));
+            // Match the actual adjusted video edge at the fitted boundary,
+            // not the potentially dark temporal blur. Only a narrow physical
+            // fringe samples the source again, removing the black seam.
+            float feather=clamp(extent*0.35,2.5,12.0);
+            if(d<feather)c=mix(video(edge),c,smoothstep(0.0,feather,d));
         }
         if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
     }
@@ -150,8 +201,10 @@ void main() {
     // half-LSB used for ordinary video: subsequent Qt tint compositing
     // attenuates the underlying signal. Fade into true black, no color noise.
     vec2 pixel=floor(gl_FragCoord.xy);
-    float noise=interleavedNoise(pixel)+interleavedNoise(vec2(pixel.y+71.0,-pixel.x+37.0))-1.0;
-    float amplitude=max(inside?0.75:2.0,coverage*3.0);
+    // Match MyWM's stationary, scalar interleaved gradient dither.
+    // Precompensate the .42 video contribution through the theme frost tint.
+    float noise=interleavedNoise(pixel)-0.5;
+    float amplitude=mix(inside?0.75:1.5,1.5/0.42,coverage);
     float q=max(outputQuantization,1.0/1023.0);
     float blackGate=smoothstep(0.0,4.0*q,max(max(c.r,c.g),c.b));
     color=vec4(clamp(c+noise*amplitude*q*blackGate,0.0,1.0),1.0);
