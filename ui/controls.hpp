@@ -4,19 +4,23 @@
 #include <QPainterPath>
 #include <functional>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 
 inline void paintTransportHover(QPainter& p,const QWidget* widget,bool down,bool focused=false){
  if(widget->underMouse()||down){auto tint=widget->palette().color(QPalette::Highlight);tint.setAlpha(down?95:56);p.setPen(Qt::NoPen);p.setBrush(tint);p.drawRoundedRect(widget->rect().adjusted(1,1,-1,-1),6,6);}
  if(focused){p.setPen(QPen(widget->palette().color(QPalette::Mid),1));p.setBrush(Qt::NoBrush);p.drawRoundedRect(QRectF(widget->rect()).adjusted(1.5,1.5,-1.5,-1.5),6,6);}
 }
 class TransportTextButton final:public QPushButton {
+ Qt::Alignment textAlignment=Qt::AlignCenter;
 public:
  explicit TransportTextButton(const QString& text,QWidget* parent=nullptr):QPushButton(text,parent){setFlat(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::StrongFocus);setAutoDefault(false);}
+ void setTextAlignment(Qt::Alignment alignment){if(textAlignment!=alignment){textAlignment=alignment;update();}}
 protected:
  void paintEvent(QPaintEvent*)override{
   QPainter p(this);p.setRenderHint(QPainter::Antialiasing);paintTransportHover(p,this,isDown(),hasFocus());
   p.setPen(palette().color(isEnabled()?QPalette::Active:QPalette::Disabled,QPalette::WindowText));p.setFont(font());
-  p.drawText(rect().adjusted(6,0,-6,0),Qt::AlignCenter|Qt::TextHideMnemonic,text());
+  p.drawText(rect().adjusted(6,0,-6,0),int(textAlignment)|Qt::TextHideMnemonic,text());
  }
 };
 
@@ -55,6 +59,88 @@ protected:
  }
 };
 
+// A source's clocks share one format and one width, independent of the
+// displayed digits or total/remaining toggle. Only format class, font/DPI
+// or a changed source/rate can change geometry.
+struct TimelineClockFormat {
+ bool hours=false,millis=false;
+ int leading=1;
+ bool operator==(const TimelineClockFormat& other)const{return hours==other.hours&&millis==other.millis&&leading==other.leading;}
+ bool operator!=(const TimelineClockFormat& other)const{return !(*this==other);}
+ static qint64 units(double seconds,bool ms){
+  if(!std::isfinite(seconds)||seconds<=0)return 0;
+  // Keep malformed extreme durations convertible without overflowing
+  // integer arithmetic or the bounded print buffer.
+  const long double scaled=static_cast<long double>(seconds)*(ms?1000.L:1.L);
+  const long double limit=static_cast<long double>(std::numeric_limits<qint64>::max()/4);
+  return qint64(std::min(limit,ms?std::round(scaled):std::floor(scaled)));
+ }
+ static int digits(qint64 n){int width=1;while(n>=10){n/=10;++width;}return width;}
+ // Same lower playback limit as the Rust control model (0.3×).
+ // Reserving this per-source avoids a geometry change on speed or mode.
+ static TimelineClockFormat forSource(double duration,double unknownPosition=0){
+  const double known=std::isfinite(duration)&&duration>0?duration:0.;
+  const double slowest=.3;
+  const double remaining=known/slowest;
+  const double bound=known>0?(std::isfinite(remaining)?remaining:std::numeric_limits<double>::max()):std::max(0.,unknownPosition);
+  TimelineClockFormat f;f.millis=known>0&&known<60.;
+  const auto n=units(bound,f.millis)/(f.millis?1000:1);
+  f.hours=n>=3600;
+  f.leading=std::max(f.hours?2:1,digits(f.hours?n/3600:n/60));
+  return f;
+ }
+ QString text(double seconds,bool forceMillis=false)const{
+  const bool ms=millis||forceMillis;const auto raw=units(seconds,ms);
+  const qint64 n=raw/(ms?1000:1);
+  const auto h=hours||n>=3600;
+  const auto first=h?n/3600:n/60;
+  const int lead=std::max(h?2:1,std::max(leading,digits(first)));
+  char text[64];int count=0;
+  if(h)count=std::snprintf(text,sizeof(text),"%0*lld:%02lld:%02lld",lead,(long long)first,(long long)(n/60%60),(long long)(n%60));
+  else count=std::snprintf(text,sizeof(text),"%0*lld:%02lld",lead,(long long)first,(long long)(n%60));
+  if(ms)count+=std::snprintf(text+count,sizeof(text)-size_t(count),".%03lld",(long long)(raw%1000));
+  return QString::fromLatin1(text,count);
+ }
+ int width(const QFont& font,const QPaintDevice* device=nullptr)const{
+  // Reserve the sign for *both* clocks; neither toggle nor per-digit
+  // glyph advance can move the slider. 6px text padding on each side.
+  QString pattern=QStringLiteral("−")+QString(leading,QChar('8'))+QStringLiteral(":88");
+  if(hours)pattern+=QStringLiteral(":88");
+  if(millis)pattern+=QStringLiteral(".888");
+  const QFontMetricsF metrics(font,device);
+  return qCeil(std::max(metrics.horizontalAdvance(pattern),metrics.boundingRect(pattern).width()))+12;
+ }
+};
+inline QFont timelineClockFont(const QFont& base){
+ auto mono=QFontDatabase::systemFont(QFontDatabase::FixedFont);
+ mono.setStyleHint(QFont::Monospace);mono.setFixedPitch(true);mono.setWeight(base.weight());
+ if(base.pointSizeF()>0)mono.setPointSizeF(base.pointSizeF());else if(base.pixelSize()>0)mono.setPixelSize(base.pixelSize());
+ return mono;
+}
+
+// The same centers define visual cache/played intervals, pointer hit
+// testing and the animation's physical travel. A tiny widget remains
+// finite; RTL and inverted appearance reverse all three together.
+struct TimelineTrack {
+ qreal left=0,span=0;
+ bool reversed=false;
+ explicit TimelineTrack(qreal width,bool reverse=false):reversed(reverse){
+  width=std::max(qreal(0),width);left=std::min(qreal(7),width/2);span=width-2*left;
+ }
+ qreal x(qreal fraction)const{
+  const qreal n=std::isfinite(fraction)?qBound(qreal(0),fraction,qreal(1)):0.;
+  return left+span*(reversed?1.-n:n);
+ }
+ qreal fraction(qreal point)const{
+  if(span<=0||!std::isfinite(point))return 0.;
+  const qreal n=qBound(qreal(0),(point-left)/span,qreal(1));
+  return reversed?1.-n:n;
+ }
+ QRectF between(qreal from,qreal to,qreal y,qreal height)const{
+  const qreal a=x(from),b=x(to);return QRectF(std::min(a,b),y,std::abs(b-a),height);
+ }
+};
+
 // Stable GUI-thread ABI; model stays Rust-owned, Qt owns only view resources.
 struct TimelineSample { int32_t tick;uint8_t changed,running,reserved[2]; };
 struct TimelineView { double duration,position;int32_t interval,reserved; };
@@ -78,7 +164,8 @@ class Timeline final : public QSlider {
  QTimer animation;
  QVector<QPair<double,double>> cacheRanges;
  uint64_t now()const{return uint64_t(clock.nsecsElapsed());}
- TimelineView view(bool animation=false)const{return my_ui_timeline_view(model,now(),animation?qMax(0,width()-14)*devicePixelRatioF():0.,!animation||!isVisible()||isSliderDown()||previewing);}
+ TimelineTrack track()const{return TimelineTrack(width(),(layoutDirection()==Qt::RightToLeft)!=invertedAppearance());}
+ TimelineView view(bool animation=false)const{return my_ui_timeline_view(model,now(),animation?track().span*devicePixelRatioF():0.,!animation||!isVisible()||isSliderDown()||previewing);}
  void refreshAnimation(){
   if(!presentationEnabled){animation.stop();return;}
   const auto interval=view(true).interval;
@@ -116,7 +203,7 @@ public:
  void setPreviewing(bool value){if(previewing==value)return;previewing=value;setAccessibleDescription(value?QString("Scrub preview; release to seek"):QString());refreshAnimation();update();}
  void setCacheHint(const QString& hint){if(cacheHint!=hint)cacheHint=hint;}
 protected:
- int at(qreal x)const{return my_ui_timeline_slider(model,double((x-7.0)/qMax(1,width()-14)),1);}
+ int at(qreal x)const{return my_ui_timeline_slider(model,double(track().fraction(x)),1);}
  void showEvent(QShowEvent* e)override{QSlider::showEvent(e);refreshAnimation();}
  void hideEvent(QHideEvent* e)override{animation.stop();QSlider::hideEvent(e);}
  void resizeEvent(QResizeEvent* e)override{QSlider::resizeEvent(e);refreshAnimation();}
@@ -124,7 +211,7 @@ protected:
  void mouseMoveEvent(QMouseEvent* e)override{
   const int tick=at(e->position().x());if(isSliderDown())setSliderPosition(tick);QString note;
   const double seconds=secondsForSlider(tick),duration=view().duration;
-  if(duration>0){const qint64 ms=qRound64(seconds*1000.0);note=ms>=3600000?QString("%1:%2:%3.%4").arg(ms/3600000).arg(ms/60000%60,2,10,QChar('0')).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0')):QString("%1:%2.%3").arg(ms/60000).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0'));}
+  if(duration>0)note=TimelineClockFormat::forSource(duration).text(seconds,true);
   QString state=cacheHint;
   if(duration>0&&!cacheRanges.isEmpty()){
    const bool retained=std::any_of(cacheRanges.begin(),cacheRanges.end(),[seconds](const auto& range){return std::isfinite(range.first)&&std::isfinite(range.second)&&range.first<=seconds&&seconds<=range.second;});
@@ -143,12 +230,25 @@ protected:
  void paintEvent(QPaintEvent*)override{
   QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);
   const auto state=view();const auto duration=state.duration;
-  const qreal w=qMax(1,width()-14),y=height()/2.0;auto x=[&](double seconds){return 7+w*(duration>0&&std::isfinite(seconds)?qBound(0.,seconds,duration)/duration:0.0);};
-  p.setBrush(palette().color(QPalette::Mid));p.drawRoundedRect(QRectF(7,y-2,w,4),2,2);
-  const auto center=QPointF(x(isSliderDown()?secondsForSlider(sliderPosition()):state.position),y);
-  p.setBrush(palette().color(QPalette::Highlight));p.drawRoundedRect(QRectF(7,y-2,center.x()-7,4),2,2);
-  auto retained=palette().color(QPalette::WindowText);retained.setAlpha(staleRanges?50:estimatedRanges?100:200);p.setBrush(retained);
-  for(const auto& range:cacheRanges){if(!std::isfinite(range.first)||!std::isfinite(range.second)||range.second<=range.first)continue;const qreal a=x(range.first),b=x(range.second);if(b>a)p.drawRoundedRect(QRectF(a,y+3,b-a,3),1.5,1.5);}
+  const auto geometry=track();const qreal y=height()/2.0;
+  auto fraction=[&](double seconds){return duration>0&&std::isfinite(seconds)?qBound(0.,seconds,duration)/duration:0.;};
+  const auto played=fraction(isSliderDown()?secondsForSlider(sliderPosition()):state.position);
+  const auto center=QPointF(geometry.x(played),y);
+  const QRectF groove=geometry.between(0.,1.,y-2,4);
+  if(!groove.isEmpty()){
+   QPainterPath shape;shape.addRoundedRect(groove,2,2);
+   p.fillPath(shape,palette().color(QPalette::Mid));
+   p.save();p.setClipPath(shape);
+   p.fillRect(geometry.between(0.,played,y-2,4),palette().color(QPalette::Highlight));
+   // Retain the played/unplayed color distinction beneath cache.
+   auto retained=palette().color(QPalette::WindowText);retained.setAlpha(staleRanges?40:estimatedRanges?80:125);
+   for(const auto& range:cacheRanges){
+    if(!std::isfinite(range.first)||!std::isfinite(range.second)||range.second<=range.first)continue;
+    const auto area=geometry.between(fraction(range.first),fraction(range.second),y-2,4);
+    if(!area.isEmpty())p.fillRect(area,retained);
+   }
+   p.restore();
+  }
   p.setBrush(palette().color(QPalette::Highlight));
   if(previewing){p.setPen(QPen(palette().color(QPalette::Highlight),2));p.setBrush(palette().color(QPalette::Window));p.drawEllipse(center,5,5);}
   else{const auto radius=underMouse()||isSliderDown()?6:4;p.drawEllipse(center,radius,radius);}

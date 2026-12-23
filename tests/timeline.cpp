@@ -29,12 +29,15 @@ int main(int argc,char**argv){
  QApplication::sendEvent(&t,&release);assert(std::abs(released-1.25)<1e-9);
  // The cache has independent painting even behind the played-through area.
  t.setPositionSeconds(5.0);
- auto render=[&]{QImage img(t.size(),QImage::Format_ARGB32_Premultiplied);img.fill(Qt::transparent);t.render(&img);return img;};
+ auto render=[&]{const auto dpr=t.devicePixelRatioF();QImage img(QSize(qCeil(t.width()*dpr),qCeil(t.height()*dpr)),QImage::Format_ARGB32_Premultiplied);img.setDevicePixelRatio(dpr);img.fill(Qt::transparent);t.render(&img);return img;};
+ auto pixel=[](const QImage& img,int x,int y){return img.pixel(qFloor((x+.5)*img.devicePixelRatio()),qFloor((y+.5)*img.devicePixelRatio()));};
  QImage blank=render();t.setCacheWindow(1.25,4.75);QImage retained=render();
- assert(blank.pixel(167,15)!=retained.pixel(167,15));assert(blank.pixel(567,15)==retained.pixel(567,15));
+ assert(pixel(blank,167,10)!=pixel(retained,167,10));assert(pixel(blank,567,10)==pixel(retained,567,10));
+ // Cache occupies the exact track, never a second strip below.
+ assert(pixel(blank,167,15)==pixel(retained,167,15));
  t.setCacheWindow(7.0,8.0);QImage moved=render();
- assert(moved.pixel(167,15)==blank.pixel(167,15));
- assert(moved.pixel(607,15)!=blank.pixel(607,15));
+ assert(pixel(moved,167,10)==pixel(blank,167,10));
+ assert(pixel(moved,607,10)!=pixel(blank,607,10));assert(pixel(moved,607,15)==pixel(blank,607,15));
  t.setCacheWindow(0,0);QImage cleared=render();assert(cleared==blank);
  // Hover reports only a precise time and a useful, qualified cache state.
  QString hover;t.hint=[&](QWidget*,QPoint,const QString& text){hover=text;};
@@ -43,10 +46,47 @@ int main(int argc,char**argv){
  move(6.0);assert(hover=="0:06.000\nOutside estimated cache");t.setCacheHint("Reconnecting…");move(6.0);assert(hover=="0:06.000\nReconnecting…");
  t.setCacheWindow(1.25,4.75,true,false);auto fresh=render();
  t.setCacheWindow(1.25,4.75,true,true);t.setCacheHint("Cache sample delayed");auto stale=render();
- assert(fresh.pixel(167,15)!=stale.pixel(167,15));move(2.0);assert(hover=="0:02.000\nCache sample delayed");
+ assert(pixel(fresh,167,10)!=pixel(stale,167,10));move(2.0);assert(hover=="0:02.000\nCache sample delayed");
  t.setCacheWindow(0,10,false,false);t.setCacheHint("RAM cache");move(2.0);assert(hover=="0:02.000\nCached");
  t.setCacheWindow(0,0);t.setCacheHint({});move(2.0);assert(hover=="0:02.000");
  t.setPlaybackSample(4.0,true,1);std::this_thread::sleep_for(300ms);
  assert(t.displayedSeconds()<=4.251); // no phantom advancement on stale sample
+ // One transform also handles narrow tracks and reversed layout.
+ for(int width:{1,14,15,31,214,814})for(bool reverse:{false,true}){
+  const TimelineTrack g(width,reverse);assert(g.span>=0&&g.x(0)>=0&&g.x(1)<=width);
+  if(g.span>0)for(double f:{0.,.125,.5,.875,1.})assert(std::abs(g.fraction(g.x(f))-f)<1e-9);
+ }
+ t.setPositionSeconds(5.);t.resize(214,20);t.setLayoutDirection(Qt::RightToLeft);
+ const auto rtlBlank=render();t.setCacheWindow(2.,4.,false,false);const auto rtlCache=render();
+ assert(pixel(rtlBlank,147,10)!=pixel(rtlCache,147,10)); // time 3s
+ assert(pixel(rtlBlank,67,10)==pixel(rtlCache,67,10)); // time 7s
+ assert(pixel(rtlBlank,147,15)==pixel(rtlCache,147,15));
+ t.setCacheHint("RAM cache");
+ QPointF rtlPoint(167,10);QMouseEvent rtlMove(QEvent::MouseMove,rtlPoint,rtlPoint,Qt::NoButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(&t,&rtlMove);
+ assert(hover=="0:02.000\nCached");
+ QMouseEvent rtlPress(QEvent::MouseButtonPress,rtlPoint,rtlPoint,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&t,&rtlPress);
+ QMouseEvent rtlRelease(QEvent::MouseButtonRelease,rtlPoint,rtlPoint,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(&t,&rtlRelease);
+ assert(std::abs(released-2.)<1e-9);
+ t.setInvertedAppearance(true);QPointF ltrPoint(47,10);QMouseEvent invertPress(QEvent::MouseButtonPress,ltrPoint,ltrPoint,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&t,&invertPress);
+ QMouseEvent invertRelease(QEvent::MouseButtonRelease,ltrPoint,ltrPoint,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(&t,&invertRelease);
+ assert(std::abs(released-2.)<1e-9);
+ // Equal clock boxes reserve the longest possible signed display at
+ // 0.3× for the entire source, so no digit/mode/speed change can resize.
+ const auto mono=timelineClockFont(app.font());const QFontMetricsF fm(mono);
+ assert(std::abs(fm.horizontalAdvance("1111")-fm.horizontalAdvance("8888"))<.01);
+ const auto shortFmt=TimelineClockFormat::forSource(10);
+ assert(shortFmt.text(1.)=="0:01.000"&&shortFmt.text(2.)=="0:02.000");
+ const auto minuteFmt=TimelineClockFormat::forSource(120);
+ assert(minuteFmt.text(59.)=="0:59"&&minuteFmt.text(60.)=="1:00");
+ const auto hourFmt=TimelineClockFormat::forSource(7261);
+ assert(hourFmt.text(3599.)=="00:59:59"&&hourFmt.text(3600.)=="01:00:00");
+ assert(TimelineClockFormat::forSource(1800).hours); // slow remaining can exceed one hour
+ for(double duration:{10.,120.,900.,1800.,7261.,360000.}){
+  const auto f=TimelineClockFormat::forSource(duration);const int width=f.width(mono);
+  for(double rate:{.3,.5,1.,2.,4.})for(double at:{0.,1.,duration/2,duration}){
+   const auto right=QStringLiteral("−")+f.text((duration-at)/rate);
+   assert(fm.horizontalAdvance(right)+12<=width+.01);
+  }
+ }
  return 0;
 }

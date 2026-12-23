@@ -1397,10 +1397,30 @@ class Window:public QMainWindow{
   if(video)video->stackLayout(bounds,needed);
  }
  void showOsd(const QString& message){if(!visualExposed||!osdLabel||message.isEmpty()||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||get("path").isEmpty())return;osdLabel->setText(message.left(180));osdLabel->show();placeOsd();osdTimer.start(1500);}
+ TimelineClockFormat clockFormat;
+ QFont clockBaseFont;
+ bool clockLayoutReady=false;
+ int clockDpiX=0,clockDpiY=0;
+ qreal clockDpr=0;
  void updateTimes(double at,double duration){
+  if(std::isfinite(duration)&&duration>0&&std::isfinite(at))at=qBound(0.,at,duration);
   const auto t=presentationModel.times(at,duration,controlModel.speed());
-  if(t.dirty&1)time->setText(timelineStamp(t.left,duration));
-  if(t.dirty&2){auto label=timelineStamp(t.right,duration);endTime->setText(t.negative?QStringLiteral("−")+label:label);}
+  const auto format=TimelineClockFormat::forSource(duration,at);
+  const bool formatChanged=!clockLayoutReady||format!=clockFormat;
+  const auto base=bar->font();const auto dpr=time->devicePixelRatioF();
+  const int dx=time->logicalDpiX(),dy=time->logicalDpiY();
+  const bool fontChanged=!clockLayoutReady||clockBaseFont!=base||clockDpiX!=dx||clockDpiY!=dy||clockDpr!=dpr;
+  if(formatChanged||fontChanged){
+   clockFormat=format;clockBaseFont=base;clockDpiX=dx;clockDpiY=dy;clockDpr=dpr;clockLayoutReady=true;
+   const auto fixed=timelineClockFont(base);
+   if(time->font()!=fixed)time->setFont(fixed);
+   if(endTime->font()!=fixed)endTime->setFont(fixed);
+   const int width=format.width(fixed,time);
+   if(time->minimumWidth()!=width||time->maximumWidth()!=width)time->setFixedWidth(width);
+   if(endTime->minimumWidth()!=width||endTime->maximumWidth()!=width)endTime->setFixedWidth(width);
+  }
+  if(formatChanged||(t.dirty&1))time->setText(clockFormat.text(t.left));
+  if(formatChanged||(t.dirty&2)){auto label=clockFormat.text(t.right);endTime->setText(t.negative?QStringLiteral("−")+label:label);}
  }
  void updateTitle(){
   if(!controlRow||!metaRow||!rightGroup||!extraRow)return;
@@ -1703,6 +1723,7 @@ class Window:public QMainWindow{
  void changeEvent(QEvent* e)override{
   QMainWindow::changeEvent(e);
   if(e->type()==QEvent::LanguageChange)lastCacheKind=-1;
+  if(e->type()==QEvent::ApplicationFontChange||e->type()==QEvent::FontChange||e->type()==QEvent::StyleChange)clockLayoutReady=false;
   if(e->type()==QEvent::WindowStateChange){syncExposure();if(fullButton)fullButton->icon(isFullScreen()?"restore":"full");QTimer::singleShot(0,this,[this]{positionBar();});}
  }
  bool canHideControls(){
@@ -2347,10 +2368,10 @@ public:
   osdLayout->addWidget(statusRow);osdLabel=new QLabel(osdHost);osdLabel->setTextFormat(Qt::PlainText);osdLabel->setAlignment(Qt::AlignCenter);osdLabel->setWordWrap(true);osdLabel->hide();osdLayout->addWidget(osdLabel);osdHost->hide();
   controls->addWidget(metaHost);
   auto timeline=new QHBoxLayout;timeline->setSpacing(6);
-  time=new QLabel("0:00");time->setObjectName("time");time->setMinimumWidth(40);timeline->addWidget(time);
+  time=new QLabel("0:00");time->setObjectName("time");time->setAlignment(Qt::AlignRight|Qt::AlignVCenter);time->setContentsMargins(6,0,6,0);time->setTextFormat(Qt::PlainText);timeline->addWidget(time);
   seek=new Timeline;timeline->addWidget(seek,1);
-  endTime=new TransportTextButton("0:00");endTime->setObjectName("timeEnd");endTime->setFlat(true);endTime->setCursor(Qt::PointingHandCursor);endTime->setToolTip(tr("Toggle total / remaining time"));connect(endTime,&QPushButton::clicked,this,[this]{presentationModel.setRemaining(!presentationModel.remaining());updateTimes(seek->displayedSeconds(),get("duration").toDouble());if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue("remainingTime",presentationModel.remaining());});timeline->addWidget(endTime);
-  controls->addLayout(timeline);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);refreshStackBlur();});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};
+  auto* clockEnd=new TransportTextButton("0:00");clockEnd->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);endTime=clockEnd;endTime->setObjectName("timeEnd");endTime->setFlat(true);endTime->setCursor(Qt::PointingHandCursor);endTime->setToolTip(tr("Toggle total / remaining time"));connect(endTime,&QPushButton::clicked,this,[this]{presentationModel.setRemaining(!presentationModel.remaining());updateTimes(seek->displayedSeconds(),get("duration").toDouble());if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue("remainingTime",presentationModel.remaining());});timeline->addWidget(endTime);
+  updateTimes(0.,0.);controls->addLayout(timeline);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);refreshStackBlur();});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};
   controlRow=new QHBoxLayout;controlRow->setSpacing(4);controls->addLayout(controlRow);
   leftControls=new QWidget(bar);rightControls=new QWidget(bar);audioControls=new QWidget(rightControls);auxControls=new QWidget(rightControls);extraHost=new QWidget(bar);
   auto left=new QHBoxLayout(leftControls);auto audio=new QHBoxLayout(audioControls);auto aux=new QHBoxLayout(auxControls);rightGroup=new QHBoxLayout(rightControls);extraRow=new QHBoxLayout(extraHost);
@@ -3149,6 +3170,25 @@ public:
     if(time->text()!="0:30"||endTime->text()!="2:00"){finish(false);return;}
     endTime->click();updateTimes(30,120);
     if(endTime->text()!=QStringLiteral("−0:45")){finish(false);return;}
+    // The actual player row must retain both equal clock widths and the
+    // seek geometry across digits, total/remaining mode and playback rate.
+    auto stableGeometry=[this]{if(bar->layout())bar->layout()->activate();return seek->geometry();};
+    const auto equalClocks=[this]{return time->width()==endTime->width()&&time->font()==endTime->font()&&
+      QFontMetricsF(time->font()).horizontalAdvance("1111")==QFontMetricsF(time->font()).horizontalAdvance("8888");};
+    updateTimes(1,120);const auto shortGeometry=stableGeometry();const int shortWidth=time->width();
+    for(double at:{2.,9.,10.,59.,60.,119.}){
+     updateTimes(at,120);if(!equalClocks()||time->width()!=shortWidth||stableGeometry()!=shortGeometry){finish(false);return;}
+    }
+    endTime->click();updateTimes(30,120);if(endTime->text()!="2:00"||stableGeometry()!=shortGeometry){finish(false);return;}
+    endTime->click();setSpeed(3);updateTimes(30,120);
+    if(endTime->text()!=QStringLiteral("−5:00")||time->width()!=shortWidth||stableGeometry()!=shortGeometry){finish(false);return;}
+    setSpeed(20);presentationModel.setRemaining(false);updateTimes(3599,7261);
+    const auto longGeometry=stableGeometry();const int longWidth=time->width();
+    if(time->text()!="00:59:59"||endTime->text()!="02:01:01"||!equalClocks()){finish(false);return;}
+    updateTimes(3600,7261);if(time->text()!="01:00:00"||stableGeometry()!=longGeometry){finish(false);return;}
+    endTime->click();updateTimes(3600,7261);
+    if(endTime->text()!=QStringLiteral("−00:30:30")||time->width()!=longWidth||stableGeometry()!=longGeometry){finish(false);return;}
+    updateTimes(30,120); // retain the pre-existing fixture's speed/mode
     titleLabel->click();if(!inlinePopup||!inlinePopup->findChild<QLabel*>()){finish(false);return;}closeInline();
     auto click=[&](QWidget* button,QPoint at){
      for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
@@ -3551,7 +3591,6 @@ QPushButton#mediaTitle{font-weight:600;text-align:center}
 QPushButton#mediaTitle:hover,QPushButton#mediaTitle:pressed,QPushButton#mediaTitle:default,QPushButton#speedControl:hover,QPushButton#speedControl:pressed,QPushButton#speedControl:default,QPushButton#timeEnd:hover,QPushButton#timeEnd:pressed,QPushButton#timeEnd:default{background:transparent;color:palette(window-text)}
 QPushButton#mediaTitle:focus,QPushButton#speedControl:focus,QPushButton#timeEnd:focus{border:1px solid palette(mid)}
 QLabel#status,QLabel#time{color:palette(window-text)}
-QLabel#time{padding-left:8px}
 QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:5px;padding:7px 12px}
 QPushButton:hover{background:palette(midlight)} QPushButton:pressed,QPushButton:default{background:palette(highlight);color:palette(highlighted-text)}
 QLineEdit,QPlainTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:5px;padding:6px;selection-background-color:palette(highlight)}
