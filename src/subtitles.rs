@@ -2,6 +2,7 @@
 //! documented service VLC Android uses; no VLC credentials or code reused.
 use crate::{
     cache_root,
+    subtitle_config::Profile,
     transport::{bounded_http, HttpResponse},
 };
 use serde_json::{json, Value};
@@ -39,6 +40,15 @@ impl Default for Auth {
 static AUTH: OnceLock<Mutex<Auth>> = OnceLock::new();
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DOWNLOAD: Mutex<()> = Mutex::new(());
+fn profile() -> &'static Profile {
+    static PROFILE: OnceLock<Profile> = OnceLock::new();
+    PROFILE.get_or_init(|| {
+        #[cfg(test)]
+        { Profile::default() }
+        #[cfg(not(test))]
+        { crate::subtitle_config::load() }
+    })
+}
 fn auth() -> &'static Mutex<Auth> {
     AUTH.get_or_init(|| {
         Mutex::new(Auth {
@@ -46,9 +56,7 @@ fn auth() -> &'static Mutex<Auth> {
                 .ok()
                 .filter(|k| !k.is_empty())
                 .unwrap_or_else(|| {
-                    option_env!("MYVID_OPENSUBTITLES_API_KEY")
-                        .unwrap_or("")
-                        .to_owned()
+                    profile().key.clone()
                 }),
             token: std::env::var("OPENSUBTITLES_TOKEN").unwrap_or_default(),
             host: MAIN,
@@ -56,8 +64,11 @@ fn auth() -> &'static Mutex<Auth> {
     })
 }
 fn headers(a: &Auth, post: bool) -> Result<Vec<String>, String> {
+    headers_with(a, post, profile())
+}
+fn headers_with(a: &Auth, post: bool, p: &Profile) -> Result<Vec<String>, String> {
     if a.key.is_empty() {
-        return Err("MyVid needs a registered OpenSubtitles application key. Set OPENSUBTITLES_API_KEY or configure the application key in Account.".into());
+        return Err("MyVid needs a registered OpenSubtitles application key. Import your private subtitle configuration, set OPENSUBTITLES_API_KEY or configure an application key. A user account is not required.".into());
     }
     for token in [&a.key, &a.token] {
         if token.len() > 8192 || token.bytes().any(|b| b <= 32 || b == 127) {
@@ -66,14 +77,14 @@ fn headers(a: &Auth, post: bool) -> Result<Vec<String>, String> {
     }
     let mut h = vec![
         format!("Api-Key: {}", a.key),
-        format!("User-Agent: MyVid v{}", env!("CARGO_PKG_VERSION")),
-        "Accept: application/json".into(),
+        format!("User-Agent: {}", p.user_agent),
+        format!("Accept: {}", p.accept),
     ];
     if !a.token.is_empty() {
-        h.push(format!("Authorization: Bearer {}", a.token));
+        h.push(format!("Authorization: {} {}", p.authorization_prefix.trim(), a.token));
     }
     if post {
-        h.push("Content-Type: application/json".into());
+        h.push(format!("Content-Type: {}", p.content_type));
     }
     Ok(h)
 }
@@ -191,6 +202,11 @@ fn api(
                     429 => "OpenSubtitles request limit reached; try again later".into(),
                     n => format!("OpenSubtitles HTTP {n}"),
                 });
+            // Do not surface credentials if a server quotes a rejected header.
+            let mut message = message;
+            for secret in [&a.key, &a.token] {
+                if !secret.is_empty() { message = message.replace(secret, "[redacted]"); }
+            }
             return Err(message.chars().take(300).collect());
         }
         return v.map_err(|_| "Invalid OpenSubtitles JSON response".into());
@@ -587,7 +603,7 @@ fn download_with(
         .to_owned();
     let ext = subtitle_ext(value["file_name"].as_str().unwrap_or("subtitle.srt"))
         .ok_or("Unsupported subtitle format")?;
-    let h = vec![format!("User-Agent: MyVid v{}", env!("CARGO_PKG_VERSION"))];
+    let h = vec![format!("User-Agent: {}", profile().user_agent)];
     let mut data = None;
     for _ in 0..4 {
         if !provider_download(&url) {
@@ -764,6 +780,20 @@ mod tests {
         server.join().unwrap();
     }
     #[test]
+    fn registered_application_search_and_download_need_no_account() {
+        let profile = Profile { key: "fixture-key".into(), user_agent: "Fixture v2".into(), accept: "application/json".into(), content_type: "application/json".into(), authorization_prefix: "Bearer ".into() };
+        let a = Auth { key: profile.key.clone(), ..Default::default() };
+        let h = headers_with(&a, false, &profile).unwrap();
+        assert_eq!(h, ["Api-Key: fixture-key", "User-Agent: Fixture v2", "Accept: application/json"]);
+        let h = headers_with(&a, true, &profile).unwrap();
+        assert_eq!(h.last().unwrap(), "Content-Type: application/json");
+        assert!(!h.iter().any(|h| h.starts_with("Authorization:")));
+        let mut a = a;
+        a.token = "fixture-token".into();
+        let h = headers_with(&a, true, &profile).unwrap();
+        assert!(h.iter().any(|h| h == "Authorization: Bearer fixture-token"));
+    }
+    #[test]
     fn hash_and_canonical_search() {
         let root = test_root(); // local owned test path
         std::fs::create_dir_all(&root).unwrap();
@@ -777,13 +807,14 @@ mod tests {
         let mut mock = |url: &str, h: &[String], _: Option<&[u8]>, _: usize| {
             seen.push(url.to_string());
             assert!(h.iter().any(|h| h == "Api-Key: example-key"));
+            assert!(!h.iter().any(|h| h.starts_with("Authorization:")));
             Ok(reply(
                 200,
                 json!({"data":[{"attributes":{"moviehash_match":false,"download_count":100}},{"attributes":{"moviehash_match":true,"download_count":1}}]}),
             ))
         };
         let v = search_with(
-            &auth_test(),
+            &Auth { key: "example-key".into(), ..Default::default() },
             p.to_str().unwrap(),
             "",
             "",
@@ -849,6 +880,8 @@ mod tests {
         let mut mock = |url: &str, h: &[String], post: Option<&[u8]>, limit: usize| {
             calls += 1;
             if url.contains("/api/v1/download") {
+                assert!(h.iter().any(|h| h == "Api-Key: example-key"));
+                assert!(!h.iter().any(|h| h.starts_with("Authorization:")));
                 assert_eq!(
                     serde_json::from_slice::<Value>(post.unwrap()).unwrap()["file_id"],
                     42
@@ -872,9 +905,9 @@ mod tests {
                 })
             }
         };
-        let p = download_with(&auth_test(), 42, &root, &mut mock).unwrap();
+        let p = download_with(&Auth {key:"example-key".into(), ..Default::default()}, 42, &root, &mut mock).unwrap();
         assert_eq!(
-            download_with(&auth_test(), 42, &root, &mut mock).unwrap(),
+            download_with(&Auth {key:"example-key".into(), ..Default::default()}, 42, &root, &mut mock).unwrap(),
             p
         );
         assert_eq!(calls, 2);

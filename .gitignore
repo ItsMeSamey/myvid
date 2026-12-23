@@ -3,3 +3,6 @@
 /.tmp/
 
 __pycache__/
+
+# Private local source; never publish credentials.
+/src/subtitles_credentials.rs

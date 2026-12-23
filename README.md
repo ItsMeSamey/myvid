@@ -21,13 +21,26 @@ matches. Search supports language codes, season/episode, hearing-impaired-only
 results and pagination. Downloads are bounded, validated, cached atomically,
 and selected only if the original playback generation is still current.
 
-OpenSubtitles requires a registered MyVid application API key. Set
-`OPENSUBTITLES_API_KEY` in your environment or configure the application key
-in the Account dialog. A username/password is optional; login credentials
-and tokens stay in memory. Distributors can supply their own registered
-application key at build time via `MYVID_OPENSUBTITLES_API_KEY`. No VLC key is
-bundled or reused. The [provider's REST documentation](https://ai.opensubtitles.com/api-docs)
-explains limits and authentication.
+OpenSubtitles requires a registered application API key, but ordinary search
+and limited anonymous download do **not** require an account login. MyVid
+can use local private credentials without building secrets into its executable:
+
+```sh
+# Use the existing private Rust constants file; never commit this file.
+MYVID_SUBTITLE_CREDENTIALS_PATH=/absolute/path/to/subtitles_credentials.rs \
+  scripts/import-subtitle-credentials.sh
+```
+
+The importer references only `API_KEY`, `USER_AGENT`, `ACCEPT`,
+`CONTENT_TYPE` and `AUTHORIZATION_PREFIX`. It compiles privately into a
+temporary executable and writes a mode-0600 per-user configuration in
+`$XDG_CONFIG_HOME/myvid/subtitles.credentials` (default `~/.config`).
+Neither the private source nor the configuration belongs in Git or packages.
+Reopen MyVid after importing. `OPENSUBTITLES_API_KEY` can override the local
+application key; the Optional Sign In dialog is only for a session override
+or the account's own download quota. There is no VLC key bundled or reused.
+See the [provider's REST documentation](https://ai.opensubtitles.com/api-docs)
+and [anonymous download guide](https://blog.opensubtitles.com/opensubtitles/how-to-build-a-movie-subtitle-finder-cli-with-python-and-the-opensubtitles-api).
 
 ## Build and test
 

@@ -16,6 +16,7 @@ mod seek_control;
 mod snapshot;
 mod transport;
 mod subtitles;
+mod subtitle_config;
 use playback::{Bitmaps, Frames, Playback};
 use snapshot::{Snapshot, PropertySink, PropertyWriter, RetiredSnapshot, publish_snapshot};
 use seek_control::SeekControl;
