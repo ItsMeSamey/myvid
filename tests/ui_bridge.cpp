@@ -130,10 +130,11 @@ int main(){
  auto batch=p.drainEffects();
  assert(batch.mask==20&&batch.values[2]==75&&batch.values[4]==-50);
  assert(!p.drainEffects().mask);
- auto cache=P::cache(P::Ram,P::Healthy,P::None,true,120,1000,250,750);
- assert(cache.known&&cache.kind==1&&cache.left==30&&cache.right==90);
- assert(!P::cache(P::Ram,P::Healthy,P::None,true,120,1000,750,250).known);
- assert(P::cache(P::Ram,P::RestartRequired,P::Scanning,true,120,1000,250,750).kind==8);
+ // Temporal mapping is now checked independently with actual packet PTS,
+ // retained byte windows and timeline pixels. This ABI classifies the status.
+ assert(P::cacheKind(P::Ram,P::Healthy,P::None,true,true)==1);
+ assert(P::cacheKind(P::Ram,P::Healthy,P::None,true,false)==2);
+ assert(P::cacheKind(P::Ram,P::RestartRequired,P::Scanning,true,true)==8);
  assert(P::status(P::Retrying,P::None,31).kind==3);
  auto st=P::status(P::RestartRequired,P::None,31);
  assert(st.kind==2&&st.can_restart);
