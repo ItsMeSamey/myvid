@@ -3,6 +3,7 @@
 #include <QPainterPath>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 // Only normal UI widgets receive this effect. The video stays on its
 // native GPU presentation path. Replace sharp lower UI pixels within the
@@ -11,7 +12,9 @@ class OverlapBlur final : public QGraphicsEffect {
     QPainterPath mask;
     QRect crop;
     QImage image, scratch, raw;
-    bool sampled=false;
+    bool sampled=false, blurred=false;
+    int halo=12;
+    std::function<bool(QRect,const QImage&)> composite;
     unsigned builds_=0;
     static QRgb weighted(const QRgb* px,const int* w){
         int r=0,g=0,b=0,a=0;
@@ -30,39 +33,48 @@ class OverlapBlur final : public QGraphicsEffect {
             }
         }
     }
-    bool rebuild(const QRectF& bounds){
-        crop=mask.boundingRect().adjusted(-12,-12,12,12).intersected(bounds).toAlignedRect();
+    bool rebuild(const QRectF& bounds,const QPixmap& sourcePixmap,const QPoint& offset){
+        crop=mask.boundingRect().adjusted(-halo,-halo,halo,halo).intersected(bounds).toAlignedRect();
         if(crop.isEmpty())return false;
         const qreal scale=qMin(0.25,qMin(192.0/crop.width(),128.0/crop.height()));
         const QSize size(qMax(1,qCeil(crop.width()*scale)),qMax(1,qCeil(crop.height()*scale)));
-        if(image.size()!=size){image=QImage(size,QImage::Format_ARGB32_Premultiplied);scratch=QImage(size,QImage::Format_ARGB32_Premultiplied);raw=QImage(size,QImage::Format_ARGB32_Premultiplied);raw.fill(Qt::transparent);sampled=false;}
+        if(image.size()!=size){image=QImage(size,QImage::Format_ARGB32_Premultiplied);scratch=QImage(size,QImage::Format_ARGB32_Premultiplied);raw=QImage(size,QImage::Format_ARGB32_Premultiplied);raw.fill(Qt::transparent);sampled=false;blurred=false;}
         if(image.isNull()||scratch.isNull()||raw.isNull())return false;
         scratch.fill(Qt::transparent);
-        {QPainter low(&scratch);low.scale(qreal(size.width())/crop.width(),qreal(size.height())/crop.height());low.translate(-crop.x(),-crop.y());drawSource(&low);}
+        {QPainter low(&scratch);low.scale(qreal(size.width())/crop.width(),qreal(size.height())/crop.height());low.translate(-crop.x(),-crop.y());low.drawPixmap(offset,sourcePixmap);}
         // QWidget paint changes do not always deliver SourceInvalidated.
         // Compare the bounded crop exactly; never display old UI pixels and
         // never rerun convolution just because the video underneath moved.
         if(sampled&&scratch==raw){return true;}
         bool opaque=false;for(int y=0;y<scratch.height()&&!opaque;++y){const auto *row=reinterpret_cast<const QRgb*>(scratch.constScanLine(y));for(int x=0;x<scratch.width();++x)if(qAlpha(row[x])){opaque=true;break;}}
         if(!opaque){sampled=false;return false;}
-        raw.swap(scratch);pass(raw,scratch,true);pass(scratch,image,false);++builds_;sampled=true;return true;
+        raw.swap(scratch);++builds_;sampled=true;blurred=false;return true;
     }
 protected:
     void draw(QPainter* painter)override{
         const auto bounds=sourceBoundingRect(Qt::LogicalCoordinates);
         if(mask.isEmpty()||bounds.isEmpty()){drawSource(painter);return;}
-        rebuild(bounds);
-        if(!sampled){drawSource(painter);return;}
+        // A QWidget drawSource can reset the destination painter clip. Qt's
+        // cached original source pixmap preserves it when drawn as an image.
+        // This is only the lower UI widget, never a video/canvas capture.
+        QPoint offset;const auto original=sourcePixmap(Qt::LogicalCoordinates,&offset,NoPad);
+        if(original.isNull()){drawSource(painter);return;}
+        rebuild(bounds,original,offset);
+        if(!sampled){if(composite)composite({},{});drawSource(painter);return;}
+        const bool composed=composite&&composite(crop,raw);
+        if(!composed&&!blurred){pass(raw,scratch,true);pass(scratch,image,false);blurred=true;}
         QPainterPath source;source.addRect(bounds);
-        painter->save();painter->setClipPath(source.subtracted(mask),Qt::IntersectClip);drawSource(painter);painter->restore();
+        painter->save();painter->setClipPath(source.subtracted(mask),Qt::IntersectClip);painter->drawPixmap(offset,original);painter->restore();
         painter->save();painter->setClipPath(mask,Qt::IntersectClip);painter->setRenderHint(QPainter::SmoothPixmapTransform,true);
-        painter->drawImage(QRectF(crop),image);painter->restore();
+        if(!composed)painter->drawImage(QRectF(crop),image);painter->restore();
     }
 public:
     explicit OverlapBlur(QObject* parent=nullptr):QGraphicsEffect(parent){setEnabled(false);}
-    void setOverlap(const QPainterPath& path){
-        if(path==mask)return;
-        mask=path;sampled=false;
+    void setComposite(std::function<bool(QRect,const QImage&)> fn){composite=std::move(fn);}
+    void setOverlap(const QPainterPath& path,int padding=12){
+        if(path==mask&&padding==halo)return;
+        halo=padding;
+        mask=path;sampled=false;blurred=false;
         if(path.isEmpty()){setEnabled(false);image=QImage();scratch=QImage();raw=QImage();crop=QRect();}
         else{if(!isEnabled())setEnabled(true);update();}
     }

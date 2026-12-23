@@ -7,6 +7,15 @@ uniform sampler2D planeV;
 uniform sampler2D rgbFrame;
 uniform sampler2D backdrop;
 uniform sampler2D bitmapSubtitle;
+// Small per-layer transparent UI crops, not a full-window texture.
+#ifdef GL_ES
+precision highp sampler2DArray;
+#endif
+uniform sampler2DArray stackUi;
+uniform sampler2D stackResult;
+uniform int stackEnabled,stackTarget;
+uniform vec4 stackBounds[9],stackCrops[8],stackTiles[8],stackResults[9];
+uniform vec4 stackTargetRect;
 uniform int subtitleVisible;
 uniform vec4 subtitleRect; // top-left in fitted video coordinates
 uniform int flipVideo;
@@ -88,11 +97,11 @@ vec3 softSample(vec2 p) {
 // The Qt panel has an 8 logical-pixel radius. Match it in physical
 // framebuffer pixels, including fractional DPR and subpixel edge coverage.
 // Never blur a rectangular corner outside the actual rounded panel.
-float rectangularCoverage(vec4 rect, float radius) {
+float coverageAt(vec2 at,vec4 rect, float radius) {
     if(any(lessThanEqual(rect.zw,vec2(0)))) return 0.0;
     vec2 halfSize=vec2(rect.zw*targetPixels)*0.5;
     radius=clamp(radius,0.0,min(halfSize.x,halfSize.y));
-    vec2 q=abs((uv-rect.xy-rect.zw*0.5)*targetPixels)-halfSize+radius;
+    vec2 q=abs((at-rect.xy-rect.zw*0.5)*targetPixels)-halfSize+radius;
     float m=max(q.x,q.y);
     if(m>=radius)return 0.0;
     // Straight edges and rectangular strips never need a square root.
@@ -100,10 +109,53 @@ float rectangularCoverage(vec4 rect, float radius) {
     // One-sided AA prevents blur from leaking outside the Qt shape.
     return 1.0-smoothstep(-1.0,0.0,d);
 }
+float rectangularCoverage(vec4 rect,float radius){return coverageAt(uv,rect,radius);}
+// The blur operates on the premultiplied composite at each sample. Blurring
+// layers separately would lose covariance between opacity and video color.
+vec3 stackSample(vec2 at){
+    vec2 p=(at-videoRect.xy)/videoRect.zw;
+    vec2 edge=clamp(p,0.0,1.0);
+    vec2 halfTexel=backdropTexel*0.5;
+    vec3 c=adjusted(texture(backdrop,clamp(edge,halfTexel,1.0-halfTexel)).rgb);
+    if(any(notEqual(p,edge))){
+        vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(.5),p)),vec2(.00001));
+        vec2 delta=abs(p-edge)*videoRect.zw;
+        float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);
+        vec2 dp=delta*targetPixels,mp=margin*targetPixels;
+        float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
+        c*=ambientStrength*mix(1.0,mix(.90,.35,smoothstep(12.0,96.0,extent)),smoothstep(0.0,1.0,t));
+    }
+    if(subtitleVisible!=0&&all(equal(p,edge))){
+        vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
+        if(all(greaterThanEqual(cue,vec2(0)))&&all(lessThanEqual(cue,vec2(1)))){vec4 sub=texture(bitmapSubtitle,cue);c=mix(c,sub.rgb,sub.a);}
+    }
+    for(int i=0;i<8;i++){
+        if(i>=stackTarget)break;
+        vec4 r=stackCrops[i],tile=stackTiles[i];
+        if(r.z<=0.0||r.w<=0.0)continue;
+        vec2 q=(vec2(at.x,1.0-at.y)-r.xy)/r.zw;
+        if(any(lessThan(q,vec2(0)))||any(greaterThan(q,vec2(1))))continue;
+        vec2 dim=vec2(textureSize(stackUi,0).xy);
+        vec2 coord=clamp(q*tile.xy,vec2(.5),tile.xy-vec2(.5))/dim;
+        vec4 u=texture(stackUi,vec3(coord,tile.z));
+        c=u.rgb+c*(1.0-u.a);
+    }
+    return c;
+}
+vec3 stackedBackdrop(vec2 at){
+    vec3 sum=vec3(0);
+    for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+        float weight=float((2-abs(x))*(2-abs(y)))/16.0;
+        vec2 sampleAt=clamp(at+vec2(x,y)*backdropTexel*1.5*videoRect.zw,vec2(0),vec2(1));
+        sum+=stackSample(sampleAt)*weight;
+    }
+    return sum;
+}
 float interleavedNoise(vec2 pixel) {
     return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
 }
 void main() {
+    if(historyPass==4){color=vec4(stackedBackdrop(stackTargetRect.xy+uv*stackTargetRect.zw),1);return;}
     if(historyPass==2){
         // Pixel centers correspond to raw-history coordinates -1,-.5,...,
         // width+1. Include the clamped halo so interpolation stays exact.
@@ -188,8 +240,26 @@ void main() {
         }
         if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
     }
-    if(coverage>0.0) c=mix(c,soft,coverage);
-    if(inside && subtitleVisible!=0){
+    bool composed=false;
+    if(stackEnabled!=0&&coverage>0.0){
+        for(int i=8;i>=2;i--){
+            float hit=rectangularCoverage(stackBounds[i],i==2?0.0:overlayRadiusPx);
+            if(hit<=0.0)continue;
+            vec4 tile=stackResults[i];
+            if(tile.z>0.0){
+                vec2 p=(uv-stackBounds[i].xy)/stackBounds[i].zw;
+                vec2 texel=.5/vec2(textureSize(stackResult,0));
+                // The lower layer still owns the narrow antialiased fringe.
+                float lower=0.0;for(int j=2;j<i;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));
+                c=mix(c,soft,lower);
+                c=mix(c,texture(stackResult,tile.xy+clamp(p*tile.zw,texel,tile.zw-texel)).rgb,hit);
+                composed=true;
+            }
+            break;
+        }
+    }
+    if(!composed&&coverage>0.0)c=mix(c,soft,coverage);
+    if(!composed && inside && subtitleVisible!=0){
         vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
         if(all(greaterThanEqual(cue,vec2(0))) && all(lessThanEqual(cue,vec2(1)))){
             vec4 sub=texture(bitmapSubtitle,cue);

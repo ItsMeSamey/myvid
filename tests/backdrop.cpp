@@ -24,4 +24,17 @@ int main(int argc,char**argv){
  lower.changed=false;lower.update();QCoreApplication::processEvents();
  effect->setOverlap({});QCoreApplication::processEvents();assert(effect->sampleSize().isEmpty());
  assert(parent.grab().toImage()==baseline);
+ // Composited path renders original premultiplied lower pixels into the
+ // GPU-input crop, then omits them from the backing store only in the
+ // overlap. The GPU result will supply this region, not a second tint.
+ QImage captured;QRect capturedRect;
+ effect->setComposite([&](QRect crop,const QImage& pixels){capturedRect=crop;captured=pixels;return true;});
+ effect->setOverlap(mask,24);QCoreApplication::processEvents();
+ auto clipped=parent.grab().toImage();
+ assert(!captured.isNull()&&capturedRect.contains(QPoint(80,20)));
+ fprintf(stderr,"clip pixel=%08x background=%08x\n",clipped.pixel(160,80),clipped.pixel(0,0));assert(clipped.pixel(160,80)==clipped.pixel(0,0));
+ assert(clipped.pixel(20,40)==baseline.pixel(20,40));
+ assert(clipped.pixel(90,30)==baseline.pixel(90,30));
+ effect->setOverlap({});QCoreApplication::processEvents();assert(parent.grab().toImage()==baseline);
+ fprintf(stderr,"composite capture %dx%d; original lower pixels omitted from overlap only\n",captured.width(),captured.height());
 }

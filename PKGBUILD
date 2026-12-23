@@ -1,6 +1,6 @@
 pkgname=myvid
 pkgver=0.1.0
-pkgrel=36
+pkgrel=37
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -27,6 +27,7 @@ check() {
   tests/controller.sh
   tests/timeline.sh
   tests/backdrop.sh
+  tests/ambient_shader.sh
   MYVID_TEST_BIN="$startdir/build/myvid" tests/sandbox.sh offscreen python tests/playback.py
 }
 package() {

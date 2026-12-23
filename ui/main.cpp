@@ -67,7 +67,7 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bo
  // These uniforms never change for this linked presentation program.
  program->setUniformValue("rgbFrame",0);program->setUniformValue("planeY",0);
  program->setUniformValue("planeUV",1);program->setUniformValue("planeV",2);
- program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);
+ program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("stackUi",5);program->setUniformValue("stackResult",6);
  program->setUniformValue("flipVideo",1);program->setUniformValue("sourceRect",QVector4D(0,0,1,1));
  program->setUniformValue("preserveMargins",0);program->release();
  return program;
@@ -377,6 +377,79 @@ public:
 };
 class Video:public QOpenGLWidget{
  void* player; NativeSurface renderer;
+ struct UiCrop { QRect rect; QImage image; qint64 key=0; bool dirty=false; };
+ std::array<UiCrop,8> stackCrops{};std::array<QRect,9> stackBounds{};
+ std::unique_ptr<QOpenGLFramebufferObject> stackOutput;
+ GLuint stackTexture=0; QSize stackTextureSize; int stackTextureLayers=0;
+ bool stackFailed=false;quint64 stackBuilds=0,stackRevision=1,stackRendered=0,stackHistory=0,stackSubtitle=0;QSize stackViewport;
+ void dropStackGl(QOpenGLExtraFunctions* gl){
+  if(stackTexture)gl->glDeleteTextures(1,&stackTexture);
+  stackTexture=0;stackTextureSize={};stackTextureLayers=0;stackOutput.reset();stackRendered=0;
+ }
+ bool hasStack()const{for(const auto& c:stackCrops)if(!c.image.isNull())return true;return false;}
+ bool drawStack(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& shader){
+  shader.setUniformValue("stackEnabled",0);
+  if(!hasStack()||stackFailed){dropStackGl(gl);return false;}
+  std::array<QVector4D,9> bounds{},results{};
+  std::array<QVector4D,8> crops{},tiles{};
+  std::array<QRect,9> outputRects{};int outputW=0,outputH=0,layers=0;QSize inputSize;
+  const auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
+  for(int i=0;i<9;++i)bounds[i]=region(stackBounds[i]);
+  for(int i=0;i<8;++i){auto& c=stackCrops[i];if(c.image.isNull())continue;
+   crops[i]=QVector4D(float(c.rect.x())/width(),float(c.rect.y())/height(),float(c.rect.width())/width(),float(c.rect.height())/height());
+   tiles[i]=QVector4D(c.image.width(),c.image.height(),layers++,0);
+   inputSize=inputSize.expandedTo(c.image.size());
+  }
+  for(int i=2;i<9;++i){const auto top=stackBounds[i];if(top.isEmpty())continue;bool overlap=false;
+   for(int j=0;j<i;++j)if(!stackCrops[j].image.isNull()&&stackCrops[j].rect.intersects(top)){overlap=true;break;}
+   if(!overlap)continue;
+   const double scale=qMin(.25,qMin(192.0/top.width(),128.0/top.height()));
+   const QSize sz(qMax(2,qCeil(top.width()*scale)),qMax(2,qCeil(top.height()*scale)));
+   outputRects[i]=QRect(0,outputH,sz.width(),sz.height());outputH+=sz.height();outputW=qMax(outputW,sz.width());
+  }
+  if(!outputW||!layers){dropStackGl(gl);return false;}
+  gl->glActiveTexture(GL_TEXTURE5);gl->glBindSampler(5,0);
+  const bool reallocate=stackTextureLayers!=layers||stackTextureSize!=inputSize||!stackTexture;
+  if(!stackTexture)gl->glGenTextures(1,&stackTexture);
+  gl->glBindTexture(GL_TEXTURE_2D_ARRAY,stackTexture);
+  if(reallocate){
+   gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+   gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+   gl->glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,inputSize.width(),inputSize.height(),layers,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+   if(gl->glGetError()!=GL_NO_ERROR){stackFailed=true;dropStackGl(gl);return false;}
+   stackTextureSize=inputSize;stackTextureLayers=layers;
+  }
+  for(int i=0;i<8;++i){auto& c=stackCrops[i];if(c.image.isNull()||(!reallocate&&!c.dirty))continue;
+   gl->glTexSubImage3D(GL_TEXTURE_2D_ARRAY,0,0,0,int(tiles[i].z()),c.image.width(),c.image.height(),1,GL_RGBA,GL_UNSIGNED_BYTE,c.image.constBits());c.dirty=false;
+  }
+  gl->glActiveTexture(GL_TEXTURE6);gl->glBindSampler(6,0);
+  const bool outputNew=!stackOutput||stackOutput->size()!=QSize(outputW,outputH);
+  if(outputNew){
+   QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);
+   stackOutput=std::make_unique<QOpenGLFramebufferObject>(QSize(outputW,outputH),fmt);
+   if(!stackOutput->isValid()){fmt.setInternalTextureFormat(GL_RGBA8);stackOutput=std::make_unique<QOpenGLFramebufferObject>(QSize(outputW,outputH),fmt);}
+   if(!stackOutput->isValid()){stackFailed=true;dropStackGl(gl);return false;}
+   gl->glBindTexture(GL_TEXTURE_2D,stackOutput->texture());
+   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+  }
+  const bool regenerate=outputNew||reallocate||stackRendered!=stackRevision||stackHistory!=renderer.historyUpdates||stackSubtitle!=renderer.subtitleId||stackViewport!=size();
+  // The result texture must not be bound for sampling while rendering it.
+  gl->glBindTexture(GL_TEXTURE_2D,0);gl->glBindFramebuffer(GL_FRAMEBUFFER,stackOutput->handle());
+  shader.setUniformValueArray("stackCrops",crops.data(),8);shader.setUniformValueArray("stackTiles",tiles.data(),8);
+  if(regenerate){shader.setUniformValue("historyPass",4);presentationVao.bind();}
+  for(int i=2;i<9;++i){auto t=outputRects[i];if(t.isEmpty())continue;
+   if(regenerate){gl->glViewport(t.x(),t.y(),t.width(),t.height());
+   shader.setUniformValue("stackTarget",i);shader.setUniformValue("stackTargetRect",bounds[i]);
+   gl->glDrawArrays(GL_TRIANGLES,0,3);}
+   results[i]=QVector4D(float(t.x())/outputW,float(t.y())/outputH,float(t.width())/outputW,float(t.height())/outputH);
+  }
+  if(regenerate){presentationVao.release();++stackBuilds;stackRendered=stackRevision;stackHistory=renderer.historyUpdates;stackSubtitle=renderer.subtitleId;stackViewport=size();}
+  gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+  gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,stackOutput->texture());
+  shader.setUniformValueArray("stackBounds",bounds.data(),9);shader.setUniformValueArray("stackResults",results.data(),9);
+  shader.setUniformValue("historyPass",0);shader.setUniformValue("stackEnabled",1);return true;
+ }
+
  QTimer videoTick,idleReclaim,importRetry; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
  QElapsedTimer seekFrameDeadline;
  bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
@@ -435,7 +508,7 @@ class Video:public QOpenGLWidget{
  void releaseGl(){
   videoTick.stop();importRetry.stop();
   if(!context()||(!renderer.renderer&&!presentation))return;
-  makeCurrent();renderer.cleanup(context()->extraFunctions());
+  makeCurrent();dropStackGl(context()->extraFunctions());stackFailed=false;renderer.cleanup(context()->extraFunctions());
   presentationVao.destroy();adjustedPresentation.reset();presentation.reset();
   presentationNeutral=false;adjustedAttempted=false;adjustmentsDirty=true;doneCurrent();
  }
@@ -540,11 +613,28 @@ public:
   if(old==value)return;
   activeAdjustments+=int(value!=0)-int(old!=0);
   if(value)adjustments.insert(key,value);else adjustments.remove(key);
-  adjustmentsDirty=true;update();
+  adjustmentsDirty=true;++stackRevision;update();
  }
  void setAmbient(bool on){if(renderer.ambient!=on){renderer.ambient=on;update();}}
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;update();}}
  void blurPopups(const std::array<QRect,4>& regions){if(renderer.popupRegions!=regions){renderer.popupRegions=regions;update();}}
+ int stackHalo()const{const int w=qBound(1,(int(renderer.info.width)+47)/48,80),h=qBound(1,(int(renderer.info.height)+47)/48,45);return qMax(12,qCeil(2.0*qMax(double(width())/w,double(height())/h)));}
+ void stackLayout(const std::array<QRect,9>& bounds,const std::array<bool,8>& needed){
+  bool changed=bounds!=stackBounds;stackBounds=bounds;
+  for(int i=0;i<8;++i)if(!needed[i]&&!stackCrops[i].image.isNull()){stackCrops[i]={};changed=true;for(auto& c:stackCrops)c.dirty=true;}
+  if(changed){++stackRevision;update();}
+ }
+ bool stackSource(int slot,QRect crop,const QImage& image){
+  if(slot<0||slot>=8)return false;
+  auto& c=stackCrops[slot];
+  if(image.isNull()||!renderer.haveFrame||stackFailed){if(!c.image.isNull()){c={};++stackRevision;for(auto& other:stackCrops)other.dirty=true;update();}return false;}
+  if(c.rect!=crop||c.key!=image.cacheKey()){
+   const bool add=c.image.isNull();c.rect=crop;c.key=image.cacheKey();c.image=image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);c.dirty=true;
+   if(add)for(auto& other:stackCrops)other.dirty=true;
+   ++stackRevision;update();
+  }
+  return true;
+ }
  void blurTooltip(QRect r){if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;update();}}
  void blurOsd(QRect r){if(renderer.osdRegion!=r){renderer.osdRegion=r;update();}}
  QRect tooltipBlurGeometry()const{return renderer.tooltipRegion;}
@@ -576,7 +666,7 @@ public:
    renderer.haveFrame=false;renderer.resetHistory=true;advanced=false;
   }
   if(nativePending())requestPaint();
-  if(!renderer.haveFrame||!presentation){gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
+  if(!renderer.haveFrame||!presentation){dropStackGl(gl);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    double ar=aspect>0?aspect:double(w)/h;
@@ -589,7 +679,7 @@ public:
    const bool overlayVisible=popupVisible||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
    const bool softVisible=marginVisible||overlayVisible;
    renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size());
-   const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible);
+   const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible&&!hasStack());
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
@@ -624,6 +714,7 @@ public:
     adjustmentsDirty=false;
    }
    drawProgram->setUniformValue("ambientStrength",marginVisible&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
+   drawStack(gl,*drawProgram);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
    if(advanced){
@@ -637,7 +728,7 @@ public:
  }
  QJsonObject graphicsMetrics()const{
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
-      {"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
+      {"stack_builds",qint64(stackBuilds)},{"stack_bytes",stackOutput?stackOutput->width()*stackOutput->height()*8+stackTextureSize.width()*stackTextureSize.height()*stackTextureLayers*4:0},{"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
       {"phase_grid_paints",qint64(renderer.phasePaints)},
       {"phase_grid_bytes",renderer.phaseGrid?renderer.phaseGrid->width()*renderer.phaseGrid->height()*8:0},
       {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
@@ -659,6 +750,8 @@ public:
   doneCurrent();return image;
  }
  quint64 effectHistoryUpdates()const{return renderer.historyUpdates;}
+ quint64 composedStackBuilds()const{return stackBuilds;}
+ bool hasStackStorage()const{return bool(stackOutput)||stackTexture;}
  GLuint videoPlaneName()const{return renderer.planes[0];}
  unsigned confirmedIdleReclaims()const{return idleReclaims;}
  uint64_t presentedFrames()const{return uniquePaints;}
@@ -793,24 +886,31 @@ class Window:public QMainWindow{
  void clearOsd(){osdTimer.stop();if(osdLabel)osdLabel->hide();if(video)video->blurOsd({});refreshStackBlur();}
  void refreshStackBlur(){
   if(!bar||!videoHost)return;
-  std::array<QRect,4> regions{};unsigned i=0;
-  QList<QWidget*> layers;if(liveSubtitle)layers.append(liveSubtitle);if(sampleSubtitle)layers.append(sampleSubtitle);layers.append(bar);
-  for(const auto& popup:popupStack)if(popup){layers.append(popup);if(i<regions.size()&&popup->isVisible())regions[i++]=popup->geometry();}
-  if(osdLabel)layers.append(osdLabel);
+  std::array<QRect,4> regions{};std::array<QWidget*,8> layers{};
+  layers[0]=liveSubtitle;layers[1]=sampleSubtitle;layers[2]=bar;layers[7]=osdLabel;
+  for(int i=0;i<popupStack.size()&&i<4;++i)if(auto popup=popupStack[i]){layers[i+3]=popup;if(popup->isVisible())regions[i]=popup->geometry();}
   if(video)video->blurPopups(regions);
-  const QRect tip=hints?hints->visibleRect():QRect();
-  for(int j=0;j<layers.size();++j){
-   auto* lower=layers[j];auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());
-   QPainterPath overlap;
+  std::array<QRect,9> bounds{};std::array<bool,8> needed{};
+  for(int i=0;i<8;++i)if(layers[i]&&layers[i]->isVisible())bounds[i]=layers[i]->geometry();
+  bounds[8]=hints?hints->visibleRect():QRect();
+  const int halo=video?video->stackHalo():12;
+  for(int j=0;j<8;++j){
+   auto* lower=layers[j];if(!lower)continue;
+   auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());QPainterPath overlap;
    if(lower->isVisible()){
-    auto add=[&](QRect rect){if(rect.isEmpty()||!rect.intersects(lower->geometry()))return;QPainterPath path;path.addRoundedRect(QRectF(rect.translated(-lower->pos())),8,8);overlap=overlap.united(path);};
-    for(int k=j+1;k<layers.size();++k)if(layers[k]->isVisible())add(layers[k]->geometry());
-    add(tip);
-    if(!overlap.isEmpty()){QPainterPath bounds;bounds.addRect(QRectF(lower->rect()));overlap=overlap.intersected(bounds);}
+    for(int k=qMax(j+1,2);k<9;++k){auto rect=bounds[k];if(rect.isEmpty()||!rect.intersects(lower->geometry()))continue;
+     const qreal inset=1.0/videoHost->devicePixelRatioF();QRectF inner=QRectF(rect.translated(-lower->pos())).adjusted(inset,inset,-inset,-inset);if(inner.isEmpty())continue;QPainterPath path;if(k==2)path.addRect(inner);else path.addRoundedRect(inner,qMax(0.,8-inset),qMax(0.,8-inset));overlap=overlap.united(path);
+    }
+    if(!overlap.isEmpty()){QPainterPath area;area.addRect(QRectF(lower->rect()));overlap=overlap.intersected(area);}
    }
-   if(!overlap.isEmpty()&&!effect&&!lower->graphicsEffect()){effect=new OverlapBlur(lower);lower->setGraphicsEffect(effect);}
-   if(effect)effect->setOverlap(overlap);
+   needed[j]=!overlap.isEmpty();
+   if(needed[j]&&!effect&&!lower->graphicsEffect()){
+    effect=new OverlapBlur(lower);lower->setGraphicsEffect(effect);
+    effect->setComposite([this,lower,j](QRect crop,const QImage& image){return video&&video->stackSource(j,crop.translated(lower->pos()),image);});
+   }
+   if(effect)effect->setOverlap(overlap,halo);
   }
+  if(video)video->stackLayout(bounds,needed);
  }
  void showOsd(const QString& message){if(!osdLabel||message.isEmpty()||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||get("path").isEmpty())return;osdLabel->setText(message.left(180));osdLabel->show();placeOsd();osdTimer.start(1500);}
  void updateTimes(double at,double duration){
@@ -1132,7 +1232,7 @@ class Window:public QMainWindow{
   if(!liveSubtitle)return;
   const auto text=get("sub-text");
   if(previewActive&&sampleSubtitle->isHidden()==text.isEmpty())sampleSubtitle->setVisible(text.isEmpty());
-  if(text.isEmpty()){if(liveSubtitle->isVisible())liveSubtitle->hide();return;}
+  if(text.isEmpty()){if(liveSubtitle->isVisible()){liveSubtitle->hide();refreshStackBlur();}return;}
   const auto oldFont=liveSubtitle->font();updateSubtitleFont(liveSubtitle);
   const int maxWidth=qMax(1,videoHost->width()-32);
   bool changed=false;
@@ -1142,9 +1242,9 @@ class Window:public QMainWindow{
   if(changed||!liveSubtitle->isVisible())liveSubtitle->adjustSize();
   int bottom=videoHost->height()-(bar->isVisible()?bar->height():0)-8;
   const QPoint pos(qMax(0,(videoHost->width()-liveSubtitle->width())/2),qMax(0,qRound((bottom-liveSubtitle->height())*subtitlePosition/100.0)));
-  if(liveSubtitle->pos()!=pos)liveSubtitle->move(pos);
+  if(liveSubtitle->pos()!=pos){liveSubtitle->move(pos);refreshStackBlur();}
   if(!liveSubtitle->isVisible()){
-   liveSubtitle->show();liveSubtitle->raise();if(inlinePopup)inlinePopup->raise();if(hints)hints->raiseTip();
+   liveSubtitle->show();liveSubtitle->raise();if(bar->isVisible())bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(osdLabel&&osdLabel->isVisible())osdLabel->raise();if(hints)hints->raiseTip();refreshStackBlur();
   }
  }
  void updateSample(){
@@ -1154,7 +1254,7 @@ class Window:public QMainWindow{
   updateSubtitleFont(sampleSubtitle);
   sampleSubtitle->adjustSize();int bottom=videoHost->height()-(bar->isVisible()?bar->height():0)-8;
   int y=qMax(0,qRound((bottom-sampleSubtitle->height())*subtitlePosition/100.0));
-  int center=videoHost->width()/2;if(inlinePopup&&inlinePopup->geometry().intersects(QRect(center-sampleSubtitle->width()/2,y,sampleSubtitle->width(),sampleSubtitle->height())))center=inlinePopup->x()/2;sampleSubtitle->move(qMax(0,center-sampleSubtitle->width()/2),y);sampleSubtitle->raise();if(inlinePopup)inlinePopup->raise();if(hints)hints->raiseTip();
+  int center=videoHost->width()/2;if(inlinePopup&&inlinePopup->geometry().intersects(QRect(center-sampleSubtitle->width()/2,y,sampleSubtitle->width(),sampleSubtitle->height())))center=inlinePopup->x()/2;sampleSubtitle->move(qMax(0,center-sampleSubtitle->width()/2),y);sampleSubtitle->raise();if(bar->isVisible())bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(osdLabel&&osdLabel->isVisible())osdLabel->raise();if(hints)hints->raiseTip();
  }
  void setKeyboardMenuRow(QPushButton* next){if(keyboardMenuRow==next)return;if(keyboardMenuRow){keyboardMenuRow->setProperty("myvidKeyboardCurrent",false);keyboardMenuRow->update();}keyboardMenuRow=next;if(next){next->setProperty("myvidKeyboardCurrent",true);next->update();}}
  void closeTopPopup(){
@@ -2140,10 +2240,11 @@ public:
     auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||!effect->isEnabled()){finish(false);return;}
     step=3;started=elapsed->elapsed();return;}
    if(step==3&&elapsed->elapsed()-started>250){
-    auto* lower=popupStack.first().data();auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||effect->builds()==0){finish(false);return;}
+    auto* lower=popupStack.first().data();auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||effect->builds()==0||!video->composedStackBuilds()||!video->hasStackStorage()){finish(false);return;}
     const auto size=effect->sampleSize();if(size.width()>192||size.height()>128){finish(false);return;}
     closeTopPopup();if(popupStack.size()!=1||effect->isEnabled()||!effect->sampleSize().isEmpty()){finish(false);return;}
-    closeInline();finish(popupStack.isEmpty());}
+    closeInline();step=4;started=elapsed->elapsed();return;}
+   if(step==4&&elapsed->elapsed()-started>250){fprintf(stderr,"stack crop builds=%llu, storage released=%d\n",static_cast<unsigned long long>(video->composedStackBuilds()),!video->hasStackStorage());finish(popupStack.isEmpty()&&!video->hasStackStorage());}
   });check->start(25);
  }
  void selftest(const QString& file,qint64 processStartedNs){
