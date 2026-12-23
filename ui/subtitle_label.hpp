@@ -1,0 +1,81 @@
+#pragma once
+
+#include <QLabel>
+#include <QPainter>
+#include <QPainterPath>
+#include <QTextLayout>
+#include <QGlyphRun>
+#include <QRawFont>
+#include <QtMath>
+
+// Keep Qt's shaping, wrapping and color glyph rendering intact. Build the
+// optional outline from the already-shaped glyph positions, then draw the
+// ordinary layout over it; a centered stroke cannot eat the white fill.
+// Retain only the current cue's vector geometry, not a video-sized bitmap.
+class SubtitleLabel final : public QLabel {
+ QColor foreground_=Qt::white,background_=Qt::transparent,outline_=Qt::black;
+ qreal stroke_=1.5;
+ QString cachedText_;
+ QFont cachedFont_;
+ int cachedWidth_=-1,cachedHeight_=-1;
+ qreal layoutHeight_=0,cachedDpr_=0;
+ QTextLayout layout_;
+ QPainterPath path_;
+ void invalidateLayout(){cachedWidth_=-1;}
+ void ensureLayout(const QRect& area){
+  if(cachedText_==text()&&cachedFont_==font()&&cachedWidth_==area.width()&&cachedHeight_==area.height()&&cachedDpr_==devicePixelRatioF())return;
+  cachedText_=text();cachedFont_=font();cachedWidth_=area.width();cachedHeight_=area.height();cachedDpr_=devicePixelRatioF();
+  auto value=cachedText_;value.replace(QChar('\n'),QChar::LineSeparator);
+  layout_.clearLayout();layout_.setText(value);layout_.setFont(cachedFont_);layout_.setCacheEnabled(true);
+  QTextOption option;option.setAlignment(Qt::AlignHCenter);option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout_.setTextOption(option);
+  layoutHeight_=0;layout_.beginLayout();
+  while(true){
+   auto line=layout_.createLine();if(!line.isValid())break;
+   line.setLineWidth(qMax(1,area.width()));line.setPosition(QPointF(0,layoutHeight_));layoutHeight_+=line.height();
+  }
+  layout_.endLayout();
+  path_=QPainterPath();
+  if(stroke_<=0)return;
+  // Only visible lines need outline paths. Long malformed cues cannot
+  // generate offscreen per-glyph paths for the whole document.
+  const qreal clippedTop=qMax(0.,(layoutHeight_-area.height())/2.-stroke_);
+  const qreal clippedBottom=clippedTop+area.height()+2*stroke_;
+  for(int i=0;i<layout_.lineCount();++i){
+   const auto line=layout_.lineAt(i);if(line.y()+line.height()<clippedTop||line.y()>clippedBottom)continue;
+   for(const auto& run:line.glyphRuns()){
+    const auto indexes=run.glyphIndexes();const auto positions=run.positions();const auto raw=run.rawFont();
+    const auto count=qMin(indexes.size(),positions.size());
+    for(qsizetype k=0;k<count;++k){auto glyph=raw.pathForGlyph(indexes[k]);if(!glyph.isEmpty()){glyph.translate(positions[k]);path_.addPath(glyph);}}
+   }
+  }
+ }
+public:
+ explicit SubtitleLabel(QWidget* parent):QLabel(parent){
+  setTextFormat(Qt::PlainText);setWordWrap(true);setAlignment(Qt::AlignCenter);
+  setAutoFillBackground(false);setAttribute(Qt::WA_TransparentForMouseEvents);
+  setContentsMargins(10,5,10,5);
+ }
+ void appearance(QColor foreground,QColor background,QColor outline,qreal stroke){
+  stroke=qBound(0.,stroke,5.);
+  const bool geometry=stroke_!=stroke;
+  if(!geometry&&foreground_==foreground&&background_==background&&outline_==outline)return;
+  foreground_=foreground;background_=background;outline_=outline;stroke_=stroke;
+  if(geometry){const int pad=qCeil(stroke_);setContentsMargins(8+pad,3+pad,8+pad,3+pad);invalidateLayout();updateGeometry();}
+  update();
+ }
+ qreal outlineWidth()const{return stroke_;}
+ QColor outlineColor()const{return outline_;}
+ QColor captionBackground()const{return background_;}
+protected:
+ void hideEvent(QHideEvent* e)override{invalidateLayout();cachedText_.clear();layout_.clearLayout();layout_.setText({});path_=QPainterPath();QLabel::hideEvent(e);}
+ void paintEvent(QPaintEvent*)override{
+  QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setRenderHint(QPainter::TextAntialiasing);
+  if(background_.alpha()){p.setPen(Qt::NoPen);p.setBrush(background_);p.drawRoundedRect(QRectF(rect()),3,3);}
+  const auto area=contentsRect();if(area.isEmpty())return;
+  ensureLayout(area);
+  const QPointF origin(area.left(),area.top()+(area.height()-layoutHeight_)/2.);
+  p.save();p.translate(origin);
+  if(stroke_>0&&!path_.isEmpty()){QPen pen(outline_,stroke_*2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);p.setPen(pen);p.setBrush(Qt::NoBrush);p.drawPath(path_);}
+  p.setPen(foreground_);p.setBrush(Qt::NoBrush);layout_.draw(&p,QPointF());p.restore();
+ }
+};

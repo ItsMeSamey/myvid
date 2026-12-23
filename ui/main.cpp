@@ -37,6 +37,7 @@
 #include "theme.hpp"
 #include "wheel_peer.hpp"
 #include "scroll_style.hpp"
+#include "subtitle_label.hpp"
 #include "mpris.hpp"
 #ifndef MYVID_BUILD_VERSION
 #define MYVID_BUILD_VERSION "dev"
@@ -1294,7 +1295,7 @@ protected:
 };
 class Window:public QMainWindow{
  FrostHints* hints=nullptr;bool ambient=true;PhysicalWheelScale physicalWheel;bool wheelTesting=false;qint64 testWheelAngle=0;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
- void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek=nullptr;QSlider *volume=nullptr;QLabel *time=nullptr,*status=nullptr;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr,*audioControls=nullptr,*auxControls=nullptr,*extraHost=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr,*rightGroup=nullptr,*extraRow=nullptr;bool wideTitle=false,compactTransport=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup,subtitleSearchPanel,nativeScrollProbe;qint64 nativeScrollWire=0;quint64 subtitleSearchSerial=0;QString subtitleSearchPath;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
+ void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek=nullptr;QSlider *volume=nullptr;QLabel *time=nullptr,*status=nullptr;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr,*audioControls=nullptr,*auxControls=nullptr,*extraHost=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr,*rightGroup=nullptr,*extraRow=nullptr;bool wideTitle=false,compactTransport=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup,subtitleSearchPanel,nativeScrollProbe;qint64 nativeScrollWire=0;quint64 subtitleSearchSerial=0;QString subtitleSearchPath;QList<QPointer<QWidget>> popupStack; SubtitleLabel* sampleSubtitle=nullptr; SubtitleLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black,subtitleOutlineColor=Qt::black;int subtitleBgAlpha=0;double subtitleOutlineWidth=1.5;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
  QString lastSeekOutcome;
  QPointF lastControlPointer;bool controlPointerKnown=false;
  QTimer scrubTimer;
@@ -1602,13 +1603,22 @@ class Window:public QMainWindow{
   if(!subtitleFamily.isEmpty())font.setFamily(subtitleFamily);else font.setFamily(QApplication::font().family());
   if(label->font()!=font){label->setFont(font);label->adjustSize();}
  }
- void applySubtitleStyle(QLabel* label){
+ void applySubtitleStyle(SubtitleLabel* label){
   updateSubtitleFont(label);
-  const QString style=QString("color:%1;background:rgba(%2,%3,%4,%5);padding:3px 8px;border-radius:3px;")
-    .arg(subtitleForeground.name()).arg(subtitleBackground.red()).arg(subtitleBackground.green()).arg(subtitleBackground.blue()).arg(subtitleBgAlpha);
-  if(label->styleSheet()!=style){label->setStyleSheet(style);label->adjustSize();}
+  QColor background=subtitleBackground;background.setAlpha(subtitleBgAlpha);
+  label->appearance(subtitleForeground,background,subtitleOutlineColor,subtitleOutlineWidth);label->adjustSize();
  }
- void subtitleStyleChanged(){applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);updateSample();if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))subtitlePrefsTimer.start(250);}
+ void persistSubtitlePrefs(){
+  subtitlePrefsTimer.stop();
+  if(qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))return;
+  const auto v=presentationModel.prefs();QSettings prefs("myvid","myvid");
+  auto setting=[&](const char* key,const QVariant& value){if(prefs.value(key)!=value)prefs.setValue(key,value);};
+  setting("subtitleScale",v.scale);setting("subtitlePosition",v.position);setting("subtitleFamily",subtitleFamily);
+  setting("subtitleForeground",subtitleForeground.name());setting("subtitleBackground",subtitleBackground.name());setting("subtitleBgAlpha",subtitleBgAlpha);
+  setting("subtitleOutlineWidth",subtitleOutlineWidth);setting("subtitleOutlineColor",subtitleOutlineColor.name());
+  setting("subtitleBold",subtitleBold);setting("subtitleItalic",subtitleItalic);
+ }
+ void subtitleStyleChanged(){applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);updateSample();refreshStackBlur();if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))subtitlePrefsTimer.start(250);}
  void subtitleSettings(){
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("subtitleSettings",true);
   auto outer=new QVBoxLayout(pop);outer->setContentsMargins(8,8,8,8);outer->setSpacing(0);
@@ -1624,7 +1634,7 @@ class Window:public QMainWindow{
   auto fonts=new QPushButton(subtitleFamily.isEmpty()?QApplication::font().family():subtitleFamily);fonts->setObjectName("subtitleFontPicker");fonts->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);fonts->setMinimumWidth(80);
   auto bold=new QCheckBox(tr("Bold"));bold->setChecked(subtitleBold);auto italic=new QCheckBox(tr("Italic"));italic->setChecked(subtitleItalic);
   auto emphasis=new QWidget;auto emph=new QHBoxLayout(emphasis);emph->setContentsMargins(0,0,0,0);emph->addWidget(bold);emph->addWidget(italic);emph->addStretch();
-  auto fg=new QPushButton(subtitleForeground.name()),bg=new QPushButton(subtitleBackground.name());auto opacity=new QSlider(Qt::Horizontal);opacity->setRange(0,255);opacity->setValue(subtitleBgAlpha);
+  auto fg=new QPushButton(subtitleForeground.name()),bg=new QPushButton(subtitleBackground.name()),outlineColor=new QPushButton(subtitleOutlineColor.name());auto outline=new QDoubleSpinBox;outline->setObjectName("subtitleOutlineWidth");outline->setRange(0.,5.);outline->setDecimals(1);outline->setSingleStep(.5);outline->setSuffix(tr(" px"));outline->setSpecialValueText(tr("Off"));outline->setValue(subtitleOutlineWidth);auto opacity=new QSlider(Qt::Horizontal);opacity->setRange(0,255);opacity->setValue(subtitleBgAlpha);
   auto color=[this](QPushButton* btn,QColor* value){connect(btn,&QPushButton::clicked,btn,[this,btn,value]{
    auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);
    auto hex=new QLineEdit(value->name());form->addRow(tr("Color (hex)"),hex);
@@ -1639,7 +1649,7 @@ class Window:public QMainWindow{
    connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeTopPopup();});connect(buttons,&QDialogButtonBox::accepted,pop,[this,btn,value,hex]{QColor c(hex->text());if(!c.isValid()){hex->setFocus();return;}*value=c;btn->setText(c.name());subtitleStyleChanged();closeTopPopup();});
    placePopup(pop,btn->mapToGlobal(QPoint(btn->width()/2,0)),true);
   });};
-  color(fg,&subtitleForeground);color(bg,&subtitleBackground);
+  color(fg,&subtitleForeground);color(bg,&subtitleBackground);color(outlineColor,&subtitleOutlineColor);
   connect(fonts,&QPushButton::clicked,pop,[this,fonts]{
    auto panel=new QWidget(videoHost,Qt::Widget);panel->setAttribute(Qt::WA_DeleteOnClose);panel->setProperty("subtitleFontPanel",true);auto layout=new QVBoxLayout(panel);
    auto search=new QLineEdit;search->setPlaceholderText(tr("Find font…"));layout->addWidget(search);auto view=new QListView;view->setMinimumSize(260,180);view->setMaximumHeight(260);layout->addWidget(view);
@@ -1652,14 +1662,15 @@ class Window:public QMainWindow{
   connect(bold,&QCheckBox::toggled,pop,[this](bool on){subtitleBold=on;subtitleStyleChanged();});
   connect(italic,&QCheckBox::toggled,pop,[this](bool on){subtitleItalic=on;subtitleStyleChanged();});
   connect(opacity,&QSlider::valueChanged,pop,[this](int n){subtitleBgAlpha=n;subtitleStyleChanged();});
+  connect(outline,&QDoubleSpinBox::valueChanged,pop,[this](double n){subtitleOutlineWidth=n;subtitleStyleChanged();});
   form->addRow(tr("Font"),fonts);form->addRow(tr("Text size"),size);form->addRow(tr("Position"),visual);
-  form->addRow(tr("Text style"),emphasis);form->addRow(tr("Text color"),fg);form->addRow(tr("Background color"),bg);form->addRow(tr("Opacity"),opacity);
+  form->addRow(tr("Text style"),emphasis);form->addRow(tr("Text color"),fg);form->addRow(tr("Outline width"),outline);form->addRow(tr("Outline color"),outlineColor);form->addRow(tr("Background color"),bg);form->addRow(tr("Background opacity"),opacity);
   auto style=new QCheckBox(tr("Override embedded ASS styling"));style->setChecked(get("sub-ass-override")=="force");form->addRow(style);
   auto reset=new QPushButton(tr("Reset appearance"));form->addRow(reset);
   connect(size,&QSpinBox::valueChanged,pop,[=,this](int n){setSubtitleScale(n/100.0);});
   connect(pos,&QSlider::valueChanged,pop,[=,this](int n){setSubtitlePosition(n);});
   connect(style,&QCheckBox::toggled,pop,[this](bool on){cmd("set","sub-ass-override",on?"force":"scale");});
-  connect(reset,&QPushButton::clicked,pop,[=,this]{size->setValue(85);pos->setValue(100);style->setChecked(false);subtitleFamily.clear();fonts->setText(QApplication::font().family());bold->setChecked(true);italic->setChecked(false);opacity->setValue(170);subtitleForeground=Qt::white;subtitleBackground=Qt::black;fg->setText(subtitleForeground.name());bg->setText(subtitleBackground.name());subtitleStyleChanged();});
+  connect(reset,&QPushButton::clicked,pop,[=,this]{size->setValue(85);pos->setValue(100);style->setChecked(false);subtitleFamily.clear();fonts->setText(QApplication::font().family());bold->setChecked(true);italic->setChecked(false);opacity->setValue(0);outline->setValue(1.5);subtitleForeground=Qt::white;subtitleBackground=Qt::black;subtitleOutlineColor=Qt::black;fg->setText(subtitleForeground.name());bg->setText(subtitleBackground.name());outlineColor->setText(subtitleOutlineColor.name());subtitleStyleChanged();});
   preparePopup(pop);form->invalidate();form->activate();
   const auto natural=form->sizeHint();const int above=videoHost->height()-(bar->isVisible()?bar->height():0);
   const int available=qMax(72,(above>=104?above:videoHost->height())-24);
@@ -2484,7 +2495,7 @@ class Window:public QMainWindow{
  }
 
 public:
- Window(void* p):p(p){setWindowTitle("myvid");resize(960,600);auto root=new QWidget;auto layout=new QVBoxLayout(root);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);ambient=QSettings("myvid","myvid").value("ambient",true).toBool();cmd("set","sub-use-margins",ambient?"no":"yes");videoHost=new QWidget;videoHost->setObjectName("videoHost");videoHost->setStyleSheet("QWidget#videoHost{background:black}");auto videoLayout=new QVBoxLayout(videoHost);videoLayout->setContentsMargins(0,0,0,0);videoHost->setMinimumSize(320,180);videoHost->setFocusPolicy(Qt::StrongFocus);layout->addWidget(videoHost,1);sampleSubtitle=new QLabel("Sample subtitle",videoHost);sampleSubtitle->setStyleSheet("color:white;background:rgba(0,0,0,170);padding:3px 8px;border-radius:3px;");sampleSubtitle->setAttribute(Qt::WA_TransparentForMouseEvents);sampleSubtitle->hide();liveSubtitle=new QLabel(videoHost);liveSubtitle->setTextFormat(Qt::PlainText);liveSubtitle->setAlignment(Qt::AlignCenter);liveSubtitle->setWordWrap(true);liveSubtitle->setStyleSheet("color:white;background:rgba(0,0,0,170);padding:3px 8px;border-radius:3px;");liveSubtitle->setAttribute(Qt::WA_TransparentForMouseEvents);liveSubtitle->hide();bar=new FrostBar(videoHost);bar->setObjectName("transport");auto controls=new QVBoxLayout(bar);controls->setContentsMargins(16,8,16,10);controls->setSpacing(3);
+ Window(void* p):p(p){setWindowTitle("myvid");resize(960,600);auto root=new QWidget;auto layout=new QVBoxLayout(root);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);ambient=QSettings("myvid","myvid").value("ambient",true).toBool();cmd("set","sub-use-margins",ambient?"no":"yes");videoHost=new QWidget;videoHost->setObjectName("videoHost");videoHost->setStyleSheet("QWidget#videoHost{background:black}");auto videoLayout=new QVBoxLayout(videoHost);videoLayout->setContentsMargins(0,0,0,0);videoHost->setMinimumSize(320,180);videoHost->setFocusPolicy(Qt::StrongFocus);layout->addWidget(videoHost,1);sampleSubtitle=new SubtitleLabel(videoHost);sampleSubtitle->setText(tr("Sample subtitle"));sampleSubtitle->hide();liveSubtitle=new SubtitleLabel(videoHost);liveSubtitle->hide();bar=new FrostBar(videoHost);bar->setObjectName("transport");auto controls=new QVBoxLayout(bar);controls->setContentsMargins(16,8,16,10);controls->setSpacing(3);
   metaHost=new QWidget(bar);metaRow=new QHBoxLayout(metaHost);metaRow->setContentsMargins(0,0,0,0);metaRow->setSpacing(4);
   titleLabel=new TransportTextButton(tr("Ready to play"));titleLabel->setObjectName("mediaTitle");titleLabel->setMinimumWidth(0);titleLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);titleLabel->setCursor(Qt::PointingHandCursor);titleLabel->setFlat(true);connect(titleLabel,&QPushButton::clicked,this,[this]{mediaInfo();});metaRow->addWidget(titleLabel,1);
   osdHost=new FrostOverlay(videoHost);osdHost->setObjectName("statusOverlay");auto osdLayout=new QVBoxLayout(osdHost);osdLayout->setContentsMargins(10,5,10,5);osdLayout->setSpacing(4);
@@ -2513,9 +2524,9 @@ public:
   queueButton=button(aux,"queue","Queue",[this]{queue();});subButton=button(aux,"sub","Subtitles",[this]{showMenuPanel(subtitleMenu(),controlAnchor(subButton));});fullButton=button(aux,"full","Fullscreen (F)",[this]{fullscreen();});moreButton=button(aux,"more","More options",[this]{contextMenu(controlAnchor(moreButton));});
   cascadeTimer.setSingleShot(true);connect(&cascadeTimer,&QTimer::timeout,this,[this]{auto row=hoverCascade;hoverCascade=nullptr;if(row&&row->isVisible()&&row->underMouse()&&row!=activeCascade)row->click();});
   osdTimer.setSingleShot(true);connect(&osdTimer,&QTimer::timeout,this,[this]{clearOsd();});
-  if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")){QSettings prefs("myvid","myvid");presentationModel.setRemaining(prefs.value("remainingTime",false).toBool());subtitleFamily=prefs.value("subtitleFamily").toString();subtitleForeground=QColor(prefs.value("subtitleForeground","#ffffff").toString());subtitleBackground=QColor(prefs.value("subtitleBackground","#000000").toString());subtitleBgAlpha=qBound(0,prefs.value("subtitleBgAlpha",170).toInt(),255);subtitleBold=prefs.value("subtitleBold",true).toBool();subtitleItalic=prefs.value("subtitleItalic",false).toBool();}
-  if(!subtitleForeground.isValid())subtitleForeground=Qt::white;if(!subtitleBackground.isValid())subtitleBackground=Qt::black;
-  applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);subtitlePrefsTimer.setSingleShot(true);connect(&subtitlePrefsTimer,&QTimer::timeout,this,[this]{const auto v=presentationModel.prefs();QSettings prefs("myvid","myvid");prefs.setValue("subtitleScale",v.scale);prefs.setValue("subtitlePosition",v.position);prefs.setValue("subtitleFamily",subtitleFamily);prefs.setValue("subtitleForeground",subtitleForeground.name());prefs.setValue("subtitleBackground",subtitleBackground.name());prefs.setValue("subtitleBgAlpha",subtitleBgAlpha);prefs.setValue("subtitleBold",subtitleBold);prefs.setValue("subtitleItalic",subtitleItalic);});
+  if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")){QSettings prefs("myvid","myvid");presentationModel.setRemaining(prefs.value("remainingTime",false).toBool());subtitleFamily=prefs.value("subtitleFamily").toString();subtitleForeground=QColor(prefs.value("subtitleForeground","#ffffff").toString());subtitleBackground=QColor(prefs.value("subtitleBackground","#000000").toString());subtitleBgAlpha=qBound(0,prefs.value("subtitleBgAlpha",0).toInt(),255);subtitleOutlineColor=QColor(prefs.value("subtitleOutlineColor","#000000").toString());const double outline=prefs.value("subtitleOutlineWidth",1.5).toDouble();subtitleOutlineWidth=std::isfinite(outline)?qBound(0.,outline,5.):1.5;subtitleBold=prefs.value("subtitleBold",true).toBool();subtitleItalic=prefs.value("subtitleItalic",false).toBool();}
+  if(!subtitleForeground.isValid())subtitleForeground=Qt::white;if(!subtitleBackground.isValid())subtitleBackground=Qt::black;if(!subtitleOutlineColor.isValid())subtitleOutlineColor=Qt::black;
+  applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);subtitlePrefsTimer.setSingleShot(true);connect(&subtitlePrefsTimer,&QTimer::timeout,this,[this]{persistSubtitlePrefs();});
   effectTimer.setSingleShot(true);effectTimer.setInterval(16);connect(&effectTimer,&QTimer::timeout,this,[this]{const auto batch=presentationModel.drainEffects();for(uint8_t i=0;i<5;++i)if(batch.mask&(1u<<i))cmd("set",effectKeys[i],QString::number(batch.values[i]));});setCentralWidget(root);bar->show();QTimer::singleShot(0,this,[this]{positionBar();});videoHost->setMouseTracking(true);hideTimer.setSingleShot(true);hideTimer.setTimerType(Qt::PreciseTimer);connect(&hideTimer,&QTimer::timeout,this,[this]{autoHide();});
   bar->setMouseTracking(true);for(auto child:bar->findChildren<QWidget*>()){child->setMouseTracking(true);child->installEventFilter(this);}
   scrubTimer.setSingleShot(true);
@@ -2561,7 +2572,7 @@ public:
     out.insert("last-seek-ms",seekView().lastMs);out.insert("last-seek-outcome",lastSeekOutcome);out.insert("serial",qulonglong(loadedSerial()));out.insert("unique-paints",qulonglong(video?video->presentedFrames():0));out.insert("unique-swaps",qulonglong(video?video->actualSwaps():0));out.insert("last-frame-pts",video?video->presentedPts():0.0);out.insert("max-unique-swap-gap-ms",video?video->maximumUniqueSwapGapMs():0.0);return out;
    };});
  }
- ~Window()override{if(exposureWindow)exposureWindow->removeEventFilter(this);persistControlPrefs();timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}
+ ~Window()override{if(subtitlePrefsTimer.isActive())persistSubtitlePrefs();if(exposureWindow)exposureWindow->removeEventFilter(this);persistControlPrefs();timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}
  void dragEnterEvent(QDragEnterEvent* e)override{if(e->mimeData()->hasUrls()||e->mimeData()->hasText())e->acceptProposedAction();}
  void dropEvent(QDropEvent* e)override{
   QStringList s;for(auto u:e->mimeData()->urls())s<<(u.isLocalFile()?u.toLocalFile():u.toString());
@@ -3512,6 +3523,24 @@ public:
    if(step==6&&elapsed->elapsed()-started>1700)finish(osdLabel->isHidden()&&!osdTimer.isActive());
   });check->start(25);
  }
+ void subtitleOutlinePrefsSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")){QCoreApplication::exit(84);return;}
+  const bool read=qEnvironmentVariable("MYVID_OUTLINE_PREFS_READ")=="1";
+  changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,read]{
+   auto finish=[&](bool ok){fprintf(stderr,"SUBTITLE_OUTLINE_PREFS %s phase=%s width=%.1f background=%d\n",ok?"PASS":"FAIL",read?"read":"write",subtitleOutlineWidth,subtitleBgAlpha);check->stop();QCoreApplication::exit(ok?0:98);};
+   if(elapsed->elapsed()>10000){finish(false);return;}
+   if(!loadedSerial()||!video||video->actualSwaps()<2)return;
+   if(subtitleOutlineWidth!=(read?0.:1.5)||subtitleBgAlpha!=91||subtitleForeground!=QColor("#aaddff")||subtitleBackground!=QColor("#123456")||subtitleOutlineColor!=Qt::black){finish(false);return;}
+   subtitleSettings();if(!inlinePopup){finish(false);return;}
+   auto* width=inlinePopup->findChild<QDoubleSpinBox*>("subtitleOutlineWidth");if(!width||width->value()!=subtitleOutlineWidth){finish(false);return;}
+   if(read){finish(sampleSubtitle->outlineWidth()==0&&liveSubtitle->outlineWidth()==0);return;}
+   width->setValue(3.5);if(sampleSubtitle->outlineWidth()!=3.5||liveSubtitle->outlineWidth()!=3.5||!subtitlePrefsTimer.isActive()){finish(false);return;}
+   width->setValue(0);if(sampleSubtitle->outlineWidth()!=0||liveSubtitle->outlineWidth()!=0){finish(false);return;}
+   // Exit before the debounce elapses: only current prefs must be flushed.
+   finish(true);
+  });check->start(25);
+ }
  void prefsSelftest(const QString& file){
   const auto mode=qEnvironmentVariable("MYVID_PREFS_TEST");
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||!controlPrefsEnabled()||(mode!="write"&&mode!="read")){QCoreApplication::exit(92);return;}
@@ -3764,6 +3793,7 @@ public:
   if(qEnvironmentVariableIsSet("MYVID_LAYOUT_TEST")){layoutSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_WHEEL_TEST")){wheelSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_QUEUE_TEST_URL")){queueSelftest(file);return;}
+  if(qEnvironmentVariableIsSet("MYVID_SUBTITLE_OUTLINE_PREFS_TEST")){subtitleOutlinePrefsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_PREFS_TEST")){prefsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_CONTROL_TEST")){controlsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_TOOLTIP_TEST")){tooltipSelftest(file);return;}

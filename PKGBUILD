@@ -31,6 +31,8 @@ check() {
   tests/controller.sh
   tests/timeline.sh
   tests/scroll_style.sh
+  tests/subtitle_outline.sh
+  tests/subtitle_outline_prefs.sh build/myvid
   tests/subtitle_panel.sh build/myvid
   tests/ui_bridge.sh
   tests/wheel_peer.sh
