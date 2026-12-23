@@ -6,8 +6,8 @@ uniform sampler2D planeUV;
 uniform sampler2D planeV;
 uniform sampler2D rgbFrame;
 uniform sampler2D backdrop;
-uniform sampler2D ambientGrid;
-uniform int ambientGridEnabled;
+uniform sampler2D ambientGrid,ambientScratch;
+uniform int ambientGridEnabled,ambientAxis;
 uniform sampler2D bitmapSubtitle;
 // Small per-layer transparent UI crops, not a full-window texture.
 #ifdef GL_ES
@@ -116,6 +116,46 @@ void ambientFootprint(vec2 p,vec2 edge,out vec2 center,out vec2 radius){
     center=edge-outside*(shift/max(d,.00001))/fitted;
     radius=vec2(spread)/fitted;
 }
+#ifndef MYVID_PRESENTATION_ONLY
+vec2 ambientRadius(vec2 cells){return sqrt(vec2(2.6*2.6)+cells*cells*(1.4*1.4));}
+// Standard aspect fitting has exactly one margin axis. The normal first
+// pass uses source texel centers along the tangent, and atlas rows/columns
+// along the normal. The prefilter attachment is idle after history commit.
+vec3 diffuseNormal(){
+    bool vertical=ambientAxis==1;
+    vec2 p=vertical?vec2(uv.x,(uv.y-videoRect.y)/videoRect.w):vec2((uv.x-videoRect.x)/videoRect.z,uv.y);
+    vec2 center,radius;ambientFootprint(p,clamp(p,0.,1.),center,radius);
+    vec2 cells=radius/backdropTexel,r=ambientRadius(cells),z=center/backdropTexel-.5;
+    if(max(cells.x,cells.y)<=1.)return texture(backdrop,center).rgb;
+    float rn=vertical?r.y:r.x,zn=vertical?z.y:z.x;
+    int lo=int(floor(zn-rn)),hi=int(ceil(zn+rn));
+    vec3 c=vec3(0);float total=0.;
+    for(int i=lo;i<=hi;i+=2){
+        float a=max(0.,1.-abs(float(i)-zn)/rn),b=max(0.,1.-abs(float(i+1)-zn)/rn);
+        float w=a+b;if(w<=0.)continue;
+        float at=float(i)+.5+b/w;
+        vec2 q=vertical?vec2(uv.x,at*backdropTexel.y):vec2(at*backdropTexel.x,uv.y);
+        c+=texture(backdrop,q).rgb*w;total+=w;
+    }
+    return c/max(total,.00001);
+}
+vec3 diffuseTangent(vec2 center,vec2 r,vec2 z,float spread){
+    bool vertical=ambientAxis==1;
+    float rt=vertical?r.x:r.y,zt=vertical?z.x:z.y;
+    float cells=1./(vertical?backdropTexel.x:backdropTexel.y);
+    ivec2 dims=textureSize(ambientScratch,0);
+    int lo=int(floor(zt-rt)),hi=int(ceil(zt+rt));
+    vec3 c=vec3(0);float total=0.;
+    for(int i=lo;i<=hi;i+=2){
+        float a=max(0.,1.-abs(float(i)-zt)/rt),b=max(0.,1.-abs(float(i+1)-zt)/rt);
+        float w=a+b;if(w<=0.)continue;
+        float at=clamp(float(i)+.5+b/w,.5,cells-.5);
+        vec2 q=vertical?vec2(at,gl_FragCoord.y):vec2(gl_FragCoord.x,at);
+        c+=texture(ambientScratch,q/vec2(dims)).rgb*w;total+=w;
+    }
+    vec3 blurred=c/max(total,.00001);
+    return spread<2.?mix(softRaw(center),blurred,smoothstep(1.,2.,spread)):blurred;
+}
 // Tiny atlas pass: contiguous triangular weights rather than a sparse
 // fixed-tap kernel (which aliases repeated stripes at several radii).
 // Pair adjacent texel-centered samples via hardware bilinear interpolation;
@@ -128,7 +168,8 @@ vec3 diffuseAtlas(vec2 p,vec2 edge){
     // Add the outward diffusion variance to the original 3x3 soft
     // footprint. Replacing that footprint by a small triangular kernel
     // actually narrows ordinary wide-screen margins.
-    vec2 r=sqrt(vec2(2.6*2.6)+cells*cells*(1.4*1.4)),z=center/backdropTexel-.5;
+    vec2 r=ambientRadius(cells),z=center/backdropTexel-.5;
+    if(ambientAxis!=0)return diffuseTangent(center,r,z,spread);
     ivec2 lo=ivec2(floor(z-r)),hi=ivec2(ceil(z+r));
     vec3 sum=vec3(0);float total=0.;
     for(int y=lo.y;y<=hi.y;y+=2){
@@ -146,6 +187,7 @@ vec3 diffuseAtlas(vec2 p,vec2 edge){
     vec3 blurred=sum/max(total,.00001);
     return spread<2.?mix(softRaw(center),blurred,smoothstep(1.,2.,spread)):blurred;
 }
+#endif
 vec3 diffuseAmbient(vec2 p,vec2 edge){
     if(ambientGridEnabled!=0)
         return adjusted(texture(ambientGrid,videoRect.xy+p*videoRect.zw).rgb);
@@ -240,7 +282,11 @@ float interleavedNoise(vec2 pixel) {
     return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
 }
 void main() {
+#ifndef MYVID_PRESENTATION_ONLY
+    if(historyPass==7){color=vec4(diffuseNormal(),1.);return;}
     if(historyPass==6){vec2 p=(uv-videoRect.xy)/videoRect.zw;vec2 edge=clamp(p,0.,1.);color=vec4(diffuseAtlas(p,edge),1.);return;}
+#endif
+#ifndef MYVID_AMBIENT_ATLAS_PROGRAM
     if(historyPass==4){color=vec4(stackSample(stackTargetRect.xy+uv*stackTargetRect.zw),1);return;}
     if(historyPass==5){color=vec4(stackFiltered(),1);return;}
     if(historyPass==2){
@@ -362,4 +408,5 @@ void main() {
     float amplitude=mix(inside?0.75:1.5,1.5/0.42,coverage);
     float blackGate=smoothstep(0.0,4.0*q,max(max(c.r,c.g),c.b));
     color=vec4(clamp(c+noise*amplitude*q*blackGate,0.0,1.0),1.0);
+#endif
 }

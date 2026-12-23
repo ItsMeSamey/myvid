@@ -49,7 +49,7 @@ int main(int argc,char** argv){
        !shader.addShaderFromSourceCode(QOpenGLShader::Fragment,readShader(argv[2],ctx.isOpenGLES()))||!shader.link()){
         fprintf(stderr,"%s\n",qPrintable(shader.log()));return 6;
     }
-    shader.bind();shader.setUniformValue("stackUi",5);shader.setUniformValue("stackResult",6);shader.setUniformValue("ambientGrid",7);shader.release();
+    shader.bind();shader.setUniformValue("stackUi",5);shader.setUniformValue("stackResult",6);shader.setUniformValue("ambientGrid",7);shader.setUniformValue("ambientScratch",8);shader.release();
     QOpenGLVertexArrayObject vao;vao.create();
     constexpr int W=640,H=480;
     QOpenGLFramebufferObjectFormat ff;ff.setInternalTextureFormat(GL_RGBA8);
@@ -64,8 +64,8 @@ int main(int argc,char** argv){
         unsigned char rgba[4]={static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),255};
         gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
     }
-    auto draw=[&](bool popup,float radius,GLuint backdrop=0,QSize rawSize=QSize(1,1),bool phase=false,float gamma=1.f,float hue=0.f,QVector4D fit=QVector4D(0,.2f,1,.6f),float ambient=.8f,bool atlas=false,bool stackProbe=false){
-        std::unique_ptr<QOpenGLFramebufferObject> diffusion;
+    auto draw=[&](bool popup,float radius,GLuint backdrop=0,QSize rawSize=QSize(1,1),bool phase=false,float gamma=1.f,float hue=0.f,QVector4D fit=QVector4D(0,.2f,1,.6f),float ambient=.8f,bool atlas=false,bool stackProbe=false,bool dense=false){
+        std::unique_ptr<QOpenGLFramebufferObject> diffusion,scratch;
         if(atlas){
             QOpenGLFramebufferObjectFormat format;format.setInternalTextureFormat(GL_RGBA16F);
             diffusion=std::make_unique<QOpenGLFramebufferObject>(QSize(rawSize.width()*2+5,rawSize.height()*2+5),format);
@@ -73,9 +73,27 @@ int main(int argc,char** argv){
             diffusion->bind();gl->glViewport(0,0,diffusion->width(),diffusion->height());gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);
             gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,0);
             gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,backdrop?backdrop:tex[1]);
-            shader.bind();shader.setUniformValue("historyPass",6);shader.setUniformValue("backdrop",3);shader.setUniformValue("videoRect",fit);
+            shader.bind();shader.setUniformValue("backdrop",3);shader.setUniformValue("videoRect",fit);
             shader.setUniformValue("targetPixels",QVector2D(W,H));shader.setUniformValue("backdropTexel",QVector2D(1.f/rawSize.width(),1.f/rawSize.height()));
-            vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();
+            int axis=!dense?(fit.y()>0&&fit.x()==0?1:fit.x()>0&&fit.y()==0?2:0):0;
+            const QSize intermediate=axis==1?QSize(rawSize.width(),diffusion->height()):QSize(diffusion->width(),rawSize.height());
+            if(axis&&(intermediate.width()>rawSize.width()*6||intermediate.height()>rawSize.height()*6))axis=0;
+            shader.setUniformValue("ambientAxis",axis);
+            vao.bind();
+            if(axis){
+                scratch=std::make_unique<QOpenGLFramebufferObject>(rawSize*6,format);
+                if(!scratch->isValid())return QImage();
+                scratch->bind();gl->glViewport(0,0,intermediate.width(),intermediate.height());
+                gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);
+                gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,backdrop?backdrop:tex[1]);
+                shader.setUniformValue("historyPass",7);gl->glDrawArrays(GL_TRIANGLES,0,3);
+                diffusion->bind();gl->glViewport(0,0,diffusion->width(),diffusion->height());
+                gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,scratch->texture());
+                gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+                gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+            }
+            shader.setUniformValue("historyPass",6);gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();
+            if(axis){gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);}
             gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,diffusion->texture());
             gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
             gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
@@ -196,6 +214,14 @@ int main(int argc,char** argv){
             const auto fit=sideways?QVector4D(.2f,0,.6f,1):QVector4D(0,.2f,1,.6f);
             auto image=draw(false,8,tex[1],QSize(N,M),false,1,0,fit,.8f,true);
             if(image.isNull())return 38;
+            const auto denseImage=draw(false,8,tex[1],QSize(N,M),false,1,0,fit,.8f,true,false,true);
+            int maxDiff=0;double totalDiff=0;
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+                QRgb a=image.pixel(x,y),b=denseImage.pixel(x,y);
+                for(int d:{std::abs(qRed(a)-qRed(b)),std::abs(qGreen(a)-qGreen(b)),std::abs(qBlue(a)-qBlue(b))}){maxDiff=std::max(maxDiff,d);totalDiff+=d;}
+            }
+            fprintf(stderr,"dense/separable axis=%c stripe=%d diagonal=%d max=%d mean=%.5f LSB\n",sideways?'x':'y',stripe,int(diagonal),maxDiff,totalDiff/(3*W*H));
+            if(maxDiff>2||totalDiff/(3*W*H)>.10)return 42;
             const int extent=int(.2*(sideways?W:H)),length=sideways?H:W;
             auto profile=[&](int d,int u){
                 return chroma(sideways?image.pixel(extent-1-d,H-1-u):image.pixel(u,H-1-(extent-1-d)));

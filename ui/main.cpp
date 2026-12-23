@@ -251,17 +251,20 @@ public:
   return factor;
  }
 };
-static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false){
+static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false,bool ambientAtlas=false){
  auto program=std::make_unique<QOpenGLShaderProgram>();
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
  auto frag=source(":/native_video.frag");
- if(neutral&&!frag.isEmpty())frag.insert(frag.indexOf('\n')+1,"#define MYVID_NEUTRAL_COLOR 1\n");
+ if(!frag.isEmpty()){
+  frag.insert(frag.indexOf('\n')+1,ambientAtlas?"#define MYVID_AMBIENT_ATLAS_PROGRAM 1\n":"#define MYVID_PRESENTATION_ONLY 1\n");
+  if(neutral)frag.insert(frag.indexOf('\n')+1,"#define MYVID_NEUTRAL_COLOR 1\n");
+ }
  if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!program->link()){qWarning()<<program->log();return {};}
  if(!program->bind())return {};
  // These uniforms never change for this linked presentation program.
  program->setUniformValue("rgbFrame",0);program->setUniformValue("planeY",0);
  program->setUniformValue("planeUV",1);program->setUniformValue("planeV",2);
- program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("stackUi",5);program->setUniformValue("stackResult",6);program->setUniformValue("ambientGrid",7);
+ program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("stackUi",5);program->setUniformValue("stackResult",6);program->setUniformValue("ambientGrid",7);program->setUniformValue("ambientScratch",8);
  program->setUniformValue("flipVideo",1);program->setUniformValue("sourceRect",QVector4D(0,0,1,1));
  program->setUniformValue("preserveMargins",0);program->release();
  return program;
@@ -588,10 +591,29 @@ public:
    gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
    gl->glActiveTexture(GL_TEXTURE3);gl->glBindSampler(3,0);gl->glBindTexture(GL_TEXTURE_2D,history->texture());
-   effect.bind();effect.setUniformValue("historyPass",ambientAtlas?6:2);
-   if(ambientAtlas){effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));}
+   effect.bind();
    effect.setUniformValue("backdropTexel",QVector2D(1.f/history->width(),1.f/history->height()));
-   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
+   vao.bind();
+   if(ambientAtlas){
+    effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));
+    // Standard aspect fit has one margin axis. Reuse the existing area
+    // prefilter target after its samples were committed to history.
+    // Its next history pass overwrites all admitted source regions first.
+    int axis=rect.y()>0&&qAbs(rect.x())<.000001f?1:rect.x()>0&&qAbs(rect.y())<.000001f?2:0;
+    const QSize scratch=axis==1?QSize(history->width(),grid.height()):QSize(grid.width(),history->height());
+    if(!prefilter||!prefilter->isValid()||scratch.width()>prefilter->width()||scratch.height()>prefilter->height())axis=0;
+    effect.setUniformValue("ambientAxis",axis);
+    if(axis){
+     gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);gl->glBindSampler(8,0);
+     gl->glBindFramebuffer(GL_FRAMEBUFFER,prefilter->handle());gl->glViewport(0,0,scratch.width(),scratch.height());
+     effect.setUniformValue("historyPass",7);gl->glDrawArrays(GL_TRIANGLES,0,3);
+     gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
+     gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());
+    }
+    effect.setUniformValue("historyPass",6);gl->glDrawArrays(GL_TRIANGLES,0,3);
+    if(axis){gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);}
+   }else{effect.setUniformValue("historyPass",2);gl->glDrawArrays(GL_TRIANGLES,0,3);}
+   vao.release();effect.release();
    phaseDirty=false;++phaseBuilds;
   }
   ++phasePaints;
@@ -742,8 +764,8 @@ class Video:public QOpenGLWidget{
  uint64_t vaapiDmaSwaps=0;
  qint64 lastSwapSteadyNs=0;
  GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
- std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
- bool presentationNeutral=false,adjustedAttempted=false,adjustmentsDirty=true;
+ std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation,ambientPresentation;
+ bool presentationNeutral=false,adjustedAttempted=false,ambientAttempted=false,adjustmentsDirty=true;
  int activeAdjustments=0;
  QOpenGLVertexArrayObject presentationVao; QHash<QByteArray,int> adjustments;
  QMetaObject::Connection aboutToDestroy;
@@ -822,8 +844,8 @@ class Video:public QOpenGLWidget{
   }
   hiddenStillRetained=false;
   makeCurrent();dropStackGl(context()->extraFunctions());stackFailed=false;renderer.cleanup(context()->extraFunctions());
-  presentationVao.destroy();adjustedPresentation.reset();presentation.reset();
-  presentationNeutral=false;adjustedAttempted=false;adjustmentsDirty=true;doneCurrent();
+  presentationVao.destroy();ambientPresentation.reset();adjustedPresentation.reset();presentation.reset();
+  presentationNeutral=false;adjustedAttempted=false;ambientAttempted=false;adjustmentsDirty=true;doneCurrent();
  }
 public:
  Video(void* handle,QWidget* parent):QOpenGLWidget(parent),player(handle){
@@ -1018,7 +1040,12 @@ public:
    const bool softVisible=marginVisible||overlayVisible;
    renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),hasStack()?stackHalo():0);
    const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
-   const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,marginVisible||(softVisible&&!hasStack()),marginVisible,rect,target);
+   if(marginVisible&&!ambientAttempted){
+    ambientAttempted=true;ambientPresentation=fusedProgram(context(),false,true);
+    if(!ambientPresentation)qWarning()<<"MyVid: ambient atlas shader unavailable; using bounded reference diffusion";
+   }
+   const bool phase=marginVisible?(ambientPresentation&&renderer.preparePhaseGrid(gl,*ambientPresentation,presentationVao,true,true,rect,target)):
+     renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible&&!hasStack(),false,rect,target);
    const bool ambientAtlas=phase&&marginVisible;
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
