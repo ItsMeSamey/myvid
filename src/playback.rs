@@ -2963,12 +2963,17 @@ impl Playback {
         {
             if self.restart_scan.is_some()||self.resume_scan{if seek_result.is_none(){seek_result=Some(Err(()));}}
             else if file.duration == 0.0 || position + 0.03 >= file.duration {
+                // A known duration is the canonical final media clock.
+                // The 30ms drain tolerance must not leave an ended timeline
+                // permanently short of its endpoint (particularly when
+                // hidden presentation no longer delays the final due frame).
+                let eof_position=if file.duration>0.0{file.duration}else{position};
                 // The file borrow ends before touching the bookmark store.
                 self.list[self.index].resume_at=0.0;self.bookmarks.record(self.list[self.index].bookmark,0.0);self.bookmarks.flush();
                 if self.index + 1 < self.list.len() {
                     self.load_index_fresh(self.index + 1,true);
                 } else {
-                    self.anchor = (Instant::now(), position);
+                    self.anchor = (Instant::now(), eof_position);
                     self.ended = true;
                     self.paused = true;
                 }
