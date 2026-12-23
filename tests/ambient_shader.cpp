@@ -64,7 +64,7 @@ int main(int argc,char** argv){
         unsigned char rgba[4]={static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),255};
         gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
     }
-    auto draw=[&](bool popup,float radius,GLuint backdrop=0,QSize rawSize=QSize(1,1),bool phase=false,float gamma=1.f,float hue=0.f,QVector4D fit=QVector4D(0,.2f,1,.6f),float ambient=.8f,bool atlas=false){
+    auto draw=[&](bool popup,float radius,GLuint backdrop=0,QSize rawSize=QSize(1,1),bool phase=false,float gamma=1.f,float hue=0.f,QVector4D fit=QVector4D(0,.2f,1,.6f),float ambient=.8f,bool atlas=false,bool stackProbe=false){
         std::unique_ptr<QOpenGLFramebufferObject> diffusion;
         if(atlas){
             QOpenGLFramebufferObjectFormat format;format.setInternalTextureFormat(GL_RGBA16F);
@@ -84,7 +84,9 @@ int main(int argc,char** argv){
         shader.bind();shader.setUniformValue("rgbFrame",0);shader.setUniformValue("backdrop",3);
         gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,tex[0]);
         gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,backdrop?backdrop:tex[1]);
-        shader.setUniformValue("pixelLayout",0);shader.setUniformValue("historyPass",0);shader.setUniformValue("backdropPhase",phase?1:0);shader.setUniformValue("ambientGridEnabled",atlas?1:0);shader.setUniformValue("flipVideo",0);
+        shader.setUniformValue("pixelLayout",0);shader.setUniformValue("historyPass",stackProbe?4:0);
+        if(stackProbe){shader.setUniformValue("stackTarget",0);shader.setUniformValue("stackTargetRect",QVector4D(0,0,1,1));}
+        shader.setUniformValue("backdropPhase",phase?1:0);shader.setUniformValue("ambientGridEnabled",atlas?1:0);shader.setUniformValue("flipVideo",0);
         shader.setUniformValue("videoRect",fit);shader.setUniformValue("sourceRect",QVector4D(0,0,1,1));
         shader.setUniformValue("overlayRect",popup?QVector4D(240.f/W,190.f/H,160.f/W,100.f/H):QVector4D());
         shader.setUniformValue("stripRect",QVector4D());shader.setUniformValue("targetPixels",QVector2D(W,H));
@@ -218,6 +220,64 @@ int main(int argc,char** argv){
             for(int y=H/3;y<H*2/3;y+=7)for(int x=W/3;x<W*2/3;x+=7)
                 if(image.pixel(x,y)!=plain.pixel(x,y))return 39;
         }
+        // Local colored patch on neutral surroundings: peak-normalized
+        // lateral second moment must increase with outward distance.
+        // This distinguishes spherical spreading from simply dimming a ray.
+        for(bool sideways:{false,true}){
+            for(int y=0;y<M;++y)for(int x=0;x<N;++x){
+                int u=sideways?y:x,n=sideways?M:N;
+                bool patch=std::abs(u-n/2)<3;
+                auto* c=&raw[(y*N+x)*4];c[0]=patch?220:128;c[1]=128;c[2]=patch?36:128;c[3]=255;
+            }
+            gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);
+            gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,N,M,0,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
+            const auto fit=sideways?QVector4D(.2f,0,.6f,1):QVector4D(0,.2f,1,.6f);
+            auto image=draw(false,8,tex[1],QSize(N,M),false,1,0,fit,.8f,true);
+            auto lower=draw(false,8,tex[1],QSize(N,M),false,1,0,fit,.8f,true,true);
+            const int extent=int(.2*(sideways?W:H)),length=sideways?H:W;
+            auto at=[&](const QImage&im,int d,int u){return sideways?im.pixel(extent-1-d,H-1-u):im.pixel(u,H-1-(extent-1-d));};
+            auto width=[&](int d){
+                double sum=0,moment=0,peak=0;
+                for(int u=length/8;u<length*7/8;++u){
+                    auto c=at(image,d,u);
+                    double value=std::max(0.,chroma(c));
+                    if(value<.02)value=0; // reject adjacent-code noise
+                    peak=std::max(peak,value);sum+=value;moment+=value*(u+.5-length/2.)*(u+.5-length/2.);
+                    QRgb base=at(lower,d,u);
+                    if(std::max({std::abs(qRed(c)-qRed(base)),std::abs(qGreen(c)-qGreen(base)),std::abs(qBlue(c)-qBlue(base))})>2)return -1.;
+                }
+                return peak>.025&&sum>0?std::sqrt(moment/sum):-1.;
+            };
+            double near=width(26),far=width(extent-8);
+            fprintf(stderr,"ambient localized patch axis=%c near-width=%.3f far-width=%.3f (stack base parity)\n",sideways?'x':'y',near,far);
+            if(near<=0||far<near*1.25)return 40;
+        }
+        // Exercise actual history shader and GL blend, then reset for seek.
+        // A moving localized patch leaves exactly the intended temporal
+        // mixture; a discontinuous reset removes it rather than leaking.
+        QOpenGLFramebufferObjectFormat temporalFmt;temporalFmt.setInternalTextureFormat(GL_RGBA16F);
+        QOpenGLFramebufferObject temporal(QSize(N,M),temporalFmt);
+        if(!temporal.isValid())return 41;
+        auto history=[&](int location,float alpha,bool reset){
+            for(int y=0;y<M;++y)for(int x=0;x<N;++x){
+                auto* c=&raw[(y*N+x)*4];c[0]=std::abs(x-location)<5?224:64;c[1]=64;c[2]=64;c[3]=255;
+            }
+            gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,tex[0]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,N,M,0,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
+            temporal.bind();gl->glViewport(0,0,N,M);gl->glDisable(GL_DITHER);
+            if(reset)gl->glDisable(GL_BLEND);else{gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);}
+            shader.bind();shader.setUniformValue("historyPass",1);shader.setUniformValue("rgbFrame",0);shader.setUniformValue("pixelLayout",0);shader.setUniformValue("prefilterEnabled",0);
+            shader.setUniformValue("historyAlpha",alpha);shader.setUniformValue("backdropTexel",QVector2D(1.f/N,1.f/M));shader.setUniformValue("sourceRect",QVector4D(0,0,1,1));shader.setUniformValue("flipVideo",0);
+            vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();gl->glDisable(GL_BLEND);
+            return temporal.toImage();
+        };
+        history(N/4,1,true);auto mixImage=history(3*N/4,.25,false);
+        auto fresh=history(3*N/4,1,true);
+        auto old=qRed(mixImage.pixel(N/4,M/2)),next=qRed(mixImage.pixel(3*N/4,M/2));
+        fprintf(stderr,"ambient temporal mix old=%d new=%d seek-reset old=%d new=%d\n",old,next,qRed(fresh.pixel(N/4,M/2)),qRed(fresh.pixel(3*N/4,M/2)));
+        if(std::abs(old-184)>2||std::abs(next-104)>2||std::abs(qRed(fresh.pixel(N/4,M/2))-64)>2||std::abs(qRed(fresh.pixel(3*N/4,M/2))-224)>2)return 41;
+        gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,tex[0]);const unsigned char restoredMovie[]={204,204,204,255};
+        gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,restoredMovie);
+        gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);
         const unsigned char restored[]={102,102,102,255};
         gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,restored);
     }
