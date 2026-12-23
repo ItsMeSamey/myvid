@@ -30,6 +30,8 @@ check() {
   python tests/streams.py
   tests/controller.sh
   tests/timeline.sh
+  tests/scroll_style.sh
+  tests/subtitle_panel.sh build/myvid
   tests/ui_bridge.sh
   tests/wheel_peer.sh
   tests/wheel_ui.sh build/myvid

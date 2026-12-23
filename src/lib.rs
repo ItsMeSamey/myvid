@@ -1220,32 +1220,21 @@ pub extern "C" fn my_sub_configure(
     .into_raw()
 }
 #[no_mangle]
+pub extern "C" fn my_sub_defaults(path:*const c_char,display:*const c_char,metadata:bool)->*mut c_char{
+    let (title,episode)=subtitles::title_from(&input(path),&input(display),metadata);
+    cs(&serde_json::json!({"title":title,"season":episode.map(|v|v.0),"episode":episode.map(|v|v.1)}).to_string()).into_raw()
+}
+#[no_mangle]
+pub extern "C" fn my_sub_hash(path:*const c_char)->*mut c_char{
+    cs(&subtitles::movie_hash(&input(path)).unwrap_or_default()).into_raw()
+}
+#[no_mangle]
 pub extern "C" fn my_sub_search(
-    path: *const c_char,
-    display: *const c_char,
-    query: *const c_char,
-    lang: *const c_char,
-    season: *const c_char,
-    episode: *const c_char,
-    hi: bool,
-    page: u32,
-) -> *mut c_char {
-    let result = subtitles::search(
-        &input(path),
-        &input(display),
-        &input(query),
-        &input(lang),
-        &input(season),
-        &input(episode),
-        hi,
-        page,
-    );
-    cs(&match result {
-        Ok(v) => v,
-        Err(e) => serde_json::json!({"error":e}),
-    }
-    .to_string())
-    .into_raw()
+    query:*const c_char, hash:*const c_char, lang:*const c_char,
+    season:*const c_char, episode:*const c_char, hi:bool,page:u32
+)->*mut c_char{
+    let result=subtitles::search(&input(query),&input(hash),&input(lang),&input(season),&input(episode),hi,page);
+    cs(&match result{Ok(v)=>v,Err(e)=>serde_json::json!({"error":e})}.to_string()).into_raw()
 }
 /// A completed network download may outlive a reload of the same filename.
 /// Bind attachment to both the published playback serial and source epoch.

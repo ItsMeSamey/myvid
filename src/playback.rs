@@ -216,6 +216,7 @@ struct File {
     deferred_video_peak_packets: usize,
     eof: bool,
     title: String,
+    title_is_metadata:bool,
 }
 impl File {
     // FFmpeg owns this demux index. Only copy the keyframe identity; no
@@ -1804,10 +1805,9 @@ impl Playback {
         } else {
             preferred_track(&input, ffmpeg::media::Type::Subtitle).and_then(|s| Subtitle::new(s).ok())
         };
-        let title = input
-            .metadata()
-            .get("title")
-            .map(str::to_owned)
+        let metadata_title=input.metadata().get("title").filter(|s|!s.trim().is_empty()).map(str::to_owned);
+        let title_is_metadata=metadata_title.is_some();
+        let title = metadata_title
             .unwrap_or_else(|| {
                 std::path::Path::new(&*entry.row.name)
                     .file_name()
@@ -1857,6 +1857,7 @@ impl Playback {
             deferred_video_peak_packets: 0,
             eof: false,
             title,
+            title_is_metadata,
         })
     }
     fn num(&self, k: &str, default: f64) -> f64 {
@@ -2165,14 +2166,10 @@ impl Playback {
         {
             let id = e.id.to_string();
             if select {
-                return self.select(
-                    if kind == ffmpeg::media::Type::Audio {
-                        "aid"
-                    } else {
-                        "sid"
-                    },
-                    &id,
-                );
+                let key=if kind==ffmpeg::media::Type::Audio{"aid"}else{"sid"};
+                if kind==ffmpeg::media::Type::Subtitle&&self.controls.get(key)==Some(&id)
+                    &&self.file.as_ref().and_then(|f|f.external_subtitle.as_ref()).is_some_and(|s|s.path==path){return Ok(());}
+                return self.select(key,&id);
             }
             return Ok(());
         }
@@ -3467,6 +3464,7 @@ impl Playback {
         if let Some(f) = self.file.as_ref() {
             p.put("duration", f.duration);
             p.put("media-title", &f.title);
+            p.put("media-title-is-metadata",if f.title_is_metadata{"yes"}else{"no"});
             if let Some(v)=f.video.as_ref(){
                 p.put("video-fps", v.rate);
                 if v.snap_cfr && v.snap_last_pts.is_some() {

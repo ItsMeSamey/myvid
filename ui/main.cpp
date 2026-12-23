@@ -36,6 +36,7 @@
 #include "stack_filter.hpp"
 #include "theme.hpp"
 #include "wheel_peer.hpp"
+#include "scroll_style.hpp"
 #include "mpris.hpp"
 #ifndef MYVID_BUILD_VERSION
 #define MYVID_BUILD_VERSION "dev"
@@ -61,7 +62,9 @@ int my_video_subtitle(void*,NativeSubtitleInfo*);
 int my_cmd(void*,const char*,const char*,const char*);
 char* my_prop(void*,const char*); void my_free(char*);
 void my_open(void*,const char*,bool); int my_enqueue(void*,const char*,bool); int my_restart(void*); void my_loaded(void*);
-char* my_sub_search(const char*,const char*,const char*,const char*,const char*,const char*,bool,uint32_t);
+char* my_sub_defaults(const char*,const char*,bool);
+char* my_sub_hash(const char*);
+char* my_sub_search(const char*,const char*,const char*,const char*,const char*,bool,uint32_t);
 int my_sub_attach(void*,const char*,uint64_t);
 char* my_sub_download(const char*); char* my_sub_configure(const char*,const char*,const char*);
 }
@@ -1291,7 +1294,7 @@ protected:
 };
 class Window:public QMainWindow{
  FrostHints* hints=nullptr;bool ambient=true;PhysicalWheelScale physicalWheel;bool wheelTesting=false;qint64 testWheelAngle=0;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
- void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek=nullptr;QSlider *volume=nullptr;QLabel *time=nullptr,*status=nullptr;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr,*audioControls=nullptr,*auxControls=nullptr,*extraHost=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr,*rightGroup=nullptr,*extraRow=nullptr;bool wideTitle=false,compactTransport=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
+ void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek=nullptr;QSlider *volume=nullptr;QLabel *time=nullptr,*status=nullptr;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr,*audioControls=nullptr,*auxControls=nullptr,*extraHost=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr,*rightGroup=nullptr,*extraRow=nullptr;bool wideTitle=false,compactTransport=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup,subtitleSearchPanel,nativeScrollProbe;qint64 nativeScrollWire=0;quint64 subtitleSearchSerial=0;QString subtitleSearchPath;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
  QString lastSeekOutcome;
  QPointF lastControlPointer;bool controlPointerKnown=false;
  QTimer scrubTimer;
@@ -2093,6 +2096,17 @@ class Window:public QMainWindow{
    }else if(onControls&&type==QEvent::KeyPress)reveal();
   }
   if(o==this&&e->type()==QEvent::WindowDeactivate){controlPointerKnown=false;setControlsHovered(false);controlModel.alt(false,true,false);}
+  if(e->type()==QEvent::Wheel){
+   auto* w=static_cast<QWheelEvent*>(e);
+   if(nativeScrollProbe&&o==nativeScrollProbe.data())nativeScrollWire+=w->angleDelta().y();
+   // Qt scroll areas may ignore a wheel at either bound. Let native nested
+   // scrolling consume it first, but never let an unhandled panel wheel
+   // bubble onto the video's physical volume accumulator.
+   for(const auto& panel:popupStack)if(panel&&panel->isVisible()&&
+      (o==panel.data()||((o==video||o==videoHost||o==bar||o==this)&&panel->rect().contains(panel->mapFromGlobal(w->globalPosition().toPoint()))))){
+    w->accept();return true;
+   }
+  }
   if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
    reveal();auto w=static_cast<QWheelEvent*>(e);
    const int factor=physicalWheel.multiplier(w);
@@ -2108,11 +2122,28 @@ class Window:public QMainWindow{
    const auto action=controlModel.alt(k->key()==Qt::Key_Alt,e->type()==QEvent::KeyPress,k->isAutoRepeat());
    if(action){if(action==2)toggleMenus();return true;}
   }
+  if(e->type()==QEvent::MouseButtonDblClick){
+   const auto* mouse=static_cast<QMouseEvent*>(e);
+   for(const auto& panel:popupStack)if(panel&&panel->isVisible()&&(o==panel.data()||
+      ((o==video||o==videoHost)&&panel->rect().contains(panel->mapFromGlobal(mouse->globalPosition().toPoint()))))){
+    e->accept();return true;
+   }
+  }
+  if(e->type()==QEvent::MouseButtonDblClick&&o==bar&&static_cast<QMouseEvent*>(e)->button()==Qt::LeftButton){
+   const auto at=static_cast<QMouseEvent*>(e)->position().toPoint();
+   // A button/slider/text field that ignored its own double click must
+   // not accidentally make the entire player fullscreen.
+   bool interactive=false;
+   for(auto* child=bar->childAt(at);child&&child!=bar;child=child->parentWidget())
+    if(qobject_cast<QAbstractButton*>(child)||qobject_cast<QAbstractSlider*>(child)||qobject_cast<QLineEdit*>(child)){interactive=true;break;}
+   if(!interactive)fullscreen();
+   e->accept();return true;
+  }
   if(o==video||o==videoHost){
    if(e->type()==QEvent::KeyPress&&handleKey(static_cast<QKeyEvent*>(e))){if(isVisible())reveal();return true;}
 
    if(e->type()==QEvent::MouseButtonRelease&&static_cast<QMouseEvent*>(e)->button()==Qt::RightButton){contextMenu(static_cast<QMouseEvent*>(e)->globalPosition().toPoint());return true;}
-   if(e->type()==QEvent::MouseButtonDblClick&&static_cast<QMouseEvent*>(e)->button()==Qt::LeftButton){fullscreen();return true;}
+   if(e->type()==QEvent::MouseButtonDblClick&&static_cast<QMouseEvent*>(e)->button()==Qt::LeftButton){togglePause();e->accept();return true;}
    if(e->type()==QEvent::ContextMenu){auto c=static_cast<QContextMenuEvent*>(e);if(c->reason()!=QContextMenuEvent::Mouse)contextMenu(c->globalPos());return true;}
   }
   return QMainWindow::eventFilter(o,e);
@@ -2120,6 +2151,7 @@ class Window:public QMainWindow{
  void keyPressEvent(QKeyEvent* e)override{if(handleKey(e)){if(isVisible())reveal();e->accept();}else QMainWindow::keyPressEvent(e);}
  void open(const QString& s,bool forward=false){
   if(s.trimmed().isEmpty())return;
+  discardSubtitleSearch();
   physicalWheel.cancelDeferred();setStatus(tr("Opening…"));
   my_ui_seek_stop_state(seekModel,0);
   stopScrub(false);
@@ -2194,31 +2226,107 @@ class Window:public QMainWindow{
   placePopup(pop,controlAnchor(moreButton));
  }
 
+ void discardSubtitleSearch(){
+  if(!subtitleSearchPanel)return;
+  auto panel=subtitleSearchPanel;subtitleSearchPanel=nullptr;subtitleSearchSerial=0;subtitleSearchPath.clear();
+  if(std::any_of(popupStack.begin(),popupStack.end(),[&](const auto& p){return p==panel;}))closeInline();
+  if(panel)panel->deleteLater();
+ }
  void subtitles(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);auto form=new QFormLayout;l->addWidget(new QLabel("Download subtitles"));l->addLayout(form);
-  auto query=new QLineEdit;auto lang=new QLineEdit("en");auto season=new QLineEdit;auto episode=new QLineEdit;auto hi=new QCheckBox("Hearing-impaired only");query->setPlaceholderText("Automatic: file hash and title");lang->setPlaceholderText("en, fr, pt-br (blank: all)");form->addRow("Title",query);form->addRow("Languages",lang);form->addRow("Season",season);form->addRow("Episode",episode);form->addRow(hi);
-  auto search=new QPushButton("Search");auto download=new QPushButton("Download selected");auto account=new QPushButton("Optional Sign In");auto results=new QListWidget;results->setMinimumSize(460,180);auto message=new QLabel;message->setWordWrap(true);auto actions=new QHBoxLayout;actions->addWidget(search);actions->addWidget(account);l->addLayout(actions);l->addWidget(results);
-  auto pages=new QHBoxLayout;auto previous=new QPushButton("Previous");auto next=new QPushButton("Next");auto pageLabel=new QLabel("Page 1");pages->addWidget(previous);pages->addWidget(pageLabel,1,Qt::AlignCenter);pages->addWidget(next);l->addLayout(pages);l->addWidget(download);l->addWidget(message);
-  const QString path=get("subtitle-source"),original=get("path"),display=get("media-title");const quint64 sourceSerial=loadedSerial();
-  auto watcher=new QFutureWatcher<QString>(pop);auto down=new QFutureWatcher<QString>(pop);download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);
+  const auto original=get("path");const auto sourceSerial=loadedSerial();
+  if(subtitleSearchPanel&&(subtitleSearchSerial!=sourceSerial||subtitleSearchPath!=original))discardSubtitleSearch();
+  if(subtitleSearchPanel){if(inlinePopup!=subtitleSearchPanel)placePopup(subtitleSearchPanel,controlAnchor(subButton));return;}
+  const auto source=get("subtitle-source"),display=get("media-title");
+  const auto defaults=QJsonDocument::fromJson(take(my_sub_defaults(source.toUtf8().constData(),display.toUtf8().constData(),get("media-title-is-metadata")=="yes")).toUtf8()).object();
+  auto pop=new QWidget(videoHost,Qt::Widget);subtitleSearchPanel=pop;subtitleSearchSerial=sourceSerial;subtitleSearchPath=original;
+  // Closing this panel hides one session, including its explicitly searched
+  // results. Source changes destroy it and any stale response cannot attach.
+  auto l=new QVBoxLayout(pop);auto form=new QFormLayout;l->addWidget(new QLabel(tr("Download subtitles")));l->addLayout(form);
+  auto query=new QLineEdit(defaults.value("title").toString());query->setObjectName("subtitleQuery");query->setPlaceholderText(tr("Movie or episode title"));query->setMaxLength(512);
+  auto lang=new QLineEdit("en"),season=new QLineEdit,episode=new QLineEdit;
+  if(defaults.value("season").isDouble())season->setText(QString::number(defaults.value("season").toInt()));
+  if(defaults.value("episode").isDouble())episode->setText(QString::number(defaults.value("episode").toInt()));
+  auto hi=new QCheckBox(tr("Hearing-impaired only")),includeHash=new QCheckBox(tr("Include movie hash"));includeHash->setObjectName("subtitleIncludeHash");includeHash->setEnabled(false);
+  auto hash=new QLineEdit;hash->setObjectName("subtitleMovieHash");hash->setReadOnly(true);hash->setPlaceholderText(tr("Hash unavailable for streamed media"));
+  lang->setPlaceholderText(tr("en, fr, pt-br (blank: all)"));form->addRow(tr("Title"),query);form->addRow(tr("Movie hash"),hash);form->addRow(includeHash);form->addRow(tr("Languages"),lang);form->addRow(tr("Season"),season);form->addRow(tr("Episode"),episode);form->addRow(hi);
+  auto search=new QPushButton(tr("Search")),download=new QPushButton(tr("Download selected")),account=new QPushButton(tr("Optional Sign In"));search->setObjectName("subtitleSearchButton");download->setObjectName("subtitleDownloadButton");
+  auto results=new QListWidget;results->setObjectName("subtitleResults");results->setMinimumSize(460,180);auto message=new QLabel;message->setWordWrap(true);auto actions=new QHBoxLayout;actions->addWidget(search);actions->addWidget(account);l->addLayout(actions);l->addWidget(results);
+  auto pages=new QHBoxLayout;auto previous=new QPushButton(tr("Previous")),next=new QPushButton(tr("Next"));auto pageLabel=new QLabel(tr("Page 1"));pages->addWidget(previous);pages->addWidget(pageLabel,1,Qt::AlignCenter);pages->addWidget(next);l->addLayout(pages);l->addWidget(download);l->addWidget(message);
+  auto watcher=new QFutureWatcher<QString>(pop),down=new QFutureWatcher<QString>(pop);
+  download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);
   const std::shared_ptr<void> session(my_ui_sub_new(original.toUtf8().constData(),sourceSerial),my_ui_sub_drop);
+  auto current=[this,sourceSerial,original]{return loadedSerial()==sourceSerial&&get("path")==original;};
+  auto canSearch=[=]{return current()&&(!query->text().trimmed().isEmpty()||(includeHash->isChecked()&&!hash->text().isEmpty()));};
+  auto busy=[=](bool running){
+   pop->setProperty("myvidSubtitleBusy",running);
+   for(auto field:QList<QWidget*>{query,lang,season,episode,hi})field->setEnabled(!running);
+   includeHash->setEnabled(!running&&!hash->text().isEmpty());search->setEnabled(!running&&canSearch());
+  };
+  busy(false);
+  // Hash only a real local media file in a worker; no remote I/O or URL-derived hash.
+  if(!original.isEmpty()&&!original.startsWith("http://")&&!original.startsWith("https://")){
+   hash->setPlaceholderText(tr("Computing local file hash…"));auto hashing=new QFutureWatcher<QString>(pop);
+   connect(hashing,&QFutureWatcher<QString>::finished,pop,[=]{if(current()){hash->setText(hashing->result());hash->setPlaceholderText(tr("Hash unavailable for this file"));busy(pop->property("myvidSubtitleBusy").toBool());}hashing->deleteLater();});
+   hashing->setFuture(QtConcurrent::run([original]{return take(my_sub_hash(original.toUtf8().constData()));}));
+  }
   connect(account,&QPushButton::clicked,pop,[this]{
    auto a=new QWidget(videoHost,Qt::Widget);a->setAttribute(Qt::WA_DeleteOnClose);auto fields=new QFormLayout(a);auto key=new QLineEdit;auto user=new QLineEdit;auto password=new QLineEdit;key->setEchoMode(QLineEdit::Password);password->setEchoMode(QLineEdit::Password);fields->addRow("MyVid application key",key);fields->addRow("Username (optional)",user);fields->addRow("Password",password);auto note=new QLabel("Search and limited downloads need only a registered MyVid application key. Sign in for your own download allowance. Enter a key only to override the private configuration for this session.");note->setWordWrap(true);fields->addRow(note);auto sign=new QPushButton("Apply / Sign in");fields->addRow(sign);auto login=new QFutureWatcher<QString>(a);
    connect(sign,&QPushButton::clicked,a,[=]{sign->setEnabled(false);note->setText("Connecting...");auto k=key->text(),u=user->text(),pw=password->text();password->clear();key->clear();login->setFuture(QtConcurrent::run([=]{return take(my_sub_configure(k.toUtf8().constData(),u.toUtf8().constData(),pw.toUtf8().constData()));}));});
    connect(login,&QFutureWatcher<QString>::finished,a,[=,this]{sign->setEnabled(true);auto v=QJsonDocument::fromJson(login->result().toUtf8()).object();if(v.contains("error"))note->setText(v.value("error").toString());else subtitles();});placePopup(a,controlAnchor(subButton));
   });
-  auto runSearch=[=](int offset){if(watcher->isRunning()||down->isRunning())return;const auto requested=uint32_t(my_ui_sub_search(session.get(),offset));if(!requested)return;search->setEnabled(false);download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);results->clear();message->setText("Searching...");auto q=query->text(),la=lang->text(),s=season->text(),e=episode->text();bool h=hi->isChecked();watcher->setFuture(QtConcurrent::run([=]{return take(my_sub_search(path.toUtf8().constData(),display.toUtf8().constData(),q.toUtf8().constData(),la.toUtf8().constData(),s.toUtf8().constData(),e.toUtf8().constData(),h,requested));}));};
+  auto changed=[=]{
+   if(pop->property("myvidSubtitleBusy").toBool())return;
+   results->clear();previous->setEnabled(false);next->setEnabled(false);download->setEnabled(false);
+   search->setEnabled(canSearch());pageLabel->setText(tr("Page 1"));message->clear();
+  };
+  for(auto field:{query,lang,season,episode})connect(field,&QLineEdit::textChanged,pop,[=]{changed();});
+  connect(hi,&QCheckBox::toggled,pop,[=]{changed();});connect(includeHash,&QCheckBox::toggled,pop,[=]{changed();});
+  auto runSearch=[=](int offset){
+   if(!canSearch()||pop->property("myvidSubtitleBusy").toBool())return;
+   const auto requested=uint32_t(my_ui_sub_search(session.get(),offset));if(!requested)return;
+   busy(true);download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);results->clear();message->setText(tr("Searching…"));
+   auto q=query->text(),mh=includeHash->isChecked()?hash->text():QString(),la=lang->text(),s=season->text(),e=episode->text();bool h=hi->isChecked();
+   // Isolated self-test only: exercise the actual retained Qt panel and
+   // download action against a deterministic result, never a live provider.
+   const bool fixture=qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&pop->property("myvidSearchFixture").toBool();
+   if(fixture){
+    pop->setProperty("fixtureRequests",pop->property("fixtureRequests").toInt()+1);pop->setProperty("fixtureQuery",q);pop->setProperty("fixtureHash",mh);
+    QJsonArray rows;for(int i=0;i<50;++i){
+     const QJsonObject file{{"file_id",424242+i},{"file_name",QString("Fixture subtitle %1.srt").arg(i)}};
+     const QJsonObject attrs{{"language","en"},{"files",QJsonArray{file}}};
+     rows.append(QJsonObject{{"attributes",attrs}});
+    }
+    const auto reply=QString::fromUtf8(QJsonDocument(QJsonObject{{"data",rows},{"total_pages",1},{"total_count",50}}).toJson(QJsonDocument::Compact));
+    watcher->setFuture(QtConcurrent::run([reply]{return reply;}));
+   }else watcher->setFuture(QtConcurrent::run([=]{return take(my_sub_search(q.toUtf8().constData(),mh.toUtf8().constData(),la.toUtf8().constData(),s.toUtf8().constData(),e.toUtf8().constData(),h,requested));}));
+  };
   connect(search,&QPushButton::clicked,pop,[=]{runSearch(0);});connect(previous,&QPushButton::clicked,pop,[=]{runSearch(-1);});connect(next,&QPushButton::clicked,pop,[=]{runSearch(1);});connect(query,&QLineEdit::returnPressed,pop,[=]{runSearch(0);});
   connect(watcher,&QFutureWatcher<QString>::finished,pop,[=]{
-    search->setEnabled(true);auto obj=QJsonDocument::fromJson(take(my_ui_sub_results(session.get(),watcher->result().toUtf8().constData())).toUtf8()).object();
+    if(!current())return;busy(false);
+    auto obj=QJsonDocument::fromJson(take(my_ui_sub_results(session.get(),watcher->result().toUtf8().constData())).toUtf8()).object();
     message->setText(obj.value("error").toString());pageLabel->setText(QString("Page %1 / %2").arg(obj.value("page").toInt()).arg(obj.value("max_page").toInt()));previous->setEnabled(obj.value("previous").toBool());next->setEnabled(obj.value("next").toBool());
     for(auto v:obj.value("rows").toArray()){const auto row=v.toObject();auto label=QString("%1%2%3 | %4").arg(row.value("exact").toBool()?"Exact match · ":"",row.value("language").toString(),row.value("impaired").toBool()?" · SDH":"",row.value("name").toString());auto item=new QListWidgetItem(label,results);item->setData(Qt::UserRole,QString::number(row.value("id").toInteger()));item->setToolTip(QString("%1 downloads · %2").arg(row.value("count").toInteger()).arg(row.value("release").toString()));}
     if(results->count()){results->setCurrentRow(0);download->setEnabled(true);if(message->text().isEmpty())message->setText(QString("%1 results").arg(obj.value("total_count").toInteger(results->count())));}
-    else if(message->text().isEmpty())message->setText("No results");
+    else if(message->text().isEmpty())message->setText(tr("No results"));
   });
-  connect(download,&QPushButton::clicked,pop,[=]{if(!results->currentItem()||down->isRunning()||watcher->isRunning())return;auto id=results->currentItem()->data(Qt::UserRole).toString();if(!my_ui_sub_download(session.get(),id.toLongLong()))return;download->setEnabled(false);search->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);message->setText("Downloading...");down->setFuture(QtConcurrent::run([=]{return take(my_sub_download(id.toUtf8().constData()));}));});
-  connect(down,&QFutureWatcher<QString>::finished,pop,[=,this]{download->setEnabled(true);search->setEnabled(true);const auto outcome=my_ui_sub_downloaded(session.get(),get("path").toUtf8().constData(),loadedSerial());previous->setEnabled(outcome&2);next->setEnabled(outcome&4);auto obj=QJsonDocument::fromJson(down->result().toUtf8()).object();auto file=obj.value("path").toString();if(!file.isEmpty()&&(outcome&8)&&my_sub_attach(p,file.toUtf8().constData(),sourceSerial)==0){message->setText("Downloaded; selecting subtitle");}else message->setText(file.isEmpty()?obj.value("error").toString():"Downloaded; media changed");});
-  placePopup(pop,controlAnchor(subButton));QTimer::singleShot(0,pop,[search]{search->click();});
+  auto downloadSelected=[=]{
+   if(!current()||!results->currentItem()||pop->property("myvidSubtitleBusy").toBool())return;
+   auto id=results->currentItem()->data(Qt::UserRole).toString();if(!my_ui_sub_download(session.get(),id.toLongLong()))return;
+   busy(true);download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);message->setText(tr("Preparing subtitle…"));
+   down->setFuture(QtConcurrent::run([=]{return take(my_sub_download(id.toUtf8().constData()));}));
+  };
+  connect(download,&QPushButton::clicked,pop,downloadSelected);
+  connect(results,&QListWidget::itemDoubleClicked,pop,[=](QListWidgetItem* item){if(item){results->setCurrentItem(item);downloadSelected();}});
+  connect(down,&QFutureWatcher<QString>::finished,pop,[=,this]{
+   if(!current())return;busy(false);download->setEnabled(results->currentItem()!=nullptr);
+   const auto outcome=my_ui_sub_downloaded(session.get(),get("path").toUtf8().constData(),loadedSerial());previous->setEnabled(outcome&2);next->setEnabled(outcome&4);
+   auto obj=QJsonDocument::fromJson(down->result().toUtf8()).object();auto file=obj.value("path").toString();
+   if(!file.isEmpty()&&(outcome&8)&&my_sub_attach(p,file.toUtf8().constData(),sourceSerial)==0)message->setText(tr("Subtitle ready; selecting…"));
+   else message->setText(file.isEmpty()?obj.value("error").toString():tr("Subtitle ready; media changed"));
+  });
+  // Explicit Search only. Opening, reopening or computing the hash does not
+  // send a provider request or consume a download allowance.
+  placePopup(pop,controlAnchor(subButton));
  }
  static QString stamp(double t){
   const int n=qMax(0,int(t));char text[40];
@@ -2251,6 +2359,7 @@ class Window:public QMainWindow{
   const auto msg=transfer.valid?QString::fromUtf8(transfer.text+transfer.statusOffset,qsizetype(transfer.statusLen)):QString();
   if(transfer.valid){
    properties.update(transfer);controlModel.snapshot();
+   if(subtitleSearchPanel&&subtitleSearchPath!=get("path"))discardSubtitleSearch();
    const auto snapshot=transfer.listLen?QJsonDocument::fromJson(
       QByteArray::fromRawData(transfer.lists,qsizetype(transfer.listLen))).object():QJsonObject{};
    if(auto tracks=snapshot.value("tracks");tracks.isArray()){
@@ -2270,7 +2379,7 @@ class Window:public QMainWindow{
     };
     announce("sid",previousSid,[this]{return tr("Subtitles");});announce("aid",previousAid,[this]{return tr("Audio");});announce("vid",previousVid,[this]{return tr("Video");});
    }
-   if(serial&&serial!=loadedSerial()){physicalWheel.cancelDeferred();const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
+   if(serial&&serial!=loadedSerial()){discardSubtitleSearch();physicalWheel.cancelDeferred();const bool recovery=get("restart-state")=="scanning";clearOsd();stopScrub(false);my_ui_seek_source(seekModel,serial);if(video)video->endSeekFrame();lastSeekOutcome.clear();seek->setFrameRate(0);seek->setCacheWindow(0,0);seek->setPositionSeconds(recovery?get("time-pos").toDouble():0);reveal();my_loaded(p);if(video)video->resetAmbient();if(!recovery){setSubtitleDelay(0);setAudioDelay(0);}cmd("set","sub-scale",QString::number(presentationModel.scale()));presentationModel.resetPos();positionBar();}
   }
   if(seekView().requestedTicket){
    const auto ticket=get("seek-ticket").toULongLong();
@@ -2735,6 +2844,122 @@ public:
    for(auto *w:QApplication::topLevelWidgets())if(w->isVisible()&&QByteArray(w->metaObject()->className())=="QTipLabel")ok=false;
    fprintf(stderr,"TOOLTIP_SELFTEST %s\n",ok?"PASS":"FAIL");check->stop();QCoreApplication::exit(ok?0:83);
   });check->start(30);
+ }
+ void subtitlePanelSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||qEnvironmentVariable("PULSE_SINK")!="myvid_null"){QCoreApplication::exit(84);return;}
+  changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,file,step=0,source=quint64{},panel=QPointer<QWidget>{},selected=QString{},trackCount=0,nativePhase=0,nativeBefore=0]()mutable{
+   auto finish=[&](bool ok,const char* why){fprintf(stderr,"SUBTITLE_PANEL %s step=%d %s\n",ok?"PASS":"FAIL",step,why);check->stop();QCoreApplication::exit(ok?0:97);};
+   const bool native=qEnvironmentVariable("MYVID_TEST_NATIVE_PANEL_WHEEL")=="1";
+   if(elapsed->elapsed()>(native?35000:17000)){finish(false,"timeout");return;}
+   auto dbl=[&](QWidget* target,QPoint at){
+    for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease,QEvent::MouseButtonDblClick,QEvent::MouseButtonRelease}){
+     QMouseEvent press(type,QPointF(at),target->mapToGlobal(at),Qt::LeftButton,type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+     QApplication::sendEvent(target,&press);
+    }
+   };
+   if(step==0){
+    if(!loadedSerial()||!video||video->actualSwaps()<2)return;
+    source=loadedSerial();subtitles();panel=subtitleSearchPanel;if(!panel){finish(false,"missing search panel");return;}
+    panel->setProperty("myvidSearchFixture",true);step=1;return;
+   }
+   if(step<=6&&(!panel||panel!=subtitleSearchPanel||source!=loadedSerial())){finish(false,"search panel/source identity");return;}
+   if(step<=6){
+    auto query=panel->findChild<QLineEdit*>("subtitleQuery"),hash=panel->findChild<QLineEdit*>("subtitleMovieHash");
+    auto include=panel->findChild<QCheckBox*>("subtitleIncludeHash");auto search=panel->findChild<QPushButton*>("subtitleSearchButton");
+    auto results=panel->findChild<QListWidget*>("subtitleResults");
+    if(!query||!hash||!include||!search||!results){finish(false,"missing search widgets");return;}
+    if(step==1){
+     if(hash->text().isEmpty())return;
+     if(query->text()!=qEnvironmentVariable("MYVID_TEST_SUBTITLE_TITLE")||!hash->isReadOnly()||!include->isEnabled()||include->isChecked()||
+        results->count()!=0||panel->property("fixtureRequests").toInt()!=0){finish(false,"incorrect defaults or auto-search");return;}
+     query->setText("Typed fixture title");search->click();step=2;return;
+    }
+    if(step==2){
+     if(results->count()!=50)return;
+     if(panel->property("fixtureRequests").toInt()!=1||panel->property("fixtureQuery").toString()!="Typed fixture title"||!panel->property("fixtureHash").toString().isEmpty()){finish(false,"title-only search");return;}
+     closeInline();subtitles();
+     if(subtitleSearchPanel!=panel||query->text()!="Typed fixture title"||results->count()!=50||panel->property("fixtureRequests").toInt()!=1){finish(false,"reopen lost state or repeated request");return;}
+     include->setChecked(true);search->click();step=3;return;
+    }
+    if(step==3){
+     if(results->count()!=50)return;
+     if(panel->property("fixtureRequests").toInt()!=2||panel->property("fixtureHash").toString()!=hash->text()){finish(false,"explicit hash search");return;}
+     auto* scrollbar=results->verticalScrollBar();if(!scrollbar||scrollbar->maximum()<=scrollbar->minimum()){finish(false,"no actual scroll range");return;}
+     if(scrollbar->width()!=6){finish(false,"scrollbar width");return;}
+     if(native){
+      const int wire=qEnvironmentVariableIntValue("MYVID_TEST_PANEL_WIRE");
+      auto ready=[this](QWidget* widget,const char* phase){
+       const auto point=widget->mapTo(this,widget->rect().center());
+       fprintf(stderr,"PANEL_NATIVE_READY %s %d %d\n",phase,point.x(),point.y());
+      };
+      if(nativePhase==0){
+       nativeBefore=volume->value();nativeScrollWire=0;nativeScrollProbe=results->viewport();nativeScrollProbe->installEventFilter(this);
+       scrollbar->setValue(scrollbar->maximum());ready(results->viewport(),"bottom");nativePhase=1;return;
+      }
+      if(nativePhase==1){
+       if(nativeScrollWire!=-wire)return;
+       if(volume->value()!=nativeBefore||scrollbar->value()!=scrollbar->maximum()){finish(false,"native bottom wheel escaped");return;}
+       nativeScrollWire=0;scrollbar->setValue(scrollbar->minimum());ready(results->viewport(),"top");nativePhase=2;return;
+      }
+      if(nativePhase==2){
+       if(nativeScrollWire!=wire)return;
+       if(volume->value()!=nativeBefore||scrollbar->value()!=scrollbar->minimum()){finish(false,"native top wheel escaped");return;}
+       nativeScrollProbe->removeEventFilter(this);nativeScrollProbe=nullptr;closeInline();
+       changeVolume(0);testWheelAngle=0;wheelTesting=true;ready(video,"outside");nativePhase=3;return;
+      }
+      if(nativePhase==3){
+       if(testWheelAngle!=wire)return;
+       if(volume->value()!=100){finish(false,"outside physical wheel lost detents");return;}
+       wheelTesting=false;changeVolume(5);subtitles();nativePhase=4;
+      }
+     }else{
+      auto wheel=[&](int delta){auto at=results->viewport()->rect().center();QWheelEvent event(at,results->viewport()->mapToGlobal(at),QPoint(),QPoint(0,delta),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);QApplication::sendEvent(results->viewport(),&event);};
+      const int before=volume->value();
+      scrollbar->setValue(scrollbar->minimum());wheel(-120);
+      if(scrollbar->value()==scrollbar->minimum()||volume->value()!=before){finish(false,"normal list scroll");return;}
+      scrollbar->setValue(scrollbar->maximum());wheel(-120);wheel(-120);
+      scrollbar->setValue(scrollbar->minimum());wheel(120);wheel(120);
+      if(volume->value()!=before){finish(false,"wheel escaped panel");return;}
+     }
+     results->setCurrentRow(0);results->scrollToTop();dbl(results->viewport(),results->visualItemRect(results->item(0)).center());step=4;return;
+    }
+    if(step==4){
+     const auto sid=get("sid");if(sid.isEmpty()||sid=="no"||sid.toLongLong()<1000000)return;
+     selected=sid;trackCount=tracksSnapshot.size();
+     // Reopen and attach the same cached result by double-click. No duplicate track or provider request.
+     closeInline();subtitles();if(subtitleSearchPanel!=panel||!include->isChecked()||results->count()!=50){finish(false,"hash/result retention");return;}
+     dbl(results->viewport(),results->visualItemRect(results->item(0)).center());step=5;return;
+    }
+    if(step==5){
+     auto download=panel->findChild<QPushButton*>("subtitleDownloadButton");if(!download||!download->isEnabled())return;
+     if(get("sid")!=selected||tracksSnapshot.size()!=trackCount||panel->property("fixtureRequests").toInt()!=2){finish(false,"duplicate attachment/search");return;}
+     closeInline();step=6;return;
+    }
+    if(step==6){
+     const bool wasPaused=get("pause")=="yes";const bool wasFull=isFullScreen();
+     dbl(video,video->rect().center());
+     if(isFullScreen()!=wasFull||controlModel.project(UiControlsModel::Pause,wasPaused,seekNow())==wasPaused){finish(false,"video doubleclick");return;}
+     // Background of the transport, not an actual button/slider hit.
+     reveal();positionBar();QPoint empty(-1,-1);
+     for(int y=0;y<bar->height()&&empty.x()<0;++y)for(int x=0;x<bar->width();++x){
+      bool active=false;for(auto* child=bar->childAt(QPoint(x,y));child&&child!=bar;child=child->parentWidget())
+       if(qobject_cast<QAbstractButton*>(child)||qobject_cast<QAbstractSlider*>(child)||qobject_cast<QLineEdit*>(child)){active=true;break;}
+      if(!active){empty=QPoint(x,y);break;}
+     }
+     if(empty.x()<0){finish(false,"no transport background");return;}
+     const auto pause=controlModel.project(UiControlsModel::Pause,wasPaused,seekNow());
+     dbl(bar,empty);
+     if(isFullScreen()==wasFull||controlModel.project(UiControlsModel::Pause,wasPaused,seekNow())!=pause){finish(false,"transport doubleclick");return;}
+     open(file);step=7;return;
+    }
+   }
+   if(step==7&&loadedSerial()!=source&&loadedSerial()){
+    subtitles();auto replacement=subtitleSearchPanel;
+    if(!replacement||replacement==panel||replacement->property("fixtureRequests").toInt()!=0||replacement->findChild<QLineEdit*>("subtitleQuery")->text()!=qEnvironmentVariable("MYVID_TEST_SUBTITLE_TITLE")){finish(false,"new-source search reset");return;}
+    finish(true,"explicit search, hash, retained results, duplicate attach, scroll boundaries, doubleclick, new source");
+   }
+  });check->start(25);
  }
  void controlsSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(84);return;}
@@ -3501,6 +3726,7 @@ public:
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
+  if(qEnvironmentVariableIsSet("MYVID_SUBTITLE_SEARCH_TEST")){subtitlePanelSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_SYSTEM_THEME_TEST")){systemThemeSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXTREME_LAYOUT_TEST")){extremeLayoutSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_LAYOUT_TEST")){layoutSelftest(file);return;}
@@ -3608,7 +3834,7 @@ int main(int argc,char** argv){
   }
  }
 
-auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
+auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));installThinScrollStyle(app);DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
 QWidget#transport{background:transparent;border:0}
 QPushButton#mediaTitle,QPushButton#timeEnd,QPushButton#speedControl{border:1px solid transparent;background:transparent;color:palette(window-text);padding:2px 5px}
 QPushButton#mediaTitle{font-weight:600;text-align:center}

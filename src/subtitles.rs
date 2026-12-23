@@ -299,6 +299,8 @@ pub fn movie_hash(path: &str) -> Option<String> {
             sum = sum.wrapping_add(u64::from_le_bytes(bytes.try_into().ok()?));
         }
     }
+    let after=file.metadata().ok()?;
+    if after.len()!=size||after.modified().ok()!=metadata.modified().ok(){return None;}
     Some(format!("{sum:016x}"))
 }
 fn decode_percent(s: &str) -> String {
@@ -327,68 +329,43 @@ fn episode_token(word: &str) -> Option<(u32, u32)> {
     let (s, e) = (s.parse::<u32>().ok()?, e.parse::<u32>().ok()?);
     (s <= 999 && e <= 9999).then_some((s, e))
 }
-fn title_from(path: &str, display: &str) -> (String, Option<(u32, u32)>) {
-    let raw = if path.starts_with("http://") || path.starts_with("https://") {
-        let remote = path.split(['?', '#']).next().unwrap_or(path);
-        decode_percent(remote.rsplit('/').next().unwrap_or(remote))
-    } else {
-        Path::new(path)
-            .file_name()
-            .and_then(|p| p.to_str())
-            .unwrap_or(path)
-            .to_owned()
+// Only an actual title tag or a named media file is a subtitle query.
+// Never prefill an endpoint identifier, signed URL, query string or path.
+pub(crate) fn title_from(path:&str,display:&str,metadata_title:bool)->(String,Option<(u32,u32)>){
+    let remote=path.starts_with("http://")||path.starts_with("https://");
+    let raw=if remote{
+        let route=path.split(['?','#']).next().unwrap_or("");
+        decode_percent(route.rsplit('/').next().unwrap_or(""))
+    }else{
+        Path::new(path).file_name().and_then(|p|p.to_str()).unwrap_or("").to_owned()
     };
-    let raw = if !display.trim().is_empty()
-        && !(display.contains("://") || display == path)
-        && !display.contains('?')
-        && (raw.is_empty()
-            || matches!(
-                raw.to_ascii_lowercase().as_str(),
-                "movie.m3u8" | "index.m3u8" | "manifest.mpd" | "master.m3u8" | "media" | "stream"
-            )) {
-        display.to_owned()
-    } else {
-        raw
-    };
-    let stem = Path::new(&raw)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&raw);
-    let mut title = Vec::new();
-    let mut episode = None;
-    for word in stem
-        .split(|c: char| c == '.' || c == '_' || c.is_whitespace())
-        .filter(|w| !w.is_empty())
-    {
-        if let Some(e) = episode_token(word) {
-            episode = Some(e);
-            break;
+    let safe=|text:&str|!text.is_empty()&&text.len()<=512&&!text.chars().any(char::is_control)
+        &&!text.contains("://")&&!text.contains('\\')&&!text.starts_with('/')&&!text.contains('=');
+    let extension=Path::new(&raw).extension().and_then(|e|e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let named=!remote||matches!(extension.as_str(),"mkv"|"mp4"|"webm"|"mov"|"avi"|"m4v"|"ts"|"mpg"|"mpeg"|"wmv"|"vob"|"m2ts"|"mp3"|"m4a"|"aac"|"flac"|"ogg"|"wav");
+    let stem=Path::new(&raw).file_stem().and_then(|p|p.to_str()).unwrap_or("");
+    let mut title=Vec::new();
+    let mut episode=None;
+    if named&&safe(&raw)&&!raw.contains(['?','#','/']){
+        for word in stem.split(|c:char|c=='.'||c=='_'||c.is_whitespace()).filter(|w|!w.is_empty()){
+            if let Some(e)=episode_token(word){episode=Some(e);break;}
+            let lower=word.to_ascii_lowercase();
+            if !title.is_empty()&&matches!(lower.as_str(),
+                "720p"|"1080p"|"2160p"|"480p"|"x264"|"x265"|"h264"|"h265"|"hevc"|"bluray"|"webrip"|"web-dl"|"hdr"|"remux"){break;}
+            title.push(word);
         }
-        let lower = word.to_ascii_lowercase();
-        if !title.is_empty()
-            && matches!(
-                lower.as_str(),
-                "720p"
-                    | "1080p"
-                    | "2160p"
-                    | "480p"
-                    | "x264"
-                    | "x265"
-                    | "h264"
-                    | "h265"
-                    | "hevc"
-                    | "bluray"
-                    | "webrip"
-                    | "web-dl"
-                    | "hdr"
-                    | "remux"
-            )
-        {
-            break;
-        }
-        title.push(word);
     }
-    (title.join(" ").trim().to_owned(), episode)
+    let tag=display.trim();
+    if metadata_title&&safe(tag)&&(tag!=path){
+        return (tag.to_owned(),episode);
+    }
+    let title=title.join(" ");
+    let lower=title.to_ascii_lowercase();
+    let generic=matches!(lower.as_str(),"movie"|"video"|"media"|"stream"|"index"|"master"|"manifest"|"download"|"file"|"playlist");
+    let opaque=remote&&(!title.chars().any(char::is_alphabetic)||
+        (title.len()>=16&&title.bytes().all(|b|b.is_ascii_hexdigit()))||
+        (stem.len()>24&&stem.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))&&stem.bytes().any(|b|b.is_ascii_digit())));
+    (if generic||opaque{String::new()}else{title},episode)
 }
 fn language_codes(input: &str) -> Result<String, String> {
     let mut codes = BTreeSet::new();
@@ -409,32 +386,17 @@ fn add_number(
     params: &mut BTreeMap<&'static str, String>,
     name: &'static str,
     manual: &str,
-    automatic: Option<u32>,
     max: u32,
 ) -> Result<(), String> {
-    let n = if manual.trim().is_empty() {
-        automatic
-    } else {
-        Some(
-            manual
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid {name}"))?,
-        )
-    };
-    if let Some(n) = n {
-        if n > max {
-            return Err(format!("Invalid {name}"));
-        }
-        params.insert(name, n.to_string());
-    }
-    Ok(())
+    if manual.trim().is_empty(){return Ok(());}
+    let n=manual.trim().parse::<u32>().map_err(|_|format!("Invalid {name}"))?;
+    if n>max{return Err(format!("Invalid {name}"));}
+    params.insert(name,n.to_string());Ok(())
 }
 fn search_with(
     a: &Auth,
-    path: &str,
-    display: &str,
     query: &str,
+    hash: &str,
     lang: &str,
     season: &str,
     episode: &str,
@@ -454,44 +416,25 @@ fn search_with(
     if hi {
         params.insert("hearing_impaired", "only".into());
     }
-    let (title, auto) = if query.trim().is_empty() {
-        title_from(path, display)
-    } else {
-        (query.trim().to_owned(), None)
-    };
-    if title.len() > 512 {
-        return Err("Subtitle title is too long".into());
-    }
-    if !title.is_empty() {
-        params.insert("query", title);
-    }
-    if query.trim().is_empty() {
-        if let Some(hash) = movie_hash(path) {
-            params.insert("moviehash", hash);
+    let title=query.trim();
+    if title.len()>512{return Err("Subtitle title is too long".into());}
+    if !title.is_empty(){params.insert("query",title.to_owned());}
+    let hash=hash.trim();
+    if !hash.is_empty(){
+        if hash.len()!=16||!hash.bytes().all(|b|b.is_ascii_hexdigit()){
+            return Err("Invalid movie hash".into());
         }
+        params.insert("moviehash",hash.to_ascii_lowercase());
     }
-    if !params.contains_key("query") && !params.contains_key("moviehash") {
-        return Err("Enter the movie or episode title".into());
+    if !params.contains_key("query")&&!params.contains_key("moviehash"){
+        return Err("Enter a movie or episode title, or include its movie hash".into());
     }
-    add_number(&mut params, "season_number", season, auto.map(|e| e.0), 999)?;
-    add_number(
-        &mut params,
-        "episode_number",
-        episode,
-        auto.map(|e| e.1),
-        9999,
-    )?;
+    add_number(&mut params,"season_number",season,999)?;
+    add_number(&mut params,"episode_number",episode,9999)?;
     if page > 1 {
         params.insert("page", page.to_string());
     }
     let mut v = api(a, "subtitles", &params, None, request)?;
-    if v["data"].as_array().is_some_and(Vec::is_empty)
-        && params.remove("moviehash").is_some()
-        && params.contains_key("query")
-    {
-        // Older provider deployments may not return filename matches for combined queries.
-        v = api(a, "subtitles", &params, None, request)?;
-    }
     if let Some(results) = v["data"].as_array_mut() {
         results.sort_by(|a, b| {
             let rank = |v: &Value| {
@@ -510,9 +453,8 @@ fn search_with(
     Ok(v)
 }
 pub fn search(
-    path: &str,
-    display: &str,
     query: &str,
+    hash: &str,
     lang: &str,
     season: &str,
     episode: &str,
@@ -525,9 +467,8 @@ pub fn search(
         .clone();
     search_with(
         &a,
-        path,
-        display,
         query,
+        hash,
         lang,
         season,
         episode,
@@ -813,14 +754,16 @@ mod tests {
                 json!({"data":[{"attributes":{"moviehash_match":false,"download_count":100}},{"attributes":{"moviehash_match":true,"download_count":1}}]}),
             ))
         };
+        let (title,episode)=title_from(p.to_str().unwrap(),"",false);
+        assert_eq!(title,"Show Name");assert_eq!(episode,Some((2,3)));
+        let hash=movie_hash(p.to_str().unwrap()).unwrap();
         let v = search_with(
             &Auth { key: "example-key".into(), ..Default::default() },
-            p.to_str().unwrap(),
-            "",
-            "",
+            &title,
+            &hash,
             "FR,en,fr",
-            "",
-            "",
+            "2",
+            "3",
             false,
             1,
             &mut mock,
@@ -831,13 +774,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
+    fn explicit_query_and_hash_are_independent_and_never_auto_retry(){
+        let a=auth_test();
+        let mut urls=Vec::new();
+        let mut mock=|url:&str,_:&[String],_:Option<&[u8]>,_:usize|{
+            urls.push(url.to_owned());Ok(reply(200,json!({"data":[]})))
+        };
+        let hash="0000000000020000";
+        assert!(search_with(&a,"","", "en","","",false,1,&mut mock).is_err());
+        assert!(search_with(&a,"Title","not-a-hash","en","","",false,1,&mut mock).is_err());
+        search_with(&a,"A named title","","en","","",false,1,&mut mock).unwrap();
+        search_with(&a,"",hash,"en","","",false,1,&mut mock).unwrap();
+        search_with(&a,"A named title",hash,"en","","",false,1,&mut mock).unwrap();
+        assert_eq!(urls,[
+            format!("https://{MAIN}/api/v1/subtitles?languages=en&query=A%20named%20title"),
+            format!("https://{MAIN}/api/v1/subtitles?languages=en&moviehash={hash}"),
+            format!("https://{MAIN}/api/v1/subtitles?languages=en&moviehash={hash}&query=A%20named%20title")
+        ]);
+        assert_eq!(title_from("https://site/manifest.mpd?sig=private","opaque",false).0,"");
+        assert_eq!(title_from("https://site/123456789.mkv?sig=private","123456789.mkv",false).0,"");
+        assert_eq!(title_from("https://site/abcd0011abcd0011abcd0011abcd0011.mkv","",false).0,"");
+        assert_eq!(title_from("https://site/Named.Movie.1080p.mkv?secret=1","https://evil?key=1",true).0,"Named Movie");
+        assert_eq!(title_from("/some/Named.Movie.1080p.mkv","Actual Film Title",true).0,"Actual Film Title");
+        assert_eq!(title_from("/some/Named.Movie.1080p.mkv","Who Am I?",true).0,"Who Am I?");
+        assert!(movie_hash("https://site/movie.mkv?secret=1").is_none());
+    }
+    #[test]
     fn remote_search_login_and_redirect_validation() {
         assert_eq!(
-            title_from("https://site/Foo%20Bar.2160p.mkv?secret=1", "").0,
+            title_from("https://site/Foo%20Bar.2160p.mkv?secret=1", "",false).0,
             "Foo Bar"
         );
         assert_eq!(
-            title_from("https://site/master.m3u8", "Film Title").0,
+            title_from("https://site/master.m3u8", "Film Title",true).0,
             "Film Title"
         );
         assert!(language_codes("en,fr&evil").is_err());
