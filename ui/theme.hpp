@@ -9,8 +9,27 @@ class DesktopTheme final : public QObject {
  std::unique_ptr<QFileSystemWatcher> watcher;
  std::unique_ptr<QTimer> debounce;
  QString path,dir,nativeIcons;
- QPalette native;
- bool applied=false;
+ QPalette native,stylePalette;
+ QFont styleFont;
+ bool applied=false,styleQueued=false,styleRefreshing=false;
+ void scheduleStyles(){
+  if(styleRefreshing||styleQueued||(qApp->palette()==stylePalette&&qApp->font()==styleFont))return;
+  styleQueued=true;
+  QTimer::singleShot(0,this,[this]{
+   styleQueued=false;if(qApp->palette()==stylePalette&&qApp->font()==styleFont)return;
+   stylePalette=qApp->palette();styleFont=qApp->font();styleRefreshing=true;
+   // Qt's QSS caches inherited roles/font. A live platform transition
+   // can otherwise leave old text/hover colors in an already-open panel.
+   // Re-polish only on actual app palette/font changes, not per frame.
+   QList<QPair<QPointer<QWidget>,QString>> popups;
+   for(auto* widget:QApplication::allWidgets())if(widget->objectName()=="frostPopup"&&!widget->styleSheet().isEmpty())popups.append({widget,widget->styleSheet()});
+   const auto global=qApp->styleSheet();qApp->setStyleSheet({});
+   for(auto& entry:popups)if(entry.first)entry.first->setStyleSheet({});
+   qApp->setStyleSheet(global);
+   for(auto& entry:popups)if(entry.first)entry.first->setStyleSheet(entry.second);
+   stylePalette=qApp->palette();styleFont=qApp->font();styleRefreshing=false;
+  });
+ }
  void paths(){
   if(QFileInfo::exists(dir)&&!watcher->directories().contains(dir))watcher->addPath(dir);
   if(QFileInfo::exists(path)&&!watcher->files().contains(path))watcher->addPath(path);
@@ -55,6 +74,13 @@ class DesktopTheme final : public QObject {
   paths(); // system settings may be atomically replaced
  }
 public:
+ // Connect once after the application's initial style setup. The native
+ // palette stays owned by Qt; only stylesheet caches are refreshed.
+ void trackStyles(){
+  stylePalette=qApp->palette();styleFont=qApp->font();
+  QObject::connect(qApp,&QGuiApplication::paletteChanged,this,[this]{scheduleStyles();});
+  QObject::connect(qApp,&QGuiApplication::fontChanged,this,[this]{scheduleStyles();});
+ }
  DesktopTheme(){
   if(!qEnvironmentVariable("QT_QPA_PLATFORMTHEME").isEmpty())return;
   const auto desktop=qEnvironmentVariable("XDG_CURRENT_DESKTOP").toLower();
