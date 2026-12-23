@@ -466,10 +466,18 @@ public:
     requested[count++]=QRect(l,b,r-l,t-b).intersected(QRect(QPoint(),tiny));
    };
    if(ambient){
-    add(QRectF(0,0,viewport.width(),fitted.top()));
-    add(QRectF(0,fitted.bottom(),viewport.width(),viewport.height()-fitted.bottom()));
-    add(QRectF(0,fitted.top(),fitted.left(),fitted.height()));
-    add(QRectF(fitted.right(),fitted.top(),viewport.width()-fitted.right(),fitted.height()));
+    // Match diffuseAmbient's inward shift + radius in logical screen
+    // units (DPR cancels), then add() supplies the original filter halo.
+    // Both axes can have margins in synthetic/alternate geometry; bound
+    // the diagonal as well so no sample can read a stale interior cell.
+    const qreal horizontal=qMax(fitted.left(),viewport.width()-fitted.right());
+    const qreal vertical=qMax(fitted.top(),viewport.height()-fitted.bottom());
+    const qreal d=std::hypot(horizontal,vertical),side=qMin(fitted.width(),fitted.height());
+    const qreal reach=qMin(.65*d,.30*side)+qMin(.85*d,.35*side);
+    if(fitted.top()>0)add(QRectF(0,0,viewport.width(),fitted.top()+reach));
+    if(fitted.bottom()<viewport.height())add(QRectF(0,fitted.bottom()-reach,viewport.width(),viewport.height()-fitted.bottom()+reach));
+    if(fitted.left()>0)add(QRectF(0,fitted.top(),fitted.left()+reach,fitted.height()));
+    if(fitted.right()<viewport.width())add(QRectF(fitted.right()-reach,fitted.top(),viewport.width()-fitted.right()+reach,fitted.height()));
    }
    auto addOverlay=[&](QRect rect){if(!rect.isEmpty())add(rect.adjusted(-stackPad,-stackPad,stackPad,stackPad));};
    for(auto rect:popupRegions)addOverlay(rect);

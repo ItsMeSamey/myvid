@@ -151,6 +151,57 @@ int main(int argc,char** argv){
             darkFlat,darkMax,std::sqrt(darkSquared/darkRows),darkRows);
     if(darkFlat||darkMax>.08||std::sqrt(darkSquared/darkRows)>.04)return 28;
     for(int i=0;i<2;++i){unsigned char pixel[]={static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),255};gl->glBindTexture(GL_TEXTURE_2D,tex[i]);gl->glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);}
+    // Distance-dependent chroma diffusion. A scalar gain applied to one
+    // edge sample cannot alter normalized chroma across outward depth;
+    // it produces the same vertical rays on equal-luminance colored edges.
+    // Check both axes, multiple stripe widths and a diagonal/depth pattern.
+    {
+        constexpr int N=80,M=60;
+        std::vector<unsigned char> raw(N*M*4);
+        auto chroma=[](QRgb c){
+            return double(qRed(c)-qBlue(c))/std::max(1,qRed(c)+qBlue(c));
+        };
+        for(bool sideways:{false,true})for(int stripe:{4,7,11})for(bool diagonal:{false,true}){
+            for(int y=0;y<M;++y)for(int x=0;x<N;++x){
+                int u=sideways?y:x,v=sideways?x:y;
+                // Soft colored segments over neutral-ish luminance. The
+                // diagonal case varies both axes, not just a fixed edge.
+                int phase=u+(diagonal?v/2:0);
+                int sign=((phase/stripe)&1)?1:-1;
+                auto* c=&raw[(y*N+x)*4];
+                c[0]=128+sign*92;c[1]=98+(diagonal?v*30/(sideways?N:M):0);c[2]=128-sign*92;c[3]=255;
+            }
+            gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);
+            gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,N,M,0,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
+            const auto fit=sideways?QVector4D(.2f,0,.6f,1):QVector4D(0,.2f,1,.6f);
+            auto image=draw(false,8,tex[1],QSize(N,M),false,1,0,fit);
+            const int extent=int(.2*(sideways?W:H)),length=sideways?H:W;
+            auto profile=[&](int d,int u){
+                return chroma(sideways?image.pixel(extent-1-d,H-1-u):image.pixel(u,H-1-(extent-1-d)));
+            };
+            double shallow=0,far=0,change=0,gradient=0;int count=0;
+            const int near=26,deep=extent-8;
+            for(int u=length/8;u<length*7/8;++u){
+                double a=profile(near,u),b=profile(deep,u);
+                shallow+=a*a;far+=b*b;change+=(a-b)*(a-b);
+                // Adjacent outward rows must not jump abruptly.
+                for(int d=near;d<deep;++d){double e=profile(d+1,u)-profile(d,u);gradient+=e*e;}
+                ++count;
+            }
+            shallow=std::sqrt(shallow/count);far=std::sqrt(far/count);change=std::sqrt(change/count);
+            gradient=std::sqrt(gradient/(count*(deep-near)));
+            fprintf(stderr,"ambient diffusion axis=%c stripe=%d diagonal=%d shallow=%.4f far=%.4f depth-change=%.4f depth-step=%.4f\n",sideways?'x':'y',stripe,int(diagonal),shallow,far,change,gradient);
+            // Reject scalar same-column rays (change essentially zero).
+            // Retain nonzero shallow color and bound deep discontinuity;
+            // no arbitrarily large changes to the source edge are needed.
+            if(shallow<.05||change<.06||gradient>.12)return 38;
+            // Fitted movie must remain bit-for-bit unchanged.
+            for(int y=H/3;y<H*2/3;y+=7)for(int x=W/3;x<W*2/3;x+=7)
+                if(image.pixel(x,y)!=plain.pixel(x,y))return 39;
+        }
+        const unsigned char restored[]={102,102,102,255};
+        gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,restored);
+    }
     // Corner pixel centers outside radius behave exactly as no popup, but
     // central pixels use blur. At larger physical radius the same inset
     // moves outside the rounded rectangle, covering high-DPI geometry.

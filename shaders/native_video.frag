@@ -86,16 +86,39 @@ vec3 softRaw(vec2 p) {
     }
     return c;
 }
-vec3 softSample(vec2 p) {
+vec3 softLinear(vec2 p) {
     // The reference convolution is bilinear between successive half-texel
     // boundaries. A 2x grid with a one-texel halo on each side represents
     // it exactly (up to texture precision), reducing 9 visible-pixel
     // fetches to 1. Use the raw history if the optional target is unsupported.
     if(backdropPhase!=0){
         vec2 grid=(2.0*(p/backdropTexel+1.0)+0.5)/vec2(textureSize(backdrop,0));
-        return adjusted(texture(backdrop,grid).rgb);
+        return texture(backdrop,grid).rgb;
     }
-    return adjusted(softRaw(p));
+    return softRaw(p);
+}
+vec3 softSample(vec2 p){return adjusted(softLinear(p));}
+// Unlike clamping every outward ray to the same edge texel, move the
+// diffusion footprint into the video and let it spread in both dimensions
+// as the distance grows. The bounded separable binomial kernel is applied
+// to the already filtered tiny history, not to source video/decoder planes.
+// A broad margin therefore carries wider mixtures of nearby colors, rather
+// than scaling the same hue down an entire stripe.
+vec3 diffuseAmbient(vec2 p,vec2 edge){
+    vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.0));
+    vec2 outside=(p-edge)*fitted;
+    float d=length(outside);
+    float shortSide=min(fitted.x,fitted.y);
+    float shift=min(.65*d,.30*shortSide);
+    float spread=min(.85*d,.35*shortSide);
+    vec2 center=edge-outside*(shift/max(d,.00001))/fitted;
+    vec2 radius=vec2(spread)/fitted;
+    vec3 c=vec3(0);
+    for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
+        vec2 q=clamp(center+vec2(x,y)*radius,vec2(0),vec2(1));
+        c+=softLinear(q)*float((2-abs(x))*(2-abs(y)))/16.;
+    }
+    return adjusted(c);
 }
 // The Qt panel has an 8 logical-pixel radius. Match it in physical
 // framebuffer pixels, including fractional DPR and subpixel edge coverage.
@@ -116,7 +139,7 @@ float rectangularCoverage(vec4 rect,float radius){return coverageAt(uv,rect,radi
 // Continuous extension of the fitted video edge, without an abrupt
 // darkening step. Narrow margins retain color; broad margins fade softly.
 // The source feather is outside the fitted image only.
-vec3 ambientColor(vec2 p,vec2 edge,vec3 blurred) {
+vec3 ambientColor(vec2 p,vec2 edge) {
     if(ambientStrength<=0.0)return vec3(0);
     vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(.5),p)),vec2(.00001));
     vec2 delta=abs(p-edge)*videoRect.zw;
@@ -125,8 +148,8 @@ vec3 ambientColor(vec2 p,vec2 edge,vec3 blurred) {
     float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
     float floorGain=mix(.90,.35,smoothstep(12.0,96.0,extent));
     float gain=mix(1.0,ambientStrength*floorGain,smoothstep(0.0,1.0,t));
-    vec3 c=blurred*gain;
-    float d=max(dp.x,dp.y);
+    vec3 c=diffuseAmbient(p,edge)*gain;
+    float d=length(dp);
     float feather=clamp(extent*.5,2.5,24.0);
     if(d<feather)c=mix(video(edge),c,smoothstep(0.0,feather,d));
     return c;
@@ -139,7 +162,7 @@ vec3 stackSample(vec2 at){
     vec2 edge=clamp(p,0.0,1.0);
     vec2 halfTexel=backdropTexel*0.5;
     vec3 c=adjusted(texture(backdrop,clamp(edge,halfTexel,1.0-halfTexel)).rgb);
-    if(any(notEqual(p,edge)))c=ambientColor(p,edge,c);
+    if(any(notEqual(p,edge)))c=ambientColor(p,edge);
     if(subtitleVisible!=0&&all(equal(p,edge))){
         vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
         if(all(greaterThanEqual(cue,vec2(0)))&&all(lessThanEqual(cue,vec2(1)))){vec4 sub=texture(bitmapSubtitle,cue);c=mix(c,sub.rgb,sub.a);}
@@ -250,7 +273,7 @@ void main() {
     if(topCoverage>=1.0)c=compositeColor;
     else {
         vec3 soft=vec3(0.0);
-        if((!inside&&ambientStrength>0.0)||coverage>0.0)soft=softSample(edge);
+        if(coverage>0.0)soft=softSample(edge);
         if(!composed&&coverage>=1.0)c=soft;
         else {
             if(inside){
@@ -265,7 +288,7 @@ void main() {
                     }
                 }
             }else{
-                c=ambientColor(p,edge,soft);
+                c=ambientColor(p,edge);
                 if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
             }
             if(composed){float lower=0.0;for(int j=2;j<top;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));c=mix(mix(c,soft,lower),compositeColor,topCoverage);}
