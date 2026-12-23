@@ -2446,7 +2446,7 @@ class Window:public QMainWindow{
   seek->setCurrentPacket(ps,pe,packetStart&&packetEnd&&pe>ps?(present=="yes"?1:present=="no"?2:0):0);
   const int cacheKey=cache|(stale?16:0)|(estimated?32:0);
   if(lastCacheKind==cacheKey)cacheState=lastCacheState;else switch(cache){
-   case 1:cacheState=stale?tr("Cache sample delayed"):estimated?tr("RAM cache (mapped timeline)"):tr("RAM cache");break;case 2:cacheState=tr("Cache bytes retained; timeline location unknown");break;
+   case 1:cacheState=stale?tr("Cache sample delayed"):estimated?tr("RAM cache (mapped timeline)"):tr("RAM cache");break;case 2:cacheState=tr("RAM cache; timeline location unknown");break;
    case 3:cacheState=tr("Adaptive stream");break;case 4:cacheState=tr("Extracted archive");break;
    case 5:cacheState=tr("Direct stream");break;case 6:cacheState=tr("Reconnecting…");break;
    case 7:cacheState=tr("Restart required");break;case 8:cacheState=tr("Restoring stream…");break;

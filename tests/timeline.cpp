@@ -63,8 +63,8 @@ int main(int argc,char**argv){
  t.setCacheRanges(mapped,1,true,false);t.setCurrentPacket(7.4,7.6,2);auto evicted=render();move(7.5);
  assert(pixel(noMap,627,10)==pixel(evicted,627,10));assert(pixel(noMap,607,10)==pixel(evicted,607,10));
  assert(hover=="0:07.500\nOutside mapped cache; location unknown\nPlayback packet: source bytes no longer retained");
- t.setCacheRanges(mapped,0,true,false);t.setCurrentPacket(0,0,0);t.setCacheHint("Cache bytes retained; timeline location unknown");move(7.5);
- assert(hover=="0:07.500\nCache bytes retained; timeline location unknown");
+ t.setCacheRanges(mapped,0,true,false);t.setCurrentPacket(0,0,0);t.setCacheHint("RAM cache; timeline location unknown");move(7.5);
+ assert(hover=="0:07.500\nRAM cache; timeline location unknown");
  t.setCacheWindow(0,0);t.setCacheHint({});move(2.0);assert(hover=="0:02.000");
  t.setPlaybackSample(4.0,true,1);std::this_thread::sleep_for(300ms);
  assert(t.displayedSeconds()<=4.251); // no phantom advancement on stale sample

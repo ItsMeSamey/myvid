@@ -444,7 +444,7 @@ impl ByteCache {
             let (lo, hi) = (base + page.start as u64, base + page.end as u64);
             (lo..hi).contains(&at).then_some((lo, hi))
         };
-        let expand=|(mut lo, mut hi)| {
+        let expand=|(mut lo, mut hi):(u64,u64)| {
             while let Some((previous, _)) = lo.checked_sub(1).and_then(lookup) {lo = previous;}
             while let Some((_, next)) = lookup(hi) {hi = next;}
             (lo, hi)
