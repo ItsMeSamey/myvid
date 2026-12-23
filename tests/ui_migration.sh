@@ -41,6 +41,7 @@ for theme in fallback native; do
  fi
  grep "SYSTEM_THEME PASS" "$tmp/theme-$theme.log"
 done
+run extreme MYVID_EXTREME_LAYOUT_TEST=1
 cp "$tmp/source.mp4" "$tmp/second.mp4"
 MYVID_TEST_BIN="$binary" timeout 35 tests/ui_prefs.sh "$tmp/source.mp4" "$tmp/second.mp4" >"$tmp/prefs.log" 2>&1 || { cat "$tmp/prefs.log"; exit 1; }
 cat "$tmp/prefs.log"
