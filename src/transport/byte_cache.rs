@@ -379,6 +379,19 @@ impl ByteCache {
         count
     }
 
+    /// Exclusive end of the contiguous interval starting at this cursor.
+    /// Used once when admitting a new sparse HTTP reader, not per packet.
+    pub(super) fn contiguous_end(&self,mut at:u64)->u64 {
+        let p=pool().0.lock().unwrap();
+        loop {
+            let base=at/PAGE as u64*PAGE as u64;
+            let Some(page)=p.index.get(&(self.id,base)).and_then(|&i|p.pages[i].as_ref()) else {break};
+            let lo=base+page.start as u64;let hi=base+page.end as u64;
+            if !(lo..hi).contains(&at){break;}
+            at=hi;
+        }
+        at
+    }
     pub(super) fn stats(&self) -> Option<CacheStats> {
         let p = pool().0.try_lock().ok()?;
         let mut global = 0;

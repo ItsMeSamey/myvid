@@ -761,9 +761,11 @@ mod tests {
                 write!(first, "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nDate: {date}\r\nLast-Modified: {lm}\r\n\r\n0").unwrap();
                 let mut range = accept();
                 let req = request(&mut range).to_ascii_lowercase();
-                assert!(req.contains("range: bytes=524288-524290\r\n"));
+                assert!(req.contains("range: bytes=524288-1048575\r\n"));
                 assert!(req.contains(&format!("if-range: {}\r\n", lm.to_ascii_lowercase())));
-                write!(range, "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 524288-524290/1048576\r\nDate: {date}\r\nLast-Modified: {modified}\r\nConnection: close\r\n\r\nxyz").unwrap();
+                write!(range,"HTTP/1.1 206 Partial Content\r\nContent-Length: 524288\r\nContent-Range: bytes 524288-1048575/1048576\r\nDate: {date}\r\nLast-Modified: {modified}\r\nConnection: close\r\n\r\nxyz").unwrap();
+                let block=[b'x';4096];let mut remaining=524288-3;
+                while remaining>0{let n=remaining.min(block.len());if range.write_all(&block[..n]).is_err(){break;}remaining-=n;}
                 let _ = wait.recv_timeout(Duration::from_secs(5));
             });
             let cache = progressive_ram(url).unwrap();
@@ -771,6 +773,12 @@ mod tests {
             if accepted {
                 assert!(response.ends_with("\r\n\r\nxyz"));
                 assert!(coherent_cache_stats(&cache).range_verified);
+                let deadline=std::time::Instant::now()+Duration::from_secs(2);
+                loop {
+                    if cache.endpoint.cache.contiguous_end(524288)==1048576{break;}
+                    assert!(std::time::Instant::now()<deadline,"finite local read did not prefetch future bytes");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 assert!(local_request(&cache.url, "Range: bytes=524288-524290\r\n")
                     .ends_with("\r\n\r\nxyz"));
             } else {
@@ -781,6 +789,48 @@ mod tests {
             release.send(()).unwrap();
             origin.join().unwrap();
         }
+    }
+
+    #[test]
+    #[ignore="run with MYVID_COMPRESSED_CACHE_MIB=16 and one test thread"]
+    fn warm_sparse_reader_replenishes_ahead_before_miss(){
+        use std::{io::Read,net::TcpListener,time::{Duration,Instant}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url=format!("http://{}/movie",listener.local_addr().unwrap());
+        let (release,wait)=std::sync::mpsc::channel();
+        let (seen,requests)=std::sync::mpsc::channel();
+        let mib=1024*1024u64;let total=48*mib;let start=28*mib;let first_end=start+4096-1+12*mib;
+        let server=std::thread::spawn(move||{
+            let accept=||{let deadline=Instant::now()+Duration::from_secs(5);loop{match listener.accept(){Ok((s,_))=>break s,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(5)),Err(e)=>panic!("missing request {e}")}}};
+            let request=|s:&mut TcpStream|{s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();let mut q=Vec::new();while !q.ends_with(b"\r\n\r\n"){let mut b=[0];s.read_exact(&mut b).unwrap();q.push(b[0]);}String::from_utf8(q).unwrap().to_ascii_lowercase()};
+            let mut original=accept();assert!(request(&mut original).starts_with("get /movie "));
+            write!(original,"HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"fixed\"\r\n\r\nx").unwrap();
+            for (lo,hi) in [(start,first_end),(first_end+1,43*mib+4095)] {
+                let mut range=accept();let req=request(&mut range);
+                // The second origin range starts at the first missing byte,
+                // never at the warm reader's requested start.
+                assert!(req.contains(&format!("range: bytes={lo}-{hi}\r\n")),"{req}");
+                assert!(req.contains("if-range: \"fixed\"\r\n"));
+                seen.send((lo,hi)).unwrap();
+                write!(range,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {lo}-{hi}/{total}\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n",hi-lo+1).unwrap();
+                let block=[b'x';65536];let mut left=hi-lo+1;while left>0{let n=left.min(block.len() as u64) as usize;range.write_all(&block[..n]).unwrap();left-=n as u64;}
+            }
+            let _=wait.recv_timeout(Duration::from_secs(5));
+        });
+        let cache=progressive_ram(url).unwrap();assert_eq!(cache.endpoint.cache.read_ahead(),12*mib);
+        let (first,second)=(format!("Range: bytes={start}-{}\r\n",start+4095),format!("Range: bytes={}-{}\r\n",31*mib,31*mib+4095));
+        let local=local_request(&cache.url,&first);let body=local.split_once("\r\n\r\n").unwrap().1;assert_eq!(body.len(),4096);
+        assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap().0,start);
+        let until=Instant::now()+Duration::from_secs(4);
+        while cache.endpoint.cache.contiguous_end(start)!=first_end+1{assert!(Instant::now()<until,"first refill did not complete");std::thread::sleep(Duration::from_millis(5));}
+        // Warm client requests just 4KiB. Producer advances beyond old
+        // frontier asynchronously instead of waiting until all cache is used.
+        let local=local_request(&cache.url,&second);assert_eq!(local.split_once("\r\n\r\n").unwrap().1.len(),4096);
+        let _=requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let until=Instant::now()+Duration::from_secs(4);
+        while cache.endpoint.cache.contiguous_end(31*mib)<43*mib+4096{assert!(Instant::now()<until,"warm refill did not complete");std::thread::sleep(Duration::from_millis(5));}
+        drop(cache);release.send(()).unwrap();server.join().unwrap();
     }
 
     #[test]
@@ -1818,6 +1868,7 @@ enum RandomRead {
 fn relay_random_range(
     entity: &SeekEntity,
     start: u64,
+    origin_start:u64,
     end: u64,
     stream: &mut std::net::TcpStream,
     response: &str,
@@ -1851,6 +1902,7 @@ fn relay_random_range(
         pipe: &'a (Mutex<Pipe>, Condvar),
         read_ahead: u64,
         generation: u64,
+        client_start:u64,
         expected: (u64, u64, u64),
         remaining: u64,
         status: u16,
@@ -1917,15 +1969,11 @@ fn relay_random_range(
                     && relay.validators.strong().as_ref() == Some(&relay.entity.validator);
                 return 0;
             }
-            if !relay.current()
-                || !relay
-                    .cache
-                    .range_verified(relay.generation, relay.expected.0)
-            {
-                return 0;
-            }
-            relay.committed = true;
-            relay.pipe.0.lock().unwrap().admission = Admission::Accepted;
+            if !relay.current(){return 0;}
+            let first=relay.pipe.0.lock().unwrap().admission==Admission::Pending;
+            if first&&!relay.cache.range_verified(relay.generation,relay.client_start){return 0;}
+            relay.committed=true;
+            relay.pipe.0.lock().unwrap().admission=Admission::Accepted;
             relay.pipe.1.notify_all();
         } else if !relay.committed {
             if let Some((name, value)) = line.split_once(':') {
@@ -1990,9 +2038,8 @@ fn relay_random_range(
     let Some(tag) = CString::new(format!("If-Range: {}", entity.validator.value())).ok() else {
         return RandomRead::Sequential;
     };
-    let Some(range) = CString::new(format!("{start}-{end}")).ok() else {
-        return RandomRead::Sequential;
-    };
+    let origin_end=end.saturating_add(cache.read_ahead()).min(entity.length-1);
+    if origin_start>origin_end{return RandomRead::Sequential;}
     // Keep superseding a relay quick even if its old local socket is idle
     // and full. An unchanged paused client can resume the same transfer.
     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
@@ -2001,21 +2048,22 @@ fn relay_random_range(
         Mutex::new(Pipe {
             admission: Admission::Pending,
             delivered: start,
-            frontier: start,
+            frontier: origin_start,
             done: false,
         }),
         Condvar::new(),
     );
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
-    let run = || -> Admission {
+    let run = |next:u64| -> (Admission,bool) {
+        let Ok(range)=CString::new(format!("{next}-{origin_end}")) else{return (Admission::Failed,false)};
         let headers_list =
             CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
         let Ok(curl) = Curl::new(url) else {
-            return Admission::Failed;
+            return (Admission::Failed,false);
         };
         if headers_list.0.is_null() {
-            return Admission::Failed;
+            return (Admission::Failed,false);
         }
         let mut relay = Relay {
             entity,
@@ -2026,8 +2074,9 @@ fn relay_random_range(
             pipe: &pipe,
             read_ahead: cache.read_ahead(),
             generation,
-            expected: (start, end, entity.length),
-            remaining: end - start + 1,
+            client_start:start,
+            expected: (next, origin_end, entity.length),
+            remaining: origin_end - next + 1,
             status: 0,
             length: None,
             range: None,
@@ -2066,18 +2115,18 @@ fn relay_random_range(
                 | curl_easy_setopt(curl.0, 10057, ptr)
         };
         if setup != 0 {
-            return Admission::Failed;
+            return (Admission::Failed,false);
         }
         // Unlike easy_perform's idle progress callbacks, this also observes
         // supersession within one short poll when the origin sends nothing.
         let multi = unsafe { curl_multi_init() };
         if multi.is_null() {
-            return Admission::Failed;
+            return (Admission::Failed,false);
         }
         unsafe {
             if curl_multi_add_handle(multi, curl.0) != 0 {
                 curl_multi_cleanup(multi);
-                return Admission::Failed;
+                return (Admission::Failed,false);
             }
             let mut running = 0;
             while relay.current() {
@@ -2093,31 +2142,48 @@ fn relay_random_range(
             curl_multi_remove_handle(multi, curl.0);
             curl_multi_cleanup(multi);
         }
+        // Only a validated complete response is success. A truncated
+        // validated response is retried from the committed exclusive frontier;
+        // changed validators, refused ranges and invalid 206s are terminal.
         if relay.committed {
-            Admission::Accepted
+            (Admission::Accepted,relay.remaining!=0&&relay.current())
         } else if relay.refused_range {
-            Admission::Refused
+            (Admission::Refused,false)
         } else {
-            Admission::Failed
+            (Admission::Failed,(relay.status==0||relay.status>=500)&&relay.current())
         }
     };
     let result = std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("myvid-range-origin".into())
             .spawn_scoped(scope, || {
-                let admission = run();
-                let mut p = pipe.0.lock().unwrap();
-                p.admission = admission;
-                p.done = true;
+                let mut admission=Admission::Pending;
+                for attempt in 0..3 {
+                    if !current()||cancelled.load(Ordering::Acquire){break;}
+                    let next=pipe.0.lock().unwrap().frontier;
+                    if next>origin_end{admission=Admission::Accepted;break;}
+                    let (outcome,retry)=run(next);admission=outcome;
+                    if !retry||attempt==2{break;}
+                    let until=std::time::Instant::now()+Duration::from_millis(150u64<<attempt);
+                    while current()&&!cancelled.load(Ordering::Acquire)&&std::time::Instant::now()<until{
+                        let p=pipe.0.lock().unwrap();drop(pipe.1.wait_timeout(p,Duration::from_millis(25)).unwrap());
+                    }
+                }
+                let mut p=pipe.0.lock().unwrap();
+                // A previously admitted client can never be switched back to
+                // an unrelated full response after sending bytes.
+                if p.admission!=Admission::Accepted{p.admission=admission;}
+                p.done=true;
                 pipe.1.notify_all();
             });
         if worker.is_err() {
             return RandomRead::Sequential;
         }
         // Always signal cancellation before the scoped producer joins.
+        let mut consumer_complete=false;
         let mut consume = || {
             let mut p = pipe.0.lock().unwrap();
-            while current() && p.admission == Admission::Pending {
+            while current() && p.admission == Admission::Pending && origin_start==start {
                 p = pipe
                     .1
                     .wait_timeout(p, Duration::from_millis(100))
@@ -2131,6 +2197,10 @@ fn relay_random_range(
                 Admission::Refused => {
                     known_unsupported.store(true, Ordering::Release);
                     return RandomRead::Sequential;
+                }
+                Admission::Pending if origin_start>start => {
+                    // Bytes already in the validated cache are immediately
+                    // readable while the next origin range is being admitted.
                 }
                 Admission::Failed | Admission::Pending => {
                     drop(p);
@@ -2173,7 +2243,7 @@ fn relay_random_range(
                         .unwrap()
                         .0;
                 }
-                let len = buf.len().min(p.frontier.saturating_sub(pos) as usize);
+                let len=(buf.len() as u64).min(p.frontier.saturating_sub(pos)).min(end.saturating_add(1).saturating_sub(pos)) as usize;
                 drop(p);
                 if !current() || len == 0 {
                     break;
@@ -2187,10 +2257,16 @@ fn relay_random_range(
                 pipe.0.lock().unwrap().delivered = pos;
                 pipe.1.notify_all();
             }
+            consumer_complete=pos>end&&current();
             RandomRead::Finished
         };
-        let result = consume();
-        cancelled.store(true, Ordering::Release);
+        let result=consume();
+        // Close a completed finite local response promptly while the
+        // scoped origin fills the bounded future window. A superseding
+        // reader or actual disconnect still cancels immediately.
+        if consumer_complete&&current(){
+            let _=stream.shutdown(std::net::Shutdown::Write);
+        }else{cancelled.store(true,Ordering::Release);}
         pipe.1.notify_all();
         result
     });
@@ -2836,9 +2912,11 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
                 return RandomRead::Finished;
             }
             if !range_unsupported.load(Ordering::Acquire) {
+                let missing=cache.contiguous_end(pos);
                 return relay_random_range(
                     entity,
                     pos,
+                    missing,
                     end,
                     stream,
                     header,
@@ -2862,6 +2940,13 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         );
         return;
     }
+    let refill_needed=|pos:u64,frontier:u64,failed:bool| {
+        if file.is_some()||seek_entity.get().is_none()||range_unsupported.load(Ordering::Acquire)||end.is_none(){return false;}
+        let missing=cache.contiguous_end(pos);
+        let target=seek_entity.get().unwrap().length.saturating_sub(1).min(pos.saturating_add(cache.read_ahead()));
+        missing<=target&&(missing<frontier||pos>frontier.saturating_add(DIRECT_GAP)||failed)
+    };
+    if !head&&refill_needed(start,frontier,failed)&&matches!(relay(start,end,&mut stream,&response),RandomRead::Finished){return;}
     if !head && total != Some(0) && endpoint.read(start, &mut buf[..1]).unwrap_or(0) == 0 {
         let evicted = start < frontier;
         if evicted || failed || start > frontier.saturating_add(DIRECT_GAP) {
@@ -2888,7 +2973,16 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     if stream.write_all(response.as_bytes()).is_err() || head || total == Some(0) {
         return;
     }
+    let mut next_prefill_check=pos.saturating_add(1024*1024);
     while current() && end.is_none_or(|e| pos <= e) {
+        // A warm seek may begin with an already full window but no active
+        // range producer. Re-evaluate as the consumer advances rather than
+        // waiting for its first cache miss. One lookup per MiB is enough.
+        if pos>=next_prefill_check {
+            next_prefill_check=pos.saturating_add(1024*1024);
+            let (frontier,failed)={let s=state.0.lock().unwrap();(s.frontier,s.failed)};
+            if refill_needed(pos,frontier,failed)&&matches!(relay(pos,end,&mut stream,""),RandomRead::Finished){return;}
+        }
         let limit = end.map_or(buf.len(), |e| (e - pos + 1).min(buf.len() as u64) as usize);
         let Ok(len) = endpoint.read(pos, &mut buf[..limit]) else {
             return;
