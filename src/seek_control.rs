@@ -139,14 +139,30 @@ impl SeekControl {
         self.admitted.store(request.ticket, Ordering::Release);
         Some(request)
     }
+    /// Playlist rows have independent timelines even while sharing one
+    /// transport/source generation. A click supersedes old-row seek work.
+    pub fn cancel_row(&self, source: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.latest.as_ref().is_some_and(|s|s.request.source==source) {
+                state.latest=None;state.wake=false;
+                self.source.store(0,Ordering::Release);
+                self.admitted.store(self.submitted.load(Ordering::Relaxed),Ordering::Release);
+            }
+        }
+    }
+    pub fn take_row_restore(&self, request: Request) -> bool {
+        let Ok(mut state)=self.state.lock() else{return false;};
+        if !state.latest.as_ref().is_some_and(|s|s.request.source==request.source&&s.request.ticket==request.ticket&&matches!(s.outcome,Outcome::Working)){return false;}
+        state.wake=false;self.admitted.store(request.ticket,Ordering::Release);true
+    }
     pub fn waiting(&self, source: u64) -> bool {
         let latest = self.submitted.load(Ordering::Acquire);
-        self.source.load(Ordering::Relaxed) == source
+        self.source.load(Ordering::Acquire) == source
             && latest != self.admitted.load(Ordering::Acquire)
     }
     pub fn newer_than(&self, request: Request) -> bool {
         self.submitted.load(Ordering::Acquire) != request.ticket
-            || self.source.load(Ordering::Relaxed) != request.source
+            || self.source.load(Ordering::Acquire) != request.source
     }
     pub fn interrupted(&self, source: u64) -> bool {
         self.io_enabled.load(Ordering::Acquire) && self.waiting(source)
@@ -274,5 +290,17 @@ impl PauseRead<'_> {
 impl Drop for PauseRead<'_> {
     fn drop(&mut self) {
         self.0.pause_read.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod row_restore_tests {
+    use super::*;
+    #[test]
+    fn cancelling_previous_row_invalidates_admitted_and_preserves_newer_seek(){
+        let control=SeekControl::default();let (old,_)=control.offer(7,1.0,"absolute+exact",0.0,10.0,||{}).unwrap();assert!(control.take_row_restore(old));
+        control.cancel_row(7);assert!(control.newer_than(old));assert!(!control.waiting(7));assert!(control.take(7).is_none());
+        let (resume,_)=control.offer(7,4.0,"absolute+exact",0.0,10.0,||{}).unwrap();let (new,_)=control.offer(7,8.0,"absolute+exact",0.0,10.0,||{}).unwrap();
+        assert!(!control.take_row_restore(resume));assert_eq!(control.take(7).unwrap().ticket,new.ticket);
     }
 }

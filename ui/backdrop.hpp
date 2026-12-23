@@ -58,7 +58,7 @@ protected:
         // cached original source pixmap preserves it when drawn as an image.
         // This is only the lower UI widget, never a video/canvas capture.
         QPoint offset;const auto original=sourcePixmap(Qt::LogicalCoordinates,&offset,NoPad);
-        if(original.isNull()){drawSource(painter);return;}
+        if(original.isNull()){if(composite)composite({},{});drawSource(painter);return;}
         rebuild(bounds,original,offset);
         if(!sampled){if(composite)composite({},{});drawSource(painter);return;}
         const bool composed=composite&&composite(crop,raw);

@@ -240,6 +240,7 @@ struct Entry {
     row: PlaylistRow,
     direct: bool,
     external: Vec<ExternalTrack>,
+    resume_at: f64,
 }
 
 fn open_input(
@@ -1075,6 +1076,8 @@ pub struct Playback {
     seek_control: Arc<SeekControl>,
     active_seek: Option<SeekRequest>,
     restart_scan:Option<u64>,
+    resume_ticket:Option<u64>,
+    resume_scan:bool,
     restart_failed:bool,
     retargetable_demux: bool,
     scrub_preview: Option<ScrubPreview>,
@@ -1172,6 +1175,8 @@ impl Playback {
             seek_control: Arc::new(SeekControl::default()),
             active_seek: None,
             restart_scan:None,
+            resume_ticket:None,
+            resume_scan:false,
             restart_failed:false,
             retargetable_demux: false,
             scrub_preview: None,
@@ -1225,6 +1230,7 @@ impl Playback {
     pub fn stop(&mut self) {
         self.active_seek = None;
         self.restart_scan=None;self.restart_failed=false;
+        self.resume_ticket=None;self.resume_scan=false;
         self.scrub_preview = None;
         self.pause_read_cut = None;
         self.paused_target_ready = false;
@@ -1283,6 +1289,7 @@ impl Playback {
             row,
             direct,
             external: vec![],
+            resume_at: 0.0,
         });
         if self.list.len() == 1 {
             self.load_index(0);
@@ -1333,7 +1340,7 @@ impl Playback {
         self.list.remove(removed);
         self.playlist.remove(removed);
         if was_active && follow && removed < self.list.len() && self.source_current() {
-            self.load_index(removed);
+            self.load_index_fresh(removed,true);
         } else if removed < self.index {
             self.index -= 1;
         } else if was_active {
@@ -1350,7 +1357,7 @@ impl Playback {
         let selections=["vid","aid","sid"].map(|key|(key,self.controls.get(key).cloned()));
         entry.row.path=path.into();entry.direct=false;
         self.playlist.replace_at(index,entry.row.clone());
-        self.load_index(index);
+        self.load_index_fresh(index,false);
         self.paused=true;self.anchor=(Instant::now(),0.0);
         // Restore selected tracks while the new demuxer is still at zero.
         if self.file.is_some(){
@@ -1374,12 +1381,36 @@ impl Playback {
         self.active_seek=Some(request);self.restart_scan=Some(request.ticket);self.preroll=None;
         self.status="Redownloading stream to the previous position…".into();
     }
-    pub fn load_index(&mut self, index: usize) {
-        if index >= self.list.len() {
-            return;
+    fn checkpoint_current(&mut self) {
+        // A pending exact seek, scrub preview or initial preroll is not a
+        // confirmed playback position. Never overwrite the saved row with it.
+        if self.file.is_none() || self.ended || self.active_seek.is_some() || self.scrub_preview.is_some()
+            || self.preroll.is_some() || self.resume_ticket.is_some() || self.restart_failed {return;}
+        let at=self.position();
+        if at.is_finite() && at>=0.0 {
+            if let Some(entry)=self.list.get_mut(self.index){entry.resume_at=at;}
         }
+    }
+    pub fn load_index(&mut self, index: usize) {
+        if index >= self.list.len() {return;}
+        self.checkpoint_current();
+        self.load_index_fresh(index,true);
+    }
+    fn load_index_fresh(&mut self,index:usize,restore:bool){
+        if index>=self.list.len(){return;}
         self.stop();
+        self.seek_control.cancel_row(self.epoch);
         self.index = index;
+        let saved=if restore{self.list[index].resume_at}else{0.0};
+        // Establish the restore ticket before opening; a newer seek from the
+        // UI while open blocks supersedes this ticket, not the reverse.
+        let resume=if saved.is_finite()&&saved>0.05 {
+            let control=self.seek_control.clone();
+            control.offer(self.epoch,saved,"absolute+exact",0.0,0.0,||{}).and_then(|(request,_)|{
+                control.take_row_restore(request).then_some(request)
+            })
+        }else{None};
+        self.resume_ticket=resume.map(|r|r.ticket);
         self.force_rgba.store(false, Ordering::Relaxed);
         let result = self.open(index);
         if self.revision.load(Ordering::Relaxed) != self.epoch {
@@ -1461,8 +1492,37 @@ impl Playback {
                         let _ = self.add_external(&path, ffmpeg::media::Type::Subtitle, select);
                     }
                 }
+                if let Some(request)=resume {
+                    if self.seek_control.newer_than(request){self.resume_ticket=None;return;}
+                    let duration=self.file.as_ref().map_or(0.0,|f|f.duration);
+                    if duration>0.0 && saved>=duration-0.001 {
+                        self.list[index].resume_at=0.0;self.resume_ticket=None;
+                        self.seek_control.settle(request,Ok((None,self.present_epoch)));
+                    }else{
+                        let seekable=self.file.as_ref().is_some_and(|f| unsafe {
+                            let pb=(*f.input.as_ptr()).pb;
+                            f.regular_local||self.list[index].direct||pb.is_null()||((*pb).seekable&ffmpeg::ffi::AVIO_SEEKABLE_NORMAL)!=0
+                        });
+                        if seekable {
+                            self.apply_seek(request);
+                        }else if duration>0.0 {
+                            // Selecting this row deliberately opened a fresh
+                            // finite forward-only stream. Never seek an old
+                            // unverified range; scan safely from its beginning.
+                            self.invalidate_presented();self.floor=saved;self.anchor=(Instant::now(),saved);
+                            self.active_seek=Some(request);self.resume_scan=true;self.preroll=None;
+                            self.status="Restoring queued position…".into();
+                        }else{
+                            self.paused=true;self.status="Saved position cannot be restored on this live stream".into();
+                            self.seek_control.settle(request,Err(()));
+                        }
+                    }
+                }
             }
-            Err(e) => self.status = format!("Cannot open media: {e}"),
+            Err(e) => {
+                self.status = format!("Cannot open media: {e}");
+                if let Some(request)=resume{self.seek_control.settle(request,Err(()));}
+            },
         }
     }
     fn open(&self, index: usize) -> Result<File, ffmpeg::Error> {
@@ -1862,7 +1922,7 @@ impl Playback {
     }
     pub fn command(&mut self, a: &str, b: &str, c: &str) -> Result<(), ffmpeg::Error> {
         match a {
-            "stop" => self.stop(),
+            "stop" => {self.checkpoint_current();self.stop();},
             "playlist-next" => self.load_index(self.index.saturating_add(1)),
             "playlist-prev" => {
                 if self.index > 0 {
@@ -1921,7 +1981,8 @@ impl Playback {
             "set" => match b {
                 "pause" => {
                     let pause = c == "yes";
-                    if self.restart_scan.is_some()&&!pause{return Ok(());}
+                    if (self.restart_scan.is_some()||self.resume_scan)&&!pause{return Ok(());}
+                    if !pause&&self.resume_ticket.is_some()&&self.active_seek.is_none(){self.resume_ticket=None;}
                     if pause != self.paused || (!pause && self.pause_read_cut.is_some()) {
                         let now = self.pause_read_cut.unwrap_or_else(|| self.position());
                         if !pause && self.pause_read_cut.is_some() {
@@ -2050,6 +2111,8 @@ impl Playback {
         if request.source != self.epoch || self.seek_control.newer_than(request) {
             return;
         }
+        self.checkpoint_current();
+        if self.resume_ticket!=Some(request.ticket){self.resume_ticket=None;self.resume_scan=false;}
         self.restart_scan=None;self.restart_failed=false;
         let previous = self.active_seek.take();
         let Some(file) = self.file.as_ref() else {
@@ -2109,8 +2172,8 @@ impl Playback {
                     self.active_seek = Some(request);
                     self.retargetable_demux = !request.preview;
                 } else {
-                    self.seek_control
-                        .settle(request, Ok((None, self.present_epoch)));
+                    if self.resume_ticket.take()==Some(request.ticket){self.list[self.index].resume_at=target;}
+                    self.seek_control.settle(request, Ok((None, self.present_epoch)));
                 }
             }
             Ok(()) => {}
@@ -2125,7 +2188,8 @@ impl Playback {
                     // the wrong timeline; the next seek/resume starts fresh.
                     self.playback_error(e);
                 }
-                self.status = format!("Cannot seek: {e}");
+                if self.resume_ticket==Some(request.ticket){self.paused=true;self.status=format!("Could not restore queued position: {e}");}
+                else{self.status = format!("Cannot seek: {e}");}
                 self.seek_control.settle(request, Err(()));
             }
         }
@@ -2196,7 +2260,7 @@ impl Playback {
         if self.paused && !warming {
             return Ok(());
         }
-        let restart_audio=self.restart_scan.is_some()&&file.video.as_ref().is_none_or(|v|v.attached_picture);
+        let restart_audio=(self.restart_scan.is_some()||self.resume_scan)&&file.video.as_ref().is_none_or(|v|v.attached_picture);
         let viewport = file
             .video
             .as_ref()
@@ -2741,10 +2805,11 @@ impl Playback {
                 .as_ref()
                 .is_none_or(|a| a.end && a.track.drained && a.track.next.is_none())
         {
-            if self.restart_scan.is_some(){if seek_result.is_none(){seek_result=Some(Err(()));}}
+            if self.restart_scan.is_some()||self.resume_scan{if seek_result.is_none(){seek_result=Some(Err(()));}}
             else if file.duration == 0.0 || position + 0.03 >= file.duration {
+                self.list[self.index].resume_at=0.0;
                 if self.index + 1 < self.list.len() {
-                    self.load_index(self.index + 1);
+                    self.load_index_fresh(self.index + 1,true);
                 } else {
                     self.anchor = (Instant::now(), position);
                     self.ended = true;
@@ -2756,11 +2821,15 @@ impl Playback {
             if !self.seek_control.newer_than(request) {
                 self.active_seek = None;
                 let restarted=self.restart_scan.take()==Some(request.ticket);
+                let resumed=self.resume_ticket==Some(request.ticket);
+                self.resume_scan=false;
                 match result {
                     Ok(pts) => {
                         self.floor = self.floor.max(pts);
                         self.anchor = (Instant::now(), pts);
                         self.paused_target_ready = self.paused;
+                        if !request.preview {self.list[self.index].resume_at=pts;}
+                        if resumed{self.resume_ticket=None;self.status.clear();}
                         if restarted{self.status.clear();self.restart_failed=false;}
                         if request.preview {
                             self.scrub_preview = Some(ScrubPreview {
@@ -2774,7 +2843,7 @@ impl Playback {
                     }
                     Err(()) => {
                         self.anchor.0 = Instant::now();
-                        self.status=if restarted{self.restart_failed=true;"Restart failed: the new stream ended before the target".into()}else{"The target contains no decodable video frame".into()};
+                        self.status=if restarted{self.restart_failed=true;"Restart failed: the new stream ended before the target".into()}else if resumed{self.paused=true;"Could not restore queued position: no decodable frame".into()}else{"The target contains no decodable video frame".into()};
                         self.seek_control.settle(request, Err(()));
                     }
                 }
@@ -2887,6 +2956,7 @@ impl Playback {
         let position = self.position();
         self.release_preroll("failed");
         if self.restart_scan.take().is_some(){self.restart_failed=true;}
+        self.resume_scan=false;
         if let Some(request) = self.active_seek.take() {
             self.invalidate_presented();
             self.seek_control.settle(request, Err(()));

@@ -214,10 +214,22 @@ void main() {
         if(popupCount>3)coverage=max(coverage,rectangularCoverage(nestedOverlay3,overlayRadiusPx));
         coverage*=overlayStrength;
     }
-    // Reuse the same tiny-history blur sample for a margin and an overlay.
+    int top=-1;float topCoverage=0.0;
+    if(stackEnabled!=0&&coverage>0.0){
+        for(int i=8;i>=2;i--){float hit=rectangularCoverage(stackBounds[i],i==2?0.0:overlayRadiusPx);if(hit<=0.0)continue;
+            if(stackResults[i].z>0.0){top=i;topCoverage=hit;}break;}
+    }
+    bool composed=top>=0;
+    vec3 c,compositeColor=vec3(0.0);
+    if(composed){vec4 tile=stackResults[top];vec2 at=(uv-stackBounds[top].xy)/stackBounds[top].zw;vec2 texel=.5/vec2(textureSize(stackResult,0));compositeColor=texture(stackResult,tile.xy+clamp(at*tile.zw,texel,tile.zw-texel)).rgb;}
+    if(topCoverage>=1.0)c=compositeColor;
+    else {
+    // One regular blur read at visible margin/overlay pixels. Fully covered
+    // stack pixels never evaluate this path or sample the unblurred source.
     vec3 soft=vec3(0.0);
     if((!inside && ambientStrength>0.0) || coverage>0.0) soft=softSample(edge);
-    vec3 c;
+    if(!composed&&coverage>=1.0)c=soft;
+    else {
     if(inside) c=video(p);
     else {
         c=vec3(0.0);
@@ -240,25 +252,10 @@ void main() {
         }
         if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
     }
-    bool composed=false;
-    if(stackEnabled!=0&&coverage>0.0){
-        for(int i=8;i>=2;i--){
-            float hit=rectangularCoverage(stackBounds[i],i==2?0.0:overlayRadiusPx);
-            if(hit<=0.0)continue;
-            vec4 tile=stackResults[i];
-            if(tile.z>0.0){
-                vec2 p=(uv-stackBounds[i].xy)/stackBounds[i].zw;
-                vec2 texel=.5/vec2(textureSize(stackResult,0));
-                // The lower layer still owns the narrow antialiased fringe.
-                float lower=0.0;for(int j=2;j<i;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));
-                c=mix(c,soft,lower);
-                c=mix(c,texture(stackResult,tile.xy+clamp(p*tile.zw,texel,tile.zw-texel)).rgb,hit);
-                composed=true;
-            }
-            break;
-        }
+    if(composed){float lower=0.0;for(int j=2;j<top;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));c=mix(mix(c,soft,lower),compositeColor,topCoverage);}
+    else if(coverage>0.0)c=mix(c,soft,coverage);
     }
-    if(!composed&&coverage>0.0)c=mix(c,soft,coverage);
+    }
     if(!composed && inside && subtitleVisible!=0){
         vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
         if(all(greaterThanEqual(cue,vec2(0))) && all(lessThanEqual(cue,vec2(1)))){

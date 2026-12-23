@@ -36,6 +36,12 @@ int main(int argc,char**argv){
  assert(moved.pixel(167,15)==blank.pixel(167,15));
  assert(moved.pixel(607,15)!=blank.pixel(607,15));
  t.setCacheWindow(0,0);QImage cleared=render();assert(cleared==blank);
+ // Hover reports only a precise time and a useful, qualified cache state.
+ QString hover;t.hint=[&](QWidget*,QPoint,const QString& text){hover=text;};
+ auto move=[&](double seconds){QPointF point(7+800*seconds/10,10);QMouseEvent event(QEvent::MouseMove,point,point,Qt::NoButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(&t,&event);};
+ t.setCacheWindow(1.25,4.75);t.setCacheHint("RAM cache");move(2.0);assert(hover=="0:02.000\nLikely cached");
+ move(6.0);assert(hover=="0:06.000\nOutside shown cache");t.setCacheHint("Reconnecting…");move(6.0);assert(hover=="0:06.000\nReconnecting…");
+ t.setCacheWindow(0,0);t.setCacheHint({});move(2.0);assert(hover=="0:02.000");
  t.setPlaybackSample(4.0,true,1);std::this_thread::sleep_for(300ms);
  assert(t.displayedSeconds()<=4.251); // no phantom advancement on stale sample
  return 0;

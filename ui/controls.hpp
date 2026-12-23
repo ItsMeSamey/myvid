@@ -1,3 +1,4 @@
+#include <algorithm>
 #pragma once
 #include <QtWidgets>
 #include <QPainterPath>
@@ -100,8 +101,15 @@ protected:
  void mousePressEvent(QMouseEvent* e)override{if(e->button()!=Qt::LeftButton)return;animation.stop();setSliderDown(true);setSliderPosition(at(e->position().x()));}
  void mouseMoveEvent(QMouseEvent* e)override{
   const int tick=at(e->position().x());if(isSliderDown())setSliderPosition(tick);QString note;
-  if(duration>0){const qint64 ms=qRound64(secondsForSlider(tick)*1000.0);note=QString("%1:%2.%3").arg(ms/60000).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0'));}
-  if(!cacheHint.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+cacheHint;
+  const double seconds=secondsForSlider(tick);
+  if(duration>0){const qint64 ms=qRound64(seconds*1000.0);note=ms>=3600000?QString("%1:%2:%3.%4").arg(ms/3600000).arg(ms/60000%60,2,10,QChar('0')).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0')):QString("%1:%2.%3").arg(ms/60000).arg(ms/1000%60,2,10,QChar('0')).arg(ms%1000,3,10,QChar('0'));}
+  QString state=cacheHint;
+  if(duration>0&&!cacheRanges.isEmpty()){
+   const bool retained=std::any_of(cacheRanges.begin(),cacheRanges.end(),[seconds](const auto& range){return std::isfinite(range.first)&&std::isfinite(range.second)&&range.first<=seconds&&seconds<=range.second;});
+   if(retained)state=estimatedRanges?tr("Likely cached"):tr("Cached");
+   else if(state.isEmpty()||state==tr("RAM cache"))state=tr("Outside shown cache");
+  }
+  if(!state.isEmpty())note+=(note.isEmpty()?QString():QString("\n"))+state;
   if(hint)hint(this,e->globalPosition().toPoint(),note);
  }
  void mouseReleaseEvent(QMouseEvent* e)override{

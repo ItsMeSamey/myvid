@@ -89,7 +89,7 @@ int main(int argc,char** argv){
     using Adjust=std::array<int,5>;
     auto draw=[&](QOpenGLShaderProgram& shader,int layout, bool popup, bool history,Adjust a,int batch=0,bool uploadAdjustments=true){
         fbo.bind();gl->glViewport(0,0,W,H);gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);
-        shader.bind();shader.setUniformValue("rgbFrame",0);shader.setUniformValue("backdrop",3);
+        shader.bind();shader.setUniformValue("rgbFrame",0);shader.setUniformValue("backdrop",3);shader.setUniformValue("stackUi",5);shader.setUniformValue("stackResult",6);
         gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,tex[0]);
         gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);
         shader.setUniformValue("planeY",0);shader.setUniformValue("planeUV",2);

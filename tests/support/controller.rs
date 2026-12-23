@@ -351,6 +351,60 @@ fn enqueue_preserves_playing_source_and_order_across_adapter_batches(){
 
 #[test]
 #[ignore="requires tests/controller.sh private muted audio and headless sandbox"]
+fn queue_resume_remembers_each_row_and_same_row_reopen(){
+    secure_test_audio();let fixtures=Fixtures::new();
+    let a=fixtures.clip("resume-a.mp4","160x90");let b=fixtures.clip("resume-b.mp4","192x108");
+    let a=a.to_str().unwrap();let b=b.to_str().unwrap();let player=Player::new();
+    player.open(&format!("{a}\n{b}"));
+    let initial=player.wait("two queued items",|s|prop(s,"path")==a&&count(s,"playlist-count")==2);
+    let seek_pause=|at:&str|{
+        player.command("set","pause","yes");player.wait("paused row",|s|prop(s,"pause")=="yes");
+        let old=count(&player.snapshot(),"seek-ticket");player.command("seek",at,"absolute+exact");
+        let settled=player.wait("settled bookmark",|s|count(s,"seek-ticket")>old&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty());
+        prop(&settled,"seek-frame-pts").parse::<f64>().unwrap()
+    };
+    let aa=seek_pause("0.5");
+    player.command("playlist-play-index","1",b);let next=player.wait("row B opens",|s|serial(s)>serial(&initial)&&prop(s,"path")==b);
+    let bb=seek_pause("0.875");
+    let select=|row:&str,path:&str,old_serial:u64,expected:f64|{
+        let prior=count(&player.snapshot(),"seek-ticket");player.command("playlist-play-index",row,path);
+        let restored=player.wait("real frame at independent saved queue position",|s|serial(s)>old_serial&&prop(s,"path")==path&&count(s,"seek-ticket")>prior&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty());
+        let frame=prop(&restored,"seek-frame-pts").parse::<f64>().unwrap();
+        assert!((frame-expected).abs()<0.13,"expected {expected}, presented {frame}");
+        player.command("set","pause","yes");player.wait("restored row paused",|s|prop(s,"pause")=="yes");
+        serial(&restored)
+    };
+    let first=select("0",a,serial(&next),aa);
+    let same=select("0",a,first,aa);
+    let last=select("1",b,same,bb);
+    eprintln!("queue independently restored {aa:.3}, {bb:.3}; same-row reopen succeeded");
+    player.command("set","pause","no");player.wait("row B natural EOF",|s|serial(s)==last&&prop(s,"playback-eof")=="yes");
+    player.command("playlist-play-index","1",b);let replay=player.wait("completed row replays from beginning",|s|serial(s)>last&&prop(s,"path")==b&&count(s,"decoded-video-frames")>0);
+    assert_eq!(count(&replay,"seek-count"),0);
+    assert!(prop(&replay,"time-pos").parse::<f64>().unwrap()<0.5);
+}
+
+#[test]
+#[ignore="requires tests/controller.sh private muted audio and headless sandbox"]
+fn queued_duplicate_remote_rows_keep_separate_resume_positions(){
+    secure_test_audio();let fixtures=Fixtures::new();let media=fixtures.clip("remote-resume.mp4","160x90");
+    let origin=SeekRangeHttp::new(std::fs::read(media).unwrap(),usize::MAX);let player=Player::new();
+    player.open(&origin.url);
+    let first=player.wait("remote source starts",|s|count(s,"decoded-video-frames")>0&&prop(s,"cache-kind")=="ram");
+    player.command("set","pause","yes");player.wait("remote first paused",|s|prop(s,"pause")=="yes");
+    player.enqueue(&origin.url);let queue=player.wait("duplicate URL remains two rows",|s|count(s,"playlist-count")==2);
+    let paths=[0,1].map(|i|queue["playlist"][i]["filename"].as_str().unwrap().to_owned());
+    let seek=|target:&str|{let previous=count(&player.snapshot(),"seek-ticket");player.command("seek",target,"absolute+exact");player.wait("remote exact frame",|s|count(s,"seek-ticket")>previous&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty())};
+    let a=prop(&seek("0.5"),"seek-frame-pts").parse::<f64>().unwrap();
+    player.command("playlist-play-index","1",&paths[1]);let second=player.wait("second duplicate starts fresh",|s|serial(s)>serial(&first)&&prop(s,"playlist-pos")=="1"&&count(s,"decoded-video-frames")>0);
+    player.command("set","pause","yes");player.wait("duplicate second paused",|s|prop(s,"pause")=="yes");let b=prop(&seek("0.875"),"seek-frame-pts").parse::<f64>().unwrap();
+    let restore=|row:&str,path:&str,previous:u64,target:f64|{let ticket=count(&player.snapshot(),"seek-ticket");player.command("playlist-play-index",row,path);let restored=player.wait("duplicate remote row restored",|s|serial(s)>previous&&prop(s,"playlist-pos")==row&&count(s,"seek-ticket")>ticket&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty());let actual=prop(&restored,"seek-frame-pts").parse::<f64>().unwrap();assert!((actual-target).abs()<0.13,"expected {target}, got {actual}");player.command("set","pause","yes");player.wait("restored pause",|s|prop(s,"pause")=="yes");serial(&restored)};
+    let serial_a=restore("0",&paths[0],serial(&second),a);restore("1",&paths[1],serial_a,b);
+    eprintln!("Duplicate remote queue restored separate frames {a:.3} / {b:.3}");
+}
+
+#[test]
+#[ignore="requires tests/controller.sh private muted audio and headless sandbox"]
 fn nonresumable_stream_restarts_only_on_command_at_previous_position(){
     secure_test_audio();
     for audio_only in [false,true]{verify_manual_restart(audio_only);}
