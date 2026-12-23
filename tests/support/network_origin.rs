@@ -505,3 +505,57 @@ fn backward_seek_uses_delivered_ram_without_origin_get() {
     eprintln!("Previously delivered RAM seek landed at exact CPU PTS {pts:.3}s in {:.1}ms with zero new origin requests",
               requested.elapsed().as_secs_f64() * 1000.0);
 }
+
+#[test]
+#[ignore = "requires private muted audio and headless sandbox"]
+fn unknown_length_chunked_transport_stream_pause_resume() {
+    secure_test_audio();
+    let fixture=Fixtures::new();
+    let path=fixture.0.join("chunked.ts");
+    fixture.ffmpeg(["-f","lavfi","-i","testsrc2=size=320x180:rate=24","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","12","-c:v","libx264","-preset","ultrafast","-threads","1","-g","24","-c:a","aac","-f","mpegts",path.to_str().unwrap()]);
+    let bytes=Arc::new(std::fs::read(path).unwrap());
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url=format!("http://{}/unknown.ts",listener.local_addr().unwrap());
+    let stop=Arc::new(AtomicBool::new(false));
+    let gets=Arc::new(AtomicUsize::new(0));
+    let worker={
+        let (stop,gets)=(stop.clone(),gets.clone());
+        thread::spawn(move||thread::scope(|scope|{
+            while !stop.load(Ordering::Acquire){
+                let (mut peer,_)=match listener.accept(){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(3));continue;},Err(_)=>break};
+                let (bytes,stop,gets)=(bytes.clone(),stop.clone(),gets.clone());
+                scope.spawn(move||{
+                    let _=peer.set_read_timeout(Some(Duration::from_secs(1)));let _=peer.set_write_timeout(Some(Duration::from_secs(1)));
+                    let mut reader=BufReader::new(&mut peer);let mut first=String::new();
+                    if reader.read_line(&mut first).is_err(){return;}
+                    loop{let mut line=String::new();if reader.read_line(&mut line).unwrap_or(0)==0||line.trim().is_empty(){break;}}
+                    drop(reader);if !first.starts_with("GET ") {let _=peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n");return;}
+                    gets.fetch_add(1,Ordering::Relaxed);
+                    if peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n").is_err(){return;}
+                    for chunk in bytes.chunks(32768){
+                        if stop.load(Ordering::Acquire)||write!(peer,"{:x}\r\n",chunk.len()).is_err()||peer.write_all(chunk).is_err()||peer.write_all(b"\r\n").is_err(){return;}
+                        thread::sleep(Duration::from_millis(12));
+                    }
+                    let _=peer.write_all(b"0\r\n\r\n");
+                });
+            }
+        }))
+    };
+    struct Guard(Arc<AtomicBool>,Option<thread::JoinHandle<()>>);
+    impl Drop for Guard{fn drop(&mut self){self.0.store(true,Ordering::Release);self.1.take().unwrap().join().unwrap();}}
+    let _guard=Guard(stop,Some(worker));
+    let player=Player::new();player.open(&url);
+    let ready=player.wait("unknown length TS makes real audio/video progress",|s| count(s,"decoded-video-frames")>=8&&count(s,"played-audio-frames")>=4800);
+    assert_eq!(prop(&ready,"cache-kind"),"ram");
+    player.command("set","pause","yes");
+    let paused=player.wait("unknown TS pause",|s|prop(s,"pause")=="yes");
+    let played=count(&paused,"played-audio-frames");
+    thread::sleep(Duration::from_millis(550));
+    assert_eq!(count(&player.snapshot(),"played-audio-frames"),played);
+    player.command("set","pause","no");
+    player.wait("unknown TS resumes without seek",|s|prop(s,"pause")=="no"&&count(s,"played-audio-frames")>played+4800&&count(s,"decoded-video-frames")>count(&paused,"decoded-video-frames"));
+    assert_eq!(gets.load(Ordering::Relaxed),1,"forward-only origin must not be reopened while buffered");
+    player.command("set","pause","yes");
+    player.wait("unknown TS parked",|s|prop(s,"pause")=="yes");
+}

@@ -861,6 +861,156 @@ unsafe extern "C" fn write_file(
         0
     }
 }
+/// Bounded, single HTTP exchange for small metadata and subtitles. No process
+/// spawn, implicit redirects, or retry of quota-consuming POST requests.
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<u8>,
+    pub body: Vec<u8>,
+}
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        std::str::from_utf8(&self.headers)
+            .ok()?
+            .lines()
+            .rev()
+            .take_while(|line| !line.starts_with("HTTP/"))
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+    }
+}
+pub(crate) fn bounded_http(
+    url: &str,
+    headers: &[String],
+    post: Option<&[u8]>,
+    limit: usize,
+    // Only deterministic in-process tests may use plaintext loopback.
+    loopback_test: bool,
+) -> Result<HttpResponse, String> {
+    struct Body {
+        bytes: Vec<u8>,
+        limit: usize,
+        overflow: bool,
+    }
+    unsafe extern "C" fn receive(
+        data: *const u8,
+        size: usize,
+        n: usize,
+        user: *mut c_void,
+    ) -> usize {
+        let Some(len) = size.checked_mul(n) else {
+            return 0;
+        };
+        let out = &mut *user.cast::<Body>();
+        if len > out.limit.saturating_sub(out.bytes.len()) {
+            out.overflow = true;
+            return 0;
+        }
+        if len != 0 {
+            out.bytes
+                .extend_from_slice(std::slice::from_raw_parts(data, len));
+        }
+        len
+    }
+    if !url.starts_with("https://")
+        && !(cfg!(test) && loopback_test && url.starts_with("http://127.0.0.1:"))
+    {
+        return Err("Subtitle HTTP requires HTTPS".into());
+    }
+    let curl = Curl::new(url)?;
+    let mut list = CurlHeaders(std::ptr::null_mut());
+    for line in headers {
+        if line.len() > 16384 || line.bytes().any(|b| b < 32 || b == 127) {
+            return Err("Invalid request header".into());
+        }
+        let line = CString::new(line.as_bytes()).map_err(|_| "Invalid request header")?;
+        let next = unsafe { curl_slist_append(list.0, line.as_ptr()) };
+        if next.is_null() {
+            return Err("Could not allocate request headers".into());
+        }
+        list.0 = next;
+    }
+    let mut body = Body {
+        bytes: Vec::new(),
+        limit,
+        overflow: false,
+    };
+    let mut response_headers = Vec::new();
+    curl.long(45, 0); // read bounded error JSON as well as success.
+    curl.long(52, 0); // never automatically forward credentials.
+    curl.long(78, 5);
+    curl.long(13, 20);
+    curl.long(19, 1);
+    curl.long(20, 10);
+    let protocol = if cfg!(test) && loopback_test {
+        c"http,https"
+    } else {
+        c"https"
+    };
+    if cfg!(test) && loopback_test {
+        if unsafe { curl_easy_setopt(curl.0, 10177, c"127.0.0.1".as_ptr()) } != 0 {
+            return Err("Failed to bypass proxy for loopback test".into());
+        }
+    }
+    let configured = unsafe {
+        curl_easy_setopt(curl.0, 10318, protocol.as_ptr())
+            | curl_easy_setopt(curl.0, 10319, protocol.as_ptr())
+            | curl_easy_setopt(curl.0, 10023, list.0)
+            | curl_easy_setopt(
+                curl.0,
+                20011,
+                receive as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+            )
+            | curl_easy_setopt(curl.0, 10001, (&mut body as *mut Body).cast::<c_void>())
+            | curl_easy_setopt(
+                curl.0,
+                20079,
+                header as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+            )
+            | curl_easy_setopt(
+                curl.0,
+                10029,
+                (&mut response_headers as *mut Vec<u8>).cast::<c_void>(),
+            )
+            | curl_easy_setopt(curl.0, 10102, c"".as_ptr())
+    };
+    if configured != 0 {
+        return Err("Could not configure HTTP request".into());
+    }
+    if let Some(post) = post {
+        if post.len() > 65536 {
+            return Err("Request body exceeds limit".into());
+        }
+        let rc = unsafe {
+            curl_easy_setopt(curl.0, 30120, post.len() as i64)
+                | curl_easy_setopt(curl.0, 10015, post.as_ptr())
+        };
+        if rc != 0 {
+            return Err("Could not configure request body".into());
+        }
+    }
+    let rc = curl.perform();
+    if body.overflow {
+        return Err("Response exceeds size limit".into());
+    }
+    if rc != 0 {
+        return Err(format!("HTTP transfer failed (curl {rc})"));
+    }
+    let mut status: std::ffi::c_long = 0;
+    if unsafe { curl_easy_getinfo(curl.0, 0x200002, &mut status) } != 0
+        || !(100..=599).contains(&status)
+    {
+        return Err("Missing HTTP response status".into());
+    }
+    Ok(HttpResponse {
+        status: status as u16,
+        headers: response_headers,
+        body: body.bytes,
+    })
+}
+
 pub fn is_adaptive_manifest(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     path.rsplit_once('.').is_some_and(|(_, extension)| {

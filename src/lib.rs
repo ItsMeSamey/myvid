@@ -7,6 +7,7 @@ mod playback;
 mod seek_control;
 mod snapshot;
 mod transport;
+mod subtitles;
 use playback::{Bitmaps, Frames, Playback};
 use snapshot::Snapshot;
 use seek_control::SeekControl;
@@ -15,7 +16,6 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
-    process::{Command, Stdio},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -69,6 +69,7 @@ enum Work {
     Open(String, bool, u64),
     Command(String, String, String, Option<u64>),
     Loaded(u64),
+    SubtitleAttach { path: String, serial: u64, epoch: u64 },
     Pause { source: u64, ticket: u64, paused: bool },
     SeekWake,
     Stop,
@@ -198,6 +199,24 @@ pub extern "C" fn my_new() -> *mut c_void {
                         p.engine.status = format!("Playback command failed: {e}");
                     }
                     true
+                }
+                Ok(Work::SubtitleAttach {
+                    path,
+                    serial,
+                    epoch,
+                }) => {
+                    if serial == p.engine.serial
+                        && epoch == p.engine.source_epoch()
+                        && p.engine.source_current()
+                        && p.engine.has_media()
+                    {
+                        if let Err(e) = p.engine.command("sub-add", &path, "select") {
+                            p.engine.status = format!("Subtitle could not be selected: {e}");
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Ok(Work::Loaded(serial)) => {
                     if serial == p.engine.serial {
@@ -1027,40 +1046,6 @@ mod tests {
         );
     }
     #[test]
-    fn subtitle_credentials_are_escaped_and_reject_header_injection() {
-        let auth = SubtitleAuth {
-            key: "test-key".into(),
-            token: "test-token".into(),
-        };
-        let body = serde_json::json!({"username":"test","password":"quote\"\\line\n"});
-        let config = subtitle_curl_config(&auth, Some(&body)).unwrap();
-        assert!(config.contains("Api-Key: test-key"));
-        assert!(config.contains("Authorization: Bearer test-token"));
-        let encoded = config
-            .lines()
-            .find_map(|line| line.strip_prefix("data = "))
-            .unwrap();
-        let decoded: String = serde_json::from_str(encoded).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&decoded).unwrap(), body);
-        let invalid = SubtitleAuth {
-            key: "key\nheader = evil".into(),
-            token: String::new(),
-        };
-        assert!(subtitle_curl_config(&invalid, None).is_err());
-    }
-    #[test]
-    fn hash_known_value() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".tmp");
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join(format!("hash-test-{}", std::process::id()));
-        std::fs::write(&path, vec![0u8; 131072]).unwrap();
-        assert_eq!(
-            movie_hash(path.to_str().unwrap()).as_deref(),
-            Some("0000000000020000")
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-    #[test]
     fn urls() {
         assert_eq!(
             normalize(" www.example.org/a b "),
@@ -1072,287 +1057,41 @@ mod tests {
     }
 }
 
-fn movie_hash(path: &str) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let n = f.metadata().ok()?.len();
-    if n < 131072 {
-        return None;
-    }
-    let mut buf = [0u8; 65536];
-    let mut sum = n;
-    for pos in [0, n - 65536] {
-        f.seek(SeekFrom::Start(pos)).ok()?;
-        f.read_exact(&mut buf).ok()?;
-        for b in buf.chunks_exact(8) {
-            sum = sum.wrapping_add(u64::from_le_bytes(b.try_into().ok()?));
-        }
-    }
-    Some(format!("{sum:016x}"))
-}
-#[derive(Default, Clone)]
-struct SubtitleAuth {
-    key: String,
-    token: String,
-}
-static SUB_AUTH: std::sync::OnceLock<std::sync::Mutex<SubtitleAuth>> = std::sync::OnceLock::new();
-fn auth() -> &'static std::sync::Mutex<SubtitleAuth> {
-    SUB_AUTH.get_or_init(|| {
-        std::sync::Mutex::new(SubtitleAuth {
-            key: std::env::var("OPENSUBTITLES_API_KEY").unwrap_or_default(),
-            token: std::env::var("OPENSUBTITLES_TOKEN").unwrap_or_default(),
-        })
-    })
-}
-fn api(args: &[&str]) -> Result<Value, String> {
-    let a = auth()
-        .lock()
-        .map_err(|_| "Subtitle settings unavailable")?
-        .clone();
-    api_with(&a, args, None)
-}
-fn subtitle_curl_config(a: &SubtitleAuth, body: Option<&Value>) -> Result<String, String> {
-    let key = &a.key;
-    let mut headers = vec![
-        format!("Api-Key: {key}"),
-        "User-Agent: myvid v0.1.0".into(),
-        "Accept: application/json".into(),
-    ];
-    if !a.token.is_empty() {
-        headers.push(format!("Authorization: Bearer {}", a.token));
-    }
-    if headers.iter().any(|h| h.contains(['\r', '\n', '"', '\\'])) {
-        return Err("Invalid OpenSubtitles credential".into());
-    }
-    let mut config = String::new();
-    for header in headers {
-        config.push_str(&format!("header = \"{header}\"\n"));
-    }
-    if let Some(body) = body {
-        let data = serde_json::to_string(&body.to_string()).map_err(|e| e.to_string())?;
-        config.push_str(&format!("data = {data}\n"));
-    }
-    Ok(config)
-}
-fn api_with(a: &SubtitleAuth, args: &[&str], body: Option<&Value>) -> Result<Value, String> {
-    if a.key.is_empty() {
-        return Err(
-            "OpenSubtitles application key required. Open Account in the subtitle dialog.".into(),
-        );
-    }
-    use std::io::Write;
-    let config = subtitle_curl_config(a, body)?;
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail-with-body",
-            "--max-time",
-            "30",
-            "--config",
-            "-",
-        ])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(config.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| String::from_utf8_lossy(&out.stderr).into_owned())?;
-    if !out.status.success() {
-        return Err(v["message"]
-            .as_str()
-            .unwrap_or("OpenSubtitles request failed")
-            .into());
-    }
-    Ok(v)
-}
 #[no_mangle]
 pub extern "C" fn my_sub_configure(
     key: *const c_char,
     user: *const c_char,
     password: *const c_char,
 ) -> *mut c_char {
-    let result = (|| -> Result<Value, String> {
-        let mut a = auth()
-            .lock()
-            .map_err(|_| "Subtitle settings unavailable")?
-            .clone();
-        let key = input(key);
-        let user = input(user);
-        let password = input(password);
-        if !key.is_empty() {
-            a.key = key;
-            a.token.clear();
+    cs(
+        &match subtitles::configure(&input(key), &input(user), &input(password)) {
+            Ok(v) => v,
+            Err(e) => serde_json::json!({"error":e}),
         }
-        if a.key.is_empty() {
-            return Err("An OpenSubtitles application API key is required.".into());
-        }
-        let mut result = serde_json::json!({"message":"Application key set for this session."});
-        if !user.is_empty() {
-            let v = api_with(
-                &SubtitleAuth {
-                    key: a.key.clone(),
-                    token: String::new(),
-                },
-                &[
-                    "--request",
-                    "POST",
-                    "https://api.opensubtitles.com/api/v1/login",
-                    "--header",
-                    "Content-Type: application/json",
-                ],
-                Some(&serde_json::json!({"username":user,"password":password})),
-            )?;
-            a.token = v["token"]
-                .as_str()
-                .ok_or("Login did not return a token")?
-                .to_owned();
-            result = serde_json::json!({"message":format!("Signed in. Daily download limit: {}",v["user"]["allowed_downloads"].as_i64().unwrap_or(0))});
-        }
-        *auth().lock().map_err(|_| "Subtitle settings unavailable")? = a;
-        Ok(result)
-    })();
-    cs(&match result {
-        Ok(v) => v,
-        Err(e) => serde_json::json!({"error":e}),
-    }
-    .to_string())
+        .to_string(),
+    )
     .into_raw()
-}
-fn search_subs(
-    path: &str,
-    query: &str,
-    lang: &str,
-    season: &str,
-    episode: &str,
-    hi: bool,
-) -> Result<Value, String> {
-    let base = "https://api.opensubtitles.com/api/v1/subtitles";
-    let lang = format!("languages={lang}");
-    let hearing = format!(
-        "hearing_impaired={}",
-        if hi { "include" } else { "exclude" }
-    );
-    let common = [
-        "--get",
-        base,
-        "--data-urlencode",
-        &lang,
-        "--data-urlencode",
-        &hearing,
-    ];
-    if query.is_empty() {
-        if let Some(hash) = movie_hash(path) {
-            let hash = format!("moviehash={hash}");
-            let mut args = common.to_vec();
-            args.extend(["--data-urlencode", &hash]);
-            let v = api(&args)?;
-            if v["data"].as_array().is_some_and(|a| !a.is_empty()) {
-                return Ok(v);
-            }
-        }
-    }
-    let name = if query.is_empty() {
-        std::path::Path::new(path.split('?').next().unwrap_or(path))
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path)
-    } else {
-        query
-    };
-    let q = format!("query={name}");
-    let s = format!("season_number={season}");
-    let e = format!("episode_number={episode}");
-    let mut args = common.to_vec();
-    args.extend(["--data-urlencode", &q]);
-    if !season.is_empty() {
-        args.extend(["--data-urlencode", &s])
-    }
-    if !episode.is_empty() {
-        args.extend(["--data-urlencode", &e])
-    }
-    api(&args)
-}
-fn download_sub(id: &str) -> Result<String, String> {
-    let id: u64 = id.parse().map_err(|_| "Invalid subtitle ID")?;
-    let base = cache_root().join("subtitles");
-    for ext in ["srt", "ass", "ssa", "vtt", "sub"] {
-        let path = base.join(format!("{id}.{ext}"));
-        if path.is_file() {
-            return Ok(path.to_string_lossy().into_owned());
-        }
-    }
-    let body = format!("{{\"file_id\":{id}}}");
-    let v = api(&[
-        "--request",
-        "POST",
-        "https://api.opensubtitles.com/api/v1/download",
-        "--header",
-        "Content-Type: application/json",
-        "--data",
-        &body,
-    ])?;
-    let link = v["link"].as_str().ok_or("No download link")?;
-    if !link.starts_with("https://") {
-        return Err("Invalid download link".into());
-    }
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    let ext = std::path::Path::new(v["file_name"].as_str().unwrap_or("subtitle.srt"))
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| matches!(*s, "srt" | "ass" | "ssa" | "vtt" | "sub"))
-        .unwrap_or("srt");
-    let path = base.join(format!("{id}.{ext}"));
-    let tmp = path.with_extension("part");
-    let status = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--max-time",
-            "60",
-            "--max-filesize",
-            "10485760",
-            "--output",
-        ])
-        .arg(&tmp)
-        .arg(link)
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("Subtitle download failed".into());
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
 }
 #[no_mangle]
 pub extern "C" fn my_sub_search(
     path: *const c_char,
+    display: *const c_char,
     query: *const c_char,
     lang: *const c_char,
     season: *const c_char,
     episode: *const c_char,
     hi: bool,
+    page: u32,
 ) -> *mut c_char {
-    let result = search_subs(
+    let result = subtitles::search(
         &input(path),
+        &input(display),
         &input(query),
         &input(lang),
         &input(season),
         &input(episode),
         hi,
+        page,
     );
     cs(&match result {
         Ok(v) => v,
@@ -1361,9 +1100,35 @@ pub extern "C" fn my_sub_search(
     .to_string())
     .into_raw()
 }
+/// A completed network download may outlive a reload of the same filename.
+/// Bind attachment to both the published playback serial and source epoch.
+#[no_mangle]
+pub extern "C" fn my_sub_attach(player: *mut c_void, path: *const c_char, serial: u64) -> c_int {
+    let Some(p) = frontend(player) else {
+        return -1;
+    };
+    let Ok(snapshot) = p.snapshot.lock() else {
+        return -1;
+    };
+    let epoch = snapshot.revision;
+    if serial == 0 || snapshot.serial != serial || p.revision.load(Ordering::Acquire) != epoch {
+        return -1;
+    }
+    drop(snapshot);
+    let path = input(path);
+    if path.is_empty() {
+        return -1;
+    }
+    p.tx.send(Work::SubtitleAttach {
+        path,
+        serial,
+        epoch,
+    })
+    .map_or(-1, |_| 0)
+}
 #[no_mangle]
 pub extern "C" fn my_sub_download(id: *const c_char) -> *mut c_char {
-    cs(&match download_sub(&input(id)) {
+    cs(&match subtitles::download(&input(id)) {
         Ok(path) => serde_json::json!({"path":path}),
         Err(e) => serde_json::json!({"error":e}),
     }

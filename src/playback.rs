@@ -170,6 +170,13 @@ struct File {
     pending: Option<ffmpeg::Packet>,
     deferred_audio: VecDeque<(ffmpeg::Packet, usize)>,
     deferred_audio_bytes: usize,
+    // HLS fMP4 can present an entire fragment's video run before its audio.
+    // Keep only encoded video packets, never extra GPU surfaces.
+    hls_interleave: bool,
+    deferred_video: VecDeque<(ffmpeg::Packet, usize)>,
+    deferred_video_bytes: usize,
+    deferred_video_peak_bytes: usize,
+    deferred_video_peak_packets: usize,
     eof: bool,
     title: String,
 }
@@ -986,6 +993,8 @@ struct ScrubPreview {
 }
 
 const PREROLL_PACKET_BYTES: usize = 512 * 1024;
+const HLS_VIDEO_PACKET_BYTES:usize=8*1024*1024;
+const HLS_VIDEO_PACKET_COUNT:usize=256;
 
 /// Count the retained AVBuffer, not just the visible demux payload; the
 /// packet may be a slice of a larger allocation. Include owned side data.
@@ -1423,6 +1432,7 @@ impl Playback {
             && std::fs::metadata(&*entry.row.path).is_ok_and(|m| m.is_file());
         let regular_local_mov =
             regular_local && input.format().name().split(',').any(|format| format == "mov");
+        let hls_interleave=entry.direct&&input.format().name().split(',').any(|f|f=="hls");
         Ok(File {
             input,
             duration,
@@ -1438,6 +1448,11 @@ impl Playback {
             pending: None,
             deferred_audio: VecDeque::new(),
             deferred_audio_bytes: 0,
+            hls_interleave,
+            deferred_video: VecDeque::new(),
+            deferred_video_bytes: 0,
+            deferred_video_peak_bytes: 0,
+            deferred_video_peak_packets: 0,
             eof: false,
             title,
         })
@@ -1571,6 +1586,8 @@ impl Playback {
         file.pending = None;
         file.deferred_audio.clear();
         file.deferred_audio_bytes = 0;
+        file.deferred_video.clear();
+        file.deferred_video_bytes=0;
         file.eof = false;
         self.ended = false;
         self.anchor = (Instant::now(), at);
@@ -1589,6 +1606,9 @@ impl Playback {
             "aid" => ffmpeg::media::Type::Audio,
             _ => ffmpeg::media::Type::Subtitle,
         };
+        if kind==ffmpeg::media::Type::Video {
+            file.deferred_video.clear();file.deferred_video_bytes=0;
+        }
         if id == "no" {
             match kind {
                 ffmpeg::media::Type::Video => {
@@ -2179,6 +2199,21 @@ impl Playback {
                     }
                 }
             }
+            if !warming && !file.deferred_video.is_empty() {
+                if let Some(v)=file.video.as_mut().filter(|v|v.next.is_none()) {
+                    let (packet,bytes)=file.deferred_video.pop_front().unwrap();
+                    let before=Instant::now();
+                    let result=v.decoder.send_packet(&packet);
+                    self.send_time.record(before);
+                    match result {
+                        Ok(())=>{self.video_packets=self.video_packets.saturating_add(1);file.deferred_video_bytes-=bytes;activity=true;}
+                        Err(e) if decoder_empty(e)=>file.deferred_video.push_front((packet,bytes)),
+                        Err(e)=>{v.corruption.recover(e)?;file.deferred_video_bytes-=bytes;activity=true;}
+                    }
+                } else if file.video.is_none(){
+                    file.deferred_video.clear();file.deferred_video_bytes=0;activity=true;
+                }
+            }
             if !warming {
                 if let Some(a) = file.audio.as_mut() {
                     activity |= a.receive(file.start, speed, pitch, gain, self.floor)?;
@@ -2351,8 +2386,8 @@ impl Playback {
                 }
             }
             if file.eof {
-                if let Some(v) = file.video.as_mut() {
-                    v.finish_packets()?;
+                if file.deferred_video.is_empty() {
+                    if let Some(v) = file.video.as_mut() { v.finish_packets()?; }
                 }
                 if !warming {
                     if let Some(a) = file.audio.as_mut() {
@@ -2405,8 +2440,10 @@ impl Playback {
                         continue;
                     }
                 }
+                let is_video=file.video.as_ref().is_some_and(|v|v.stream==stream);
+                let queue_video=file.hls_interleave&&!warming&&file.audio.is_some()&&is_video;
                 let blocked = if let Some(v) = file.video.as_mut().filter(|v| v.stream == stream) {
-                    if v.next.is_some() {
+                    if v.next.is_some() || !file.deferred_video.is_empty() {
                         true
                     } else {
                         let nonref = v.prepare_nonref(&packet, nonref_cut);
@@ -2459,7 +2496,17 @@ impl Playback {
                     false
                 };
                 if blocked {
-                    file.pending = Some(packet);
+                    if queue_video {
+                        let bytes=packet_retained_bytes(&packet);
+                        if file.deferred_video.len()<HLS_VIDEO_PACKET_COUNT
+                            && bytes<=HLS_VIDEO_PACKET_BYTES.saturating_sub(file.deferred_video_bytes) {
+                            file.deferred_video_bytes+=bytes;
+                            file.deferred_video.push_back((packet,bytes));
+                            file.deferred_video_peak_bytes=file.deferred_video_peak_bytes.max(file.deferred_video_bytes);
+                            file.deferred_video_peak_packets=file.deferred_video_peak_packets.max(file.deferred_video.len());
+                            activity=true;
+                        }else{file.pending=Some(packet);}
+                    }else{file.pending=Some(packet);}
                 } else {
                     activity = true;
                 }
@@ -2500,6 +2547,7 @@ impl Playback {
         }
         if file.eof
             && file.pending.is_none()
+            && file.deferred_video.is_empty()
             && file
                 .video
                 .as_ref()
@@ -2792,6 +2840,11 @@ impl Playback {
             p.insert("duration".into(), f.duration.to_string());
             p.insert("media-title".into(), f.title.clone());
             p.insert("track-list/count".into(), f.tracks.len().to_string());
+            if f.hls_interleave {
+                p.insert("hls-video-queue-peak-bytes".into(),f.deferred_video_peak_bytes.to_string());
+                p.insert("hls-video-queue-peak-packets".into(),f.deferred_video_peak_packets.to_string());
+                p.insert("hls-video-queue-bytes".into(),f.deferred_video_bytes.to_string());
+            }
             let a = f
                 .audio
                 .as_ref()

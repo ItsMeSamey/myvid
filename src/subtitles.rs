@@ -1,0 +1,884 @@
+//! OpenSubtitles REST v1 integration. Independent implementation of the same
+//! documented service VLC Android uses; no VLC credentials or code reused.
+use crate::{
+    cache_root,
+    transport::{bounded_http, HttpResponse},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+    time::Duration,
+};
+
+const MAIN: &str = "api.opensubtitles.com";
+const VIP: &str = "vip-api.opensubtitles.com";
+const JSON_LIMIT: usize = 2 * 1024 * 1024;
+const FILE_LIMIT: usize = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+struct Auth {
+    key: String,
+    token: String,
+    host: &'static str,
+}
+impl Default for Auth {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            token: String::new(),
+            host: MAIN,
+        }
+    }
+}
+static AUTH: OnceLock<Mutex<Auth>> = OnceLock::new();
+static AUTH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD: Mutex<()> = Mutex::new(());
+fn auth() -> &'static Mutex<Auth> {
+    AUTH.get_or_init(|| {
+        Mutex::new(Auth {
+            key: std::env::var("OPENSUBTITLES_API_KEY")
+                .ok()
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| {
+                    option_env!("MYVID_OPENSUBTITLES_API_KEY")
+                        .unwrap_or("")
+                        .to_owned()
+                }),
+            token: std::env::var("OPENSUBTITLES_TOKEN").unwrap_or_default(),
+            host: MAIN,
+        })
+    })
+}
+fn headers(a: &Auth, post: bool) -> Result<Vec<String>, String> {
+    if a.key.is_empty() {
+        return Err("MyVid needs a registered OpenSubtitles application key. Set OPENSUBTITLES_API_KEY or configure the application key in Account.".into());
+    }
+    for token in [&a.key, &a.token] {
+        if token.len() > 8192 || token.bytes().any(|b| b <= 32 || b == 127) {
+            return Err("Invalid OpenSubtitles credential".into());
+        }
+    }
+    let mut h = vec![
+        format!("Api-Key: {}", a.key),
+        format!("User-Agent: MyVid v{}", env!("CARGO_PKG_VERSION")),
+        "Accept: application/json".into(),
+    ];
+    if !a.token.is_empty() {
+        h.push(format!("Authorization: Bearer {}", a.token));
+    }
+    if post {
+        h.push("Content-Type: application/json".into());
+    }
+    Ok(h)
+}
+fn encode(s: &str) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b',') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+fn query_url(host: &str, endpoint: &str, params: &BTreeMap<&str, String>) -> String {
+    let mut url = format!("https://{host}/api/v1/{endpoint}");
+    for (i, (k, v)) in params.iter().enumerate() {
+        url.push(if i == 0 { '?' } else { '&' });
+        url.push_str(k);
+        url.push('=');
+        url.push_str(&encode(v));
+    }
+    url
+}
+fn safe_url(url: &str) -> Option<(&str, &str)> {
+    if url.len() > 16384 || url.bytes().any(|c| c <= 32 || c == 127 || c == b'\\') {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    let path = &rest[end..];
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || !path.starts_with('/')
+        || path.contains('#')
+    {
+        return None;
+    }
+    Some((host, path))
+}
+fn api_redirect(host: &str, location: &str) -> Option<String> {
+    if location.starts_with("/api/v1/")
+        && !location.bytes().any(|b| b <= 32 || b == 127 || b == b'\\')
+    {
+        return Some(format!("https://{host}{location}"));
+    }
+    safe_url(location)
+        .filter(|(h, p)| *h == host && p.starts_with("/api/v1/"))
+        .map(|_| location.to_owned())
+}
+fn provider_download(url: &str) -> bool {
+    safe_url(url).is_some_and(|(host, path)| {
+        (host == "opensubtitles.com"
+            || host.ends_with(".opensubtitles.com")
+            || host == "opensubtitles.org"
+            || host.ends_with(".opensubtitles.org"))
+            && path.len() > 1
+    })
+}
+fn native(
+    url: &str,
+    h: &[String],
+    post: Option<&[u8]>,
+    limit: usize,
+) -> Result<HttpResponse, String> {
+    bounded_http(url, h, post, limit, false)
+}
+fn api(
+    a: &Auth,
+    endpoint: &str,
+    params: &BTreeMap<&str, String>,
+    body: Option<&Value>,
+    request: &mut impl FnMut(&str, &[String], Option<&[u8]>, usize) -> Result<HttpResponse, String>,
+) -> Result<Value, String> {
+    let h = headers(a, body.is_some())?;
+    let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
+    let mut url = query_url(a.host, endpoint, params);
+    let mut redirected = false;
+    let mut retried = false;
+    loop {
+        let response = request(&url, &h, bytes.as_deref(), JSON_LIMIT)?;
+        if body.is_none() && !redirected && matches!(response.status, 301 | 302 | 307 | 308) {
+            url = response
+                .header("location")
+                .and_then(|s| api_redirect(a.host, s))
+                .ok_or("OpenSubtitles returned an unsafe redirect")?;
+            redirected = true;
+            continue;
+        }
+        if body.is_none() && !retried && response.status == 429 {
+            if let Some(delay) = response
+                .header("retry-after")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n <= 3)
+            {
+                retried = true;
+                std::thread::sleep(Duration::from_secs(delay));
+                continue;
+            }
+        }
+        let v = serde_json::from_slice::<Value>(&response.body);
+        if !(200..300).contains(&response.status) {
+            let message = v
+                .ok()
+                .and_then(|v| v["message"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| match response.status {
+                    401 => "OpenSubtitles authentication expired or invalid".into(),
+                    403 => "OpenSubtitles application key or account was rejected".into(),
+                    429 => "OpenSubtitles request limit reached; try again later".into(),
+                    n => format!("OpenSubtitles HTTP {n}"),
+                });
+            return Err(message.chars().take(300).collect());
+        }
+        return v.map_err(|_| "Invalid OpenSubtitles JSON response".into());
+    }
+}
+fn login(
+    a: &Auth,
+    user: &str,
+    password: &str,
+    request: &mut impl FnMut(&str, &[String], Option<&[u8]>, usize) -> Result<HttpResponse, String>,
+) -> Result<(Auth, Value), String> {
+    let base = Auth {
+        key: a.key.clone(),
+        token: String::new(),
+        host: MAIN,
+    };
+    let v = api(
+        &base,
+        "login",
+        &BTreeMap::new(),
+        Some(&json!({"username":user,"password":password})),
+        request,
+    )?;
+    let token = v["token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .ok_or("Login did not return a token")?;
+    let host = match v["base_url"].as_str().unwrap_or(MAIN) {
+        MAIN => MAIN,
+        VIP => VIP,
+        _ => return Err("Invalid OpenSubtitles login domain".into()),
+    };
+    let next = Auth {
+        key: a.key.clone(),
+        token: token.to_owned(),
+        host,
+    };
+    headers(&next, false)?;
+    Ok((
+        next,
+        json!({"message":format!("Signed in. Daily download limit: {}",v["user"]["allowed_downloads"].as_i64().unwrap_or(0))}),
+    ))
+}
+pub fn configure(key: &str, user: &str, password: &str) -> Result<Value, String> {
+    let generation = AUTH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut a = auth()
+        .lock()
+        .map_err(|_| "Subtitle settings unavailable")?
+        .clone();
+    if !key.trim().is_empty() {
+        a.key = key.trim().to_owned();
+        a.token.clear();
+        a.host = MAIN;
+    }
+    headers(&a, false)?;
+    let message = if !user.trim().is_empty() {
+        let (next, v) = login(&a, user.trim(), password, &mut native)?;
+        a = next;
+        v
+    } else {
+        json!({"message":"MyVid application key configured for this session."})
+    };
+    let mut current = auth().lock().map_err(|_| "Subtitle settings unavailable")?;
+    if AUTH_GENERATION.load(Ordering::Acquire) != generation {
+        return Err("Subtitle account configuration superseded".into());
+    }
+    *current = a;
+    Ok(message)
+}
+
+pub fn movie_hash(path: &str) -> Option<String> {
+    if path.starts_with("http://")
+        || path.starts_with("https://")
+        || !std::fs::metadata(path).ok()?.is_file()
+    {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() < 131072 {
+        return None;
+    }
+    let size = metadata.len();
+    let mut sum = size;
+    let mut buf = [0u8; 65536];
+    for pos in [0, size - 65536] {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        for bytes in buf.chunks_exact(8) {
+            sum = sum.wrapping_add(u64::from_le_bytes(bytes.try_into().ok()?));
+        }
+    }
+    Some(format!("{sum:016x}"))
+}
+fn decode_percent(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn episode_token(word: &str) -> Option<(u32, u32)> {
+    let word = word.to_ascii_lowercase();
+    let (s, e) = word.strip_prefix('s')?.split_once('e')?;
+    let (s, e) = (s.parse::<u32>().ok()?, e.parse::<u32>().ok()?);
+    (s <= 999 && e <= 9999).then_some((s, e))
+}
+fn title_from(path: &str, display: &str) -> (String, Option<(u32, u32)>) {
+    let raw = if path.starts_with("http://") || path.starts_with("https://") {
+        let remote = path.split(['?', '#']).next().unwrap_or(path);
+        decode_percent(remote.rsplit('/').next().unwrap_or(remote))
+    } else {
+        Path::new(path)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .unwrap_or(path)
+            .to_owned()
+    };
+    let raw = if !display.trim().is_empty()
+        && !(display.contains("://") || display == path)
+        && !display.contains('?')
+        && (raw.is_empty()
+            || matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "movie.m3u8" | "index.m3u8" | "manifest.mpd" | "master.m3u8" | "media" | "stream"
+            )) {
+        display.to_owned()
+    } else {
+        raw
+    };
+    let stem = Path::new(&raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&raw);
+    let mut title = Vec::new();
+    let mut episode = None;
+    for word in stem
+        .split(|c: char| c == '.' || c == '_' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+    {
+        if let Some(e) = episode_token(word) {
+            episode = Some(e);
+            break;
+        }
+        let lower = word.to_ascii_lowercase();
+        if !title.is_empty()
+            && matches!(
+                lower.as_str(),
+                "720p"
+                    | "1080p"
+                    | "2160p"
+                    | "480p"
+                    | "x264"
+                    | "x265"
+                    | "h264"
+                    | "h265"
+                    | "hevc"
+                    | "bluray"
+                    | "webrip"
+                    | "web-dl"
+                    | "hdr"
+                    | "remux"
+            )
+        {
+            break;
+        }
+        title.push(word);
+    }
+    (title.join(" ").trim().to_owned(), episode)
+}
+fn language_codes(input: &str) -> Result<String, String> {
+    let mut codes = BTreeSet::new();
+    for raw in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let code = raw.to_ascii_lowercase();
+        if code.len() > 12
+            || !code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            || code.starts_with('-')
+            || code.ends_with('-')
+        {
+            return Err("Use language codes such as en, fr or pt-br separated by commas".into());
+        }
+        codes.insert(code);
+    }
+    Ok(codes.into_iter().collect::<Vec<_>>().join(","))
+}
+fn add_number(
+    params: &mut BTreeMap<&'static str, String>,
+    name: &'static str,
+    manual: &str,
+    automatic: Option<u32>,
+    max: u32,
+) -> Result<(), String> {
+    let n = if manual.trim().is_empty() {
+        automatic
+    } else {
+        Some(
+            manual
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid {name}"))?,
+        )
+    };
+    if let Some(n) = n {
+        if n > max {
+            return Err(format!("Invalid {name}"));
+        }
+        params.insert(name, n.to_string());
+    }
+    Ok(())
+}
+fn search_with(
+    a: &Auth,
+    path: &str,
+    display: &str,
+    query: &str,
+    lang: &str,
+    season: &str,
+    episode: &str,
+    hi: bool,
+    page: u32,
+    request: &mut impl FnMut(&str, &[String], Option<&[u8]>, usize) -> Result<HttpResponse, String>,
+) -> Result<Value, String> {
+    if !(1..=100).contains(&page) {
+        return Err("Invalid subtitle result page".into());
+    }
+    let mut params = BTreeMap::new();
+    let lang = language_codes(lang)?;
+    if !lang.is_empty() {
+        params.insert("languages", lang);
+    }
+    // Match VLC Android: ordinary search includes SDH; switch requests SDH only.
+    if hi {
+        params.insert("hearing_impaired", "only".into());
+    }
+    let (title, auto) = if query.trim().is_empty() {
+        title_from(path, display)
+    } else {
+        (query.trim().to_owned(), None)
+    };
+    if title.len() > 512 {
+        return Err("Subtitle title is too long".into());
+    }
+    if !title.is_empty() {
+        params.insert("query", title);
+    }
+    if query.trim().is_empty() {
+        if let Some(hash) = movie_hash(path) {
+            params.insert("moviehash", hash);
+        }
+    }
+    if !params.contains_key("query") && !params.contains_key("moviehash") {
+        return Err("Enter the movie or episode title".into());
+    }
+    add_number(&mut params, "season_number", season, auto.map(|e| e.0), 999)?;
+    add_number(
+        &mut params,
+        "episode_number",
+        episode,
+        auto.map(|e| e.1),
+        9999,
+    )?;
+    if page > 1 {
+        params.insert("page", page.to_string());
+    }
+    let mut v = api(a, "subtitles", &params, None, request)?;
+    if v["data"].as_array().is_some_and(Vec::is_empty)
+        && params.remove("moviehash").is_some()
+        && params.contains_key("query")
+    {
+        // Older provider deployments may not return filename matches for combined queries.
+        v = api(a, "subtitles", &params, None, request)?;
+    }
+    if let Some(results) = v["data"].as_array_mut() {
+        results.sort_by(|a, b| {
+            let rank = |v: &Value| {
+                (
+                    v["attributes"]["moviehash_match"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    v["attributes"]["download_count"].as_u64().unwrap_or(0),
+                )
+            };
+            rank(b).cmp(&rank(a))
+        });
+    } else {
+        return Err("Invalid subtitle results".into());
+    }
+    Ok(v)
+}
+pub fn search(
+    path: &str,
+    display: &str,
+    query: &str,
+    lang: &str,
+    season: &str,
+    episode: &str,
+    hi: bool,
+    page: u32,
+) -> Result<Value, String> {
+    let a = auth()
+        .lock()
+        .map_err(|_| "Subtitle settings unavailable")?
+        .clone();
+    search_with(
+        &a,
+        path,
+        display,
+        query,
+        lang,
+        season,
+        episode,
+        hi,
+        page,
+        &mut native,
+    )
+}
+fn subtitle_ext(name: &str) -> Option<String> {
+    let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub").then_some(ext)
+}
+fn valid_subtitle(ext: &str, data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > FILE_LIMIT {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if text.starts_with('<') || text.starts_with("[{") {
+        return false;
+    }
+    match ext {
+        "srt" => text.lines().any(|l| l.contains("-->") && l.contains(':')),
+        "vtt" => text.starts_with("WEBVTT"),
+        "ass" | "ssa" => {
+            text.lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("[events]"))
+                && text
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("Dialogue:"))
+        }
+        "sub" => text.lines().any(|l| l.starts_with('{') && l.contains("}{")),
+        _ => false,
+    }
+}
+fn cached_subtitle(base: &Path, id: u64) -> Option<PathBuf> {
+    for ext in ["srt", "ass", "ssa", "vtt", "sub"] {
+        let p = base.join(format!("{id}.{ext}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if meta.is_file()
+                && meta.len() <= FILE_LIMIT as u64
+                && std::fs::read(&p)
+                    .ok()
+                    .is_some_and(|b| valid_subtitle(ext, &b))
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+fn download_with(
+    a: &Auth,
+    id: u64,
+    base: &Path,
+    request: &mut impl FnMut(&str, &[String], Option<&[u8]>, usize) -> Result<HttpResponse, String>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = cached_subtitle(base, id) {
+        return Ok(p);
+    }
+    let value = api(
+        a,
+        "download",
+        &BTreeMap::new(),
+        Some(&json!({"file_id":id})),
+        request,
+    )?;
+    let mut url = value["link"]
+        .as_str()
+        .ok_or("No subtitle download link")?
+        .to_owned();
+    let ext = subtitle_ext(value["file_name"].as_str().unwrap_or("subtitle.srt"))
+        .ok_or("Unsupported subtitle format")?;
+    let h = vec![format!("User-Agent: MyVid v{}", env!("CARGO_PKG_VERSION"))];
+    let mut data = None;
+    for _ in 0..4 {
+        if !provider_download(&url) {
+            return Err("Invalid OpenSubtitles download link".into());
+        }
+        // Signed static file URL: never send API key, login or bearer token.
+        let response = request(&url, &h, None, FILE_LIMIT)?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            let loc = response
+                .header("location")
+                .ok_or("Missing download redirect")?;
+            url = if loc.starts_with('/') && !loc.starts_with("//") {
+                format!("https://{}{}", safe_url(&url).unwrap().0, loc)
+            } else {
+                loc.to_owned()
+            };
+            continue;
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(format!("Subtitle download HTTP {}", response.status));
+        }
+        data = Some(response.body);
+        break;
+    }
+    let data = data.ok_or("Too many subtitle download redirects")?;
+    if !valid_subtitle(&ext, &data) {
+        return Err("Downloaded file is not a supported UTF-8 subtitle".into());
+    }
+    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+    let path = base.join(format!("{id}.{ext}"));
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let temp = base.join(format!(
+        ".{id}.part-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        out.write_all(&data)?;
+        drop(out);
+        std::fs::rename(&temp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|e| e.to_string())?;
+    Ok(path)
+}
+pub fn download(raw: &str) -> Result<String, String> {
+    let id = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or("Invalid subtitle file ID")?;
+    let _guard = DOWNLOAD
+        .lock()
+        .map_err(|_| "Subtitle download unavailable")?;
+    let a = auth()
+        .lock()
+        .map_err(|_| "Subtitle settings unavailable")?
+        .clone();
+    let path = download_with(&a, id, &cache_root().join("subtitles"), &mut native)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_root() -> PathBuf {
+        static ID: AtomicU64 = AtomicU64::new(0);
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!(
+                "sub-fixture-{}-{}",
+                std::process::id(),
+                ID.fetch_add(1, Ordering::Relaxed)
+            ))
+    }
+    fn reply(status: u16, value: Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![],
+            body: serde_json::to_vec(&value).unwrap(),
+        }
+    }
+    fn auth_test() -> Auth {
+        Auth {
+            key: "example-key".into(),
+            token: "example-token".into(),
+            host: MAIN,
+        }
+    }
+    #[test]
+    fn actual_libcurl_bounded_exchange_and_no_implicit_redirect() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            thread,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for request in 0..3 {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut peer);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0usize;
+                let mut has_key = false;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            length = v.trim().parse().unwrap();
+                        }
+                        if k.eq_ignore_ascii_case("Api-Key") && v.trim() == "fixture" {
+                            has_key = true;
+                        }
+                    }
+                }
+                let mut data = vec![0; length];
+                reader.read_exact(&mut data).unwrap();
+                drop(reader);
+                match request {
+                    0 => {
+                        assert!(first.starts_with("POST /login "));
+                        assert!(has_key);
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&data).unwrap()["test"],
+                            "quote\nline"
+                        );
+                        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").unwrap();
+                    }
+                    1 => {
+                        assert!(first.starts_with("GET /redirect "));
+                        peer.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://evil.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    _ => {
+                        assert!(first.starts_with("GET /large "));
+                        let _=peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n12345678901234567890123456789012");
+                    }
+                }
+            }
+        });
+        let body = serde_json::to_vec(&json!({"test":"quote\nline"})).unwrap();
+        let sent = bounded_http(
+            &format!("{root}/login"),
+            &[
+                "Api-Key: fixture".into(),
+                "Content-Type: application/json".into(),
+            ],
+            Some(&body),
+            100,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sent.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent.body).unwrap()["ok"],
+            true
+        );
+        let redirect = bounded_http(&format!("{root}/redirect"), &[], None, 100, true).unwrap();
+        assert_eq!(redirect.status, 302);
+        assert_eq!(redirect.header("location"), Some("https://evil.invalid/"));
+        assert!(bounded_http(&format!("{root}/large"), &[], None, 8, true).is_err());
+        server.join().unwrap();
+    }
+    #[test]
+    fn hash_and_canonical_search() {
+        let root = test_root(); // local owned test path
+        std::fs::create_dir_all(&root).unwrap();
+        let p = root.join("Show.Name.S02E03.1080p.WEB-DL.mkv");
+        std::fs::write(&p, vec![0u8; 131072]).unwrap();
+        assert_eq!(
+            movie_hash(p.to_str().unwrap()).as_deref(),
+            Some("0000000000020000")
+        );
+        let mut seen = Vec::new();
+        let mut mock = |url: &str, h: &[String], _: Option<&[u8]>, _: usize| {
+            seen.push(url.to_string());
+            assert!(h.iter().any(|h| h == "Api-Key: example-key"));
+            Ok(reply(
+                200,
+                json!({"data":[{"attributes":{"moviehash_match":false,"download_count":100}},{"attributes":{"moviehash_match":true,"download_count":1}}]}),
+            ))
+        };
+        let v = search_with(
+            &auth_test(),
+            p.to_str().unwrap(),
+            "",
+            "",
+            "FR,en,fr",
+            "",
+            "",
+            false,
+            1,
+            &mut mock,
+        )
+        .unwrap();
+        assert_eq!(seen,[format!("https://{MAIN}/api/v1/subtitles?episode_number=3&languages=en,fr&moviehash=0000000000020000&query=Show%20Name&season_number=2")]);
+        assert_eq!(v["data"][0]["attributes"]["moviehash_match"], true);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn remote_search_login_and_redirect_validation() {
+        assert_eq!(
+            title_from("https://site/Foo%20Bar.2160p.mkv?secret=1", "").0,
+            "Foo Bar"
+        );
+        assert_eq!(
+            title_from("https://site/master.m3u8", "Film Title").0,
+            "Film Title"
+        );
+        assert!(language_codes("en,fr&evil").is_err());
+        assert!(api_redirect(MAIN, "https://evil.test/api/v1/subtitles").is_none());
+        assert!(!provider_download(
+            "https://www.opensubtitles.com.evil.test/download/x"
+        ));
+        assert!(!provider_download(
+            "https://www.opensubtitles.com@evil.test/download/x"
+        ));
+        let invalid = Auth {
+            key: "test\nInjected: x".into(),
+            ..Default::default()
+        };
+        assert!(headers(&invalid, false).is_err());
+        let mut good = |_: &str, _: &[String], data: Option<&[u8]>, _: usize| {
+            assert_eq!(
+                serde_json::from_slice::<Value>(data.unwrap()).unwrap()["password"],
+                "quote\"\\line\n"
+            );
+            Ok(reply(
+                200,
+                json!({"base_url":VIP,"token":"valid-token","user":{"allowed_downloads":5}}),
+            ))
+        };
+        let (a, _) = login(&auth_test(), "user", "quote\"\\line\n", &mut good).unwrap();
+        assert_eq!(a.host, VIP);
+        let mut bad = |_: &str, _: &[String], _: Option<&[u8]>, _: usize| {
+            Ok(reply(
+                200,
+                json!({"base_url":"evil.test","token":"valid-token"}),
+            ))
+        };
+        assert!(login(&auth_test(), "user", "pw", &mut bad).is_err());
+    }
+    #[test]
+    fn download_bound_and_cache_protect_credentials() {
+        let root = test_root();
+        let mut calls = 0;
+        let mut mock = |url: &str, h: &[String], post: Option<&[u8]>, limit: usize| {
+            calls += 1;
+            if url.contains("/api/v1/download") {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(post.unwrap()).unwrap()["file_id"],
+                    42
+                );
+                Ok(reply(
+                    200,
+                    json!({"link":"https://www.opensubtitles.com/download/opaque","file_name":"video.srt"}),
+                ))
+            } else {
+                assert!(
+                    post.is_none()
+                        && !h
+                            .iter()
+                            .any(|h| h.starts_with("Api-Key") || h.starts_with("Authorization"))
+                );
+                assert_eq!(limit, FILE_LIMIT);
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"1\n00:00:00,000 --> 00:00:01,000\nCaption\n".to_vec(),
+                })
+            }
+        };
+        let p = download_with(&auth_test(), 42, &root, &mut mock).unwrap();
+        assert_eq!(
+            download_with(&auth_test(), 42, &root, &mut mock).unwrap(),
+            p
+        );
+        assert_eq!(calls, 2);
+        assert!(!valid_subtitle("srt", b"<html>error</html>"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

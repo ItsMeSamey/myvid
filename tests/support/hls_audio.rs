@@ -12,7 +12,7 @@ struct Origin {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Origin {
-    fn new(path: &Path) -> Self {
+    fn new(path: &Path, latency_ms: u64) -> Self {
         let files: HashMap<String, Vec<u8>> = std::fs::read_dir(path)
             .unwrap()
             .map(|f| {
@@ -32,7 +32,7 @@ impl Origin {
         let thread = thread::spawn(move || {
             while !cancel.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((peer, _)) => Self::serve(peer, &files, &out),
+                    Ok((peer, _)) => Self::serve(peer, &files, &out, latency_ms),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1))
                     }
@@ -51,6 +51,7 @@ impl Origin {
         mut peer: TcpStream,
         files: &HashMap<String, Vec<u8>>,
         out: &Mutex<Vec<(String, String, u16)>>,
+        latency_ms: u64,
     ) {
         peer.set_read_timeout(Some(Duration::from_millis(750)))
             .unwrap();
@@ -81,6 +82,10 @@ impl Origin {
         };
         let mime = if route.ends_with(".m3u8") {
             "application/vnd.apple.mpegurl"
+        } else if route.ends_with(".mpd") {
+            "application/dash+xml"
+        } else if route.ends_with(".mp4") || route.ends_with(".m4s") {
+            "video/mp4"
         } else {
             "video/mp2t"
         };
@@ -112,6 +117,11 @@ impl Origin {
             .unwrap()
             .push((method.into(), route.into(), status));
         let head=format!("HTTP/1.1 {status} {description}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n",last-first+1);
+        // Bounded latency before headers, never deliberately hold a DASH
+        // child after returning headers (known FFmpeg 9.1 cancellation bug).
+        if latency_ms > 0 {
+            thread::sleep(Duration::from_millis(latency_ms));
+        }
         if peer.write_all(head.as_bytes()).is_ok() && method == "GET" {
             let _ = peer.write_all(&bytes[first..=last]);
         }
@@ -127,6 +137,24 @@ impl Drop for Origin {
 #[test]
 #[ignore = "requires tests/controller.sh private muted audio and FFmpeg"]
 fn hls_transport_stream_audio_survives_exact_seek_and_resume() {
+    adaptive_vod("ts", 0, "1", "0");
+}
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and FFmpeg"]
+fn hls_fmp4_audio_survives_resume_and_exact_backward_seek() {
+    adaptive_vod("fmp4", 15, "1", "0");
+}
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and FFmpeg; healthy bounded origin only"]
+fn dash_vod_audio_survives_resume_and_exact_backward_seek() {
+    adaptive_vod("dash", 0, "1", "0");
+}
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and FFmpeg"]
+fn hls_fmp4_long_fragments_bframes_survive_repeated_resume() {
+    adaptive_vod("fmp4", 25, "4", "2");
+}
+fn adaptive_vod(format: &str, latency_ms: u64, segment: &str, bframes: &str) {
     use crate::native_bridge::{
         my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
         PlaybackRenderer,
@@ -136,7 +164,11 @@ fn hls_transport_stream_audio_survives_exact_seek_and_resume() {
     let source = fixtures.0.join("source.mp4");
     let output = fixtures.0.join("hls");
     std::fs::create_dir(&output).unwrap();
-    let manifest = output.join("movie.m3u8");
+    let manifest = output.join(if format == "dash" {
+        "movie.mpd"
+    } else {
+        "movie.m3u8"
+    });
     fixtures.ffmpeg([
         "-f",
         "lavfi",
@@ -156,6 +188,8 @@ fn hls_transport_stream_audio_survives_exact_seek_and_resume() {
         "1",
         "-g",
         "24",
+        "-bf",
+        bframes,
         "-keyint_min",
         "24",
         "-sc_threshold",
@@ -166,24 +200,61 @@ fn hls_transport_stream_audio_survives_exact_seek_and_resume() {
         "aac",
         source.to_str().unwrap(),
     ]);
-    fixtures.ffmpeg([
-        "-i",
-        source.to_str().unwrap(),
-        "-c",
-        "copy",
-        "-f",
-        "hls",
-        "-hls_time",
-        "1",
-        "-hls_playlist_type",
-        "vod",
-        "-hls_segment_filename",
-        output.join("clip-%03d.ts").to_str().unwrap(),
-        manifest.to_str().unwrap(),
-    ]);
-
-    let origin = Origin::new(&output);
-    let url = format!("{}/movie.m3u8?fixture=1", origin.root);
+    match format {
+        "dash" => fixtures.ffmpeg([
+            "-i",
+            source.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-f",
+            "dash",
+            "-seg_duration",
+            segment,
+            "-use_template",
+            "1",
+            "-use_timeline",
+            "1",
+            manifest.to_str().unwrap(),
+        ]),
+        "fmp4" => fixtures.ffmpeg([
+            "-i",
+            source.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-f",
+            "hls",
+            "-hls_time",
+            segment,
+            "-hls_playlist_type",
+            "vod",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_segment_filename",
+            output.join("clip-%03d.m4s").to_str().unwrap(),
+            manifest.to_str().unwrap(),
+        ]),
+        _ => fixtures.ffmpeg([
+            "-i",
+            source.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-f",
+            "hls",
+            "-hls_time",
+            segment,
+            "-hls_playlist_type",
+            "vod",
+            "-hls_segment_filename",
+            output.join("clip-%03d.ts").to_str().unwrap(),
+            manifest.to_str().unwrap(),
+        ]),
+    }
+    let origin = Origin::new(&output, latency_ms);
+    let url = format!(
+        "{}/{}?fixture=1",
+        origin.root,
+        manifest.file_name().unwrap().to_str().unwrap()
+    );
     let player = Player::new();
     struct Renderer(*mut PlaybackRenderer);
     impl Drop for Renderer {
@@ -195,19 +266,51 @@ fn hls_transport_stream_audio_survives_exact_seek_and_resume() {
     assert!(!renderer.0.is_null());
     player.open(&url);
     let played = "played-audio-frames";
-    player.wait("actual HLS PCM submitted to private Pulse", |s| {
-        prop(s, "path") == url
-            && prop(s, "cache-kind") == "adaptive"
-            && count(s, "decoded-video-frames") >= 3
-            && count(s, played) > 48_000
-    });
+    let first = player.wait(
+        "actual continuous adaptive PCM submitted to private Pulse",
+        |s| {
+            prop(s, "path") == url
+                && prop(s, "cache-kind") == "adaptive"
+                && count(s, "decoded-video-frames") >= 3
+                && count(s, played) > 48_000
+                && (format != "fmp4"
+                    || (prop(s, "time-pos").parse::<f64>().unwrap_or(0.0) > 2.5
+                        && count(s, played) * 100 >= count(s, "decoded-audio-frames") * 85))
+        },
+    );
+    if format == "fmp4" {
+        let queued = count(&first, "hls-video-queue-peak-bytes");
+        eprintln!(
+            "fMP4 played={} decoded={} position={} peak_queue={} packets={}",
+            count(&first, played),
+            count(&first, "decoded-audio-frames"),
+            prop(&first, "time-pos"),
+            queued,
+            count(&first, "hls-video-queue-peak-packets")
+        );
+        assert!(queued > 0 && queued <= 8 * 1024 * 1024);
+        assert!(count(&first, "hls-video-queue-peak-packets") <= 256);
+        if segment == "4" {
+            assert!(count(&first, "hls-video-queue-peak-packets") > 48);
+        }
+    }
 
     player.command("set", "pause", "yes");
     let paused = player.wait("HLS pause", |s| prop(s, "pause") == "yes");
     let paused_audio = count(&paused, played);
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(if latency_ms > 0 {
+        500
+    } else {
+        120
+    }));
     assert_eq!(paused_audio, count(&player.snapshot(), played));
-
+    player.command("set", "pause", "no");
+    player.wait("resume without reposition", |s| {
+        prop(s, "pause") == "no" && count(s, played) > paused_audio + 4800
+    });
+    player.command("set", "pause", "yes");
+    let paused = player.wait("second pause", |s| prop(s, "pause") == "yes");
+    let paused_audio = count(&paused, played);
     let mode = c"absolute+exact";
     for target in [9.25, 2.25] {
         let amount = CString::new(target.to_string()).unwrap();
@@ -246,9 +349,18 @@ fn hls_transport_stream_audio_survives_exact_seek_and_resume() {
     let requests = origin.requests.lock().unwrap().clone();
     assert_eq!(
         (requests[0].0.as_str(), requests[0].1.as_str()),
-        ("GET", "/movie.m3u8")
+        (
+            "GET",
+            if format == "dash" {
+                "/movie.mpd"
+            } else {
+                "/movie.m3u8"
+            }
+        )
     );
     assert!(requests
         .iter()
-        .any(|(method, route, status)| method == "GET" && route.ends_with(".ts") && *status < 300));
+        .any(|(method, route, status)| method == "GET"
+            && (route.ends_with(".ts") || route.ends_with(".m4s"))
+            && *status < 300));
 }

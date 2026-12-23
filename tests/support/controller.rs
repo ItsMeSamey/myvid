@@ -1569,3 +1569,54 @@ fn parked_actor_wakes_for_control_open_seek_stop_and_reopen() {
 
 #[path = "hls_audio.rs"]
 mod hls_audio;
+
+#[test]
+#[ignore = "requires private muted audio and headless sandbox"]
+fn delayed_subtitle_cannot_attach_to_reopened_same_media() {
+    secure_test_audio();
+    let fixtures = Fixtures::new();
+    let clip = fixtures.clip("same.mp4", "320x180");
+    let sub = fixtures.0.join("downloaded.srt");
+    std::fs::write(
+        &sub,
+        "1\n00:00:00,000 --> 00:00:10,000\nfixture downloaded subtitle\n",
+    )
+    .unwrap();
+    let player = Player::new();
+    player.open(clip.to_str().unwrap());
+    let first = player.wait("first media generation", |s| {
+        serial(s) > 0 && count(s, "track-list/count") >= 2
+    });
+    player.command("set", "pause", "yes");
+    player.wait("paused first media", |s| prop(s, "pause") == "yes");
+    player.open(clip.to_str().unwrap());
+    let second = player.wait("same media re-opened as new generation", |s| {
+        serial(s) > serial(&first)
+    });
+    let path = CString::new(sub.to_str().unwrap()).unwrap();
+    assert_eq!(
+        crate::my_sub_attach(player.0, path.as_ptr(), serial(&first)),
+        -1
+    );
+    assert_eq!(
+        crate::my_sub_attach(player.0, path.as_ptr(), serial(&second)),
+        0
+    );
+    let attached = player.wait("new generation selected subtitle", |s| {
+        s["tracks"].as_array().is_some_and(|tracks| {
+            tracks
+                .iter()
+                .any(|t| t["external"] == true && t["type"] == "sub")
+        }) && prop(s, "sid") != "no"
+    });
+    assert_eq!(serial(&attached), serial(&second));
+    assert_eq!(
+        attached["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["external"] == true && t["type"] == "sub")
+            .count(),
+        1
+    );
+}
