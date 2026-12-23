@@ -7,6 +7,7 @@
 #include <QGlyphRun>
 #include <QRawFont>
 #include <QtMath>
+#include <cmath>
 
 // Keep Qt's shaping, wrapping and color glyph rendering intact. Build the
 // optional outline from the already-shaped glyph positions, then draw the
@@ -25,7 +26,7 @@ class SubtitleLabel final : public QLabel {
  void ensureLayout(const QRect& area){
   if(cachedText_==text()&&cachedFont_==font()&&cachedWidth_==area.width()&&cachedHeight_==area.height()&&cachedDpr_==devicePixelRatioF())return;
   cachedText_=text();cachedFont_=font();cachedWidth_=area.width();cachedHeight_=area.height();cachedDpr_=devicePixelRatioF();
-  auto value=cachedText_;value.replace(QChar('\n'),QChar::LineSeparator);
+  auto value=cachedText_;value.replace(QStringLiteral("\r\n"),QStringLiteral("\n"));value.replace(QChar('\r'),QChar('\n'));value.replace(QChar('\n'),QChar::LineSeparator);
   layout_.clearLayout();layout_.setText(value);layout_.setFont(cachedFont_);layout_.setCacheEnabled(true);
   QTextOption option;option.setAlignment(Qt::AlignHCenter);option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout_.setTextOption(option);
   layoutHeight_=0;layout_.beginLayout();
@@ -38,14 +39,24 @@ class SubtitleLabel final : public QLabel {
   if(stroke_<=0)return;
   // Only visible lines need outline paths. Long malformed cues cannot
   // generate offscreen per-glyph paths for the whole document.
+  // Query the same layout that will paint, in layout (not per-line)
+  // coordinates. Keep a single contiguous range of visible lines including
+  // the stroke halo; no string-index/string retrieval or re-shaping.
   const qreal clippedTop=qMax(0.,(layoutHeight_-area.height())/2.-stroke_);
   const qreal clippedBottom=clippedTop+area.height()+2*stroke_;
+  int first=-1,end=0;
   for(int i=0;i<layout_.lineCount();++i){
-   const auto line=layout_.lineAt(i);if(line.y()+line.height()<clippedTop||line.y()>clippedBottom)continue;
-   for(const auto& run:line.glyphRuns()){
-    const auto indexes=run.glyphIndexes();const auto positions=run.positions();const auto raw=run.rawFont();
-    const auto count=qMin(indexes.size(),positions.size());
-    for(qsizetype k=0;k<count;++k){auto glyph=raw.pathForGlyph(indexes[k]);if(!glyph.isEmpty()){glyph.translate(positions[k]);path_.addPath(glyph);}}
+   const auto line=layout_.lineAt(i);if(line.y()+line.height()<clippedTop)continue;if(line.y()>clippedBottom)break;
+   if(first<0)first=line.textStart();end=line.textStart()+line.textLength();
+  }
+  if(first<0||end<=first)return;
+  for(const auto& run:layout_.glyphRuns(first,end-first,QTextLayout::RetrieveGlyphIndexes|QTextLayout::RetrieveGlyphPositions)){
+   const auto indexes=run.glyphIndexes();const auto positions=run.positions();const auto raw=run.rawFont();if(!raw.isValid())continue;
+   const auto count=qMin(indexes.size(),positions.size());
+   for(qsizetype k=0;k<count;++k){
+    // A bitmap-only color glyph may have no vector contour. Leave it
+    // unoutlined; the ordinary text layout still paints its exact color.
+    auto glyph=raw.pathForGlyph(indexes[k]);if(!glyph.isEmpty()){glyph.translate(positions[k]);path_.addPath(glyph);}
    }
   }
  }
@@ -56,7 +67,7 @@ public:
   setContentsMargins(10,5,10,5);
  }
  void appearance(QColor foreground,QColor background,QColor outline,qreal stroke){
-  stroke=qBound(0.,stroke,5.);
+  stroke=std::isfinite(stroke)?qBound(0.,stroke,5.):1.5;
   const bool geometry=stroke_!=stroke;
   if(!geometry&&foreground_==foreground&&background_==background&&outline_==outline)return;
   foreground_=foreground;background_=background;outline_=outline;stroke_=stroke;
@@ -76,6 +87,6 @@ protected:
   const QPointF origin(area.left(),area.top()+(area.height()-layoutHeight_)/2.);
   p.save();p.translate(origin);
   if(stroke_>0&&!path_.isEmpty()){QPen pen(outline_,stroke_*2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);p.setPen(pen);p.setBrush(Qt::NoBrush);p.drawPath(path_);}
-  p.setPen(foreground_);p.setBrush(Qt::NoBrush);layout_.draw(&p,QPointF());p.restore();
+  p.setPen(foreground_);p.setBrush(Qt::NoBrush);layout_.draw(&p,QPointF(),{},QRectF(rect()).translated(-origin));p.restore();
  }
 };

@@ -49,5 +49,8 @@ int main(int argc,char**argv){
  label.appearance(Qt::white,Qt::transparent,Qt::black,1.5);
  label.setText(QString::fromUtf8("AV e\xCC\x81 👩🏽‍💻 שלום"));label.adjustSize();
  const auto beforeHide=draw(label);label.hide();label.show();app.processEvents();if(draw(label)!=beforeHide)return 6;
+ label.setMaximumWidth(240);label.setMaximumHeight(600);label.setText(QStringLiteral("Wrapped subtitle with descenders gjp and tall glyphs AW.\r\nSecond caption line."));label.adjustSize();
+ const auto naturalImage=draw(label);const auto natural=count(naturalImage);
+ if(natural.white<200||natural.bounds.left()<=0||natural.bounds.top()<=0||natural.bounds.right()>=naturalImage.width()-1||natural.bounds.bottom()>=naturalImage.height()-1)return 8;
  fprintf(stderr,"Subtitle outline PASS DPR %.2f black off/default/thick %d/%d/%d white %d/%d/%d\n",label.devicePixelRatioF(),b.solidBlack,a.solidBlack,c.solidBlack,b.white,a.white,c.white);
 }
