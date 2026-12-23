@@ -2,6 +2,8 @@
 #include <cstdint>
 struct UiControlView { int32_t audioSpeed,videoSpeed,currentSpeed;uint8_t audioOnly,hovered,reserved[2]; };
 static_assert(sizeof(UiControlView)==16,"controls state ABI");
+struct ControlPrefs { int32_t speed,volume;uint8_t dirty,reserved[3]; };
+static_assert(sizeof(ControlPrefs)==12,"controls preferences ABI");
 // The window thread exclusively owns this opaque Rust allocation.
 extern "C" {
  void* my_ui_controls_new();
@@ -19,6 +21,9 @@ extern "C" {
  void my_ui_controls_snapshot(void*);
  int32_t my_ui_controls_toggle(void*,uint8_t,uint8_t,uint64_t);
  int32_t my_ui_controls_volume(void*,int32_t,uint64_t);
+ void my_ui_controls_prefs_init(void*,int32_t,int32_t);
+ ControlPrefs my_ui_controls_prefs(void*);
+ void my_ui_controls_prefs_committed(void*,int32_t,int32_t,uint8_t);
  UiControlView my_ui_controls_view(void*);
  uint8_t my_ui_controls_set_speed(void*,uint8_t,int32_t);
  uint8_t my_ui_controls_media(void*,uint64_t,uint8_t);
@@ -43,13 +48,16 @@ public:
  bool hovered()const{return view().hovered;}
  static bool pointer(bool known,bool over,bool lower,bool moved,bool motion,bool activation){return my_ui_controls_pointer(known,over,lower,moved,motion,activation);}
  static int hideMs(){return my_ui_controls_hide_ms();}
- int wheel(int angle,int pixel,bool angleNull,int lines){return my_ui_controls_wheel(p,angle,pixel,angleNull,lines);}
+ int wheel(int angle,int pixel,bool angleNull,int lines=0){return my_ui_controls_wheel(p,angle,pixel,angleNull,lines);}
  uint8_t alt(bool isAlt,bool press,bool repeat){return my_ui_controls_alt(p,isAlt,press,repeat);}
  int project(Intent which,int backend,uint64_t now)const{return my_ui_controls_project(p,which,backend,now);}
  int immediate(Intent which,int backend,uint64_t now)const{return my_ui_controls_immediate(p,which,backend,now);}
  void snapshot(){my_ui_controls_snapshot(p);}
  bool toggle(Intent which,bool backend,uint64_t now){return my_ui_controls_toggle(p,which,backend,now);}
  int setVolume(int v,uint64_t now){return my_ui_controls_volume(p,v,now);}
+ void initPrefs(int speed,int volume){my_ui_controls_prefs_init(p,speed,volume);}
+ ControlPrefs prefs()const{return my_ui_controls_prefs(p);}
+ void commitPrefs(int speed,int volume,uint8_t mask){my_ui_controls_prefs_committed(p,speed,volume,mask);}
  int speed(bool audio)const{const auto v=view();return audio?v.audioSpeed:v.videoSpeed;}
  int speed()const{return view().currentSpeed;}
  bool setSpeed(bool audio,int rate){return my_ui_controls_set_speed(p,audio,rate);}

@@ -46,7 +46,7 @@ int main(){
  assert(event(C::TimeoutReset)==C::Stop);
  assert(ctrl.setSpeed(false,22)&&ctrl.setSpeed(true,13));
  assert(ctrl.speed()==13);
- assert(ctrl.media(3,true)&&ctrl.speed()==22);
+ assert(ctrl.media(3,true)&&ctrl.speed()==13&&ctrl.speed(false)==13&&ctrl.speed(true)==13);
  ctrl.retryStart(2);
  assert(ctrl.retry(1)==2&&ctrl.retry(1)==1&&ctrl.retry(1)==0);
  assert(ctrl.toggle(C::Pause,false,10));
@@ -58,8 +58,30 @@ int main(){
  assert(ctrl.toggle(C::Mute,false,14));
  assert(ctrl.setVolume(250,15)==200);
  assert(ctrl.project(C::Volume,5,300000015)==200);
- assert(ctrl.project(C::Volume,5,300000016)==5);
+ assert(ctrl.project(C::Volume,5,300000016)==200);
  assert(ctrl.project(C::Mute,0,300000015)==0);
+ // The actual C ABI preserves global preferences through source-type changes,
+ // quiet-test backend observations and physical text scroll-line settings.
+ ctrl.initPrefs(18,65);
+ assert(ctrl.prefs().speed==18&&ctrl.prefs().volume==65&&!ctrl.prefs().dirty);
+ assert(ctrl.media(4,false)&&ctrl.speed()==18);
+ assert(ctrl.media(5,true)&&ctrl.speed()==18);
+ assert(ctrl.project(C::Volume,5,~uint64_t(0))==65);
+ assert(ctrl.wheel(120,999,false,7)==5);
+ assert(ctrl.wheel(-120,0,false,1)==-5);
+ assert(ctrl.wheel(12,0,false,3)==0&&ctrl.wheel(0,10,true)==1);
+ assert(ctrl.setVolume(66,16)==66&&ctrl.prefs().dirty==2);
+ assert(ctrl.setSpeed(false,20)&&ctrl.prefs().dirty==3);
+ auto written=ctrl.prefs();
+ assert(ctrl.setSpeed(true,21));
+ ctrl.commitPrefs(written.speed,written.volume,written.dirty);
+ assert(ctrl.prefs().dirty==1&&ctrl.prefs().speed==21);
+ assert(ctrl.setSpeed(false,20)&&!ctrl.prefs().dirty);
+ ctrl.setVolume(200,17);
+ assert(!ctrl.wheel(120,0,false,7)&&ctrl.wheel(-120,0,false,7)==-5);
+ ctrl.setVolume(0,18);
+ assert(!ctrl.wheel(-240,0,false,0)&&ctrl.wheel(120,0,false,0)==5);
+
 
  std::unique_ptr<void,decltype(&my_ui_seek_drop)> seek(my_ui_seek_new(),my_ui_seek_drop);
  auto s=seek.get();
