@@ -26,9 +26,13 @@ def wait(f,seconds=12):
 def live():
     return float(next(r.split('=',1)[1] for r in ipc('settings') if r.startswith('mouse_scroll_multiplier =')))
 log=rt/'myvid-wheel.log'
-factor=round(float(os.environ.get('MYVID_FIXTURE_WHEEL_FACTOR','2.5'))*1_000_000)
+configured=float(os.environ.get('MYVID_FIXTURE_WHEEL_FACTOR','2.5'))
+# Positive round-to-nearest follows MyWM's Rust full-detent wire rounding.
+wire=int(configured*120+.5)
+factor=int(wire*(1_000_000/120)+.5)
+native_only=os.environ.get('MYVID_TEST_NATIVE_ONLY')=='1'
 env=dict(os.environ,XDG_CURRENT_DESKTOP='mywm',XDG_SESSION_DESKTOP='mywm',
-         MYVID_WHEEL_TEST='1',MYVID_WHEEL_TEST_NATIVE='1',MYVID_WHEEL_EXPECT_FACTOR=str(factor))
+         MYVID_WHEEL_TEST='1',MYVID_WHEEL_TEST_NATIVE='1',MYVID_WHEEL_EXPECT_FACTOR=str(factor),MYVID_WHEEL_TEST_NATIVE_ONLY='1' if native_only else '0')
 before={w['id'] for w in ipc('windows')}
 with log.open('w') as stream:
     p=subprocess.Popen([binary,'--self-test',clip],env=env,stdout=stream,stderr=subprocess.STDOUT)
@@ -47,7 +51,7 @@ with log.open('w') as stream:
             replacement=config.with_suffix('.invalid')
             replacement.write_text('mouse_scroll_multiplier = invalid\n')
             os.replace(replacement,config);time.sleep(.65)
-            assert live()==factor/1_000_000
+            assert abs(live()-configured)<1e-8
         subprocess.check_call([wheel,*point,'4','10'])
         wait(lambda:'WHEEL_READY down20' in log.read_text())
         if os.environ.get('MYVID_TEST_REJECTED_FILE')=='1':
@@ -66,12 +70,12 @@ with log.open('w') as stream:
                     wait(lambda:'WHEEL_NATIVE_RETURN angle=0 volume=0' in log.read_text())
             finally:
                 ctl.unlink(missing_ok=True);os.rename(parked,ctl)
-            assert live()==factor/1_000_000
+            assert abs(live()-configured)<1e-8
         else:
             subprocess.check_call([wheel,*point,'5','10'])
-        if factor!=1_000_000:
+        if factor!=1_000_000 and not native_only:
             wait(lambda:'WHEEL_READY live3.3' in log.read_text())
-            assert live()==factor/1_000_000
+            assert abs(live()-configured)<1e-8
             ipc('adjust_setting',index=2,delta=round((3.3-live())*10))
             assert abs(live()-3.3)<1e-8
         assert p.wait(timeout=10)==0

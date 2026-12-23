@@ -2792,7 +2792,7 @@ public:
     fprintf(stderr,"WHEEL_NATIVE_RETURN angle=0 volume=0\n");step=3;
    }
    if(step==3){
-    if(expected==1000000){finish(true);return;}
+    if(expected==1000000||qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_NATIVE_ONLY")==1){finish(true);return;}
     // Only the real compositor may change its live wheel factor.
     fprintf(stderr,"WHEEL_READY live3.3\n");
     phaseAt=clock->elapsed();step=4;return;
