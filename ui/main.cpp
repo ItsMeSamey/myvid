@@ -26,6 +26,7 @@
 #include "ui_presentation_abi.hpp"
 #include "model_abi.hpp"
 #include "backdrop.hpp"
+#include "stack_filter.hpp"
 #include "theme.hpp"
 #include "mpris.hpp"
 #ifndef MYVID_BUILD_VERSION
@@ -247,7 +248,7 @@ public:
  void clearEffects(){
   phaseGrid.reset();history.reset();prefilter.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;historyUpload=0;wasSoftVisible=false;historyFull=false;historyRects={};historyCoverage=QRegion();
  }
- void updateHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool advanced,bool visible,const QRectF& fitted,QSize viewport){
+ void updateHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool advanced,bool visible,const QRectF& fitted,QSize viewport,int stackPad){
   if(visible){
    const QSize tiny(qBound(1,(int(info.width)+47)/48,80),qBound(1,(int(info.height)+47)/48,45));
    std::array<QRect,11> requested{};unsigned count=0;
@@ -267,8 +268,9 @@ public:
     add(QRectF(0,fitted.top(),fitted.left(),fitted.height()));
     add(QRectF(fitted.right(),fitted.top(),viewport.width()-fitted.right(),fitted.height()));
    }
-   for(auto rect:popupRegions)add(rect);
-   add(tooltipRegion);add(osdRegion);if(strip)add(QRect(0,viewport.height()-strip,viewport.width(),strip));
+   auto addOverlay=[&](QRect rect){if(!rect.isEmpty())add(rect.adjusted(-stackPad,-stackPad,stackPad,stackPad));};
+   for(auto rect:popupRegions)addOverlay(rect);
+   addOverlay(tooltipRegion);addOverlay(osdRegion);if(strip)addOverlay(QRect(0,viewport.height()-strip,viewport.width(),strip));
    if(requested!=historyRects){historyRects=requested;historyCoverage=QRegion();for(auto r:requested)if(!r.isEmpty())historyCoverage+=r;resetHistory=true;}
    if((!wasSoftVisible&&historyUpload!=uploads)||(!historyFiltered&&!prefilterUnavailable))resetHistory=true;
    const bool overlay=strip>0||!tooltipRegion.isEmpty()||!osdRegion.isEmpty()||std::any_of(popupRegions.begin(),popupRegions.end(),[](const QRect& r){return !r.isEmpty();});
@@ -383,20 +385,20 @@ class Video:public QOpenGLWidget{
  void* player; NativeSurface renderer;
  struct UiCrop { QRect rect; QImage image; qint64 key=0; bool dirty=false; };
  std::array<UiCrop,8> stackCrops{};std::array<QRect,9> stackBounds{};
- std::unique_ptr<QOpenGLFramebufferObject> stackOutput;
+ std::unique_ptr<QOpenGLFramebufferObject> stackOutput,stackScratch;
  GLuint stackTexture=0; QSize stackTextureSize; int stackTextureLayers=0;
  bool stackFailed=false;quint64 stackBuilds=0,stackRevision=1,stackRendered=0,stackHistory=0,stackSubtitle=0;QSize stackViewport;
  void dropStackGl(QOpenGLExtraFunctions* gl){
   if(stackTexture)gl->glDeleteTextures(1,&stackTexture);
-  stackTexture=0;stackTextureSize={};stackTextureLayers=0;stackOutput.reset();stackRendered=0;
+  stackTexture=0;stackTextureSize={};stackTextureLayers=0;stackOutput.reset();stackScratch.reset();stackRendered=0;
  }
- bool hasStack()const{for(const auto& c:stackCrops)if(!c.image.isNull())return true;return false;}
- bool drawStack(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& shader){
+ bool hasStack()const{if(renderer.subtitleId)return true;for(const auto& c:stackCrops)if(!c.image.isNull())return true;return false;}
+ bool drawStack(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& shader,QVector4D fit){
   shader.setUniformValue("stackEnabled",0);
   if(!hasStack()||stackFailed){dropStackGl(gl);return false;}
-  std::array<QVector4D,9> bounds{},results{};
+  std::array<QVector4D,9> bounds{},results{},atlasTiles{};
   std::array<QVector4D,8> crops{},tiles{};
-  std::array<QRect,9> outputRects{};int outputW=0,outputH=0,layers=0;QSize inputSize;
+  std::array<QRect,9> outputRects{},paddedRects{};int outputW=0,outputH=0,layers=0;QSize inputSize;
   const auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
   for(int i=0;i<9;++i)bounds[i]=region(stackBounds[i]);
   for(int i=0;i<8;++i){auto& c=stackCrops[i];if(c.image.isNull())continue;
@@ -404,53 +406,108 @@ class Video:public QOpenGLWidget{
    tiles[i]=QVector4D(c.image.width(),c.image.height(),layers++,0);
    inputSize=inputSize.expandedTo(c.image.size());
   }
-  for(int i=2;i<9;++i){const auto top=stackBounds[i];if(top.isEmpty())continue;bool overlap=false;
-   for(int j=0;j<i;++j)if(!stackCrops[j].image.isNull()&&stackCrops[j].rect.intersects(top)){overlap=true;break;}
+  const int halo=stackHalo();
+  const QRect canvas(0,0,width(),height());
+  QRect bitmap;
+  if(renderer.subtitleId){
+   const auto sub=renderer.subtitleRect;
+   bitmap=QRectF((fit.x()+sub.x()*fit.z())*width(),(1-fit.y()-fit.w()+sub.y()*fit.w())*height(),
+                 sub.z()*fit.z()*width(),sub.w()*fit.w()*height()).toAlignedRect();
+  }
+  for(int i=2;i<9;++i){const auto top=stackBounds[i];if(top.isEmpty()||!top.intersects(canvas))continue;
+   bool overlap=!bitmap.isEmpty()&&bitmap.intersects(top);
+   for(int j=0;j<i&&!overlap;++j)if(!stackCrops[j].image.isNull()&&stackCrops[j].rect.intersects(top))overlap=true;
    if(!overlap)continue;
-   const double scale=qMin(.25,qMin(192.0/top.width(),128.0/top.height()));
-   const QSize sz(qMax(2,qCeil(top.width()*scale)),qMax(2,qCeil(top.height()*scale)));
+   const auto padded=top.adjusted(-halo,-halo,halo,halo).intersected(canvas);
+   if(padded.isEmpty())continue;
+   paddedRects[i]=padded;
+   const double scale=qMin(.25,qMin(192.0/padded.width(),128.0/padded.height()));
+   const QSize sz(qMax(2,qCeil(padded.width()*scale)),qMax(2,qCeil(padded.height()*scale)));
    outputRects[i]=QRect(0,outputH,sz.width(),sz.height());outputH+=sz.height();outputW=qMax(outputW,sz.width());
   }
-  if(!outputW||!layers){dropStackGl(gl);return false;}
+  if(!outputW){dropStackGl(gl);return false;}
   gl->glActiveTexture(GL_TEXTURE5);gl->glBindSampler(5,0);
-  const bool reallocate=stackTextureLayers!=layers||stackTextureSize!=inputSize||!stackTexture;
-  if(!stackTexture)gl->glGenTextures(1,&stackTexture);
-  gl->glBindTexture(GL_TEXTURE_2D_ARRAY,stackTexture);
-  if(reallocate){
-   gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-   gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-   gl->glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,inputSize.width(),inputSize.height(),layers,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
-   if(gl->glGetError()!=GL_NO_ERROR){stackFailed=true;dropStackGl(gl);return false;}
-   stackTextureSize=inputSize;stackTextureLayers=layers;
-  }
-  for(int i=0;i<8;++i){auto& c=stackCrops[i];if(c.image.isNull()||(!reallocate&&!c.dirty))continue;
-   gl->glTexSubImage3D(GL_TEXTURE_2D_ARRAY,0,0,0,int(tiles[i].z()),c.image.width(),c.image.height(),1,GL_RGBA,GL_UNSIGNED_BYTE,c.image.constBits());c.dirty=false;
-  }
+  const bool reallocate=stackTextureLayers!=layers||stackTextureSize!=inputSize||(!stackTexture&&layers);
+  if(layers){
+   if(!stackTexture)gl->glGenTextures(1,&stackTexture);
+   gl->glBindTexture(GL_TEXTURE_2D_ARRAY,stackTexture);
+   const bool upload=reallocate||std::any_of(stackCrops.begin(),stackCrops.end(),[](const auto& c){return !c.image.isNull()&&c.dirty;});
+   if(upload){
+    // Qt or a native video uploader can leave non-default pixel-store
+    // state. QImage RGBA8888 has tightly packed rows, always CPU memory.
+    constexpr GLenum keys[]={GL_UNPACK_ROW_LENGTH,GL_UNPACK_ALIGNMENT,GL_UNPACK_SKIP_ROWS,GL_UNPACK_SKIP_PIXELS,GL_UNPACK_IMAGE_HEIGHT,GL_UNPACK_SKIP_IMAGES};
+    GLint previous[6]{},pbo=0;
+    gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&pbo);gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+    for(int i=0;i<6;++i){gl->glGetIntegerv(keys[i],&previous[i]);gl->glPixelStorei(keys[i],i==1?1:0);}
+    if(reallocate){
+     gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+     gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+     gl->glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,inputSize.width(),inputSize.height(),layers,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+    }
+    bool failed=gl->glGetError()!=GL_NO_ERROR;
+    if(!failed)for(int i=0;i<8;++i){auto& c=stackCrops[i];if(c.image.isNull()||(!reallocate&&!c.dirty))continue;
+     gl->glTexSubImage3D(GL_TEXTURE_2D_ARRAY,0,0,0,int(tiles[i].z()),c.image.width(),c.image.height(),1,GL_RGBA,GL_UNSIGNED_BYTE,c.image.constBits());c.dirty=false;
+    }
+    failed=failed||gl->glGetError()!=GL_NO_ERROR;
+    for(int i=0;i<6;++i)gl->glPixelStorei(keys[i],previous[i]);
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,GLuint(pbo));
+    if(failed){stackFailed=true;dropStackGl(gl);return false;}
+    stackTextureSize=inputSize;stackTextureLayers=layers;
+   }
+  }else if(stackTexture){gl->glDeleteTextures(1,&stackTexture);stackTexture=0;stackTextureSize={};stackTextureLayers=0;}
   gl->glActiveTexture(GL_TEXTURE6);gl->glBindSampler(6,0);
-  const bool outputNew=!stackOutput||stackOutput->size()!=QSize(outputW,outputH);
+  const QSize atlas(outputW,outputH);
+  const bool outputNew=!stackOutput||!stackScratch||stackOutput->size()!=atlas||stackScratch->size()!=atlas;
   if(outputNew){
-   QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);
-   stackOutput=std::make_unique<QOpenGLFramebufferObject>(QSize(outputW,outputH),fmt);
-   if(!stackOutput->isValid()){fmt.setInternalTextureFormat(GL_RGBA8);stackOutput=std::make_unique<QOpenGLFramebufferObject>(QSize(outputW,outputH),fmt);}
-   if(!stackOutput->isValid()){stackFailed=true;dropStackGl(gl);return false;}
-   gl->glBindTexture(GL_TEXTURE_2D,stackOutput->texture());
-   gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+   auto create=[&](GLenum storage){
+    QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(storage);
+    auto fbo=std::make_unique<QOpenGLFramebufferObject>(atlas,fmt);
+    if(fbo->isValid()){
+     gl->glBindTexture(GL_TEXTURE_2D,fbo->texture());
+     gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+     gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    }
+    return fbo;
+   };
+   stackOutput=create(GL_RGBA16F);stackScratch=create(GL_RGBA16F);
+   if(!stackOutput->isValid()||!stackScratch->isValid()){stackOutput=create(GL_RGBA8);stackScratch=create(GL_RGBA8);}
+   if(!stackOutput->isValid()||!stackScratch->isValid()){stackFailed=true;dropStackGl(gl);return false;}
   }
   const bool regenerate=outputNew||reallocate||stackRendered!=stackRevision||stackHistory!=renderer.historyUpdates||stackSubtitle!=renderer.subtitleId||stackViewport!=size();
-  // The result texture must not be bound for sampling while rendering it.
-  gl->glBindTexture(GL_TEXTURE_2D,0);gl->glBindFramebuffer(GL_FRAMEBUFFER,stackOutput->handle());
   shader.setUniformValueArray("stackCrops",crops.data(),8);shader.setUniformValueArray("stackTiles",tiles.data(),8);
-  if(regenerate){shader.setUniformValue("historyPass",4);presentationVao.bind();}
-  for(int i=2;i<9;++i){auto t=outputRects[i];if(t.isEmpty())continue;
-   if(regenerate){gl->glViewport(t.x(),t.y(),t.width(),t.height());
-   shader.setUniformValue("stackTarget",i);shader.setUniformValue("stackTargetRect",bounds[i]);
-   gl->glDrawArrays(GL_TRIANGLES,0,3);}
-   results[i]=QVector4D(float(t.x())/outputW,float(t.y())/outputH,float(t.width())/outputW,float(t.height())/outputH);
+  for(int i=2;i<9;++i)if(!outputRects[i].isEmpty()){
+   atlasTiles[i]=atlasRect(outputRects[i],atlas);
+   results[i]=stackTargetAtlas(stackBounds[i],paddedRects[i],outputRects[i],atlas);
   }
-  if(regenerate){presentationVao.release();++stackBuilds;stackRendered=stackRevision;stackHistory=renderer.historyUpdates;stackSubtitle=renderer.subtitleId;stackViewport=size();}
+  if(regenerate){
+   // Compose the underlying scene exactly once on the padded tile, including
+   // premultiplied lower UI/bitmap subtitle. Then filter adjacent texels
+   // horizontally and vertically, never sampling an attachment being written.
+   gl->glBindTexture(GL_TEXTURE_2D,0);gl->glBindFramebuffer(GL_FRAMEBUFFER,stackOutput->handle());
+   shader.setUniformValue("historyPass",4);presentationVao.bind();
+   for(int i=2;i<9;++i){const auto t=outputRects[i];if(t.isEmpty())continue;
+    gl->glViewport(t.x(),t.y(),t.width(),t.height());
+    shader.setUniformValue("stackTarget",i);shader.setUniformValue("stackTargetRect",region(paddedRects[i]));
+    gl->glDrawArrays(GL_TRIANGLES,0,3);
+   }
+   shader.setUniformValue("historyPass",5);
+   for(bool horizontal:{true,false}){
+    const auto* src=horizontal?stackOutput.get():stackScratch.get();
+    const auto* dst=horizontal?stackScratch.get():stackOutput.get();
+    gl->glBindFramebuffer(GL_FRAMEBUFFER,dst->handle());gl->glBindTexture(GL_TEXTURE_2D,src->texture());
+    shader.setUniformValue("stackFilterStep",horizontal?QVector2D(1.f/outputW,0):QVector2D(0,1.f/outputH));
+    for(int i=2;i<9;++i){const auto t=outputRects[i],r=paddedRects[i];if(t.isEmpty())continue;
+     const auto kernel=stackKernel(double(halo)/3.0*(horizontal?double(t.width())/r.width():double(t.height())/r.height()));
+     shader.setUniformValue("stackFilterTile",atlasTiles[i]);shader.setUniformValue("stackKernelCount",kernel.count);
+     shader.setUniformValueArray("stackKernel",kernel.pairs.data(),kernel.count);
+     gl->glViewport(t.x(),t.y(),t.width(),t.height());gl->glDrawArrays(GL_TRIANGLES,0,3);
+    }
+   }
+   presentationVao.release();++stackBuilds;stackRendered=stackRevision;stackHistory=renderer.historyUpdates;stackSubtitle=renderer.subtitleId;stackViewport=size();
+  }
   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
   gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,stackOutput->texture());
-  shader.setUniformValueArray("stackBounds",bounds.data(),9);shader.setUniformValueArray("stackResults",results.data(),9);
+  shader.setUniformValueArray("stackBounds",bounds.data(),9);shader.setUniformValueArray("stackResults",results.data(),9);shader.setUniformValueArray("stackAtlasTiles",atlasTiles.data(),9);
   shader.setUniformValue("historyPass",0);shader.setUniformValue("stackEnabled",1);return true;
  }
 
@@ -622,7 +679,7 @@ public:
  void setAmbient(bool on){if(renderer.ambient!=on){renderer.ambient=on;update();}}
  void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;update();}}
  void blurPopups(const std::array<QRect,4>& regions){if(renderer.popupRegions!=regions){renderer.popupRegions=regions;update();}}
- int stackHalo()const{const int w=qBound(1,(int(renderer.info.width)+47)/48,80),h=qBound(1,(int(renderer.info.height)+47)/48,45);return qMax(12,qCeil(2.0*qMax(double(width())/w,double(height())/h)));}
+ int stackHalo()const{const int w=qBound(1,(int(renderer.info.width)+47)/48,80),h=qBound(1,(int(renderer.info.height)+47)/48,45);return qMax(12,qCeil(3.0*qMax(double(width())/w,double(height())/h)));}
  void stackLayout(const std::array<QRect,9>& bounds,const std::array<bool,8>& needed){
   bool changed=bounds!=stackBounds;stackBounds=bounds;
   for(int i=0;i<8;++i)if(!needed[i]&&!stackCrops[i].image.isNull()){stackCrops[i]={};changed=true;for(auto& c:stackCrops)c.dirty=true;}
@@ -682,7 +739,7 @@ public:
    const bool popupVisible=std::any_of(renderer.popupRegions.begin(),renderer.popupRegions.end(),[&](const QRect& r){return r.intersects(widgetRect);});
    const bool overlayVisible=popupVisible||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
    const bool softVisible=marginVisible||overlayVisible;
-   renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size());
+   renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),hasStack()?stackHalo():0);
    const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible&&!hasStack());
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
@@ -718,7 +775,7 @@ public:
     adjustmentsDirty=false;
    }
    drawProgram->setUniformValue("ambientStrength",marginVisible&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
-   drawStack(gl,*drawProgram);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+   drawStack(gl,*drawProgram,rect);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
    if(advanced){
@@ -732,7 +789,7 @@ public:
  }
  QJsonObject graphicsMetrics()const{
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
-      {"stack_builds",qint64(stackBuilds)},{"stack_bytes",stackOutput?stackOutput->width()*stackOutput->height()*8+stackTextureSize.width()*stackTextureSize.height()*stackTextureLayers*4:0},{"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
+      {"stack_builds",qint64(stackBuilds)},{"stack_bytes",stackOutput?stackOutput->width()*stackOutput->height()*16+stackTextureSize.width()*stackTextureSize.height()*stackTextureLayers*4:0},{"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},{"phase_grid_builds",qint64(renderer.phaseBuilds)},
       {"phase_grid_paints",qint64(renderer.phasePaints)},
       {"phase_grid_bytes",renderer.phaseGrid?renderer.phaseGrid->width()*renderer.phaseGrid->height()*8:0},
       {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
@@ -755,7 +812,7 @@ public:
  }
  quint64 effectHistoryUpdates()const{return renderer.historyUpdates;}
  quint64 composedStackBuilds()const{return stackBuilds;}
- bool hasStackStorage()const{return bool(stackOutput)||stackTexture;}
+ bool hasStackStorage()const{return bool(stackOutput)||bool(stackScratch)||stackTexture;}
  GLuint videoPlaneName()const{return renderer.planes[0];}
  unsigned confirmedIdleReclaims()const{return idleReclaims;}
  uint64_t presentedFrames()const{return uniquePaints;}

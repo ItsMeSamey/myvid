@@ -14,7 +14,10 @@ precision highp sampler2DArray;
 uniform sampler2DArray stackUi;
 uniform sampler2D stackResult;
 uniform int stackEnabled,stackTarget;
-uniform vec4 stackBounds[9],stackCrops[8],stackTiles[8],stackResults[9];
+uniform vec4 stackBounds[9],stackCrops[8],stackTiles[8],stackResults[9],stackAtlasTiles[9];
+uniform vec4 stackFilterTile;
+uniform vec2 stackFilterStep,stackKernel[13];
+uniform int stackKernelCount;
 uniform vec4 stackTargetRect;
 uniform int subtitleVisible;
 uniform vec4 subtitleRect; // top-left in fitted video coordinates
@@ -34,7 +37,7 @@ uniform vec2 targetPixels;
 uniform float overlayRadiusPx;
 uniform float outputQuantization;
 uniform vec4 sourceRect;
-uniform int historyPass; // 0 presentation, 1 raw history, 2 half-texel phase grid, 3 area prefilter
+uniform int historyPass; // 0 presentation, 1 history, 2 phase, 3 prefilter, 4 composite tile, 5 Gaussian axis
 uniform ivec2 framePixels;
 uniform ivec2 prefilterPixels;
 uniform int prefilterEnabled;
@@ -110,21 +113,33 @@ float coverageAt(vec2 at,vec4 rect, float radius) {
     return 1.0-smoothstep(-1.0,0.0,d);
 }
 float rectangularCoverage(vec4 rect,float radius){return coverageAt(uv,rect,radius);}
-// The blur operates on the premultiplied composite at each sample. Blurring
-// layers separately would lose covariance between opacity and video color.
+// Continuous extension of the fitted video edge, without an abrupt
+// darkening step. Narrow margins retain color; broad margins fade softly.
+// The source feather is outside the fitted image only.
+vec3 ambientColor(vec2 p,vec2 edge,vec3 blurred) {
+    if(ambientStrength<=0.0)return vec3(0);
+    vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(.5),p)),vec2(.00001));
+    vec2 delta=abs(p-edge)*videoRect.zw;
+    float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);
+    vec2 dp=delta*targetPixels,mp=margin*targetPixels;
+    float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
+    float floorGain=mix(.90,.35,smoothstep(12.0,96.0,extent));
+    float gain=mix(1.0,ambientStrength*floorGain,smoothstep(0.0,1.0,t));
+    vec3 c=blurred*gain;
+    float d=max(dp.x,dp.y);
+    float feather=clamp(extent*.5,2.5,24.0);
+    if(d<feather)c=mix(video(edge),c,smoothstep(0.0,feather,d));
+    return c;
+}
+// Compose lower layers at the same registered screen coordinate. Each UI
+// crop is premultiplied in the same encoded color space as Qt's painter;
+// blur this composite, never blend independently blurred UI and video.
 vec3 stackSample(vec2 at){
     vec2 p=(at-videoRect.xy)/videoRect.zw;
     vec2 edge=clamp(p,0.0,1.0);
     vec2 halfTexel=backdropTexel*0.5;
     vec3 c=adjusted(texture(backdrop,clamp(edge,halfTexel,1.0-halfTexel)).rgb);
-    if(any(notEqual(p,edge))){
-        vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(.5),p)),vec2(.00001));
-        vec2 delta=abs(p-edge)*videoRect.zw;
-        float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);
-        vec2 dp=delta*targetPixels,mp=margin*targetPixels;
-        float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
-        c*=ambientStrength*mix(1.0,mix(.90,.35,smoothstep(12.0,96.0,extent)),smoothstep(0.0,1.0,t));
-    }
+    if(any(notEqual(p,edge)))c=ambientColor(p,edge,c);
     if(subtitleVisible!=0&&all(equal(p,edge))){
         vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
         if(all(greaterThanEqual(cue,vec2(0)))&&all(lessThanEqual(cue,vec2(1)))){vec4 sub=texture(bitmapSubtitle,cue);c=mix(c,sub.rgb,sub.a);}
@@ -142,12 +157,16 @@ vec3 stackSample(vec2 at){
     }
     return c;
 }
-vec3 stackedBackdrop(vec2 at){
-    vec3 sum=vec3(0);
-    for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
-        float weight=float((2-abs(x))*(2-abs(y)))/16.0;
-        vec2 sampleAt=clamp(at+vec2(x,y)*backdropTexel*1.5*videoRect.zw,vec2(0),vec2(1));
-        sum+=stackSample(sampleAt)*weight;
+vec3 stackFiltered(){
+    vec2 texel=1.0/vec2(textureSize(stackResult,0));
+    vec2 lo=stackFilterTile.xy+.5*texel,hi=stackFilterTile.xy+stackFilterTile.zw-.5*texel;
+    vec2 at=gl_FragCoord.xy*texel;
+    vec3 sum=texture(stackResult,clamp(at,lo,hi)).rgb*stackKernel[0].y;
+    for(int i=1;i<13;++i){
+        if(i>=stackKernelCount)break;
+        vec2 d=stackFilterStep*stackKernel[i].x;
+        sum+=(texture(stackResult,clamp(at-d,lo,hi)).rgb+
+              texture(stackResult,clamp(at+d,lo,hi)).rgb)*stackKernel[i].y;
     }
     return sum;
 }
@@ -155,7 +174,8 @@ float interleavedNoise(vec2 pixel) {
     return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
 }
 void main() {
-    if(historyPass==4){color=vec4(stackedBackdrop(stackTargetRect.xy+uv*stackTargetRect.zw),1);return;}
+    if(historyPass==4){color=vec4(stackSample(stackTargetRect.xy+uv*stackTargetRect.zw),1);return;}
+    if(historyPass==5){color=vec4(stackFiltered(),1);return;}
     if(historyPass==2){
         // Pixel centers correspond to raw-history coordinates -1,-.5,...,
         // width+1. Include the clamped halo so interpolation stays exact.
@@ -221,50 +241,38 @@ void main() {
     }
     bool composed=top>=0;
     vec3 c,compositeColor=vec3(0.0);
-    if(composed){vec4 tile=stackResults[top];vec2 at=(uv-stackBounds[top].xy)/stackBounds[top].zw;vec2 texel=.5/vec2(textureSize(stackResult,0));compositeColor=texture(stackResult,tile.xy+clamp(at*tile.zw,texel,tile.zw-texel)).rgb;}
+    if(composed){
+        vec4 tile=stackResults[top],pad=stackAtlasTiles[top];
+        vec2 at=(uv-stackBounds[top].xy)/stackBounds[top].zw;
+        vec2 texel=.5/vec2(textureSize(stackResult,0));
+        compositeColor=texture(stackResult,clamp(tile.xy+at*tile.zw,pad.xy+texel,pad.xy+pad.zw-texel)).rgb;
+    }
     if(topCoverage>=1.0)c=compositeColor;
     else {
-    // One regular blur read at visible margin/overlay pixels. Fully covered
-    // stack pixels never evaluate this path or sample the unblurred source.
-    vec3 soft=vec3(0.0);
-    if((!inside && ambientStrength>0.0) || coverage>0.0) soft=softSample(edge);
-    if(!composed&&coverage>=1.0)c=soft;
-    else {
-    if(inside) c=video(p);
-    else {
-        c=vec3(0.0);
-        if(ambientStrength>0.0){
-            vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(0.5),p)),vec2(0.00001));
-            vec2 delta=abs(p-edge)*videoRect.zw;
-            float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);
-            vec2 dp=delta*targetPixels, mp=margin*targetPixels;
-            float d=max(dp.x,dp.y);
-            float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
-            // Narrow canvas margins clip a visible glow instead of fading
-            // prematurely. Larger margins have a longer, gentle falloff.
-            float floorGain=mix(0.90,0.35,smoothstep(12.0,96.0,extent));
-            c=soft*ambientStrength*mix(1.0,floorGain,smoothstep(0.0,1.0,t));
-            // Match the actual adjusted video edge at the fitted boundary,
-            // not the potentially dark temporal blur. Only a narrow physical
-            // fringe samples the source again, removing the black seam.
-            float feather=clamp(extent*0.35,2.5,12.0);
-            if(d<feather)c=mix(video(edge),c,smoothstep(0.0,feather,d));
-        }
-        if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
-    }
-    if(composed){float lower=0.0;for(int j=2;j<top;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));c=mix(mix(c,soft,lower),compositeColor,topCoverage);}
-    else if(coverage>0.0)c=mix(c,soft,coverage);
-    }
-    }
-    if(!composed && inside && subtitleVisible!=0){
-        vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
-        if(all(greaterThanEqual(cue,vec2(0))) && all(lessThanEqual(cue,vec2(1)))){
-            vec4 sub=texture(bitmapSubtitle,cue);
-            c=mix(c,sub.rgb,sub.a);
+        vec3 soft=vec3(0.0);
+        if((!inside&&ambientStrength>0.0)||coverage>0.0)soft=softSample(edge);
+        if(!composed&&coverage>=1.0)c=soft;
+        else {
+            if(inside){
+                c=video(p);
+                // Bitmap subtitles are part of the scene beneath the panel,
+                // including its AA fringe. Never paint them sharply over blur.
+                if(subtitleVisible!=0){
+                    vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
+                    if(all(greaterThanEqual(cue,vec2(0)))&&all(lessThanEqual(cue,vec2(1)))){
+                        vec4 sub=texture(bitmapSubtitle,cue);
+                        c=mix(c,sub.rgb,sub.a);
+                    }
+                }
+            }else{
+                c=ambientColor(p,edge,soft);
+                if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
+            }
+            if(composed){float lower=0.0;for(int j=2;j<top;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));c=mix(mix(c,soft,lower),compositeColor,topCoverage);}
+            else if(coverage>0.0)c=mix(c,soft,coverage);
         }
     }
-    // Stable screen-space triangular dither (two decorrelated uniform
-    // samples). Dark gradients and tinted overlays need more than the
+    // Stationary achromatic screen-space dither. Dark gradients and tinted overlays need more than the
     // half-LSB used for ordinary video: subsequent Qt tint compositing
     // attenuates the underlying signal. Fade into true black, no color noise.
     vec2 pixel=floor(gl_FragCoord.xy);

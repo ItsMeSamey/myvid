@@ -35,6 +35,19 @@ int main(int argc,char**argv){
  fprintf(stderr,"clip pixel=%08x background=%08x\n",clipped.pixel(160,80),clipped.pixel(0,0));assert(clipped.pixel(160,80)==clipped.pixel(0,0));
  assert(clipped.pixel(20,40)==baseline.pixel(20,40));
  assert(clipped.pixel(90,30)==baseline.pixel(90,30));
+ // Resize the lower source before the layout updates the old overlap
+ // mask. It no longer intersects even the mask's expanded crop.
+ // The composite must retire the old sampled pixels, not submit a stale
+ // image with an empty destination. Re-growing must rebuild fresh pixels.
+ const auto beforeResize=effect->builds();
+ unsigned retired=0;
+ effect->setComposite([&](QRect crop,const QImage& pixels){capturedRect=crop;captured=pixels;if(crop.isEmpty()&&pixels.isNull())++retired;return true;});
+ lower.setGeometry(10,10,20,10);lower.update();QCoreApplication::processEvents();parent.grab();
+ assert(retired>0&&capturedRect.isEmpty()&&captured.isNull());
+ lower.changed=true;lower.setGeometry(10,10,400,180);lower.update();QCoreApplication::processEvents();parent.grab();
+ assert(effect->builds()>beforeResize&&!capturedRect.isEmpty()&&!captured.isNull());
+ assert(captured.pixel(captured.width()/2,captured.height()/2)==qRgb(255,255,0));
+ lower.changed=false;lower.update();QCoreApplication::processEvents();
  effect->setOverlap({});QCoreApplication::processEvents();assert(parent.grab().toImage()==baseline);
  fprintf(stderr,"composite capture %dx%d; original lower pixels omitted from overlap only\n",captured.width(),captured.height());
 }

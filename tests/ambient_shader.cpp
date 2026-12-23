@@ -1,4 +1,5 @@
 #include <array>
+#include "../ui/stack_filter.hpp"
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
@@ -109,7 +110,7 @@ int main(int argc,char** argv){
     constexpr int y=50;
     double t=(.2-(y+.5)/H)/.2;double u=std::clamp((.2*H-12.)/84.,0.,1.);
     double floor=.9+(.35-.9)*(u*u*(3-2*u));
-    double expected=102*.8*(1+(floor-1)*(t*t*(3-2*t)));
+    double expected=102*(1+(.8*floor-1)*(t*t*(3-2*t)));
     for(int x=20;x<W-20;x++){int value=red(plain,x,y);levels.insert(value);error+=value-expected;}
     error/=W-40;
     fprintf(stderr,"ambient levels=%zu mean_quant_error=%.3f expected=%.3f\n",levels.size(),error,expected);
@@ -228,8 +229,7 @@ int main(int argc,char** argv){
     // Reference GL_LINEAR itself is quantized; allow at most a small LSB
     // difference for half-float storage and dither in the final display.
     if(worstNode>0.003||worstPixel>3||pxError/pxSamples>.15)return 20;
-    // Correlated alpha/video edge: blur of the composited source is red,
-    // not the erroneous white leak from separately blurred layers.
+    // Compose the exact correlated alpha/video edge before convolution.
     {
         constexpr int N=16;std::vector<unsigned char> raw(N*N*4),ui(N*N*4);
         for(int y=0;y<N;y++)for(int x=0;x<N;x++){
@@ -246,11 +246,10 @@ int main(int argc,char** argv){
         shader.bind();shader.setUniformValue("historyPass",4);shader.setUniformValue("stackTarget",3);shader.setUniformValue("stackTargetRect",QVector4D(.5f,0.f,0.f,1.f));shader.setUniformValue("videoRect",QVector4D(0,0,1,1));shader.setUniformValue("backdropTexel",QVector2D(1.f/N,1.f/N));shader.setUniformValue("gammaValue",1.f);shader.setUniformValue("hue",0.f);shader.setUniformValue("subtitleVisible",0);
         std::array<QVector4D,8> c{},t{};c[2]=QVector4D(0,0,1,1);t[2]=QVector4D(N,N,0,0);shader.setUniformValueArray("stackCrops",c.data(),8);shader.setUniformValueArray("stackTiles",t.data(),8);
         vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();float v[8]{};gl->glReadPixels(0,0,1,2,GL_RGBA,GL_FLOAT,v);
-        // Bilinear center sample has white video and red UI both at .5;
-        // exactly per-tap composite: .625 red, .125 green/blue bottom,
-        // .625 green and .125 blue top (QImage rows are top-down).
+        // Bilinear center sample has video gray .5 and red UI alpha .5:
+        // .75 red, .25 green/blue bottom; .75 green top. Qt rows top-down.
         fprintf(stderr,"stacked compositing bottom %.4f %.4f %.4f, top %.4f %.4f %.4f\n",v[0],v[1],v[2],v[4],v[5],v[6]);
-        if(gl->glGetError()!=GL_NO_ERROR||std::abs(v[0]-.625f)>.003f||std::abs(v[1]-.125f)>.003f||std::abs(v[2]-.125f)>.003f||std::abs(v[4]-.625f)>.003f||std::abs(v[5]-.625f)>.003f||std::abs(v[6]-.125f)>.003f)return 22;
+        if(gl->glGetError()!=GL_NO_ERROR||std::abs(v[0]-.75f)>.003f||std::abs(v[1]-.25f)>.003f||std::abs(v[2]-.25f)>.003f||std::abs(v[4]-.75f)>.003f||std::abs(v[5]-.75f)>.003f||std::abs(v[6]-.25f)>.003f)return 22;
         // Third upper panel consumes both original lower layers in order;
         // it does not consume the previous blurred GPU crop.
         std::vector<unsigned char> second(N*N*4);for(int i=0;i<N*N;i++){second[4*i+2]=128;second[4*i+3]=128;}
@@ -263,6 +262,119 @@ int main(int argc,char** argv){
         for(int i=0;i<8;i++)if(i%4!=3){float expected=v[i]*(127.f/255.f)+(i%4==2?128.f/255.f:0.f);if(std::abs(two[i]-expected)>.003f)return 23;}
         fprintf(stderr,"three-dialog compositing follows correct source order, one convolution\n");
         gl->glDeleteTextures(1,&layers);
+    }
+    // A high-contrast asymmetric glyph on a blue-tinted green scene,
+    // actual composition + the two production Gaussian passes. A second
+    // tile with a different color is directly adjacent in the atlas.
+    // Verify centroid and a single connected peak, compare every pixel
+    // against an independent dense integer-tap CPU convolution.
+    {
+        constexpr int N=64,A=2*N;constexpr int gx=17,gy=21;
+        const QSize atlas(N,A);const QRect tile(0,0,N,N),neighbor(0,N,N,N);
+        const unsigned char green[]={0,180,0,255};
+        gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);filterTexture();
+        gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,green);
+        std::vector<unsigned char> ui(N*N*4);
+        for(int y=0;y<N;++y)for(int x=0;x<N;++x){
+            const int k=4*(y*N+x);const bool glyph=std::abs(x-gx)<=1&&std::abs(y-gy)<=2;
+            ui[k]=ui[k+1]=glyph?255:0;ui[k+2]=glyph?255:64;ui[k+3]=glyph?255:128;
+        }
+        GLuint layers;gl->glGenTextures(1,&layers);gl->glActiveTexture(GL_TEXTURE5);gl->glBindTexture(GL_TEXTURE_2D_ARRAY,layers);
+        gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        gl->glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,N,N,1,0,GL_RGBA,GL_UNSIGNED_BYTE,ui.data());
+        QOpenGLFramebufferObjectFormat hf;hf.setInternalTextureFormat(GL_RGBA16F);
+        QOpenGLFramebufferObject out(atlas,hf),scratch(atlas,hf);
+        if(!out.isValid()||!scratch.isValid())return 24;
+        for(auto* target:{&out,&scratch}){gl->glBindTexture(GL_TEXTURE_2D,target->texture());filterTexture();}
+        auto drawTile=[&](QRect r){gl->glViewport(r.x(),r.y(),r.width(),r.height());vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();};
+        std::array<QVector4D,8> c{},t{};c[0]=QVector4D(0,0,1,1);t[0]=QVector4D(N,N,0,0);
+        constexpr double sigma=4;
+        const auto kernel=stackKernel(sigma);
+        double weights[25]{},norm=0;for(int i=-12;i<=12;++i){weights[i+12]=std::exp(-.5*i*i/(sigma*sigma));norm+=weights[i+12];}
+        // The same logical composition coordinates must survive fractional
+        // and integer framebuffer DPRs (only output sampling changes).
+        for(float dpr:{1.f,1.25f,2.f}){
+            out.bind();gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,0);
+            gl->glClearColor(1,0,1,1);gl->glClear(GL_COLOR_BUFFER_BIT);
+            shader.bind();shader.setUniformValue("historyPass",4);shader.setUniformValue("stackTarget",2);
+            shader.setUniformValue("stackTargetRect",QVector4D(0,0,1,1));shader.setUniformValue("videoRect",QVector4D(0,0,1,1));
+            shader.setUniformValue("targetPixels",QVector2D(N*4*dpr,N*4*dpr));shader.setUniformValue("backdropTexel",QVector2D(1,1));
+            shader.setUniformValueArray("stackCrops",c.data(),8);shader.setUniformValueArray("stackTiles",t.data(),8);
+            shader.setUniformValue("subtitleVisible",0);drawTile(tile);
+            std::vector<float> source(N*N*4);gl->glReadPixels(0,0,N,N,GL_RGBA,GL_FLOAT,source.data());
+            // Known premultiplied blue tint over green; no extra green.
+            if(std::abs(source[1]-180.f*127.f/(255.f*255.f))>.003f||std::abs(source[2]-64.f/255.f)>.003f)return 25;
+            const int centerY=N-1-gy;
+            if(source[4*(centerY*N+gx)]<.99f||source[4*(gy*N+gx)]>.01f)return 26;
+            shader.setUniformValue("historyPass",5);
+            shader.setUniformValue("stackKernelCount",kernel.count);shader.setUniformValueArray("stackKernel",kernel.pairs.data(),kernel.count);
+            for(bool horizontal:{true,false}){
+                auto* src=horizontal?&out:&scratch;auto* dst=horizontal?&scratch:&out;
+                dst->bind();gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,src->texture());
+                shader.setUniformValue("stackFilterStep",horizontal?QVector2D(1.f/N,0):QVector2D(0,1.f/A));
+                for(auto r:{tile,neighbor}){shader.setUniformValue("stackFilterTile",atlasRect(r,atlas));drawTile(r);}
+            }
+            shader.release();
+            std::vector<float> actual(N*A*4);gl->glReadPixels(0,0,N,A,GL_RGBA,GL_FLOAT,actual.data());
+            double maximum=0,wSum=0,xSum=0,ySum=0;int peakX=-1,peakY=-1;float peak=-1;
+            for(int y=0;y<N;++y)for(int x=0;x<N;++x){
+                const int k=4*(y*N+x);
+                for(int ch=0;ch<3;++ch){
+                    double expected=0;for(int j=-12;j<=12;++j)for(int i=-12;i<=12;++i)
+                        expected+=source[4*(std::clamp(y+j,0,N-1)*N+std::clamp(x+i,0,N-1))+ch]*weights[i+12]*weights[j+12]/(norm*norm);
+                    maximum=std::max(maximum,std::abs(expected-actual[k+ch]));
+                }
+                const double v=actual[k];wSum+=v;xSum+=v*x;ySum+=v*y;
+                if(actual[k]>peak){peak=actual[k];peakX=x;peakY=y;}
+                const int adjacent=4*((y+N)*N+x);
+                if(actual[adjacent]<.995f||actual[adjacent+1]>.005f||actual[adjacent+2]<.995f)return 27;
+            }
+            fprintf(stderr,"dense stack DPR %.2f max error %.5f centroid %.3f,%.3f peak %d,%d vs %d,%d\n",dpr,maximum,xSum/wSum,ySum/wSum,peakX,peakY,gx,centerY);
+            if(maximum>.003||std::abs(xSum/wSum-gx)>.1||std::abs(ySum/wSum-centerY)>.1||peakX!=gx||peakY!=centerY)return 28;
+            // Subrect placement uses the padded tile, not its destination
+            // crop (including an asymmetric screen-space origin and y-flip).
+            const QRect padded(10,20,256,256),target(50,100,100,80);
+            const auto sub=stackTargetAtlas(target,padded,tile,atlas);
+            if(std::abs(sub.x()-40.f/256)>.00001f||std::abs(sub.y()-(256.f-80-80)/512)>.00001f||
+               std::abs(sub.z()-100.f/256)>.00001f||std::abs(sub.w()-80.f/512)>.00001f)return 29;
+            if(gl->glGetError()!=GL_NO_ERROR)return 30;
+        }
+        // No QWidget crop at all: bitmap subtitle alone contributes to
+        // the lower scene and gets the same blur, not a sharp late overlay.
+        GLuint bitmap;gl->glGenTextures(1,&bitmap);gl->glActiveTexture(GL_TEXTURE4);gl->glBindTexture(GL_TEXTURE_2D,bitmap);filterTexture();
+        std::vector<unsigned char> sub(N*N*4);
+        for(int y=0;y<N;++y)for(int x=0;x<N;++x){const int k=4*(y*N+x);if(std::abs(x-gx)<=1&&std::abs(y-gy)<=2)for(int ch=0;ch<4;++ch)sub[k+ch]=255;}
+        gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,N,N,0,GL_RGBA,GL_UNSIGNED_BYTE,sub.data());
+        out.bind();gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,0);
+        shader.bind();shader.setUniformValue("historyPass",4);shader.setUniformValue("stackTarget",2);shader.setUniformValue("stackTargetRect",QVector4D(0,0,1,1));
+        c={};t={};shader.setUniformValueArray("stackCrops",c.data(),8);shader.setUniformValueArray("stackTiles",t.data(),8);
+        shader.setUniformValue("bitmapSubtitle",4);shader.setUniformValue("subtitleVisible",1);shader.setUniformValue("subtitleRect",QVector4D(0,0,1,1));
+        drawTile(tile);float pixel[4]{};const int centerY=N-1-gy;
+        gl->glReadPixels(gx,centerY,1,1,GL_RGBA,GL_FLOAT,pixel);if(pixel[0]<.99f||pixel[1]<.99f||pixel[2]<.99f)return 31;
+        shader.setUniformValue("historyPass",5);
+        for(bool horizontal:{true,false}){
+            auto* src=horizontal?&out:&scratch;auto* dst=horizontal?&scratch:&out;
+            dst->bind();gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,src->texture());
+            shader.setUniformValue("stackFilterStep",horizontal?QVector2D(1.f/N,0):QVector2D(0,1.f/A));
+            shader.setUniformValue("stackFilterTile",atlasRect(tile,atlas));drawTile(tile);
+        }
+        gl->glReadPixels(gx,centerY,1,1,GL_RGBA,GL_FLOAT,pixel);
+        if(pixel[0]<.05f||pixel[0]>.25f)return 32;
+        const float blurredPeak=pixel[0];
+        fbo.bind();gl->glActiveTexture(GL_TEXTURE6);gl->glBindTexture(GL_TEXTURE_2D,out.texture());
+        shader.setUniformValue("historyPass",0);shader.setUniformValue("stackEnabled",1);
+        shader.setUniformValue("targetPixels",QVector2D(W,H));shader.setUniformValue("stripRect",QVector4D(0,0,1,1));
+        shader.setUniformValue("overlayRect",QVector4D());shader.setUniformValue("overlayStrength",1.f);
+        std::array<QVector4D,9> bounds{},results{},pads{};bounds[2]=QVector4D(0,0,1,1);results[2]=pads[2]=atlasRect(tile,atlas);
+        shader.setUniformValueArray("stackBounds",bounds.data(),9);shader.setUniformValueArray("stackResults",results.data(),9);shader.setUniformValueArray("stackAtlasTiles",pads.data(),9);
+        drawTile(QRect(0,0,W,H));unsigned char rgba[4]{};
+        gl->glReadPixels(int((gx+.5)*W/N),int((centerY+.5)*H/N),1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+        if(std::abs(rgba[0]/255.f-blurredPeak)>.012f)return 33;
+        shader.setUniformValue("stackEnabled",0);shader.setUniformValue("stripRect",QVector4D());drawTile(QRect(0,0,W,H));
+        gl->glReadPixels(int((gx+.5)*W/N),int((centerY+.5)*H/N),1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+        if(rgba[0]<250||rgba[1]<250||rgba[2]<250)return 34;
+        fprintf(stderr,"bitmap-only overlay blur peak %.4f, sharp subtitle preserved outside panels\n",blurredPeak);
+        shader.release();gl->glDeleteTextures(1,&bitmap);gl->glDeleteTextures(1,&layers);
     }
     gl->glDeleteTextures(2,tex);ctx.doneCurrent();
     return 0;

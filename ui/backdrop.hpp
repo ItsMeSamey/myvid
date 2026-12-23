@@ -33,21 +33,58 @@ class OverlapBlur final : public QGraphicsEffect {
             }
         }
     }
+    // Exact area average for the usual raster QPixmap backing (shared
+    // QImage view on Qt's raster platform). Integrate premultiplied color
+    // and alpha together; a one-pixel glyph contributes its area even
+    // if no low-resolution pixel center lands on it. No large new crop.
+    static bool areaCapture(QImage& dst,const QPixmap& pixmap,QPoint offset,QRect crop){
+        const auto src=pixmap.toImage();
+        if(src.format()!=QImage::Format_ARGB32_Premultiplied&&src.format()!=QImage::Format_RGB32)return false;
+        const double dpr=pixmap.devicePixelRatio();
+        const double x0=(crop.x()-offset.x())*dpr,y0=(crop.y()-offset.y())*dpr;
+        const double dx=crop.width()*dpr/dst.width(),dy=crop.height()*dpr/dst.height();
+        const double norm=dx*dy;
+        if(!(norm>0.0))return false;
+        for(int y=0;y<dst.height();++y){
+            auto* out=reinterpret_cast<QRgb*>(dst.scanLine(y));
+            const double top=y0+y*dy,bottom=top+dy;
+            const int firstY=qMax(0,qFloor(top)),lastY=qMin(src.height(),qCeil(bottom));
+            for(int x=0;x<dst.width();++x){
+                const double left=x0+x*dx,right=left+dx;
+                const int firstX=qMax(0,qFloor(left)),lastX=qMin(src.width(),qCeil(right));
+                double red=0,green=0,blue=0,alpha=0;
+                for(int sy=firstY;sy<lastY;++sy){
+                    const auto* row=reinterpret_cast<const QRgb*>(src.constScanLine(sy));
+                    const double wy=qMin(bottom,double(sy+1))-qMax(top,double(sy));
+                    for(int sx=firstX;sx<lastX;++sx){
+                        const double w=wy*(qMin(right,double(sx+1))-qMax(left,double(sx)));
+                        const auto c=row[sx];red+=qRed(c)*w;green+=qGreen(c)*w;blue+=qBlue(c)*w;alpha+=qAlpha(c)*w;
+                    }
+                }
+                out[x]=qRgba(qBound(0,qRound(red/norm),255),qBound(0,qRound(green/norm),255),
+                             qBound(0,qRound(blue/norm),255),qBound(0,qRound(alpha/norm),255));
+            }
+        }
+        return true;
+    }
     bool rebuild(const QRectF& bounds,const QPixmap& sourcePixmap,const QPoint& offset){
         crop=mask.boundingRect().adjusted(-halo,-halo,halo,halo).intersected(bounds).toAlignedRect();
-        if(crop.isEmpty())return false;
+        if(crop.isEmpty()){sampled=false;blurred=false;return false;}
         const qreal scale=qMin(0.25,qMin(192.0/crop.width(),128.0/crop.height()));
         const QSize size(qMax(1,qCeil(crop.width()*scale)),qMax(1,qCeil(crop.height()*scale)));
-        if(image.size()!=size){image=QImage(size,QImage::Format_ARGB32_Premultiplied);scratch=QImage(size,QImage::Format_ARGB32_Premultiplied);raw=QImage(size,QImage::Format_ARGB32_Premultiplied);raw.fill(Qt::transparent);sampled=false;blurred=false;}
-        if(image.isNull()||scratch.isNull()||raw.isNull())return false;
-        scratch.fill(Qt::transparent);
-        {QPainter low(&scratch);low.scale(qreal(size.width())/crop.width(),qreal(size.height())/crop.height());low.translate(-crop.x(),-crop.y());low.drawPixmap(offset,sourcePixmap);}
+        if(image.size()!=size||scratch.size()!=size||raw.size()!=size){image=QImage(size,QImage::Format_ARGB32_Premultiplied);scratch=QImage(size,QImage::Format_ARGB32_Premultiplied);raw=QImage(size,QImage::Format_ARGB32_Premultiplied);raw.fill(Qt::transparent);sampled=false;blurred=false;}
+        if(image.isNull()||scratch.isNull()||raw.isNull()){sampled=false;blurred=false;return false;}
+        if(!areaCapture(scratch,sourcePixmap,offset,crop)){
+            scratch.fill(Qt::transparent);
+            QPainter low(&scratch);low.setRenderHint(QPainter::SmoothPixmapTransform,true);
+            low.scale(qreal(size.width())/crop.width(),qreal(size.height())/crop.height());low.translate(-crop.x(),-crop.y());low.drawPixmap(offset,sourcePixmap);
+        }
         // QWidget paint changes do not always deliver SourceInvalidated.
         // Compare the bounded crop exactly; never display old UI pixels and
         // never rerun convolution just because the video underneath moved.
         if(sampled&&scratch==raw){return true;}
         bool opaque=false;for(int y=0;y<scratch.height()&&!opaque;++y){const auto *row=reinterpret_cast<const QRgb*>(scratch.constScanLine(y));for(int x=0;x<scratch.width();++x)if(qAlpha(row[x])){opaque=true;break;}}
-        if(!opaque){sampled=false;return false;}
+        if(!opaque){sampled=false;blurred=false;return false;}
         raw.swap(scratch);++builds_;sampled=true;blurred=false;return true;
     }
 protected:
@@ -59,8 +96,7 @@ protected:
         // This is only the lower UI widget, never a video/canvas capture.
         QPoint offset;const auto original=sourcePixmap(Qt::LogicalCoordinates,&offset,NoPad);
         if(original.isNull()){if(composite)composite({},{});drawSource(painter);return;}
-        rebuild(bounds,original,offset);
-        if(!sampled){if(composite)composite({},{});drawSource(painter);return;}
+        if(!rebuild(bounds,original,offset)){if(composite)composite({},{});drawSource(painter);return;}
         const bool composed=composite&&composite(crop,raw);
         if(!composed&&!blurred){pass(raw,scratch,true);pass(scratch,image,false);blurred=true;}
         QPainterPath source;source.addRect(bounds);
