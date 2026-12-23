@@ -72,7 +72,7 @@ impl Reader {
         });
     }
     fn copy_properties(&mut self, s: &Snapshot) -> f64 {
-        for (key, value) in &s.properties {
+        for (key, value) in s.properties.iter() {
             self.add(key, value);
         }
         let offset = self.text.len();
@@ -181,56 +181,45 @@ pub unsafe extern "C" fn my_ui_snapshot_read(
     reader.view(serial)
 }
 #[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ProducerReader {
+    inner: Reader,
+    known: [u64; 2],
+}
+#[cfg(test)]
+impl ProducerReader {
+    // Mirrors the GUI cadence/ABI without Qt or GPU; caller owns both this
+    // reader and the live player throughout. No references leave read.
+    pub(crate) fn sample(&mut self, player: *mut c_void) -> (f64, u64, u64, bool, bool) {
+        let view = unsafe {
+            my_ui_snapshot_read(player, (&mut self.inner as *mut Reader).cast(), self.known[0], self.known[1])
+        };
+        assert_ne!(view.valid, 0);
+        if !self.inner.lists.is_empty() {
+            let lists: serde_json::Value = serde_json::from_slice(&self.inner.lists).unwrap();
+            self.known = [lists["tracks_revision"].as_u64().unwrap(), lists["playlist_revision"].as_u64().unwrap()];
+        }
+        let get = |key: &str| self.inner.properties.iter()
+            .find(|p| self.inner.text[p.key_offset..p.key_offset+p.key_len] == *key.as_bytes())
+            .map(|p| std::str::from_utf8(&self.inner.text[p.value_offset..p.value_offset+p.value_len]).unwrap())
+            .unwrap_or("");
+        (
+            get("time-pos").parse().unwrap_or(0.),
+            get("decoded-video-frames").parse().unwrap_or(0),
+            get("played-audio-frames").parse().unwrap_or(0),
+            get("playback-eof") == "yes",
+            get("cache-kind") == "ram",
+        )
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        cell::Cell,
         ffi::CString,
         hint::black_box,
     };
-    // Counts only the measuring thread, leaving parallel test actors alone.
-    // Never included in production staticlib.
-    thread_local! {
-        static COUNTS:Cell<Option<[usize;3]>>=const{Cell::new(None)};
-    }
-    struct Counter;
-    fn count(i: usize) {
-        let _ = COUNTS.try_with(|c| {
-            if let Some(mut v) = c.get() {
-                v[i] += 1;
-                c.set(Some(v))
-            }
-        });
-    }
-    unsafe impl GlobalAlloc for Counter {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let p = unsafe { System.alloc(layout) };
-            count(0);
-            p
-        }
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let p = unsafe { System.alloc_zeroed(layout) };
-            count(0);
-            p
-        }
-        unsafe fn realloc(&self, p: *mut u8, layout: Layout, n: usize) -> *mut u8 {
-            let p = unsafe { System.realloc(p, layout, n) };
-            count(1);
-            p
-        }
-        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-            count(2);
-            unsafe { System.dealloc(p, layout) }
-        }
-    }
-    #[global_allocator]
-    static ALLOCATOR: Counter = Counter;
-    fn measure(f: impl FnOnce()) -> [usize; 3] {
-        COUNTS.with(|c| c.set(Some([0; 3])));
-        f();
-        COUNTS.with(|c| c.replace(None).unwrap())
-    }
+    use crate::test_alloc::measure;
     #[test]
     fn steady_packed_projection_allocations_vs_legacy_json() {
         let mut snapshot = Snapshot::default();
@@ -481,7 +470,7 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
     assert!(!front.seeks.newer_than(restore));
     assert!(!front.seeks.waiting(1));
     assert!(rx.try_recv().is_err());
-    let mut props=std::collections::HashMap::new();
+    let mut props=crate::snapshot::PropertyMap::default();
     front.seeks.project(1,41,&mut props);assert!(props.is_empty());
     front.seeks.settle(prior,Ok((Some(20.),1))); // cannot publish old receipt
     *front.snapshot.lock().unwrap()=make(42,"10");

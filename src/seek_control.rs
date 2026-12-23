@@ -251,7 +251,7 @@ impl SeekControl {
             }
         }
     }
-    pub fn project(&self, source: u64, serial: u64, props: &mut std::collections::HashMap<String, String>) {
+    pub fn project(&self, source: u64, serial: u64, props: &mut crate::snapshot::PropertyMap) {
         let duration=props.get("duration").and_then(|s|s.parse::<f64>().ok()).unwrap_or(0.);
         self.project_fields(source,serial,duration,|key,value|{props.insert(key.into(),value.into());});
     }

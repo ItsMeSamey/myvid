@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod test_alloc;
 mod ui_subsearch;
 mod ui_snapshot;
 mod ui_presentation;
@@ -15,7 +17,7 @@ mod snapshot;
 mod transport;
 mod subtitles;
 use playback::{Bitmaps, Frames, Playback};
-use snapshot::Snapshot;
+use snapshot::{Snapshot, PropertySink, PropertyWriter, RetiredSnapshot, publish_snapshot};
 use seek_control::SeekControl;
 use serde_json::Value;
 use std::{
@@ -186,6 +188,12 @@ pub extern "C" fn my_new() -> *mut c_void {
         let mut display_activity = p.engine.display_activity();
         let mut initialized = false;
         let mut published_dormant = false;
+        // Writer-owned retired snapshot, rebuilt in place while active.
+        let mut retired_snapshot = RetiredSnapshot::default();
+        #[cfg(test)]
+        let mut producer_probe = test_alloc::ProducerProbe::new();
+        #[cfg(test)]
+        let verify_properties = std::env::var_os("MYVID_TEST_PROPERTY_PARITY").is_some();
         while !out_shutdown.load(Ordering::Acquire) {
             let dormant_before = p.adapter.is_none() && p.engine.can_park();
             let work = if !initialized || (dormant_before && !published_dormant) {
@@ -313,22 +321,39 @@ pub extern "C" fn my_new() -> *mut c_void {
                 || last_snapshot.elapsed() >= Duration::from_millis(35)
             {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
-                let mut next = p.engine.snapshot(&p.status, source);
+                #[cfg(test)]
+                if let Some(probe) = &mut producer_probe { probe.begin(); }
+                let mut next=retired_snapshot.take();
+                let source_changed = p.engine.snapshot_metadata(&p.status, source, &mut next);
+                let mut properties = PropertyWriter::new(&mut next.properties);
+                #[cfg(test)]
+                if verify_properties { properties.verify_with_fresh_map(); }
+                p.engine.write_properties(&mut properties);
+                #[cfg(test)]
+                if let Some(probe) = &mut producer_probe { probe.checkpoint(0); }
                 if dormant_after {
-                    next.properties.insert("ui-dormant".into(), "yes".into());
+                    properties.put("ui-dormant", "yes");
                 }
                 p.cache_view.update(
                     next.revision,
                     next.serial,
                     &p.loaded_path,
                     p.adapter.as_ref().map(|adapter| adapter.streams.as_ref()),
-                    &mut next.properties,
+                    &mut properties,
                 );
-                let retired = output
-                    .lock()
-                    .ok()
-                    .map(|mut out| std::mem::replace(&mut *out, next));
-                drop(retired);
+                properties.finish(source_changed);
+                #[cfg(test)]
+                let sampled = (!changed && !sought && !dormant_after &&
+                    next.properties.get("pause").is_some_and(|v|v=="no") &&
+                    next.properties.get("idle-active").is_some_and(|v|v=="no") &&
+                    next.properties.get("time-pos").and_then(|v|v.parse::<f64>().ok()).is_some_and(|v|(1.0..5.0).contains(&v)),
+                    next.properties.len(), next.properties.get("cache-kind").is_some_and(|v|v=="ram"));
+                #[cfg(test)]
+                if let Some(probe) = &mut producer_probe { probe.checkpoint(1); }
+                publish_snapshot(&output, &mut next);
+                retired_snapshot.recycle(next,dormant_after);
+                #[cfg(test)]
+                if let Some(probe) = &mut producer_probe { probe.finish(sampled.0,sampled.1,sampled.2); }
                 if published_dormant || dormant_after {
                     if let Some(waker) = idle_ui_waker.as_mut() {
                         signal_readiness(waker);
@@ -338,6 +363,8 @@ pub extern "C" fn my_new() -> *mut c_void {
                 last_snapshot = Instant::now();
             }
         }
+        #[cfg(test)]
+        if let Some(probe) = producer_probe { probe.report(); }
         p.engine.save_positions();p.engine.stop();
     });
     Box::into_raw(Box::new(Frontend {

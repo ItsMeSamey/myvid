@@ -1,4 +1,4 @@
-use crate::snapshot::{List, PlaylistRow, Snapshot};
+use crate::snapshot::{List, PlaylistRow, Snapshot, PropertySink, replace_text};
 use crate::native::{
     decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
@@ -3120,59 +3120,44 @@ impl Playback {
             ""
         }
     }
-    pub fn properties(&self) -> HashMap<String, String> {
-        let mut p = self.controls.clone();
+    pub(crate) fn write_properties(&self, p: &mut impl PropertySink) {
+        for (key, val) in &self.controls { p.put(key, val); }
         let active = self.file.is_some();
         for (k, v) in [
             ("pause", if self.paused { "yes" } else { "no" }),
             ("idle-active", if active { "no" } else { "yes" }),
             ("sub-text", self.subtitle.as_str()),
         ] {
-            p.insert(k.into(), v.into());
+            p.put(k, v);
         }
-        p.insert("playlist-count".into(), self.list.len().to_string());
-        p.insert(
-            "playlist-pos".into(),
-            if active {
-                self.index.to_string()
-            } else {
-                "-1".into()
-            },
-        );
-        p.insert("present-preroll".into(), self.preroll_result.into());
-        p.insert(
-            "present-preroll-wait-ms".into(),
-            self.preroll_wait_ms.to_string(),
-        );
-        p.insert("time-pos".into(), self.position().to_string());
-        if self.restart_scan.is_some(){p.insert("restart-state".into(),"scanning".into());}
-        else if self.restart_failed{p.insert("restart-state".into(),"failed".into());}
+        p.put("playlist-count", self.list.len());
+        if active { p.put("playlist-pos", self.index); }
+        else { p.put("playlist-pos", "-1"); }
+        p.put("present-preroll", self.preroll_result);
+        p.put("present-preroll-wait-ms", self.preroll_wait_ms);
+        p.put("time-pos", self.position());
+        if self.restart_scan.is_some(){p.put("restart-state", "scanning");}
+        else if self.restart_failed{p.put("restart-state", "failed");}
         if self.discarded_caption_packets != 0 {
-            p.insert("discarded-caption-packets".into(), self.discarded_caption_packets.to_string());
+            p.put("discarded-caption-packets", self.discarded_caption_packets);
         }
-        p.insert("decoded-video-frames".into(), self.frame_id.to_string());
-        p.insert(
-            "video-preroll-frames".into(),
-            self.preroll_frames.to_string(),
-        );
-        p.insert("video-packets".into(), self.video_packets.to_string());
+        p.put("decoded-video-frames", self.frame_id);
+        p.put("video-preroll-frames", self.preroll_frames);
+        p.put("video-packets", self.video_packets);
         if let Some(v) = self.file.as_ref().and_then(|f| f.video.as_ref()) {
-            p.insert(
-                "corrupt-video-errors".into(),
-                v.corruption.discarded.to_string(),
-            );
+            p.put("corrupt-video-errors", v.corruption.discarded);
         }
-        p.insert("seek-count".into(), self.seek_count.to_string());
+        p.put("seek-count", self.seek_count);
         if self.buffer_diagnostics {
-            p.insert("seek-forward-reused".into(), self.seek_forward_reused.to_string());
-            p.insert("seek-nonref-prefix-packets".into(), self.seek_nonref_prefix_packets.to_string());
+            p.put("seek-forward-reused", self.seek_forward_reused);
+            p.put("seek-nonref-prefix-packets", self.seek_nonref_prefix_packets);
         }
-        p.insert("network-pause-interrupts".into(), self.network_pause_interrupts.to_string());
-        p.insert("rebuffer-events".into(),self.rebuffer_events.to_string());
-        p.insert("rebuffer-wall-ms".into(),self.rebuffer_wall_ms.to_string());
+        p.put("network-pause-interrupts", self.network_pause_interrupts);
+        p.put("rebuffer-events", self.rebuffer_events);
+        p.put("rebuffer-wall-ms", self.rebuffer_wall_ms);
         let probe = &self.audio_clock_probe;
         if probe.enabled {
-            p.insert("audio-clock-samples".into(), probe.samples.to_string());
+            p.put("audio-clock-samples", probe.samples);
             if probe.samples > 0 {
                 for (key, value) in [
                     ("audio-clock-min-drift-ms", probe.min_ms),
@@ -3181,58 +3166,43 @@ impl Playback {
                     ("audio-clock-last-drift-ms", probe.last_ms),
                     ("audio-clock-last-latency-ms", probe.latency_ms),
                 ] {
-                    p.insert(key.into(), value.to_string());
+                    p.put(key, value);
                 }
             }
         }
-        p.insert("played-audio-frames".into(), self.audio_frames.to_string());
-        p.insert(
-            "dropped-video-frames".into(),
-            self.late_frames
+        p.put("played-audio-frames", self.audio_frames);
+        p.put("dropped-video-frames", self.late_frames
                 .count
                 .saturating_add(self.overwritten_frames.count)
-                .to_string(),
-        );
-        for (kind, loss) in [
-            ("late", &self.late_frames),
-            ("fifo-overwrite", &self.overwritten_frames),
+                );
+        for (count, first, last, loss) in [
+            ("late-video-frames", "first-late-video-pts", "last-late-video-pts", &self.late_frames),
+            ("fifo-overwrite-video-frames", "first-fifo-overwrite-video-pts", "last-fifo-overwrite-video-pts", &self.overwritten_frames),
         ] {
-            p.insert(format!("{kind}-video-frames"), loss.count.to_string());
-            if let Some(pts) = loss.first {
-                p.insert(format!("first-{kind}-video-pts"), pts.to_string());
-            }
-            if let Some(pts) = loss.last {
-                p.insert(format!("last-{kind}-video-pts"), pts.to_string());
-            }
+            p.put(count, loss.count);
+            if let Some(pts) = loss.first { p.put(first, pts); }
+            if let Some(pts) = loss.last { p.put(last, pts); }
         }
-        for (kind, work) in [("send", &self.send_time), ("receive", &self.receive_time),("read",&self.read_time)] {
-            p.insert(format!("video-{kind}-total-us"), work.total_us.to_string());
-            p.insert(format!("video-{kind}-max-us"), work.max_us.to_string());
+        for (total, max, work) in [
+            ("video-send-total-us", "video-send-max-us", &self.send_time),
+            ("video-receive-total-us", "video-receive-max-us", &self.receive_time),
+            ("video-read-total-us", "video-read-max-us", &self.read_time),
+        ] {
+            p.put(total, work.total_us);
+            p.put(max, work.max_us);
         }
         if let Ok(frames) = self.frames.lock() {
-            p.insert("dequeued-video-frames".into(), frames.dequeued.to_string());
+            p.put("dequeued-video-frames", frames.dequeued);
             if self.buffer_diagnostics {
-                p.insert("video-present-queued".into(), frames.due.len().to_string());
-                p.insert("video-present-queue-limit".into(), frames.limit().to_string());
+                p.put("video-present-queued", frames.due.len());
+                p.put("video-present-queue-limit", frames.limit());
             }
-            p.insert(
-                "invalidated-video-frames".into(),
-                frames.invalidated.to_string(),
-            );
+            p.put("invalidated-video-frames", frames.invalidated);
         }
-        p.insert(
-            "gpu-decoded-video-frames".into(),
-            self.gpu_frames.to_string(),
-        );
-        p.insert(
-            "playback-eof".into(),
-            if self.ended { "yes" } else { "no" }.into(),
-        );
-        p.insert(
-            "decoded-audio-frames".into(),
-            self.decoded_audio_frames.to_string(),
-        );
-        p.insert("path".into(), self.subtitle_path().to_owned());
+        p.put("gpu-decoded-video-frames", self.gpu_frames);
+        p.put("playback-eof", if self.ended { "yes" } else { "no" });
+        p.put("decoded-audio-frames", self.decoded_audio_frames);
+        p.put("path", self.subtitle_path());
         if self.file.is_some()
             && self.source_current()
             && self
@@ -3240,28 +3210,28 @@ impl Playback {
                 .get(self.index)
                 .is_some_and(|item| item.row.provisional)
         {
-            p.insert("archive-crc-pending".into(), "yes".into());
+            p.put("archive-crc-pending", "yes");
         }
         if let Some(f) = self.file.as_ref() {
-            p.insert("duration".into(), f.duration.to_string());
-            p.insert("media-title".into(), f.title.clone());
+            p.put("duration", f.duration);
+            p.put("media-title", &f.title);
             if let Some(v)=f.video.as_ref(){
-                p.insert("video-fps".into(),v.rate.to_string());
+                p.put("video-fps", v.rate);
                 if v.snap_cfr && v.snap_last_pts.is_some() {
-                    p.insert("video-frame-snap-fps".into(),v.rate.to_string());
-                    p.insert("video-frame-timebase".into(),v.time_base.to_string());
+                    p.put("video-frame-snap-fps", v.rate);
+                    p.put("video-frame-timebase", v.time_base);
                 }
             }
-            p.insert("track-list/count".into(), f.tracks.len().to_string());
+            p.put("track-list/count", f.tracks.len());
             if self.buffer_diagnostics {
-                p.insert("video-compressed-queued-bytes".into(),f.deferred_video_bytes.to_string());
-                p.insert("audio-compressed-queued-bytes".into(),f.deferred_audio_bytes.to_string());
-                p.insert("video-compressed-queued-count".into(),f.deferred_video.len().to_string());
+                p.put("video-compressed-queued-bytes", f.deferred_video_bytes);
+                p.put("audio-compressed-queued-bytes", f.deferred_audio_bytes);
+                p.put("video-compressed-queued-count", f.deferred_video.len());
             }
             if f.hls_interleave {
-                p.insert("hls-video-queue-peak-bytes".into(),f.deferred_video_peak_bytes.to_string());
-                p.insert("hls-video-queue-peak-packets".into(),f.deferred_video_peak_packets.to_string());
-                p.insert("hls-video-queue-bytes".into(),f.deferred_video_bytes.to_string());
+                p.put("hls-video-queue-peak-bytes", f.deferred_video_peak_bytes);
+                p.put("hls-video-queue-peak-packets", f.deferred_video_peak_packets);
+                p.put("hls-video-queue-bytes", f.deferred_video_bytes);
             }
             let a = f
                 .audio
@@ -3281,15 +3251,15 @@ impl Playback {
                     ("audio-preroll-packets", f.deferred_audio.len()),
                     ("video-decode-parked", usize::from(f.video.as_ref().is_some_and(|v| v.next.is_some()))),
                 ] {
-                    p.insert(k.into(), v.to_string());
+                    p.put(k, v);
                 }
             }
             if let Some(a) = a {
-                p.insert("audio-codec".into(), a.decoder.id().name().into());
+                p.put("audio-codec", a.decoder.id().name());
             }
             if let Some(v) = f.video.as_ref() {
                 if self.buffer_diagnostics {
-                    p.insert("video-decoder-workers".into(), decoder_worker_count(&v.decoder).to_string());
+                    p.put("video-decoder-workers", decoder_worker_count(&v.decoder));
                 }
                 let width = v.decoder.width();
                 let height = v.decoder.height();
@@ -3304,40 +3274,31 @@ impl Playback {
                 } else {
                     0.0
                 };
-                for (k, val) in [
-                    ("video-out-params/w", width.to_string()),
-                    ("video-params/w", width.to_string()),
-                    ("video-out-params/h", height.to_string()),
-                    ("video-out-params/aspect", aspect.to_string()),
-                    ("hwdec-current", v.backend.into()),
-                ] {
-                    p.insert(k.into(), val);
-                }
+                p.put("video-out-params/w", width);
+                p.put("video-params/w", width);
+                p.put("video-out-params/h", height);
+                p.put("video-out-params/aspect", aspect);
+                p.put("hwdec-current", v.backend);
             }
         }
-        p
     }
-    pub fn snapshot(&self, status: &str, source: &str) -> Snapshot {
-        Snapshot {
-            serial: self.serial,
-            revision: self.epoch,
-            source: source.to_owned(),
-            status: if !status.is_empty() {
-                status.to_owned()
-            } else if !self.status.is_empty() {
-                self.status.clone()
-            } else if self.bookmarks.failed() {
-                "Could not save playback position".into()
-            } else {
-                self.subtitle_warning.clone()
-            },
-            properties: self.properties(),
-            tracks: self
-                .file
-                .as_ref()
-                .map_or_else(|| self.empty_tracks.clone(), |f| f.tracks.clone()),
-            playlist: self.playlist.clone(),
-        }
+    pub(crate) fn snapshot_metadata(&self, status: &str, source: &str, snapshot: &mut Snapshot) -> bool {
+        let changed = snapshot.serial != self.serial || snapshot.revision != self.epoch;
+        snapshot.serial = self.serial;
+        snapshot.revision = self.epoch;
+        replace_text(&mut snapshot.source, source, changed);
+        replace_text(&mut snapshot.status, if !status.is_empty() {
+            status
+        } else if !self.status.is_empty() {
+            &self.status
+        } else if self.bookmarks.failed() {
+            "Could not save playback position"
+        } else {
+            &self.subtitle_warning
+        }, changed);
+        snapshot.tracks = self.file.as_ref().map_or_else(|| self.empty_tracks.clone(), |f| f.tracks.clone());
+        snapshot.playlist = self.playlist.clone();
+        changed
     }
 }
 

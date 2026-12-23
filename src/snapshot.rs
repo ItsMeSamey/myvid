@@ -74,17 +74,138 @@ pub struct PlaylistRow {
     pub provisional: bool,
 }
 
+/// Both the normal producer and the fresh-map diagnostic oracle emit the
+/// same exact property names and Display representations.
+pub(crate) trait PropertySink {
+    fn put(&mut self, key: &str, value: impl std::fmt::Display);
+}
+impl PropertySink for HashMap<String, String> {
+    fn put(&mut self, key: &str, value: impl std::fmt::Display) {
+        self.insert(key.to_owned(), value.to_string());
+    }
+}
+
+/// Internal snapshot map; the C ABI and diagnostic JSON still expose
+/// ordinary key/value strings. A single generation bit per entry permits
+/// exact in-place reuse without a spare map or third hash lookup.
+#[derive(Clone, Default)]
+pub struct PropertyMap {
+    entries: HashMap<String, PropertyEntry>,
+    mark: bool,
+}
+#[derive(Clone)]
+struct PropertyEntry { value: String, mark: bool }
+impl PropertyMap {
+    pub fn get(&self,key:&str)->Option<&String>{self.entries.get(key).map(|e|&e.value)}
+    pub fn iter(&self)->impl Iterator<Item=(&String,&String)>{self.entries.iter().map(|(k,e)|(k,&e.value))}
+    pub fn len(&self)->usize{self.entries.len()}
+    pub fn insert(&mut self,key:String,value:String)->Option<String>{
+        self.entries.insert(key,PropertyEntry{value,mark:self.mark}).map(|e|e.value)
+    }
+    #[cfg(test)]
+    pub fn remove(&mut self,key:&str)->Option<String>{self.entries.remove(key).map(|e|e.value)}
+    #[cfg(test)]
+    pub fn is_empty(&self)->bool{self.entries.is_empty()}
+    #[cfg(test)]
+    fn contains_key(&self,key:&str)->bool{self.entries.contains_key(key)}
+    fn put(&mut self,key:&str,value:impl std::fmt::Display){
+        use std::fmt::Write;
+        if let Some(entry)=self.entries.get_mut(key){
+            entry.mark=self.mark;
+            entry.value.clear();
+            write!(&mut entry.value,"{value}").unwrap();
+        }else{
+            self.insert(key.to_owned(),value.to_string());
+        }
+    }
+}
+#[cfg(test)]
+impl std::ops::Index<&str> for PropertyMap{
+    type Output=String;
+    fn index(&self,key:&str)->&Self::Output{self.get(key).unwrap()}
+}
+/// The actor owns a retired snapshot while rebuilding it. Flip its
+/// generation; each write marks exactly that key, then sweep unmentioned
+/// optional fields. Publication only occurs after finish, under the
+/// existing snapshot mutex. Readers never observe a partial generation.
+pub(crate) struct PropertyWriter<'a>{
+    map:&'a mut PropertyMap,
+    #[cfg(test)]
+    oracle:Option<HashMap<String,String>>,
+}
+impl<'a> PropertyWriter<'a>{
+    pub(crate) fn new(map:&'a mut PropertyMap)->Self{
+        map.mark=!map.mark;
+        Self{map,#[cfg(test)] oracle:None}
+    }
+    #[cfg(test)]
+    pub(crate) fn verify_with_fresh_map(&mut self){self.oracle=Some(HashMap::new());}
+    pub(crate) fn finish(self,source_changed:bool){
+        let mark=self.map.mark;
+        self.map.entries.retain(|_,entry|entry.mark==mark);
+        if source_changed {
+            let limit=self.map.len().saturating_mul(4).max(256);
+            if self.map.entries.capacity()>limit{self.map.entries.shrink_to(self.map.len().max(128));}
+            for entry in self.map.entries.values_mut(){trim_text(&mut entry.value);}
+        }
+        #[cfg(test)]
+        if let Some(expected)=self.oracle{
+            assert_eq!(self.map.len(),expected.len());
+            for (key,value) in expected{assert_eq!(self.map.get(&key),Some(&value));}
+        }
+    }
+}
+impl PropertySink for PropertyWriter<'_>{
+    fn put(&mut self,key:&str,value:impl std::fmt::Display){
+        #[cfg(test)]
+        if let Some(expected)=&mut self.oracle{expected.put(key,&value);}
+        self.map.put(key,value);
+    }
+}
+pub(crate) fn trim_text(text: &mut String) {
+    if text.capacity() > 256 * 1024 && text.len() < text.capacity() / 4 {
+        text.shrink_to(text.len().max(4096));
+    }
+}
+pub(crate) fn replace_text(text: &mut String, value: &str, source_changed: bool) {
+    text.clear();
+    text.push_str(value);
+    if source_changed { trim_text(text); }
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub status: String,
     pub source: String,
-    pub properties: HashMap<String, String>,
+    pub properties: PropertyMap,
     pub tracks: List<Value>,
     pub playlist: List<PlaylistRow>,
     pub serial: u64,
     pub revision: u64,
 }
 
+/// Keep the retired generation only while the actor is active. On an
+/// idle park drop it outside the publication lock, including its optional
+/// text and uniquely-owned previous track/playlist lists. Recreate lazily
+/// on the next admitted publication, never allocate a spare just to sleep.
+#[derive(Default)]
+pub(crate) struct RetiredSnapshot(Option<Snapshot>);
+impl RetiredSnapshot {
+    pub(crate) fn take(&mut self)->Snapshot{self.0.take().unwrap_or_default()}
+    pub(crate) fn recycle(&mut self,retired:Snapshot,dormant:bool){
+        debug_assert!(self.0.is_none());
+        if !dormant { self.0=Some(retired); }
+    }
+}
+/// Swap a complete writer-owned generation with the published one.
+/// If the lock is poisoned, neither generation is mutated and the reader
+/// continues to reject that lock as before. No destruction under the lock.
+#[inline]
+pub(crate) fn publish_snapshot(output:&std::sync::Mutex<Snapshot>,next:&mut Snapshot)->bool{
+    let Ok(mut current)=output.lock() else{return false};
+    std::mem::swap(&mut *current,next);
+    true
+}
 impl Snapshot {
     pub(crate) fn list_revisions(&self)->[u64;2]{[self.tracks.revision,self.playlist.revision]}
     pub(crate) fn encode_lists(&self,known:[u64;2],out:&mut Vec<u8>){
@@ -98,7 +219,14 @@ impl Snapshot {
     pub fn encode(&self, known: Option<[u64; 2]>) -> Vec<u8> {
         let mut out = Vec::with_capacity(4096);
         write!(out, "{{\"serial\":{},\"properties\":", self.serial).unwrap();
-        serde_json::to_writer(&mut out, &self.properties).unwrap();
+        out.push(b'{');
+        for (index,(key,value)) in self.properties.iter().enumerate(){
+            if index!=0{out.push(b',');}
+            serde_json::to_writer(&mut out,key).unwrap();
+            out.push(b':');
+            serde_json::to_writer(&mut out,value).unwrap();
+        }
+        out.push(b'}');
         if known.is_some() {
             write!(
                 out,
@@ -229,4 +357,114 @@ mod tests {
         assert_eq!(both["tracks"], serde_json::json!([]));
         assert_eq!(both["playlist"], serde_json::json!([]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retired_properties_keep_exact_keys_and_trim_rare_text() {
+    use crate::test_alloc::measure;
+    let mut current=PropertyMap::default();
+    let huge="x".repeat(512*1024);
+    {
+        let mut w=PropertyWriter::new(&mut current);
+        w.verify_with_fresh_map();
+        w.put("sub-text", &huge);
+        w.put("arbitrary-control", "a\0文");
+        w.put("duration", 12.5);
+        w.put("duration", -0.0);
+        w.put("cache-kind", "ram");
+        w.finish(false);
+    }
+    assert_eq!(current["duration"],"-0");
+    assert_eq!(current["arbitrary-control"],"a\0文");
+    let oversized=current["sub-text"].capacity();
+    {
+        let mut w=PropertyWriter::new(&mut current);
+        w.verify_with_fresh_map();
+        w.put("sub-text", "short");
+        w.put("arbitrary-control", "a\0文");
+        w.put("duration", 12.5);
+        w.finish(true);
+    }
+    assert!(current["sub-text"].capacity() < oversized/4);
+    assert!(!current.contains_key("cache-kind"));
+    let cycle=|current: &mut PropertyMap| {
+        let mut w=PropertyWriter::new(current);
+        w.put("sub-text","short");
+        w.put("arbitrary-control","a\0文");
+        w.put("duration",12.5);
+        w.finish(false);
+    };
+    for _ in 0..3 { cycle(&mut current); }
+    assert_eq!(measure(|| for _ in 0..1000 {cycle(&mut current);}),[0,0,0]);
+    let snapshot=Snapshot{properties:current,..Default::default()};
+    let json:Value=serde_json::from_slice(&snapshot.encode(None)).unwrap();
+    assert_eq!(json["properties"],serde_json::json!({"sub-text":"short","arbitrary-control":"a\0文","duration":"12.5"}));
+}
+
+#[cfg(test)]
+#[test]
+fn poisoned_publication_preserves_both_generations() {
+    let mut old=Snapshot{serial:1,revision:1,..Default::default()};
+    old.properties.insert("path".into(),"old.mp4".into());
+    let output=std::sync::Mutex::new(old);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let _guard=output.lock().unwrap();
+        panic!("deliberately poison snapshot publication");
+    })).is_err());
+    let mut next=Snapshot{serial:2,revision:2,..Default::default()};
+    {
+        let mut writer=PropertyWriter::new(&mut next.properties);
+        writer.put("path","new.mp4");
+        writer.put("cache-kind","ram");
+        writer.finish(false);
+    }
+    assert!(!publish_snapshot(&output,&mut next));
+    assert_eq!(next.serial,2);
+    assert_eq!(next.properties["path"],"new.mp4");
+    // Actor may continue rebuilding its own spare generation. Optional
+    // keys disappear even after a failed publication; old remains intact.
+    next.serial=3;
+    {
+        let mut writer=PropertyWriter::new(&mut next.properties);
+        writer.put("path","third.mp4");
+        writer.finish(true);
+    }
+    assert!(!publish_snapshot(&output,&mut next));
+    assert!(!next.properties.contains_key("cache-kind"));
+    let old=match output.lock(){Ok(_)=>panic!("expected poison"),Err(e)=>e.into_inner()};
+    assert_eq!(old.serial,1);
+    assert_eq!(old.properties["path"],"old.mp4");
+}
+
+#[cfg(test)]
+#[test]
+fn dormant_retirement_frees_large_text_and_unique_playlist_without_allocating() {
+    use crate::test_alloc::measure;
+    let mut prior=Snapshot{serial:1,..Default::default()};
+    prior.properties.insert("sub-text".into(),"x".repeat(512*1024));
+    prior.status="z".repeat(512*1024);
+    prior.playlist=List::from((0..25_000).map(|i|PlaylistRow{
+        name:Arc::from(format!("item {i}")),path:Arc::from(format!("/file/{i}")),
+        provisional:false,
+    }).collect::<Vec<_>>());
+    let weak=Arc::downgrade(&prior.playlist.entries);
+    let output=std::sync::Mutex::new(prior);
+    let mut pool=RetiredSnapshot::default();
+    let mut stopped=pool.take();
+    stopped.serial=2;
+    stopped.properties.insert("idle-active".into(),"yes".into());
+    assert!(publish_snapshot(&output,&mut stopped));
+    assert!(weak.upgrade().is_some());
+    let counts=measure(||pool.recycle(stopped,true));
+    assert_eq!([counts[0],counts[1]],[0,0]);
+    assert!(counts[2]>25_000);
+    assert!(pool.0.is_none()&&weak.upgrade().is_none());
+    assert_eq!(output.lock().unwrap().serial,2);
+    // No spare generation is created until a new publication is admitted.
+    // Confirm a non-dormant recycle retains precisely the already owned map.
+    let next=pool.take();
+    let counts=measure(||pool.recycle(next,false));
+    assert_eq!(counts,[0,0,0]);
+    assert!(pool.0.is_some());
 }

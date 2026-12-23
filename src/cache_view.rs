@@ -1,6 +1,6 @@
 use crate::transport::{is_adaptive_manifest, CacheStats, Progressive};
+use crate::snapshot::PropertySink;
 use std::{
-    collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -72,7 +72,7 @@ impl CacheView {
         serial: u64,
         path: &str,
         streams: Option<&Mutex<Vec<Progressive>>>,
-        out: &mut HashMap<String, String>,
+        out: &mut impl PropertySink,
     ) {
         self.reset_source(epoch, serial, path);
         let now = Instant::now();
@@ -115,15 +115,15 @@ impl CacheView {
             self.next_sample = Some(now + Duration::from_millis(if sampled {250} else {50}));
         }
         self.view.write(out);
-        if let Some(health)=self.health{out.insert("cache-health".into(),health.into());}
+        if let Some(health)=self.health{out.put("cache-health", health);}
         if self.stale {
-            out.insert("cache-sample-stale".into(), "yes".into());
+            out.put("cache-sample-stale", "yes");
         }
     }
 }
 
 impl View {
-    fn write(&self, out: &mut HashMap<String, String>) {
+    fn write(&self, out: &mut impl PropertySink) {
         let label = match self {
             Self::None => return,
             Self::Direct => "direct",
@@ -131,7 +131,7 @@ impl View {
             Self::ExtractedZip => "zip-temp",
             Self::Ram(_) => "ram",
         };
-        out.insert("cache-kind".into(), label.into());
+        out.put("cache-kind", label);
         let Self::Ram(Some(s)) = self else { return };
         for (key, bytes) in [
             ("cache-global-allocated-bytes", s.allocated_bytes),
@@ -142,33 +142,21 @@ impl View {
             ("cache-source-valid-bytes", s.source_valid_bytes),
             ("cache-cursor-bytes", s.cursor),
         ] {
-            out.insert(key.into(), bytes.to_string());
+            out.put(key, bytes);
         }
         if let Some(length) = s.source_length {
-            out.insert("cache-source-length-bytes".into(), length.to_string());
+            out.put("cache-source-length-bytes", length);
         }
-        out.insert(
-            "cache-range-verified".into(),
-            if s.range_verified { "yes" } else { "no" }.into(),
-        );
-        out.insert(
-            "cache-strong-validator".into(),
-            if s.strong_validator { "yes" } else { "no" }.into(),
-        );
+        out.put("cache-range-verified", if s.range_verified { "yes" } else { "no" });
+        out.put("cache-strong-validator", if s.strong_validator { "yes" } else { "no" });
         if let Some((lo, hi)) = s
             .interval
             .filter(|(lo, hi)| *lo <= s.cursor && s.cursor <= *hi)
         {
-            out.insert("cache-window-start-bytes".into(), lo.to_string());
-            out.insert("cache-window-end-bytes".into(), hi.to_string());
-            out.insert(
-                "cache-retained-backward-bytes".into(),
-                (s.cursor - lo).to_string(),
-            );
-            out.insert(
-                "cache-retained-ahead-bytes".into(),
-                (hi - s.cursor).to_string(),
-            );
+            out.put("cache-window-start-bytes", lo);
+            out.put("cache-window-end-bytes", hi);
+            out.put("cache-retained-backward-bytes", s.cursor - lo);
+            out.put("cache-retained-ahead-bytes", hi - s.cursor);
         }
     }
 }
@@ -176,6 +164,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn bytes_are_not_time_and_window_is_exact() {

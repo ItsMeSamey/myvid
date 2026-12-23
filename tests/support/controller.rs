@@ -1880,3 +1880,101 @@ fn english_tracks_and_explicit_disabled_choices_survive_playlist_revisit() {
     let explicit=player.wait("explicit external selection remains available while automatic disabled",|s|prop(s,"sub-visibility")=="yes"&&s["tracks"].as_array().is_some_and(|tracks|tracks.iter().any(|t|t["external"]==true&&t["type"]=="sub"&&t["id"].as_u64()==Some(count(s,"sid")))));
     assert!(count(&explicit,"sid")>0);
 }
+
+// Dedicated profiling run only: actual production actor publishes active
+// software video/audio snapshots; a packed reader polls at GUI cadence.
+// Scope measurements to publication (not FFmpeg, origin, reader or test).
+#[test]
+#[ignore]
+fn active_snapshot_producer_allocations() {
+    if std::env::var_os("MYVID_TEST_SNAPSHOT_PRODUCER").is_none() { return; }
+    secure_test_audio();
+    assert_eq!(std::env::var("MYVID_HWDEC").as_deref(), Ok("software"));
+    let fixtures = Fixtures::new();
+    let file = fixtures.0.join("producer.mp4");
+    fixtures.ffmpeg(["-f","lavfi","-i","testsrc2=size=320x180:rate=24",
+        "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","7",
+        "-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",
+        "-movflags","+faststart",file.to_str().unwrap()]);
+    let origin = SeekRangeHttp::new(std::fs::read(&file).unwrap(), usize::MAX);
+    let local = file.to_str().unwrap();
+    let sources = if std::env::var_os("MYVID_TEST_PRODUCER_REMOTE_FIRST").is_some() {
+        [(origin.url.as_str(), true), (local,false)]
+    } else { [(local,false), (origin.url.as_str(),true)] };
+    for (source, remote) in sources {
+        let player = Player::new();
+        let mut reader = crate::ui_snapshot::ProducerReader::default();
+        player.open(source);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut ram_seen = false;
+        loop {
+            let (position, decoded, pcm, eof, ram) = reader.sample(player.0);
+            ram_seen |= ram;
+            if eof {
+                assert!(position >= 6.8 && decoded >= 160 && pcm > 300_000,
+                    "active playback not qualified: position={position} decoded={decoded} pcm={pcm}");
+                assert_eq!(ram_seen, remote);
+                eprintln!("PRODUCER_PLAYBACK source={} position={position} decoded={decoded} pcm={pcm}", if remote {"ram"}else{"local"});
+                break;
+            }
+            assert!(Instant::now() < deadline, "producer playback timeout: {position}, {decoded}, {pcm}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(player); // joins actor; report emitted before stop
+    }
+    assert_eq!(origin.requests.load(Ordering::Acquire),1);
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn reused_snapshot_properties_follow_local_remote_and_audio_only_sources() {
+    secure_test_audio();
+    let fixtures=Fixtures::new();
+    let video=fixtures.0.join("tagged.mp4");
+    let audio=fixtures.0.join("tagged-audio.m4a");
+    let subs=fixtures.0.join("captions.srt");
+    fixtures.ffmpeg(["-f","lavfi","-i","testsrc2=size=160x90:rate=24",
+        "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","4",
+        "-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",
+        "-metadata","title=Named video","-movflags","+faststart",video.to_str().unwrap()]);
+    fixtures.ffmpeg(["-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","4",
+        "-c:a","aac","-metadata","title=Named audio",audio.to_str().unwrap()]);
+    std::fs::write(&subs,"1\n00:00:00,000 --> 00:00:03,500\nproducer subtitle sentinel\n").unwrap();
+    let origin=SeekRangeHttp::new(std::fs::read(&video).unwrap(),usize::MAX);
+    let player=Player::new();
+    player.open(video.to_str().unwrap());
+    let local=player.wait("loaded tagged video",|s|prop(s,"media-title")=="Named video"&&prop(s,"audio-codec")=="aac");
+    assert_eq!(prop(&local,"video-fps"),"24");
+    assert!(local["properties"].get("cache-kind").is_none());
+    player.command("sub-add",subs.to_str().unwrap(),"select");
+    let selected=player.wait("subtitle selected",|s|prop(s,"sub-text").contains("producer subtitle sentinel"));
+    assert_ne!(prop(&selected,"sid"),"no");
+    player.command("set","pause","yes");
+    player.wait("paused selected subtitle",|s|prop(s,"pause")=="yes"&&prop(s,"sub-text").contains("producer subtitle sentinel"));
+    // Caption visibility and track are source-specific; old slot data must disappear.
+    player.command("set","sub-visibility","no");
+    player.wait("subtitle hidden",|s|prop(s,"sub-text").is_empty()&&prop(s,"sub-visibility")=="no");
+    player.command("set","sub-visibility","yes");
+    player.wait("subtitle restored",|s|prop(s,"sub-text").contains("producer subtitle sentinel"));
+    player.open(&origin.url);
+    let remote=player.wait("new RAM source",|s|serial(s)>serial(&selected)&&prop(s,"cache-kind")=="ram"&&prop(s,"cache-source-length-bytes").parse::<u64>().is_ok());
+    assert_eq!(prop(&remote,"video-fps"),"24");
+    assert_eq!(prop(&remote,"sid"),"no");
+    assert!(prop(&remote,"sub-text").is_empty());
+    player.open(audio.to_str().unwrap());
+    let audio_only=player.wait("new tagged audio-only source",|s|serial(s)>serial(&remote)&&prop(s,"media-title")=="Named audio");
+    assert_eq!(prop(&audio_only,"vid"),"no");
+    assert_eq!(prop(&audio_only,"sid"),"no");
+    for key in ["cache-kind","cache-source-length-bytes","cache-window-start-bytes","cache-retained-ahead-bytes","video-fps","video-frame-snap-fps","hwdec-current","video-params/w","corrupt-video-errors"] {
+        assert!(audio_only["properties"].get(key).is_none(),"stale {key}: {audio_only}");
+    }
+    player.command("stop","","");
+    let stopped=player.wait("idle after source retirement",|s|prop(s,"idle-active")=="yes"&&prop(s,"ui-dormant")=="yes");
+    assert!(stopped["properties"].get("duration").is_none());
+    assert!(stopped["properties"].get("audio-codec").is_none());
+    player.open(video.to_str().unwrap());
+    let reopened=player.wait("reopened video",|s|serial(s)>serial(&audio_only)&&prop(s,"media-title")=="Named video");
+    assert_eq!(prop(&reopened,"video-fps"),"24");
+    assert!(reopened["properties"].get("cache-kind").is_none());
+    assert!(reopened["properties"].get("ui-dormant").is_none());
+}
