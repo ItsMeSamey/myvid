@@ -44,6 +44,7 @@ struct Adapter {
     streams: std::sync::Arc<std::sync::Mutex<Vec<transport::Progressive>>>,
     epoch: u64,
     rx: Receiver<String>,
+    requests: Sender<(Vec<String>, bool)>,
     _temp: Arc<TempLease>,
     cancelled: Arc<AtomicBool>,
 }
@@ -67,6 +68,7 @@ struct Player {
 }
 enum Work {
     Open(String, bool, u64),
+    Enqueue(String, bool, u64),
     Command(String, String, String, Option<u64>),
     Loaded(u64),
     SubtitleAttach { path: String, serial: u64, epoch: u64 },
@@ -190,6 +192,12 @@ pub extern "C" fn my_new() -> *mut c_void {
                 Ok(Work::Open(raw, forward, epoch)) => {
                     p.engine.set_epoch(epoch);
                     open_player(&mut p, &raw, forward);
+                    true
+                }
+                Ok(Work::Enqueue(raw, forward, epoch)) => {
+                    if p.engine.source_epoch() == epoch && p.engine.source_current() {
+                        enqueue_player(&mut p, &raw, forward);
+                    }
                     true
                 }
                 Ok(Work::Command(a, b, c, epoch)) => {
@@ -587,6 +595,14 @@ pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
         let _ = p.tx.send(Work::Open(input(raw), forward, epoch));
     }
 }
+#[no_mangle]
+pub extern "C" fn my_enqueue(p: *mut c_void, raw: *const c_char, forward: bool) -> c_int {
+    let Some(p) = frontend(p) else { return -1; };
+    // Appending is not a source discontinuity. In particular, preserve
+    // outstanding seeks, the current presentation and its compressed cache.
+    let epoch = p.revision.load(Ordering::Acquire);
+    p.tx.send(Work::Enqueue(input(raw), forward, epoch)).map_or(-1, |_| 0)
+}
 fn cache_root() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("MYVID_CACHE_DIR") {
         return path.into();
@@ -750,12 +766,28 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
     p.loaded_subs.clear();
     p.loaded_path.clear();
     p.status.clear();
-    let urls: Vec<_> = raw
-        .lines()
-        .map(normalize)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if urls.is_empty() {
+    submit_urls(p, raw, true);
+}
+
+fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
+    if !p.engine.has_media() && p.adapter.is_none() {
+        // Idle or explicitly stopped: the first new URL starts playback.
+        open_player(p, raw, forward);
+    } else {
+        submit_urls(p, raw, false);
+    }
+}
+
+fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
+    let urls: Vec<_> = raw.lines().map(normalize).filter(|s| !s.is_empty()).collect();
+    if urls.is_empty() { return; }
+    // Preserve arrival order through a single adapter producer, including
+    // when a preceding ZIP is still being extracted. Its leases are retained
+    // for old playlist rows rather than discarding the active RAM cache.
+    if let Some(adapter) = &p.adapter {
+        if adapter.requests.send((urls, false)).is_err() {
+            p.status = "Could not queue media".into();
+        }
         return;
     }
     if !urls.iter().any(|s| {
@@ -767,9 +799,10 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
             p.engine.add(
                 s,
                 s,
-                i != 0,
+                !replace || i != 0,
                 s.starts_with("http://") || s.starts_with("https://"),
             );
+            p.pending.push(s.clone());
         }
         return;
     }
@@ -783,6 +816,7 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
     ));
     {
         let (tx, rx) = mpsc::sync_channel(adapter_notices::BATCH);
+        let (requests, incoming) = mpsc::channel::<(Vec<String>, bool)>();
         let epoch = p.engine.source_epoch();
         let temp = Arc::new(TempLease(temp));
         let directory = temp.clone();
@@ -793,117 +827,128 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
         thread::spawn(move || {
             let root = &directory.0;
             let send = |value: Value| adapter_notices::send(&tx, &cancel, value.to_string());
-            for (i, url) in urls.iter().enumerate() {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                let remote = url.starts_with("http://") || url.starts_with("https://");
-                use transport::RemoteKind::{Adaptive, Media, Zip};
-                let kind = if archive(url) {
-                    Zip
-                } else if remote {
-                    transport::remote_kind(url)
-                } else {
-                    Media
-                };
-                if kind != Zip && (!remote || kind == Adaptive) {
-                    let _ = send(serde_json::json!({"url":url,"name":url,"direct":remote}));
-                    continue;
-                }
-                if remote && kind != Zip {
-                    match transport::progressive_ram(url.clone()) {
-                        Ok(stream) => {
-                            let _ = send(serde_json::json!({"url":stream.url,"name":url}));
-                            let mut active = active.lock().unwrap();
-                            if !cancel.load(Ordering::Acquire) {
-                                active.push(stream);
+            let mut sequence = 0usize;
+            while let Ok((urls, initial)) = incoming.recv() {
+                for (i, url) in urls.iter().enumerate() {
+                    sequence += 1;
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let remote = url.starts_with("http://") || url.starts_with("https://");
+                    use transport::RemoteKind::{Adaptive, Media, Zip};
+                    let kind = if archive(url) {
+                        Zip
+                    } else if remote {
+                        transport::remote_kind(url)
+                    } else {
+                        Media
+                    };
+                    if kind != Zip && (!remote || kind == Adaptive) {
+                        let _ = send(serde_json::json!({"url":url,"name":url,"direct":remote}));
+                        continue;
+                    }
+                    if remote && kind != Zip {
+                        match transport::progressive_ram(url.clone()) {
+                            Ok(stream) => {
+                                let notice = serde_json::json!({"url":stream.url,"name":url});
+                                {
+                                    let mut active = active.lock().unwrap();
+                                    if cancel.load(Ordering::Acquire) { break; }
+                                    active.push(stream);
+                                }
+                                let _ = send(notice);
+                            }
+                            Err(e) => {
+                                let _ = send(serde_json::json!({"error":e}));
                             }
                         }
-                        Err(e) => {
+                        continue;
+                    }
+                    let published = std::cell::RefCell::new(ArchiveEntries::default());
+                    let revoked = std::cell::Cell::new(false);
+                    let extract_root = root.join(sequence.to_string());
+                    let announce = |name: &str, path: &std::path::Path| {
+                        published.borrow_mut().publish(name, path, &tx, &cancel)
+                    };
+                    const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+                    let opened = if remote && initial && i == 0 {
+                        // Only the archive that can start immediately may throttle
+                        // extraction on active playback. Later queued URLs stay CRC-first.
+                        transport::extract_remote_with_preview(
+                            url,
+                            &extract_root,
+                            &cancel,
+                            ARCHIVE_BYTES,
+                            directory.clone(),
+                            announce,
+                            |event| {
+                                use transport::ZipPreviewEvent::*;
+                                match event {
+                                    Started { name, stream } => {
+                                        published.borrow_mut().publish_identity(
+                                            name,
+                                            std::path::Path::new(&stream.url),
+                                            &tx,
+                                            &cancel,
+                                            Some(epoch),
+                                        )?;
+                                        let mut streams = active.lock().unwrap();
+                                        if cancel.load(Ordering::Acquire) {
+                                            return Err("Archive was superseded".into());
+                                        }
+                                        streams.push(stream);
+                                        Ok(())
+                                    }
+                                    Verified { url, .. } => {
+                                        send(serde_json::json!({"zip-verified":url,"epoch":epoch}))
+                                    }
+                                    Revoked { url } => {
+                                        active.lock().unwrap().retain(|stream| stream.url != url);
+                                        revoked.set(true);
+                                        send(serde_json::json!({"zip-revoked":url,"epoch":epoch}))
+                                    }
+                                }
+                            },
+                        )
+                    } else if remote {
+                        transport::extract_remote_streaming(
+                            url,
+                            &extract_root,
+                            &cancel,
+                            ARCHIVE_BYTES,
+                            announce,
+                        )
+                    } else {
+                        transport::extract_local_streaming(
+                            std::path::Path::new(url),
+                            &extract_root,
+                            0,
+                            &cancel,
+                            ARCHIVE_BYTES,
+                            announce,
+                        )
+                    };
+                    if let Err(e) = opened {
+                        if !cancel.load(Ordering::Acquire) && !revoked.get() {
                             let _ = send(serde_json::json!({"error":e}));
                         }
                     }
-                    continue;
                 }
-                let published = std::cell::RefCell::new(ArchiveEntries::default());
-                let revoked = std::cell::Cell::new(false);
-                let extract_root = root.join(i.to_string());
-                let announce = |name: &str, path: &std::path::Path| {
-                    published.borrow_mut().publish(name, path, &tx, &cancel)
-                };
-                const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-                let opened = if remote && i == 0 {
-                    // Only the archive that can start immediately may throttle
-                    // extraction on active playback. Later queued URLs stay CRC-first.
-                    transport::extract_remote_with_preview(
-                        url,
-                        &extract_root,
-                        &cancel,
-                        ARCHIVE_BYTES,
-                        directory.clone(),
-                        announce,
-                        |event| {
-                            use transport::ZipPreviewEvent::*;
-                            match event {
-                                Started { name, stream } => {
-                                    published.borrow_mut().publish_identity(
-                                        name,
-                                        std::path::Path::new(&stream.url),
-                                        &tx,
-                                        &cancel,
-                                        Some(epoch),
-                                    )?;
-                                    let mut streams = active.lock().unwrap();
-                                    if cancel.load(Ordering::Acquire) {
-                                        return Err("Archive was superseded".into());
-                                    }
-                                    streams.push(stream);
-                                    Ok(())
-                                }
-                                Verified { url, .. } => {
-                                    send(serde_json::json!({"zip-verified":url,"epoch":epoch}))
-                                }
-                                Revoked { url } => {
-                                    active.lock().unwrap().retain(|stream| stream.url != url);
-                                    revoked.set(true);
-                                    send(serde_json::json!({"zip-revoked":url,"epoch":epoch}))
-                                }
-                            }
-                        },
-                    )
-                } else if remote {
-                    transport::extract_remote_streaming(
-                        url,
-                        &extract_root,
-                        &cancel,
-                        ARCHIVE_BYTES,
-                        announce,
-                    )
-                } else {
-                    transport::extract_local_streaming(
-                        std::path::Path::new(url),
-                        &extract_root,
-                        0,
-                        &cancel,
-                        ARCHIVE_BYTES,
-                        announce,
-                    )
-                };
-                if let Err(e) = opened {
-                    if !cancel.load(Ordering::Acquire) && !revoked.get() {
-                        let _ = send(serde_json::json!({"error":e}));
-                    }
-                }
+                if cancel.load(Ordering::Acquire) { break; }
             }
         });
+        // The receiver is live until this adapter is retired. Subsequent
+        // Add URLs commands share exactly this producer and resource lease.
+        let _ = requests.send((urls, replace));
         p.adapter = Some(Adapter {
             epoch,
             rx,
+            requests,
             _temp: temp,
             streams,
             cancelled,
         });
-        p.status = "Opening media...".into();
+        if replace { p.status = "Opening media...".into(); }
         return;
     }
 }

@@ -46,7 +46,7 @@ struct NativeSubtitleInfo { uint64_t id; unsigned width,height; float x,y,w,h; c
 int my_video_subtitle(void*,NativeSubtitleInfo*);
 int my_cmd(void*,const char*,const char*,const char*);
 char* my_prop(void*,const char*); void my_free(char*);
-void my_open(void*,const char*,bool); char* my_poll(void*); void my_loaded(void*);
+void my_open(void*,const char*,bool); int my_enqueue(void*,const char*,bool); char* my_poll(void*); void my_loaded(void*);
 char* my_sub_search(const char*,const char*,const char*,const char*,const char*,const char*,bool,uint32_t);
 int my_sub_attach(void*,const char*,uint64_t);
 char* my_sub_download(const char*); char* my_sub_configure(const char*,const char*,const char*);
@@ -1138,8 +1138,21 @@ class Window:public QMainWindow{
   if(!video){video=new Video(p,videoHost);video->setAmbient(ambient);video->setMouseTracking(true);video->installEventFilter(this);videoHost->layout()->addWidget(video);}
   video->setNoVideo(false);video->clearVideo();video->show();reveal();positionBar();bar->raise();video->setFocus();
  }
+ void enqueue(const QString& s,bool forward=false){
+  if(s.trimmed().isEmpty())return;
+  const bool headless=qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST");
+  if(!headless&&!video)my_video_expect(p,videoHost->isVisible());
+  if(my_enqueue(p,s.toUtf8().constData(),forward)!=0)return;
+  explicitStopRequested=false;
+  // Never clear, remap, reset a seek, or recreate the current renderer.
+  // An idle player still needs its first video surface.
+  if(!headless&&!video){
+   video=new Video(p,videoHost);video->setAmbient(ambient);video->setMouseTracking(true);video->installEventFilter(this);videoHost->layout()->addWidget(video);video->show();positionBar();bar->raise();
+  }
+  if(video)video->setFocus();reveal();
+ }
  void paste(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Open URLs"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();open(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,QCursor::pos());text->setFocus();
+  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto text=new QPlainTextEdit(QApplication::clipboard()->text());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,QCursor::pos());text->setFocus();
  }
  void refreshQueue(){
   if(!queueList)return;
@@ -1312,7 +1325,7 @@ public:
   auto meta=new QHBoxLayout;titleLabel=new QLabel("Ready to play");titleLabel->setObjectName("mediaTitle");titleLabel->setMinimumWidth(0);titleLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);meta->addWidget(titleLabel,1);status=new QLabel;status->setObjectName("status");meta->addWidget(status);controls->addLayout(meta);
   seek=new Timeline;controls->addWidget(seek);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};auto row=new QHBoxLayout;row->setSpacing(4);controls->addLayout(row);
   auto button=[&](QString icon,QString tip,std::function<void()> f){auto b=new IconButton(icon,tip);row->addWidget(b);connect(b,&QAbstractButton::clicked,this,f);return b;};
-  button("open","Open files",[this]{files();});button("link","Open URLs (Ctrl+V)",[this]{paste();});button("prev","Previous",[this]{cmd("playlist-prev","force");});play=button("play","Play / pause (Space)",[this]{togglePause();});button("next","Next",[this]{cmd("playlist-next","force");});time=new QLabel("0:00 / 0:00");time->setObjectName("time");row->addWidget(time);row->addStretch();
+  button("open","Open files",[this]{files();});button("link","Add URLs to queue (Ctrl+V)",[this]{paste();});button("prev","Previous",[this]{cmd("playlist-prev","force");});play=button("play","Play / pause (Space)",[this]{togglePause();});button("next","Next",[this]{cmd("playlist-next","force");});time=new QLabel("0:00 / 0:00");time->setObjectName("time");row->addWidget(time);row->addStretch();
   mute=button("volume","Mute / unmute (M)",[this]{toggleMute();});volume=new QSlider(Qt::Horizontal);volume->setRange(0,200);volume->setValue(100);volume->setToolTip("Volume: 100%");volume->installEventFilter(this);bar->installEventFilter(this);volume->setFixedWidth(78);volume->setFocusPolicy(Qt::NoFocus);row->addWidget(volume);
   queueButton=button("queue","Queue",[this]{queue();});button("sub","Subtitles",[this]{showMenuPanel(subtitleMenu(),QCursor::pos());});tuneButton=button("tune","Video adjustments",[this]{adjustments();});fullButton=button("full","Fullscreen (F)",[this]{fullscreen();});auto more=button("more","More options",[this]{contextMenu(QCursor::pos());});Q_UNUSED(more);
   effectTimer.setSingleShot(true);effectTimer.setInterval(16);connect(&effectTimer,&QTimer::timeout,this,[this]{auto batch=std::exchange(pendingEffects,{});for(auto i=batch.begin();i!=batch.end();++i)cmd("set",i.key().constData(),QString::number(i.value()));});setCentralWidget(root);bar->show();QTimer::singleShot(0,this,[this]{positionBar();});videoHost->setMouseTracking(true);hideTimer.setSingleShot(true);connect(&hideTimer,&QTimer::timeout,this,[this]{autoHide();});
@@ -1347,6 +1360,7 @@ public:
   }
   timer.start(50);videoHost->setFocus();
   if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="open"){initial({b});return;}if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
+   mediaBus->enqueue=[this](const QStringList& urls){enqueue(urls.join("\n"));};
    mediaBus->diagnostics=[this]{QVariantMap out;
     for(auto k:{"time-pos","speed","pause","hwdec-current","video-fps","decoded-video-frames","gpu-decoded-video-frames","dequeued-video-frames","dropped-video-frames","late-video-frames","fifo-overwrite-video-frames","video-read-max-us","video-read-total-us","played-audio-frames","cache-retained-ahead-bytes","rebuffer-events","rebuffer-wall-ms","playback-eof","seek-count","seek-ticket","seek-pending","seek-target","seek-outcome","cache-retained-backward-bytes","cache-strong-validator","cache-range-verified","cache-source-length-bytes"})out.insert(QString::fromLatin1(k),get(k));
     out.insert("last-seek-ms",lastSeekMs);out.insert("last-seek-outcome",lastSeekOutcome);out.insert("serial",qulonglong(loadedSerial));out.insert("unique-paints",qulonglong(video?video->presentedFrames():0));out.insert("unique-swaps",qulonglong(video?video->actualSwaps():0));out.insert("last-frame-pts",video?video->presentedPts():0.0);out.insert("max-unique-swap-gap-ms",video?video->maximumUniqueSwapGapMs():0.0);return out;
@@ -1354,7 +1368,13 @@ public:
  }
  ~Window()override{if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();}
  void dragEnterEvent(QDragEnterEvent* e)override{if(e->mimeData()->hasUrls()||e->mimeData()->hasText())e->acceptProposedAction();}
- void dropEvent(QDropEvent* e)override{QStringList s;for(auto u:e->mimeData()->urls())s<< (u.isLocalFile()?u.toLocalFile():u.toString());open(s.isEmpty()?e->mimeData()->text():s.join("\n"));e->acceptProposedAction();}
+ void dropEvent(QDropEvent* e)override{
+  QStringList s;for(auto u:e->mimeData()->urls())s<<(u.isLocalFile()?u.toLocalFile():u.toString());
+  const auto raw=s.isEmpty()?e->mimeData()->text():s.join("\n");
+  const auto lines=raw.split('\n',Qt::SkipEmptyParts);
+  const bool remote=!lines.isEmpty()&&std::all_of(lines.begin(),lines.end(),[](const QString& v){auto scheme=QUrl(v.trimmed()).scheme();return scheme=="http"||scheme=="https";});
+  if(remote)enqueue(raw);else open(raw);e->acceptProposedAction();
+ }
  void initial(const QStringList& s){QStringList paths;for(const auto& arg:s){QUrl url(arg);paths<< (url.isLocalFile()?url.toLocalFile():arg);}open(paths.join("\n"));}
  void testKey(int k){QKeyEvent press(QEvent::KeyPress,k,Qt::NoModifier);eventFilter(video?static_cast<QWidget*>(video):videoHost,&press);}
  void performanceSelftest(const QString& file,qint64 processStartedNs){
@@ -1708,7 +1728,38 @@ public:
    eventFilter(video,&move);finish(!bar->isHidden()&&hideTimer.isActive());
   });check->start(30);
  }
+ void queueSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
+  const auto url=qEnvironmentVariable("MYVID_QUEUE_TEST_URL");
+  if(url.isEmpty()){QCoreApplication::exit(86);return;}
+  changeVolume(5);open(file);
+  auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  auto child=new QProcess(this);
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,child,url,file,step=0,original=quint64{},initial=0.,surface=static_cast<Video*>(nullptr)]() mutable{
+   auto finish=[&](bool ok){fprintf(stderr,"QUEUE_SELFTEST %s step=%d\n",ok?"PASS":"FAIL",step);check->stop();QCoreApplication::exit(ok?0:87);};
+   if(elapsed->elapsed()>8500){finish(false);return;}
+   if(step==0){
+    if(!loadedSerial||!video||video->presentedFrames()<2||get("time-pos").toDouble()<.2||!mediaBus||!mediaBus->ownsQueue)return;
+    original=loadedSerial;initial=get("time-pos").toDouble();surface=video;
+    paste();
+    if(!inlinePopup){finish(false);return;}
+    auto* editor=inlinePopup->findChild<QPlainTextEdit*>();auto* buttons=inlinePopup->findChild<QDialogButtonBox*>();
+    if(!editor||!buttons){finish(false);return;}
+    editor->setPlainText(url);for(auto* button:buttons->buttons())if(buttons->buttonRole(button)==QDialogButtonBox::AcceptRole){button->click();break;}
+    step=1;return;
+   }
+   if(loadedSerial!=original||video!=surface||get("path")!=file||get("pause")=="yes"||!isVisible()){finish(false);return;}
+   if(step==1&&get("playlist-count")=="2"){
+    child->start(QCoreApplication::applicationFilePath(),{url});step=2;return;
+   }
+   if(step==2&&child->state()==QProcess::NotRunning&&get("playlist-count")=="3"){
+    int windows=0;for(auto* w:QApplication::topLevelWidgets())windows+=w->isVisible();
+    finish(child->exitStatus()==QProcess::NormalExit&&child->exitCode()==0&&windows==1&&get("time-pos").toDouble()>initial&&playlistSnapshot.size()==3&&playlistSnapshot[1].toObject()["title"]==url&&playlistSnapshot[2].toObject()["title"]==url);
+   }
+  });check->start(25);
+ }
  void selftest(const QString& file,qint64 processStartedNs){
+  if(qEnvironmentVariableIsSet("MYVID_QUEUE_TEST_URL")){queueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_CONTROL_TEST")){controlsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_TOOLTIP_TEST")){tooltipSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_IDLE_WAKE_TEST")){idleWakeSelftest(file);return;}
@@ -1785,6 +1836,20 @@ int main(int argc,char** argv){
   std::puts("myvid " MYVID_BUILD_VERSION);return 0;
  }
  qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
+ const auto arguments=app.arguments().mid(1);
+ if(!arguments.isEmpty()&&std::all_of(arguments.begin(),arguments.end(),[](const QString& v){auto scheme=QUrl(v).scheme();return scheme=="http"||scheme=="https";})){
+  auto bus=QDBusConnection::sessionBus();
+  auto* iface=bus.interface();
+  if(iface&&iface->isServiceRegistered("org.myvid.Queue").value()){
+   auto message=QDBusMessage::createMethodCall("org.myvid.Queue","/org/mpris/MediaPlayer2","org.myvid.Queue","Enqueue");
+   message<<arguments;
+   auto reply=bus.call(message,QDBus::Block,2000);
+   if(reply.type()==QDBusMessage::ReplyMessage)return 0;
+   if(reply.errorName()!="org.freedesktop.DBus.Error.ServiceUnknown"&&reply.errorName()!="org.freedesktop.DBus.Error.NameHasNoOwner"){
+    qWarning("Could not add URLs to running MyVid: %s",qPrintable(reply.errorMessage()));return 1;
+   }
+  }
+ }
 
 auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
 QWidget#transport{border-top:1px solid palette(mid)}

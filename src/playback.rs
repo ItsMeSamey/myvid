@@ -1281,6 +1281,10 @@ impl Playback {
         });
         if self.list.len() == 1 {
             self.load_index(0);
+        } else if append && self.ended && self.index + 1 == self.list.len() - 1 {
+            // The previous last item may have ended before a newly queued
+            // network source finished probing. Continue once it is available.
+            self.load_index(self.index + 1);
         }
     }
     pub(crate) fn source_current(&self) -> bool {

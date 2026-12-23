@@ -1,6 +1,6 @@
 // Production player entry-point tests. Run with tests/controller.sh; the
 // harness supplies an isolated, muted Pulse sink and no desktop compositor.
-use super::{my_cmd, my_drop, my_free, my_new, my_open, my_snapshot};
+use super::{my_cmd, my_drop, my_free, my_new, my_open, my_enqueue, my_snapshot};
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -104,6 +104,9 @@ impl Player {
     }
     fn open(&self, path: &str) {
         my_open(self.0, CString::new(path).unwrap().as_ptr(), false);
+    }
+    fn enqueue(&self,path:&str){
+        assert_eq!(my_enqueue(self.0,CString::new(path).unwrap().as_ptr(),false),0);
     }
     fn command(&self, action: &str, argument: &str, value: &str) {
         let [a, b, c] = [action, argument, value].map(|s| CString::new(s).unwrap());
@@ -299,6 +302,51 @@ fn playlist_navigation_and_eof_use_live_counters() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn enqueue_preserves_playing_source_and_order_across_adapter_batches(){
+    secure_test_audio();
+    let fixtures=Fixtures::new();
+    let a=fixtures.clip("queue-first.mp4","160x90");
+    let b=fixtures.clip("queue-second.mp4","192x108");
+    let c=fixtures.clip("queue-third.mp4","128x72");
+    let origin=SeekRangeHttp::new(std::fs::read(a).unwrap(),usize::MAX);
+    let next=SeekRangeHttp::new(std::fs::read(b).unwrap(),usize::MAX);
+    let player=Player::new();
+    player.open(&origin.url);
+    let first=player.wait("network playback",|s|count(s,"decoded-video-frames")>2&&prop(s,"cache-kind")=="ram");
+    player.command("set","pause","yes");
+    let paused=player.wait("paused active",|s|prop(s,"pause")=="yes");
+    let path=prop(&paused,"path").to_owned();
+    let pos=prop(&paused,"time-pos").parse::<f64>().unwrap();
+    player.enqueue(&next.url);
+    player.enqueue(c.to_str().unwrap());
+    let list=player.wait("both appended entries",|s|count(s,"playlist-count")==3);
+    assert_eq!(serial(&list),serial(&first));
+    assert_eq!(prop(&list,"path"),path);
+    assert_eq!(prop(&list,"pause"),"yes");
+    assert_eq!(prop(&list,"playlist-pos"),"0");
+    assert!((prop(&list,"time-pos").parse::<f64>().unwrap()-pos).abs()<0.01);
+    assert_eq!(prop(&list,"cache-kind"),"ram");
+    assert_eq!(list["playlist"][0]["title"],origin.url);
+    assert_eq!(list["playlist"][1]["title"],next.url);
+    assert_eq!(list["playlist"][2]["title"],c.to_str().unwrap());
+    player.command("set","pause","no");
+    let next_item=player.wait("automatic next URL at EOF",|s|prop(s,"playlist-pos")=="1"&&count(s,"decoded-video-frames")>0);
+    assert_eq!(serial(&next_item),serial(&first)+1);
+    let last=player.wait("automatic local item at EOF",|s|prop(s,"path")==c.to_str().unwrap());
+    assert_eq!(serial(&last),serial(&first)+2);
+    player.wait("last item at EOF",|s|prop(s,"playback-eof")=="yes");
+    player.enqueue(&next.url);
+    let replay=player.wait("new queue entry after EOF",|s|prop(s,"playlist-pos")=="3"&&count(s,"decoded-video-frames")>0);
+    assert_eq!(serial(&replay),serial(&last)+1);
+    player.command("stop","","");
+    player.wait("stopped",|s|prop(s,"idle-active")=="yes");
+    player.enqueue(c.to_str().unwrap());
+    let reopened=player.wait("idle add starts fresh",|s|prop(s,"path")==c.to_str().unwrap()&&prop(s,"idle-active")=="no");
+    assert_eq!(prop(&reopened,"playlist-count"),"1");
 }
 
 #[test]

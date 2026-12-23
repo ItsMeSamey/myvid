@@ -10,12 +10,14 @@ public:
  std::function<QVariantMap()> diagnostics;
  QDBusConnection bus=QDBusConnection::sessionBus();
  QString service="org.mpris.MediaPlayer2.myvid.instance"+QString::number(QCoreApplication::applicationPid());
+ bool ownsQueue=false;
+ std::function<void(const QStringList&)> enqueue;
  QVariantMap previous;
  std::array<QString,9> publishedInputs;bool published=false;
  MediaBus(Read r,Command c,std::function<void()> a,std::function<void()> q,QObject* parent):QDBusVirtualObject(parent),read(r),command(c),raise(a),quit(q){
-  bus.registerVirtualObject("/org/mpris/MediaPlayer2",this);bus.registerService(service);
+  bus.registerVirtualObject("/org/mpris/MediaPlayer2",this);bus.registerService(service);ownsQueue=bus.registerService("org.myvid.Queue");
  }
- ~MediaBus(){bus.unregisterService(service);bus.unregisterObject("/org/mpris/MediaPlayer2");}
+ ~MediaBus(){if(ownsQueue)bus.unregisterService("org.myvid.Queue");bus.unregisterService(service);bus.unregisterObject("/org/mpris/MediaPlayer2");}
  QString introspect(const QString&)const override{return QStringLiteral(R"(
  <interface name="org.mpris.MediaPlayer2">
  <method name="Raise"/><method name="Quit"/>
@@ -29,6 +31,7 @@ public:
  <property name="Rate" type="d" access="readwrite"/><property name="Volume" type="d" access="readwrite"/><property name="MinimumRate" type="d" access="read"/><property name="MaximumRate" type="d" access="read"/>
  <property name="CanControl" type="b" access="read"/><property name="CanPlay" type="b" access="read"/><property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/><property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/>
  </interface>
+ <interface name="org.myvid.Queue"><method name="Enqueue"><arg name="urls" type="as" direction="in"/></method></interface>
  <interface name="org.myvid.Diagnostics"><method name="GetPlaybackStats"><arg name="stats" type="a{sv}" direction="out"/></method></interface>)");}
  QVariantMap values(QString iface)const{
   if(iface=="org.mpris.MediaPlayer2")return {{"Identity","MyVid"},{"DesktopEntry","myvid"},{"CanRaise",true},{"CanQuit",true},{"HasTrackList",false},{"SupportedUriSchemes",QStringList{"file","http","https"}},{"SupportedMimeTypes",QStringList{"video/mp4","video/x-matroska","audio/mpeg"}}};
@@ -48,6 +51,7 @@ public:
   auto now=values("org.mpris.MediaPlayer2.Player");now.remove("Position");QVariantMap changed;for(auto i=now.begin();i!=now.end();++i)if(previous.value(i.key())!=i.value())changed.insert(i.key(),i.value());if(changed.isEmpty())return;previous=now;auto signal=QDBusMessage::createSignal("/org/mpris/MediaPlayer2","org.freedesktop.DBus.Properties","PropertiesChanged");signal<<QString("org.mpris.MediaPlayer2.Player")<<changed<<QStringList{};bus.send(signal);}
  bool handleMessage(const QDBusMessage& m,const QDBusConnection& c)override{
   auto a=m.arguments();auto method=m.member();auto iface=m.interface();
+  if(iface=="org.myvid.Queue"&&method=="Enqueue"&&a.size()==1&&enqueue){enqueue(qdbus_cast<QStringList>(a[0]));c.send(m.createReply());return true;}
   if(iface=="org.myvid.Diagnostics"&&method=="GetPlaybackStats"&&a.isEmpty()&&diagnostics){c.send(m.createReply(QVariant::fromValue(diagnostics())));return true;}
   if(iface=="org.freedesktop.DBus.Properties"){
    if(method=="GetAll"&&a.size()==1){c.send(m.createReply(QVariant::fromValue(values(a[0].toString()))));return true;}
