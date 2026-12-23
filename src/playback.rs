@@ -40,6 +40,9 @@ impl FrameQueue {
     pub fn is_some(&self) -> bool {
         !self.due.is_empty()
     }
+    pub(crate) fn has_epoch(&self,epoch:u64)->bool{
+        self.due.iter().any(|frame|frame.epoch==epoch)
+    }
     /// Withdrawn surfaces retain only the latest due native frame, with
     /// no visible drop/overwrite receipt and no display-fd wake. A still
     /// returned by the renderer competes by epoch/PTS with the queue.

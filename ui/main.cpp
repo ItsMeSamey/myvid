@@ -34,7 +34,7 @@
 #endif
 extern "C" {
 void* my_new(); void my_drop(void*);
-void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t); void my_video_suspend(void*);
+void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*);
 uint64_t my_seek(void*,const char*,const char*);
 int my_display_fd(void*); void my_display_drain(void*);
 int my_idle_ui_fd(void*); void my_idle_ui_drain(void*);
@@ -310,11 +310,19 @@ public:
   if(nextSubtitle.id!=subtitleId)uploadSubtitle(gl,nextSubtitle);
   return advanced;
  }
- void suspendVisual(QOpenGLExtraFunctions* gl){
-  if(renderer){my_video_release_textures(renderer);my_video_suspend(renderer);}
-  if(planes[0])gl->glDeleteTextures(3,planes);
-  planes[0]=planes[1]=planes[2]=0;
-  clearSubtitle(gl,true);clearEffects();haveFrame=false;resetHistory=true;
+ bool suspendVisual(QOpenGLExtraFunctions* gl){
+  const bool parked=renderer&&my_video_suspend(renderer);
+  // A completed synchronous upload discards its decoder-frame pin.
+  // Until another native frame exists the current texture may be the
+  // only exact still. Retain it, never clone its data or force a seek.
+  const bool keep=haveFrame&&renderer&&!parked&&my_video_surface_current(renderer,info.epoch);
+  if(renderer&&(!keep||!info.dma_buf))my_video_release_textures(renderer);
+  if(!keep){
+   if(planes[0])gl->glDeleteTextures(3,planes);
+   planes[0]=planes[1]=planes[2]=0;haveFrame=false;
+  }
+  clearSubtitle(gl,true);clearEffects();resetHistory=true;
+  return keep;
  }
  void reclaimIdle(QOpenGLExtraFunctions* gl){
   if(renderer){my_video_release_textures(renderer);my_video_reclaim_idle(renderer);}
@@ -595,7 +603,8 @@ class Video:public QOpenGLWidget{
  QTimer videoTick,idleReclaim,importRetry; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
  QElapsedTimer seekFrameDeadline;
  bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
- bool surfaceExposed=true,demandVisible=false,hiddenReleasePending=false,restoringHidden=false;
+ bool surfaceExposed=true,demandVisible=false,hiddenReleasePending=false,hiddenStillRetained=false,restoringHidden=false;
+ uint64_t lostStillEpoch=0;double lostStillPts=0;
  unsigned hiddenReclaims=0;
  int idleAttempts=0; unsigned idleReclaims=0;
  double pendingSwapPts=0,lastSwapPts=0;
@@ -653,7 +662,7 @@ class Video:public QOpenGLWidget{
   if(!context()||!renderer.renderer){hiddenReleasePending=false;return;}
   makeCurrent();
   if(QOpenGLContext::currentContext()!=context()){hiddenReleasePending=true;return;}
-  dropStackGl(context()->extraFunctions());renderer.suspendVisual(context()->extraFunctions());
+  dropStackGl(context()->extraFunctions());hiddenStillRetained=renderer.suspendVisual(context()->extraFunctions());
   stackFailed=false;hiddenReleasePending=false;restoringHidden=true;++hiddenReclaims;
   doneCurrent();
  }
@@ -666,6 +675,7 @@ class Video:public QOpenGLWidget{
    releaseHiddenVisual();
   }else{
    if(hiddenReleasePending)releaseHiddenVisual();
+   hiddenStillRetained=false;
    my_video_expect(player,true);
    if(displayEvents){my_display_drain(player);displayEvents->setEnabled(true);}
    requestPaint();refreshWatchdog();
@@ -674,6 +684,14 @@ class Video:public QOpenGLWidget{
  void releaseGl(){
   videoTick.stop();importRetry.stop();
   if(!context()||(!renderer.renderer&&!presentation))return;
+  // A genuinely lost GL context is different from choosing to reclaim a
+  // live texture. If no replacement exists, remember the media point for
+  // a guarded exact recovery when a new context can present it.
+  if(!retired&&!demandVisible&&renderer.haveFrame&&renderer.renderer&&
+     my_video_surface_current(renderer.renderer,renderer.info.epoch)&&!my_video_parked_frame(renderer.renderer)){
+   lostStillEpoch=renderer.info.epoch;lostStillPts=renderer.info.pts;
+  }
+  hiddenStillRetained=false;
   makeCurrent();dropStackGl(context()->extraFunctions());stackFailed=false;renderer.cleanup(context()->extraFunctions());
   presentationVao.destroy();adjustedPresentation.reset();presentation.reset();
   presentationNeutral=false;adjustedAttempted=false;adjustmentsDirty=true;doneCurrent();
@@ -744,6 +762,26 @@ public:
  unsigned hiddenVisualReclaims()const{return hiddenReclaims;}
  bool hasVisualPlanes()const{return renderer.haveFrame||renderer.planes[0]||renderer.planes[1]||renderer.planes[2]||renderer.subtitleTexture||renderer.history||renderer.prefilter||renderer.phaseGrid||stackOutput||stackScratch||stackTexture||std::any_of(stackCrops.begin(),stackCrops.end(),[](const auto& c){return !c.image.isNull();});}
  bool hiddenReleaseDeferred()const{return hiddenReleasePending;}
+ bool hiddenAuthoritativeStill()const{return hiddenStillRetained&&renderer.haveFrame;}
+ bool hasHiddenRecreatableStorage()const{return renderer.subtitleTexture||renderer.history||renderer.prefilter||renderer.phaseGrid||stackOutput||stackScratch||stackTexture||std::any_of(stackCrops.begin(),stackCrops.end(),[](const auto& c){return !c.image.isNull();});}
+ void retireHiddenStillIfReady(){
+  if(demandVisible||!hiddenStillRetained||!renderer.renderer)return;
+  if(!my_video_surface_current(renderer.renderer,renderer.info.epoch)||my_video_parked_frame(renderer.renderer))releaseHiddenVisual();
+ }
+ // Test-only deliberate loss of the sole retained texture, equivalent to
+ // what aboutToBeDestroyed records for an actual hidden context loss.
+ bool testDropAuthoritativeStill(){
+  if(canDemand()||!hiddenStillRetained||!renderer.haveFrame||!context())return false;
+  makeCurrent();if(QOpenGLContext::currentContext()!=context())return false;
+  lostStillEpoch=renderer.info.epoch;lostStillPts=renderer.info.pts;
+  dropStackGl(context()->extraFunctions());renderer.reclaimIdle(context()->extraFunctions());
+  hiddenStillRetained=false;doneCurrent();return true;
+ }
+ bool takeLostStill(double& pts){
+  if(!lostStillEpoch||!renderer.renderer||!canDemand())return false;
+  if(renderer.haveFrame||!my_video_surface_current(renderer.renderer,lostStillEpoch)||my_video_parked_frame(renderer.renderer)){lostStillEpoch=0;return false;}
+  pts=lostStillPts;lostStillEpoch=0;return std::isfinite(pts)&&pts>=0;
+ }
  void setNoVideo(bool value){
   if(value==noVideo)return;
   noVideo=value;idleAttempts=0;
@@ -819,7 +857,7 @@ public:
   if(!canDemand())return;
   MeasureStage measure(profile?&paintCost:nullptr);
   auto gl=context()->extraFunctions();
-  if(hiddenReleasePending){dropStackGl(gl);renderer.suspendVisual(gl);hiddenReleasePending=false;restoringHidden=true;++hiddenReclaims;}
+  if(hiddenReleasePending){dropStackGl(gl);renderer.suspendVisual(gl);hiddenReleasePending=false;hiddenStillRetained=false;restoringHidden=true;++hiddenReclaims;}
   bool advanced=presentation&&renderer.updateTextures(gl,profile);
   if(renderer.importBusy){
    if(!importRetry.isActive())importRetry.start(2);
@@ -829,6 +867,7 @@ public:
   if(advanced&&!my_video_surface_current(renderer.renderer,renderer.info.epoch)){
    renderer.haveFrame=false;renderer.resetHistory=true;advanced=false;
   }
+  if(advanced)lostStillEpoch=0;
   if(advanced&&restoringHidden){
    restoringHidden=false;
    // Re-uploading the same exact retained still restores pixels, not a
@@ -2033,7 +2072,11 @@ class Window:public QMainWindow{
    video->setNoVideo((seekView().explicitStop&&get("idle-active")=="yes")||
        (!get("path").isEmpty()&&get("vid")=="no"&&get("video-params/w").toInt()==0));
   }
-  if(!visualExposed){finishTick();return;}
+  if(!visualExposed){if(video)video->retireHiddenStillIfReady();finishTick();return;}
+  if(video&&!seekView().requestedTicket&&get("seek-pending")!="yes"&&(get("pause")=="yes"||get("playback-eof")=="yes")){
+   double pts=0;
+   if(video->takeLostStill(pts))cmd("seek",QString::number(pts,'f',9),"absolute+exact");
+  }
   syncControlVisibility();updateLiveSubtitle();
   const auto title=get("media-title");
   if(captionSource!=title){captionSource=title;setWindowTitle(title.isEmpty()?QStringLiteral("myvid"):title+QStringLiteral(" / myvid"));}
@@ -2920,10 +2963,11 @@ public:
      qEnvironmentVariable("PULSE_SINK")!="myvid_null"){QCoreApplication::exit(94);return;}
   const bool external=qEnvironmentVariableIsSet("MYVID_EXPOSURE_EXTERNAL");
   const bool unfocus=qEnvironmentVariableIsSet("MYVID_EXPOSURE_UNFOCUSED");
+  const bool loss=qEnvironmentVariableIsSet("MYVID_EXPOSURE_LOSS_TEST");
   const auto only=qEnvironmentVariable("MYVID_EXPOSURE_VIDEO_ONLY");
   auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
   open(file);
-  connect(check,&QTimer::timeout,this,[this,check,elapsed,external,unfocus,only,focusChecked=false,step=0,started=qint64(0),frames=uint64_t(0),swaps=uint64_t(0),history=uint64_t(0),pcm=uint64_t(0),drops=uint64_t(0),seekCount=uint64_t(0),epoch=uint64_t(0),reclaims=0u,pos=0.,target=0.,still=QImage()]()mutable{
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,external,unfocus,loss,only,focusChecked=false,step=0,started=qint64(0),frames=uint64_t(0),swaps=uint64_t(0),history=uint64_t(0),pcm=uint64_t(0),drops=uint64_t(0),seekCount=uint64_t(0),epoch=uint64_t(0),reclaims=0u,pos=0.,target=0.,still=QImage()]()mutable{
    const auto now=elapsed->elapsed();
    auto fail=[&](const char* why){fprintf(stderr,"EXPOSURE_SELFTEST FAIL step=%d %s\n",step,why);check->stop();QCoreApplication::exit(95);};
    auto marker=[&](const char* action){fprintf(stderr,"EXPOSURE_READY %s step=%d\n",action,step);fflush(stderr);};
@@ -2942,7 +2986,7 @@ public:
    }
    if(step==1){
     if(visualExposed||video->presentationDemand())return;
-    if((external||!video->hiddenReleaseDeferred())&&(video->hasVisualPlanes()||video->hiddenVisualReclaims()<=reclaims)){fail("app-owned visual resources retained");return;}
+    if((external||!video->hiddenReleaseDeferred())&&(video->hasHiddenRecreatableStorage()||video->hiddenVisualReclaims()<=reclaims||(video->hasVisualPlanes()&&!video->hiddenAuthoritativeStill()))){fail("app-owned visual resources retained");return;}
     if(timer.interval()!=250){fail("hidden UI cadence");return;}
     frames=video->presentedFrames();swaps=video->actualSwaps();history=video->effectHistoryUpdates();
     pos=get("time-pos").toDouble();pcm=get("played-audio-frames").toULongLong();drops=get("dropped-video-frames").toULongLong();
@@ -2979,7 +3023,7 @@ public:
    }
    if(step==6){
     if(visualExposed)return;
-    if((external||!video->hiddenReleaseDeferred())&&(video->hasVisualPlanes()||video->hiddenVisualReclaims()<=reclaims)){fail("paused visuals retained");return;}
+    if((external||!video->hiddenReleaseDeferred())&&(video->hasHiddenRecreatableStorage()||video->hiddenVisualReclaims()<=reclaims||(video->hasVisualPlanes()&&!video->hiddenAuthoritativeStill()))){fail("paused recreatable visuals retained");return;}
     step=7;marker("show");if(!external)show();started=now;return;
    }
    if(step==7){
@@ -2997,7 +3041,30 @@ public:
      fprintf(stderr,"EXPOSURE_SELFTEST PASS hidden reclaims=%u paused changed=%d frame=%llu\n",video->hiddenVisualReclaims(),changed,static_cast<unsigned long long>(frames));
      check->stop();QCoreApplication::exit(0);return;
     }
-    fprintf(stderr,"EXPOSURE paused exact changed=%d; testing hidden EOF\n",changed);
+    fprintf(stderr,"EXPOSURE paused exact changed=%d\n",changed);
+    if(loss){
+     step=17;marker("hide");if(!external)hide();started=now;return;
+    }
+    cmd("set","pause","no");step=14;marker("hide");if(!external)hide();started=now;return;
+   }
+   if(step==17){
+    if(now-started>3000){fail("hidden loss setup");return;}
+    if(visualExposed)return;
+    if(!video->testDropAuthoritativeStill()||video->hasVisualPlanes()){fail("simulated loss did not remove sole still");return;}
+    step=18;marker("show");if(!external)show();started=now;return;
+   }
+   if(step==18){
+    if(now-started>5000){fail("lost context exact recovery timeout");return;}
+    if(!visualExposed||!video->hasVisualPlanes()||seekView().requestedTicket||video->presentedEpoch()==epoch)return;
+    if(get("pause")!="yes"||get("seek-count").toULongLong()!=seekCount+1){fail("lost context recovery altered pause/seek count");return;}
+    const auto recovered=video->grabFramebuffer();if(recovered.size()!=still.size()){fail("lost context framebuffer size");return;}
+    int changed=0;for(int y=2;y<8;++y)for(int x=2;x<8;++x){
+     const int px=still.width()*x/10,py=still.height()*y/10;
+     const auto a=still.pixelColor(px,py),b=recovered.pixelColor(px,py);
+     if(qMax(qAbs(a.red()-b.red()),qMax(qAbs(a.green()-b.green()),qAbs(a.blue()-b.blue())))>2)++changed;
+    }
+    if(changed>1){fail("lost context exact pixels");return;}
+    fprintf(stderr,"EXPOSURE deliberate sole-still loss recovered exactly changed=%d\n",changed);
     cmd("set","pause","no");step=14;marker("hide");if(!external)hide();started=now;return;
    }
    if(step==14){
@@ -3041,7 +3108,7 @@ public:
    if(step==12){
     if(now-started>5000){fail("video-only hidden seek timeout");return;}
     if(get("seek-outcome")!="presented"||seekView().requestedTicket||get("video-hidden-hold")!="yes")return;
-    if(qAbs(get("time-pos").toDouble()-2.25)>.05||get("pause")!="no"){fail("video-only hidden exact position");return;}
+    if(qAbs(get("time-pos").toDouble()-2.25)>.05||get("pause")!="no"||(!video->hiddenReleaseDeferred()&&video->hasVisualPlanes())){fail("video-only hidden exact position/resources");return;}
     swaps=video->actualSwaps();step=13;marker("show");if(!external)show();started=now;return;
    }
    if(step==13){

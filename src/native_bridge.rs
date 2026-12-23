@@ -804,25 +804,37 @@ pub unsafe extern "C" fn my_video_release_textures(renderer: *mut PlaybackRender
         r.context = std::ptr::null_mut();
     }
 }
-/// The GUI has stopped demand and released GL imports in the owning
-/// context. Return the exact current still to the shared one-frame parking
-/// slot (a newer due frame wins), then release only recreatable scratch.
-/// No hardware decoder flush, media seek, or native client BO release.
+/// The GUI stopped demand. Return a pending exact native frame to the
+/// shared one-frame parking slot; release recreatable CPU scratch and
+/// report whether that epoch has a replacement for the existing GL still.
+/// Ordinary successful uploads intentionally drop the AVFrame pin, so a
+/// paused picture can exist solely in its current GL planes.
 #[no_mangle]
-pub unsafe extern "C" fn my_video_suspend(renderer:*mut PlaybackRenderer){
-    if let Some(r)=renderer.as_mut(){
-        r.cpu_upload.take();
-        if let Ok(mut frames)=r.frames.lock(){
-            frames.park_latest(r.current.take(),r.present_revision.load(std::sync::atomic::Ordering::Acquire));
-        }
-        r.retry_transfer=r.current.is_some(); // poison fallback: keep exact owned frame
-        r.import_busy_at=None;
-        r.bitmap.take();
-        r.clear_transfer();
-        r.scale.take();
-        r.scale_color=None;
-        ffmpeg::ffi::av_frame_unref(r.rgba.as_mut_ptr());
-    }
+pub unsafe extern "C" fn my_video_suspend(renderer:*mut PlaybackRenderer)->bool{
+    let Some(r)=renderer.as_mut()else{return false;};
+    r.cpu_upload.take();
+    let epoch=r.present_revision.load(std::sync::atomic::Ordering::Acquire);
+    let parked=if let Ok(mut frames)=r.frames.lock(){
+        frames.park_latest(r.current.take(),epoch);
+        frames.has_epoch(epoch)
+    }else{false};
+    r.retry_transfer=r.current.is_some(); // poison fallback: keep exact owned frame
+    r.import_busy_at=None;
+    r.bitmap.take();
+    r.clear_transfer();
+    r.scale.take();
+    r.scale_color=None;
+    ffmpeg::ffi::av_frame_unref(r.rgba.as_mut_ptr());
+    parked||r.current.as_ref().is_some_and(|f|f.epoch==epoch)
+}
+/// Only a real native frame (not a changed subtitle bitmap) permits
+/// retiring the last authoritative GL picture on a hidden surface.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_parked_frame(renderer:*const PlaybackRenderer)->bool{
+    let Some(r)=renderer.as_ref()else{return false;};
+    let epoch=r.present_revision.load(std::sync::atomic::Ordering::Acquire);
+    r.current.as_ref().is_some_and(|f|f.epoch==epoch)
+        ||r.frames.try_lock().is_ok_and(|frames|frames.has_epoch(epoch))
 }
 /// The actor snapshot must still describe this exact source generation.
 #[no_mangle]

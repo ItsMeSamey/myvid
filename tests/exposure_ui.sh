@@ -8,7 +8,7 @@ mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/exposure.XXXXXX")
 echo "Exposure evidence: $tmp"
 export LIBGL_ALWAYS_SOFTWARE=1 MYVID_HWDEC=software CUDA_VISIBLE_DEVICES=-1 LIBVA_DRIVER_NAME=invalid
-export LP_NUM_THREADS=1 MYVID_WESTON_SHELL=desktop MYVID_EXPOSURE_TEST=1 MYVID_HW_MEMORY_PROFILE=1
+export LP_NUM_THREADS=1 MYVID_WESTON_SHELL=desktop MYVID_EXPOSURE_TEST=1 MYVID_EXPOSURE_LOSS_TEST=1 MYVID_HW_MEMORY_PROFILE=1
 export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=768x320:rate=24 \
  -f lavfi -i sine=frequency=440:sample_rate=48000 -t 24 -threads 1 -c:v libx264 \
