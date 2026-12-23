@@ -112,7 +112,8 @@ fn child(path: &str, enabled: bool) {
     // An explicitly selected external timeline must keep normal decoding.
     player.command("set", "pause", "yes");
     player.wait("paused for external track", |s| prop(s, "pause") == "yes");
-    let external = Path::new(path).with_file_name("external.wav");
+    let external = std::env::var_os("MYVID_NONREF_ORACLE_EXTERNAL")
+        .map(Into::into).unwrap_or_else(|| Path::new(path).with_file_name("external.wav"));
     player.command("audio-add", external.to_str().unwrap(), "select");
     let external_selected = player.wait("external audio selected", |s| {
         prop(s, "aid")
@@ -197,13 +198,14 @@ fn run_oracle(codec:&str) {
             .count()
             > 100
     );
-    let run = |enable| {
+    let run = |enable, source: &str| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", TEST, "--ignored", "--nocapture"])
             .env_remove("MYVID_HEADLESS_TEST")
             .env("MYVID_HWDEC", "software")
             .env("MYVID_HW_MEMORY_PROFILE", "1")
-            .env("MYVID_NONREF_ORACLE_FIXTURE", &clip)
+            .env("MYVID_NONREF_ORACLE_FIXTURE", source)
+            .env("MYVID_NONREF_ORACLE_EXTERNAL", &external)
             .env_remove("MYVID_TEST_AVC_NONREF_CPU");
         if enable {
             cmd.env("MYVID_TEST_AVC_NONREF_CPU", "1");
@@ -218,9 +220,20 @@ fn run_oracle(codec:&str) {
         let record = stdout.lines().find_map(|s| s.strip_prefix(RESULT)).unwrap();
         serde_json::from_str::<Value>(record).unwrap()
     };
-    let base = run(false);
-    let candidate = run(true);
+    let base = run(false, clip.to_str().unwrap());
+    let candidate = run(true, clip.to_str().unwrap());
     assert_eq!(base["exact"], candidate["exact"]);
     assert_eq!(base["motion"], candidate["motion"]);
     eprintln!("{codec}: identical visible YUV fingerprints and PTS at 10 exact seeks + 8 resumed frames; {} early packets submitted in NONREF",candidate["prefix"]);
+    // Use identical bytes through an ordinary validator-backed HTTP path.
+    // Each child has its own adapter/cache, and the origin stays stable.
+    let origin = SeekRangeHttp::new(std::fs::read(&clip).unwrap(), usize::MAX);
+    let remote_base = run(false, &origin.url);
+    let remote_candidate = run(true, &origin.url);
+    assert_eq!(base["exact"], remote_base["exact"]);
+    assert_eq!(base["motion"], remote_base["motion"]);
+    assert_eq!(remote_base["exact"], remote_candidate["exact"]);
+    assert_eq!(remote_base["motion"], remote_candidate["motion"]);
+    assert_eq!(origin.requests.load(Ordering::Acquire), 2, "each remote run needs just one GET");
+    eprintln!("{codec} remote: identical 10 exact + 8 resumed fingerprints; {} early packets, 1 GET/run", remote_candidate["prefix"]);
 }

@@ -494,6 +494,79 @@ mod tests {
     }
 
     #[test]
+    fn progressive_seek_requires_exact_live_verified_route() {
+        let route = progressive_ram("http://127.0.0.1:9/movie.mp4".into()).unwrap();
+        assert!(!verified_progressive_seek(&route.url));
+        let ep = &route.endpoint;
+        let entity = SeekEntity {
+            url: CString::new("http://127.0.0.1:9/movie.mp4").unwrap(),
+            validator: RangeValidator::Tag("\"v1\"".into()),
+            length: 123,
+        };
+        assert!(ep.seek_entity.set(entity).is_ok());
+        {
+            let mut state = ep.state.0.lock().unwrap();
+            state.admitted = true;
+            state.length = Some(123);
+            assert!(!verified_progressive_seek(&route.url), "must not block on state");
+        }
+        let verify = || {
+            let start = std::time::Instant::now();
+            while !verified_progressive_seek(&route.url) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(1));
+                std::thread::yield_now();
+            }
+        };
+        verify();
+        for path in [format!("{}?extra", route.url), format!("{}/more", route.url),
+            route.url.replacen("http:", "https:", 1),
+            route.url.replace("127.0.0.1", "127.0.0.2")] {
+            assert!(!verified_progressive_seek(&path));
+        }
+        {
+            let mut state = ep.state.0.lock().unwrap();
+            state.range_health = RangeHealth::Retrying;
+        }
+        assert!(!verified_progressive_seek(&route.url));
+        {
+            let mut state = ep.state.0.lock().unwrap();
+            state.range_health = RangeHealth::Failed;
+        }
+        assert!(!verified_progressive_seek(&route.url));
+        {
+            let mut state = ep.state.0.lock().unwrap();
+            state.range_health = RangeHealth::Ready;
+        }
+        verify();
+        ep.range_unsupported.store(true, Ordering::Release);
+        assert!(!verified_progressive_seek(&route.url));
+        ep.range_unsupported.store(false, Ordering::Release);
+        {
+            let mut state = ep.state.0.lock().unwrap();
+            state.identity_refused = true;
+        }
+        assert!(!verified_progressive_seek(&route.url));
+        let path = route.url.clone();
+        drop(route);
+        assert!(!verified_progressive_seek(&path));
+
+        for validator in [RangeValidator::Modified("Thu, 01 Jan 1970 00:00:00 GMT".into()),
+            RangeValidator::Tag("W/\"weak\"".into())] {
+            let other = progressive_ram("http://127.0.0.1:9/movie.mp4".into()).unwrap();
+            assert!(other.endpoint.seek_entity.set(SeekEntity {
+                url: CString::new("http://127.0.0.1:9/movie.mp4").unwrap(),
+                validator, length: 123,
+            }).is_ok());
+            {
+                let mut state = other.endpoint.state.0.lock().unwrap();
+                state.admitted = true;
+                state.length = Some(123);
+            }
+            assert!(!verified_progressive_seek(&other.url));
+        }
+    }
+
+    #[test]
     fn media_suffixes_avoid_probes_and_unknown_manifest_can_use_final_mime() {
         use std::{io::Read, net::TcpListener, time::Duration};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2732,9 +2805,34 @@ impl Drop for ReaderSlot<'_> {
     }
 }
 
+static HUB: OnceLock<Result<CacheHub, String>> = OnceLock::new();
+
+/// Only our registered, admitted, finite ETag-backed RAM representation.
+/// No locks are waited on, and looking up a route never starts the hub.
+pub(crate) fn verified_progressive_seek(path: &str) -> bool {
+    let Some(hub) = HUB.get().and_then(|h| h.as_ref().ok()) else { return false; };
+    let Some((authority, id)) = path.strip_prefix("http://")
+        .and_then(|p| p.split_once("/media/")) else { return false; };
+    if authority.parse::<SocketAddr>().ok() != Some(hub.address)
+        || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit())
+        || id.starts_with('0') { return false; }
+    let Ok(id) = id.parse::<u64>() else { return false; };
+    let endpoint = hub.routes.try_lock().ok()
+        .and_then(|routes| routes.get(&id).and_then(Weak::upgrade));
+    let Some(ep) = endpoint else { return false; };
+    let Some(entity) = ep.seek_entity.get() else { return false; };
+    if ep.file.is_some() || ep.stop.load(Ordering::Acquire)
+        || ep.range_unsupported.load(Ordering::Acquire)
+        || !matches!(&entity.validator, RangeValidator::Tag(tag) if strong_tag(tag)) {
+        return false;
+    }
+    ep.state.0.try_lock().is_ok_and(|s| s.admitted && entity.length > 0
+        && s.length == Some(entity.length) && !s.failed && !s.identity_refused
+        && !s.retrying && !matches!(s.range_health, RangeHealth::Retrying | RangeHealth::Failed))
+}
+
 fn cache_hub() -> Result<&'static CacheHub, String> {
     use std::{net::TcpListener, time::Duration};
-    static HUB: OnceLock<Result<CacheHub, String>> = OnceLock::new();
     HUB.get_or_init(|| {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;

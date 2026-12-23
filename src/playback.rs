@@ -171,6 +171,7 @@ struct File {
     start: f64,
     regular_local: bool,
     regular_local_mov: bool,
+    progressive_mov: bool,
     indexed_container: bool,
     video: Option<Video>,
     audio: Option<Audio>,
@@ -1597,8 +1598,9 @@ impl Playback {
         tracks.extend(entry.external.iter().map(|e| e.info.clone()));
         let regular_local = !entry.direct
             && std::fs::metadata(&*entry.row.path).is_ok_and(|m| m.is_file());
-        let regular_local_mov =
-            regular_local && input.format().name().split(',').any(|format| format == "mov");
+        let mov = input.format().name().split(',').any(|format| format == "mov");
+        let regular_local_mov = regular_local && mov;
+        let progressive_mov = !entry.direct && !regular_local && mov;
         // A stable container's demux index belongs to this opened input
         // even when its bytes arrive through the progressive HTTP adapter.
         // Adaptive stream indexes are discontinuous; do not extend reuse there.
@@ -1610,6 +1612,7 @@ impl Playback {
             start,
             regular_local,
             regular_local_mov,
+            progressive_mov,
             indexed_container,
             video,
             audio,
@@ -1670,6 +1673,9 @@ impl Playback {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
+        // An interrupted/refused replacement seek must never leave the old
+        // ticket's decoder-wide discard policy active.
+        if let Some(v) = file.video.as_mut() { v.end_nonref_prefix(); }
         let at = if file.duration > 0.0 {
             time.clamp(0.0, file.duration)
         } else {
@@ -1700,9 +1706,19 @@ impl Playback {
         self.subtitle.clear();
         self.publish_bitmap(None);
         let file = self.file.as_mut().ok_or(ffmpeg::Error::StreamNotFound)?;
+        // The primary demux seek must succeed first. For progressive HTTP
+        // only admit an ordinary, verified RAM route with a seekable AVIO.
+        let progressive_seek = file.progressive_mov && !preview
+            && unsafe {
+                let pb = (*file.input.as_ptr()).pb;
+                !pb.is_null() && ((*pb).seekable & ffmpeg::ffi::AVIO_SEEKABLE_NORMAL) != 0
+            }
+            && self.list.get(self.index).is_some_and(|entry|
+                crate::transport::verified_progressive_seek(&entry.row.path));
         if let Some(v) = file.video.as_mut() {
             v.end_nonref_prefix();
-            v.nonref_prefix_open = !preview && v.progressive_nonref_codec;
+            v.nonref_prefix_open = !preview && v.progressive_nonref_codec
+                && (file.regular_local_mov || progressive_seek);
             v.decoder.flush();
             v.corruption.consecutive = 0;
             v.next = None;
@@ -2286,8 +2302,7 @@ impl Playback {
             .as_ref()
             .map_or((0, 0), |v| (v.decoder.width(), v.decoder.height()));
         let nonref_cut = seeking.filter(|r| !r.preview)
-            .filter(|_| file.regular_local_mov
-                && file.external_audio.is_none() && file.external_subtitle.is_none())
+            .filter(|_| file.external_audio.is_none() && file.external_subtitle.is_none())
             .and_then(|_| file.video.as_ref())
             .and_then(|v| {
                 let cuda = v.backend == "cuda" && self.gpu_frames != 0;
@@ -2986,6 +3001,7 @@ impl Playback {
         self.scrub_preview = None;
         self.paused_target_ready = false;
         if let Some(file) = self.file.as_mut() {
+            if let Some(v) = file.video.as_mut() { v.end_nonref_prefix(); }
             if dash_io::enabled(&file.input) {
                 // A child error may be swallowed by the demuxer after
                 // incrementing its segment index. Do not resume that parser
