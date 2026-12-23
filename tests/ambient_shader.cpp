@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
+#include <memory>
 
 static QByteArray readShader(const char* path, bool es){
     QFile f(QString::fromUtf8(path)); if(!f.open(QIODevice::ReadOnly))return {};
@@ -48,7 +49,7 @@ int main(int argc,char** argv){
        !shader.addShaderFromSourceCode(QOpenGLShader::Fragment,readShader(argv[2],ctx.isOpenGLES()))||!shader.link()){
         fprintf(stderr,"%s\n",qPrintable(shader.log()));return 6;
     }
-    shader.bind();shader.setUniformValue("stackUi",5);shader.setUniformValue("stackResult",6);shader.release();
+    shader.bind();shader.setUniformValue("stackUi",5);shader.setUniformValue("stackResult",6);shader.setUniformValue("ambientGrid",7);shader.release();
     QOpenGLVertexArrayObject vao;vao.create();
     constexpr int W=640,H=480;
     QOpenGLFramebufferObjectFormat ff;ff.setInternalTextureFormat(GL_RGBA8);
@@ -63,12 +64,27 @@ int main(int argc,char** argv){
         unsigned char rgba[4]={static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),static_cast<unsigned char>(i?102:204),255};
         gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
     }
-    auto draw=[&](bool popup,float radius,GLuint backdrop=0,QSize rawSize=QSize(1,1),bool phase=false,float gamma=1.f,float hue=0.f,QVector4D fit=QVector4D(0,.2f,1,.6f),float ambient=.8f){
+    auto draw=[&](bool popup,float radius,GLuint backdrop=0,QSize rawSize=QSize(1,1),bool phase=false,float gamma=1.f,float hue=0.f,QVector4D fit=QVector4D(0,.2f,1,.6f),float ambient=.8f,bool atlas=false){
+        std::unique_ptr<QOpenGLFramebufferObject> diffusion;
+        if(atlas){
+            QOpenGLFramebufferObjectFormat format;format.setInternalTextureFormat(GL_RGBA16F);
+            diffusion=std::make_unique<QOpenGLFramebufferObject>(QSize(rawSize.width()*2+5,rawSize.height()*2+5),format);
+            if(!diffusion->isValid())return QImage();
+            diffusion->bind();gl->glViewport(0,0,diffusion->width(),diffusion->height());gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);
+            gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,0);
+            gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,backdrop?backdrop:tex[1]);
+            shader.bind();shader.setUniformValue("historyPass",6);shader.setUniformValue("backdrop",3);shader.setUniformValue("videoRect",fit);
+            shader.setUniformValue("targetPixels",QVector2D(W,H));shader.setUniformValue("backdropTexel",QVector2D(1.f/rawSize.width(),1.f/rawSize.height()));
+            vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();
+            gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,diffusion->texture());
+            gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        }
         fbo.bind();gl->glViewport(0,0,W,H);gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);
         shader.bind();shader.setUniformValue("rgbFrame",0);shader.setUniformValue("backdrop",3);
         gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,tex[0]);
         gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,backdrop?backdrop:tex[1]);
-        shader.setUniformValue("pixelLayout",0);shader.setUniformValue("historyPass",0);shader.setUniformValue("backdropPhase",phase?1:0);shader.setUniformValue("flipVideo",0);
+        shader.setUniformValue("pixelLayout",0);shader.setUniformValue("historyPass",0);shader.setUniformValue("backdropPhase",phase?1:0);shader.setUniformValue("ambientGridEnabled",atlas?1:0);shader.setUniformValue("flipVideo",0);
         shader.setUniformValue("videoRect",fit);shader.setUniformValue("sourceRect",QVector4D(0,0,1,1));
         shader.setUniformValue("overlayRect",popup?QVector4D(240.f/W,190.f/H,160.f/W,100.f/H):QVector4D());
         shader.setUniformValue("stripRect",QVector4D());shader.setUniformValue("targetPixels",QVector2D(W,H));
@@ -78,7 +94,9 @@ int main(int argc,char** argv){
         shader.setUniformValue("hue",hue);shader.setUniformValue("ambientStrength",ambient);shader.setUniformValue("overlayStrength",1.f);
         shader.setUniformValue("subtitleVisible",0);shader.setUniformValue("preserveMargins",0);
         vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();
-        return fbo.toImage();
+        auto result=fbo.toImage();shader.bind();shader.setUniformValue("ambientGridEnabled",0);shader.release();
+        if(atlas){gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,0);gl->glActiveTexture(GL_TEXTURE3);}
+        return result;
     };
     auto plain=draw(false,8),withPopup=draw(true,8),scaled=draw(true,12);
     if(plain.isNull()||withPopup.isNull()||scaled.isNull())return 8;
@@ -129,7 +147,7 @@ int main(int argc,char** argv){
             gl->glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
         }
         const auto image=draw(false,8);
-        if(image!=draw(false,8))return 26;
+        if(image!=draw(false,8)||image!=draw(false,8,0,QSize(1,1),false,1,0,QVector4D(0,.2f,1,.6f),.8f,true))return 26;
         const double extent=.2*H,feather=std::clamp(extent*.5,2.5,24.);
         auto smooth=[](double d){d=std::clamp(d,0.,1.);return d*d*(3-2*d);};
         for(int row=0;row<int(extent)-1;row++){
@@ -174,7 +192,8 @@ int main(int argc,char** argv){
             gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);
             gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,N,M,0,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
             const auto fit=sideways?QVector4D(.2f,0,.6f,1):QVector4D(0,.2f,1,.6f);
-            auto image=draw(false,8,tex[1],QSize(N,M),false,1,0,fit);
+            auto image=draw(false,8,tex[1],QSize(N,M),false,1,0,fit,.8f,true);
+            if(image.isNull())return 38;
             const int extent=int(.2*(sideways?W:H)),length=sideways?H:W;
             auto profile=[&](int d,int u){
                 return chroma(sideways?image.pixel(extent-1-d,H-1-u):image.pixel(u,H-1-(extent-1-d)));
@@ -194,7 +213,7 @@ int main(int argc,char** argv){
             // Reject scalar same-column rays (change essentially zero).
             // Retain nonzero shallow color and bound deep discontinuity;
             // no arbitrarily large changes to the source edge are needed.
-            if(shallow<.05||change<.06||gradient>.12)return 38;
+            if(shallow<.05||change<.06||gradient>.12||(!diagonal&&far>shallow*.82))return 38;
             // Fitted movie must remain bit-for-bit unchanged.
             for(int y=H/3;y<H*2/3;y+=7)for(int x=W/3;x<W*2/3;x+=7)
                 if(image.pixel(x,y)!=plain.pixel(x,y))return 39;

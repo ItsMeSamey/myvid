@@ -6,6 +6,8 @@ uniform sampler2D planeUV;
 uniform sampler2D planeV;
 uniform sampler2D rgbFrame;
 uniform sampler2D backdrop;
+uniform sampler2D ambientGrid;
+uniform int ambientGridEnabled;
 uniform sampler2D bitmapSubtitle;
 // Small per-layer transparent UI crops, not a full-window texture.
 #ifdef GL_ES
@@ -37,7 +39,7 @@ uniform vec2 targetPixels;
 uniform float overlayRadiusPx;
 uniform float outputQuantization;
 uniform vec4 sourceRect;
-uniform int historyPass; // 0 presentation, 1 history, 2 phase, 3 prefilter, 4 composite tile, 5 Gaussian axis
+uniform int historyPass; // 0 presentation, 1 history, 2 phase, 3 prefilter, 4 composite tile, 5 Gaussian axis, 6 ambient diffusion atlas
 uniform ivec2 framePixels;
 uniform ivec2 prefilterPixels;
 uniform int prefilterEnabled;
@@ -104,15 +106,49 @@ vec3 softSample(vec2 p){return adjusted(softLinear(p));}
 // to the already filtered tiny history, not to source video/decoder planes.
 // A broad margin therefore carries wider mixtures of nearby colors, rather
 // than scaling the same hue down an entire stripe.
-vec3 diffuseAmbient(vec2 p,vec2 edge){
+void ambientFootprint(vec2 p,vec2 edge,out vec2 center,out vec2 radius){
     vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.0));
     vec2 outside=(p-edge)*fitted;
     float d=length(outside);
     float shortSide=min(fitted.x,fitted.y);
     float shift=min(.65*d,.30*shortSide);
     float spread=min(.85*d,.35*shortSide);
-    vec2 center=edge-outside*(shift/max(d,.00001))/fitted;
-    vec2 radius=vec2(spread)/fitted;
+    center=edge-outside*(shift/max(d,.00001))/fitted;
+    radius=vec2(spread)/fitted;
+}
+// Tiny atlas pass: contiguous triangular weights rather than a sparse
+// fixed-tap kernel (which aliases repeated stripes at several radii).
+// Pair adjacent texel-centered samples via hardware bilinear interpolation;
+// this is exactly the weighted sum of the four underlying taps.
+vec3 diffuseAtlas(vec2 p,vec2 edge){
+    vec2 center,radius;ambientFootprint(p,edge,center,radius);
+    vec2 cells=radius/backdropTexel;
+    float spread=max(cells.x,cells.y);
+    if(spread<=1.0)return softRaw(center);
+    vec2 r=max(cells,vec2(2.0)),z=center/backdropTexel-.5;
+    ivec2 lo=ivec2(floor(z-r)),hi=ivec2(ceil(z+r));
+    vec3 sum=vec3(0);float total=0.;
+    for(int y=lo.y;y<=hi.y;y+=2){
+        float a=max(0.,1.-abs(float(y)-z.y)/r.y);
+        float b=max(0.,1.-abs(float(y+1)-z.y)/r.y);
+        float wy=a+b;if(wy<=0.)continue;
+        for(int x=lo.x;x<=hi.x;x+=2){
+            float c=max(0.,1.-abs(float(x)-z.x)/r.x);
+            float d=max(0.,1.-abs(float(x+1)-z.x)/r.x);
+            float wx=c+d;if(wx<=0.)continue;
+            vec2 at=(vec2(x,y)+.5+vec2(d/wx,b/wy))*backdropTexel;
+            float w=wx*wy;sum+=texture(backdrop,at).rgb*w;total+=w;
+        }
+    }
+    vec3 blurred=sum/max(total,.00001);
+    return spread<3.?mix(softRaw(center),blurred,smoothstep(1.,3.,spread)):blurred;
+}
+vec3 diffuseAmbient(vec2 p,vec2 edge){
+    if(ambientGridEnabled!=0)
+        return adjusted(texture(ambientGrid,videoRect.xy+p*videoRect.zw).rgb);
+    // Renderable/filterable half-float is optional on some ES drivers.
+    // Keep an allocation-free, bounded direct kernel as a fallback.
+    vec2 center,radius;ambientFootprint(p,edge,center,radius);
     vec3 c=vec3(0);
     for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
         vec2 q=clamp(center+vec2(x,y)*radius,vec2(0),vec2(1));
@@ -197,6 +233,7 @@ float interleavedNoise(vec2 pixel) {
     return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
 }
 void main() {
+    if(historyPass==6){vec2 p=(uv-videoRect.xy)/videoRect.zw;vec2 edge=clamp(p,0.,1.);color=vec4(diffuseAtlas(p,edge),1.);return;}
     if(historyPass==4){color=vec4(stackSample(stackTargetRect.xy+uv*stackTargetRect.zw),1);return;}
     if(historyPass==5){color=vec4(stackFiltered(),1);return;}
     if(historyPass==2){

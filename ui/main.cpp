@@ -261,7 +261,7 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bo
  // These uniforms never change for this linked presentation program.
  program->setUniformValue("rgbFrame",0);program->setUniformValue("planeY",0);
  program->setUniformValue("planeUV",1);program->setUniformValue("planeV",2);
- program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("stackUi",5);program->setUniformValue("stackResult",6);
+ program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("stackUi",5);program->setUniformValue("stackResult",6);program->setUniformValue("ambientGrid",7);
  program->setUniformValue("flipVideo",1);program->setUniformValue("sourceRect",QVector4D(0,0,1,1));
  program->setUniformValue("preserveMargins",0);program->release();
  return program;
@@ -288,7 +288,7 @@ public:
  void* renderer=nullptr;
  std::unique_ptr<QOpenGLFramebufferObject> history,phaseGrid,prefilter; QElapsedTimer ambientClock;
  bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, historySampled=false;
- bool phaseDirty=true,phaseUnavailable=false;
+ bool phaseDirty=true,phaseUnavailable=false,phaseAmbient=false;QVector4D phaseRect;QSize phaseTarget;
  // Exact phase-grid convolution remains available for A/B profiling.
  // On the RTX 3050, 4K paired tests showed no speedup (slightly more
  // CPU/paint time), so retain the faster single-pass reference by default.
@@ -548,9 +548,12 @@ public:
   historyCells+=cells;if(filtered)prefilterCells+=cells*36;
   ++historyUpdates;historyUpload=uploads;historyFiltered=filtered;historyFull=coverage.isEmpty();phaseDirty=true;
  }
- bool preparePhaseGrid(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool visible){
-  if(!visible||!phaseEnabled||phaseUnavailable||!history||!history->isValid())return false;
+ bool preparePhaseGrid(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool visible,bool ambientAtlas,const QVector4D& rect,QSize target){
+  if(!visible||(!phaseEnabled&&!ambientAtlas)||phaseUnavailable||!history||!history->isValid())return false;
   const QSize grid(history->width()*2+5,history->height()*2+5);
+  if(phaseAmbient!=ambientAtlas||(ambientAtlas&&(phaseRect!=rect||phaseTarget!=target))){
+   phaseDirty=true;phaseAmbient=ambientAtlas;phaseRect=rect;phaseTarget=target;
+  }
   if(!phaseGrid||phaseGrid->size()!=grid){
    // GL 3+/ES 3+ guarantee linear half-float texture sampling; an ES
    // device may still lack a half-float color-renderable attachment.
@@ -579,10 +582,12 @@ public:
    if(qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused phase grid %dx%d, %d bytes\n",grid.width(),grid.height(),grid.width()*grid.height()*8);
   }
   if(phaseDirty){
+   gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,0);
    gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
    gl->glActiveTexture(GL_TEXTURE3);gl->glBindSampler(3,0);gl->glBindTexture(GL_TEXTURE_2D,history->texture());
-   effect.bind();effect.setUniformValue("historyPass",2);
+   effect.bind();effect.setUniformValue("historyPass",ambientAtlas?6:2);
+   if(ambientAtlas){effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));}
    effect.setUniformValue("backdropTexel",QVector2D(1.f/history->width(),1.f/history->height()));
    vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
    phaseDirty=false;++phaseBuilds;
@@ -1010,11 +1015,14 @@ public:
    const bool overlayVisible=popupVisible||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
    const bool softVisible=marginVisible||overlayVisible;
    renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),hasStack()?stackHalo():0);
-   const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,softVisible&&!hasStack());
+   const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+   const bool phase=renderer.preparePhaseGrid(gl,*presentation,presentationVao,marginVisible||(softVisible&&!hasStack()),marginVisible,rect,target);
+   const bool ambientAtlas=phase&&marginVisible;
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
-   auto history=renderer.history.get();if(softVisible)bind(3,phase?renderer.phaseGrid->texture():history?history->texture():0);
+   auto history=renderer.history.get();if(softVisible)bind(3,phase&&!ambientAtlas?renderer.phaseGrid->texture():history?history->texture():0);
+   if(ambientAtlas)bind(7,renderer.phaseGrid->texture());
    if(activeAdjustments&&presentationNeutral&&!adjustedAttempted){
     adjustedAttempted=true;
     adjustedPresentation=fusedProgram(context());
@@ -1023,7 +1031,7 @@ public:
    auto* drawProgram=activeAdjustments&&adjustedPresentation?adjustedPresentation.get():presentation.get();
    const bool drawsAdjustments=!presentationNeutral||drawProgram==adjustedPresentation.get();
    drawProgram->bind();renderer.bindVideo(*drawProgram,gl);
-   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("backdropPhase",phase?1:0);drawProgram->setUniformValue("videoRect",rect);
+   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("backdropPhase",phase&&!ambientAtlas?1:0);drawProgram->setUniformValue("ambientGridEnabled",ambientAtlas?1:0);drawProgram->setUniformValue("videoRect",rect);
    drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
    if(renderer.subtitleId){
     bind(4,renderer.subtitleTexture);
