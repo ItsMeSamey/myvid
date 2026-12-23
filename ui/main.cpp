@@ -1755,13 +1755,18 @@ class Window:public QMainWindow{
   if(video)video->setFocus();
   reveal();
  }
+ // Headless private compositor fixtures do not provide a native clipboard
+ // seat. The guarded queue regression supplies an in-memory MIME source
+ // only for the duration of its actual shortcut dispatch.
+ const QMimeData* selftestClipboard=nullptr;
+ const QMimeData* clipboardData()const{return selftestClipboard?selftestClipboard:QApplication::clipboard()->mimeData();}
  void pasteClipboard(){
-  const auto sources=clipboardSources(QApplication::clipboard()->mimeData());
+  const auto sources=clipboardSources(clipboardData());
   if(sources.isEmpty()){showOsd(tr("No media URLs in clipboard"));return;}
   enqueue(sources.join("\n"));
  }
  void paste(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto* mime=QApplication::clipboard()->mimeData();const auto sources=clipboardSources(mime);auto text=new QPlainTextEdit(sources.isEmpty()?(mime?mime->text():QString{}):sources.join("\n"));text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
+  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto* mime=clipboardData();const auto sources=clipboardSources(mime);auto text=new QPlainTextEdit(sources.isEmpty()?(mime?mime->text():QString{}):sources.join("\n"));text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
  }
  void refreshQueue(){
   if(!queueList)return;
@@ -2440,7 +2445,7 @@ public:
   auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
   auto child=new QProcess(this);
   connect(check,&QTimer::timeout,this,[this,check,elapsed,child,url,file,step=0,original=quint64{},initial=0.,surface=static_cast<Video*>(nullptr),duplicateAt=qint64{}]() mutable{
-   auto finish=[&](bool ok){fprintf(stderr,"QUEUE_SELFTEST %s step=%d\n",ok?"PASS":"FAIL",step);check->stop();QCoreApplication::exit(ok?0:87);};
+   auto finish=[&](bool ok){fprintf(stderr,"QUEUE_SELFTEST %s step=%d elapsed=%lld count=%s pathMatch=%d serial=%llu/%llu pause=%s time=%s status=%s\n",ok?"PASS":"FAIL",step,static_cast<long long>(elapsed->elapsed()),qPrintable(get("playlist-count")),get("path")==file,static_cast<unsigned long long>(loadedSerial()),static_cast<unsigned long long>(original),qPrintable(get("pause")),qPrintable(get("time-pos")),qPrintable(get("status")));check->stop();QCoreApplication::exit(ok?0:87);};
    if(elapsed->elapsed()>8500){finish(false);return;}
    if(step==0){
     if(!loadedSerial()||!video||video->presentedFrames()<2||get("time-pos").toDouble()<.2||!mediaBus||!mediaBus->ownsQueue)return;
@@ -2449,13 +2454,19 @@ public:
     QMimeData local;local.setUrls({QUrl::fromLocalFile(file)});
     QMimeData signedUrl;signedUrl.setText("https://example.com/a?sig=x%2Fy&amp=y");
     if(!clipboardSources(&invalid).isEmpty()||clipboardSources(&local)!=QStringList{file}||clipboardSources(&signedUrl)!=QStringList{signedUrl.text()}){finish(false);return;}
-    QApplication::clipboard()->setText("https:// bad link");
-    QKeyEvent invalidPaste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
-    eventFilter(video,&invalidPaste);
+    {
+     QScopedValueRollback<const QMimeData*> source(selftestClipboard,&invalid);
+     QKeyEvent invalidPaste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+     QApplication::sendEvent(video,&invalidPaste);
+    }
     if(inlinePopup){finish(false);return;}
-    QApplication::clipboard()->setText(url+"\n"+url+" "+url+"?second=1");
-    QKeyEvent pasteKey(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
-    eventFilter(video,&pasteKey);
+    QMimeData multiple;multiple.setText(url+"\n"+url+" "+url+"?second=1");
+    if(clipboardSources(&multiple)!=QStringList{url,url+"?second=1"}){finish(false);return;}
+    {
+     QScopedValueRollback<const QMimeData*> source(selftestClipboard,&multiple);
+     QKeyEvent pasteKey(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+     QApplication::sendEvent(video,&pasteKey);
+    }
     if(inlinePopup){finish(false);return;}
     step=1;return;
    }
@@ -2463,9 +2474,12 @@ public:
    if(step==1&&get("playlist-count")=="3"){
     // Duplicate submission through the actual popup as well as D-Bus must
     // leave current playback and queue untouched.
-    QApplication::clipboard()->setText(url+"?third=1");
-    QKeyEvent dialogKey(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier|Qt::ShiftModifier);
-    eventFilter(video,&dialogKey);
+    QMimeData third;third.setText(url+"?third=1");
+    {
+     QScopedValueRollback<const QMimeData*> source(selftestClipboard,&third);
+     QKeyEvent dialogKey(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier|Qt::ShiftModifier);
+     QApplication::sendEvent(video,&dialogKey);
+    }
     auto* editor=inlinePopup?inlinePopup->findChild<QPlainTextEdit*>():nullptr;auto* buttons=inlinePopup?inlinePopup->findChild<QDialogButtonBox*>():nullptr;
     if(!editor||!buttons||editor->toPlainText()!=url+"?third=1"){finish(false);return;}
     step=3;duplicateAt=elapsed->elapsed();return;
