@@ -1,5 +1,6 @@
 mod adapter_notices;
 mod cache_view;
+mod bookmarks;
 mod cuda_gl;
 mod native;
 mod native_bridge;
@@ -59,6 +60,8 @@ struct Player {
     adapter: Option<Adapter>,
     status: String,
     pending: Vec<String>,
+    queued_sources: std::collections::HashSet<String>,
+    row_roots: std::collections::HashMap<String,String>,
     provisional: std::collections::HashMap<String, u64>,
     names: std::collections::HashMap<String, String>,
     subtitles: std::collections::HashMap<String, Vec<String>>,
@@ -164,6 +167,8 @@ pub extern "C" fn my_new() -> *mut c_void {
             adapter: None,
             status: String::new(),
             pending: vec![],
+            queued_sources: Default::default(),
+            row_roots: Default::default(),
             provisional: Default::default(),
             names: Default::default(),
             subtitles: Default::default(),
@@ -297,6 +302,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 p.loaded_subs.clear();
                 attach_subs(&mut p);
             }
+            p.engine.bookmark_tick();
             let dormant_after = p.adapter.is_none() && p.engine.can_park();
             if changed || sought || published_dormant != dormant_after
                 || last_snapshot.elapsed() >= Duration::from_millis(35)
@@ -327,7 +333,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 last_snapshot = Instant::now();
             }
         }
-        p.engine.stop();
+        p.engine.save_positions();p.engine.stop();
     });
     Box::into_raw(Box::new(Frontend {
         frames,
@@ -649,6 +655,9 @@ struct ArchiveItem {
 
 #[derive(Default)]
 struct ArchiveEntries {
+    origin: String,
+    root_key: Option<bookmarks::Key>,
+    media_ordinal: u64,
     media: std::collections::BTreeMap<String, Vec<ArchiveItem>>,
     subtitles: std::collections::BTreeMap<String, Vec<ArchiveItem>>,
     seen: usize,
@@ -677,11 +686,13 @@ impl ArchiveEntries {
         // normal dotted language-suffix matches without quadratic fanout.
         const MAX_SUBTITLE_LINKS: usize = 8192;
         let send = |value: Value| adapter_notices::send(tx, cancelled, value.to_string());
+        let identity=if !archive_subtitle(name){self.media_ordinal+=1;self.root_key.and_then(|root|bookmarks::archive_key(root,name,self.media_ordinal)).map(bookmarks::hex)}else{None};
+        let origin=&self.origin;
         if self.links == MAX_SUBTITLE_LINKS {
             return if archive_subtitle(name) {
                 Ok(())
             } else {
-                send(serde_json::json!({"url":path,"name":name,"zip-preview":preview}))
+                send(serde_json::json!({"url":path,"name":name,"zip-preview":preview,"identity":identity,"origin":origin}))
             };
         }
         let lower = name.to_ascii_lowercase();
@@ -719,7 +730,7 @@ impl ArchiveEntries {
             }
             self.subtitles.entry(lower).or_default().push(item);
         } else {
-            send(serde_json::json!({"url":path,"name":name,"zip-preview":preview}))?;
+            send(serde_json::json!({"url":path,"name":name,"zip-preview":preview,"identity":identity,"origin":origin}))?;
             let stem = lower
                 .rsplit_once('.')
                 .map_or(lower.as_str(), |(stem, _)| stem);
@@ -754,6 +765,7 @@ fn revoke_preview(p: &mut Player, url: &str, epoch: u64, follow: bool) -> bool {
     p.provisional.remove(url);
     p.pending.retain(|entry| entry != url);
     p.names.remove(url);
+    p.row_roots.remove(url);
     p.subtitles.remove(url);
     if p.loaded_path == url {
         p.loaded_subs.clear();
@@ -777,9 +789,11 @@ fn retire_adapter(p: &mut Player) {
 }
 
 fn open_player(p: &mut Player, raw: &str, _forward: bool) {
+    p.engine.save_positions();
     p.engine.stop();
     retire_adapter(p);
     p.pending.clear();
+    p.queued_sources.clear();p.row_roots.clear();
     p.names.clear();
     p.subtitles.clear();
     p.loaded_subs.clear();
@@ -798,13 +812,14 @@ fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
 }
 
 fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
-    let urls: Vec<_> = raw.lines().map(normalize).filter(|s| !s.is_empty()).collect();
+    let urls: Vec<_> = raw.lines().map(normalize).filter(|s| !s.is_empty()).filter(|s|p.queued_sources.insert(bookmarks::canonical_source(s))).collect();
     if urls.is_empty() { return; }
     // Preserve arrival order through a single adapter producer, including
     // when a preceding ZIP is still being extracted. Its leases are retained
     // for old playlist rows rather than discarding the active RAM cache.
     if let Some(adapter) = &p.adapter {
-        if adapter.requests.send((urls, false)).is_err() {
+        if let Err(error)=adapter.requests.send((urls, false)) {
+            for url in error.0.0{p.queued_sources.remove(&bookmarks::canonical_source(&url));}
             p.status = "Could not queue media".into();
         }
         return;
@@ -821,7 +836,7 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                 !replace || i != 0,
                 s.starts_with("http://") || s.starts_with("https://"),
             );
-            p.pending.push(s.clone());
+            p.pending.push(s.clone());p.row_roots.insert(s.clone(),bookmarks::canonical_source(s));
         }
         return;
     }
@@ -863,13 +878,13 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                         Media
                     };
                     if kind != Zip && (!remote || kind == Adaptive) {
-                        let _ = send(serde_json::json!({"url":url,"name":url,"direct":remote}));
+                        let _ = send(serde_json::json!({"url":url,"name":url,"origin":url,"direct":remote}));
                         continue;
                     }
                     if remote && kind != Zip {
                         match transport::progressive_ram(url.clone()) {
                             Ok(stream) => {
-                                let notice = serde_json::json!({"url":stream.url,"name":url});
+                                let notice = serde_json::json!({"url":stream.url,"name":url,"origin":url});
                                 {
                                     let mut active = active.lock().unwrap();
                                     if cancel.load(Ordering::Acquire) { break; }
@@ -878,12 +893,12 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                                 let _ = send(notice);
                             }
                             Err(e) => {
-                                let _ = send(serde_json::json!({"error":e}));
+                                let _ = send(serde_json::json!({"error":e,"source-failed":url}));
                             }
                         }
                         continue;
                     }
-                    let published = std::cell::RefCell::new(ArchiveEntries::default());
+                    let published = std::cell::RefCell::new(ArchiveEntries{origin:url.clone(),root_key:bookmarks::source_key(url),..Default::default()});
                     let revoked = std::cell::Cell::new(false);
                     let extract_root = root.join(sequence.to_string());
                     let announce = |name: &str, path: &std::path::Path| {
@@ -948,10 +963,11 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                         )
                     };
                     if let Err(e) = opened {
-                        if !cancel.load(Ordering::Acquire) && !revoked.get() {
-                            let _ = send(serde_json::json!({"error":e}));
+                        if !cancel.load(Ordering::Acquire) {
+                            if !revoked.get(){let _=send(serde_json::json!({"error":e,"source-failed":url}));}
+                            else{let _=send(serde_json::json!({"source-failed":url}));}
                         }
-                    }
+                    }else if published.borrow().media_ordinal==0&&!cancel.load(Ordering::Acquire){let _=send(serde_json::json!({"error":"Archive contains no playable media","source-failed":url}));}
                 }
                 if cancel.load(Ordering::Acquire) { break; }
             }
@@ -985,7 +1001,7 @@ fn restart_player(p:&mut Player,target:f64){
         let retired=found.map(|i|streams.swap_remove(i));streams.push(fresh);retired
     };
     drop(retired);
-    p.names.remove(&old);p.names.insert(path.clone(),origin);
+    p.names.remove(&old);p.names.insert(path.clone(),origin);if let Some(root)=p.row_roots.remove(&old){p.row_roots.insert(path.clone(),root);}
     if let Some(subs)=p.subtitles.remove(&old){p.subtitles.insert(path.clone(),subs);}
     for entry in &mut p.pending{if *entry==old{*entry=path.clone();}}
     p.loaded_subs.clear();p.status.clear();p.engine.restart_active_path(&path,target);
@@ -1046,23 +1062,21 @@ fn poll_player(p: &mut Player) {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             if let Some(url) = v["url"].as_str() {
                 let name = v["name"].as_str().unwrap_or(url);
+                let root=bookmarks::canonical_source(v["origin"].as_str().unwrap_or(name));
+                let key=v["identity"].as_str().and_then(bookmarks::unhex).or_else(||bookmarks::source_key(name));
+                if p.pending.iter().any(|item|item==url){continue;}
                 if let Some(candidate_epoch) = v["zip-preview"].as_u64() {
                     if candidate_epoch != epoch || p.pending.iter().any(|item| item == url) {
                         continue;
                     }
                     p.provisional.insert(url.into(), epoch);
                     p.engine
-                        .add_archive_preview(url, name, !p.pending.is_empty());
+                        .add_archive_preview(url, name, !p.pending.is_empty(),key);
                 } else {
-                    p.engine.add(
-                        url,
-                        name,
-                        !p.pending.is_empty(),
-                        v["direct"].as_bool().unwrap_or(false),
-                    );
+                    p.engine.add_identity(url,name,!p.pending.is_empty(),v["direct"].as_bool().unwrap_or(false),key);
                 }
                 p.names.insert(url.into(), name.into());
-                p.pending.push(url.into());
+                p.pending.push(url.into());p.row_roots.insert(url.into(),root);
                 p.status.clear();
             } else if let Some(url) = v["zip-verified"].as_str() {
                 if v["epoch"].as_u64() == Some(epoch) && p.provisional.get(url) == Some(&epoch) {
@@ -1079,6 +1093,8 @@ fn poll_player(p: &mut Player) {
                     .or_default()
                     .push(sub.into());
                 attach_subs(p);
+            } else if let Some(failed)=v["source-failed"].as_str(){
+                let key=bookmarks::canonical_source(failed);if !p.row_roots.values().any(|root|root==&key){p.queued_sources.remove(&key);}if let Some(e)=v["error"].as_str(){p.status=e.into();}
             } else if let Some(e) = v["error"].as_str() {
                 p.status = e.into();
             } else if v["done"].as_bool() == Some(true) {

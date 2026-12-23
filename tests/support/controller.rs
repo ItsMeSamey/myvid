@@ -339,7 +339,7 @@ fn enqueue_preserves_playing_source_and_order_across_adapter_batches(){
     let last=player.wait("automatic local item at EOF",|s|prop(s,"path")==c.to_str().unwrap());
     assert_eq!(serial(&last),serial(&first)+2);
     player.wait("last item at EOF",|s|prop(s,"playback-eof")=="yes");
-    player.enqueue(&next.url);
+    player.enqueue(&format!("{}?new=1",next.url));
     let replay=player.wait("new queue entry after EOF",|s|prop(s,"playlist-pos")=="3"&&count(s,"decoded-video-frames")>0);
     assert_eq!(serial(&replay),serial(&last)+1);
     player.command("stop","","");
@@ -386,21 +386,33 @@ fn queue_resume_remembers_each_row_and_same_row_reopen(){
 
 #[test]
 #[ignore="requires tests/controller.sh private muted audio and headless sandbox"]
-fn queued_duplicate_remote_rows_keep_separate_resume_positions(){
+fn duplicate_remote_enqueue_is_noop_and_queries_remain_distinct(){
     secure_test_audio();let fixtures=Fixtures::new();let media=fixtures.clip("remote-resume.mp4","160x90");
     let origin=SeekRangeHttp::new(std::fs::read(media).unwrap(),usize::MAX);let player=Player::new();
-    player.open(&origin.url);
-    let first=player.wait("remote source starts",|s|count(s,"decoded-video-frames")>0&&prop(s,"cache-kind")=="ram");
-    player.command("set","pause","yes");player.wait("remote first paused",|s|prop(s,"pause")=="yes");
-    player.enqueue(&origin.url);let queue=player.wait("duplicate URL remains two rows",|s|count(s,"playlist-count")==2);
-    let paths=[0,1].map(|i|queue["playlist"][i]["filename"].as_str().unwrap().to_owned());
-    let seek=|target:&str|{let previous=count(&player.snapshot(),"seek-ticket");player.command("seek",target,"absolute+exact");player.wait("remote exact frame",|s|count(s,"seek-ticket")>previous&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty())};
-    let a=prop(&seek("0.5"),"seek-frame-pts").parse::<f64>().unwrap();
-    player.command("playlist-play-index","1",&paths[1]);let second=player.wait("second duplicate starts fresh",|s|serial(s)>serial(&first)&&prop(s,"playlist-pos")=="1"&&count(s,"decoded-video-frames")>0);
-    player.command("set","pause","yes");player.wait("duplicate second paused",|s|prop(s,"pause")=="yes");let b=prop(&seek("0.875"),"seek-frame-pts").parse::<f64>().unwrap();
-    let restore=|row:&str,path:&str,previous:u64,target:f64|{let ticket=count(&player.snapshot(),"seek-ticket");player.command("playlist-play-index",row,path);let restored=player.wait("duplicate remote row restored",|s|serial(s)>previous&&prop(s,"playlist-pos")==row&&count(s,"seek-ticket")>ticket&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty());let actual=prop(&restored,"seek-frame-pts").parse::<f64>().unwrap();assert!((actual-target).abs()<0.13,"expected {target}, got {actual}");player.command("set","pause","yes");player.wait("restored pause",|s|prop(s,"pause")=="yes");serial(&restored)};
-    let serial_a=restore("0",&paths[0],serial(&second),a);restore("1",&paths[1],serial_a,b);
-    eprintln!("Duplicate remote queue restored separate frames {a:.3} / {b:.3}");
+    player.open(&format!("{}\n{}",origin.url,origin.url));
+    let first=player.wait("one remote row only",|s|count(s,"decoded-video-frames")>0&&prop(s,"cache-kind")=="ram");
+    player.command("set","pause","yes");let paused=player.wait("remote first paused",|s|prop(s,"pause")=="yes");
+    let before=origin.requests.load(Ordering::Acquire);let pos=prop(&paused,"time-pos").to_owned();let path=prop(&paused,"path").to_owned();
+    player.enqueue(&origin.url);player.enqueue(&format!("{}\n{}",origin.url,origin.url));thread::sleep(Duration::from_millis(200));
+    let unchanged=player.snapshot();assert_eq!(count(&unchanged,"playlist-count"),1);assert_eq!(serial(&unchanged),serial(&first));assert_eq!(prop(&unchanged,"time-pos"),pos);assert_eq!(prop(&unchanged,"path"),path);assert_eq!(origin.requests.load(Ordering::Acquire),before);
+    let other=format!("{}?variant=2",origin.url);player.enqueue(&other);
+    let two=player.wait("distinct query retained",|s|count(s,"playlist-count")==2);assert_eq!(two["playlist"][1]["title"],other);assert_eq!(serial(&two),serial(&first));
+}
+
+#[test]
+#[ignore="requires tests/controller.sh private muted audio and headless sandbox"]
+fn playback_bookmarks_survive_new_player_and_backward_seek(){
+    secure_test_audio();let fixtures=Fixtures::new();let file=fixtures.clip("durable-position.mp4","160x90");let file=file.to_str().unwrap();let store=fixtures.0.join("positions.bin");
+    std::env::set_var("MYVID_RESUME_FILE",&store);
+    struct Env;impl Drop for Env{fn drop(&mut self){std::env::remove_var("MYVID_RESUME_FILE");}}let _guard=Env;
+    let player=Player::new();player.open(file);player.wait("opened local",|s|prop(s,"path")==file&&count(s,"decoded-video-frames")>0);
+    player.command("set","pause","yes");player.wait("paused",|s|prop(s,"pause")=="yes");
+    let seek=|target:&str|{let old=count(&player.snapshot(),"seek-ticket");player.command("seek",target,"absolute+exact");let got=player.wait("new exact bookmark",|s|count(s,"seek-ticket")>old&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty());prop(&got,"seek-frame-pts").parse::<f64>().unwrap()};
+    let forward=seek("0.875");let back=seek("0.5");assert!(back<forward);drop(player);
+    assert!(store.exists());let data=std::fs::read(&store).unwrap();assert!(!data.windows(file.len()).any(|s|s==file.as_bytes()));
+    let fresh=Player::new();fresh.open(file);let restored=fresh.wait("fresh worker loaded durable actual frame",|s|prop(s,"path")==file&&prop(s,"seek-outcome")=="presented"&&!prop(s,"seek-frame-pts").is_empty());let actual=prop(&restored,"seek-frame-pts").parse::<f64>().unwrap();assert!((actual-back).abs()<0.05,"expected {back}, got {actual}");
+    fresh.wait("finished media",|s|prop(s,"playback-eof")=="yes");drop(fresh);
+    let replay=Player::new();replay.open(file);let start=replay.wait("completed bookmark cleared",|s|prop(s,"path")==file&&count(s,"decoded-video-frames")>0);assert_eq!(count(&start,"seek-count"),0);assert!(prop(&start,"time-pos").parse::<f64>().unwrap()<0.4);
 }
 
 #[test]
@@ -772,6 +784,7 @@ fn burst_seek_lands_near_latest_target_and_video_advances_after_resume() {
 /// a seek after responding to its headers. Subsequent requests are served.
 struct SeekRangeHttp {
     url: String,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     arm: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     blocked: mpsc::Receiver<usize>,
@@ -788,6 +801,7 @@ impl SeekRangeHttp {
         let arm = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let claimed = Arc::new(AtomicBool::new(false));
+        let requests=Arc::new(std::sync::atomic::AtomicUsize::new(0));let worker_requests=requests.clone();
         let (blocked_send, blocked) = mpsc::channel();
         let (closed_send, closed) = mpsc::channel();
         let (worker_arm, worker_stop) = (arm.clone(), stop.clone());
@@ -803,6 +817,7 @@ impl SeekRangeHttp {
                         }
                         Err(_) => break,
                     };
+                    worker_requests.fetch_add(1,Ordering::AcqRel);
                     let data = data.clone();
                     let arm = worker_arm.clone();
                     let claimed = claimed.clone();
@@ -823,7 +838,7 @@ impl SeekRangeHttp {
             });
         });
         Self {
-            url,
+            url,requests,
             arm,
             stop,
             blocked,

@@ -241,6 +241,7 @@ struct Entry {
     direct: bool,
     external: Vec<ExternalTrack>,
     resume_at: f64,
+    bookmark: Option<crate::bookmarks::Key>,
 }
 
 fn open_input(
@@ -1066,6 +1067,8 @@ pub struct Playback {
     playlist: List<PlaylistRow>,
     empty_tracks: List<Value>,
     index: usize,
+    bookmarks: crate::bookmarks::Bookmarks,
+    last_bookmark: Instant,
     pub frames: Frames,
     bitmaps: Bitmaps,
     shown_bitmap: u64,
@@ -1165,6 +1168,8 @@ impl Playback {
             playlist: List::default(),
             empty_tracks: List::default(),
             index: 0,
+            bookmarks: crate::bookmarks::Bookmarks::new(),
+            last_bookmark: Instant::now(),
             frames,
             bitmaps,
             shown_bitmap: 0,
@@ -1264,14 +1269,17 @@ impl Playback {
         self.epoch = epoch;
     }
     pub fn add(&mut self, path: &str, name: &str, append: bool, direct: bool) {
-        self.add_entry(path, name, append, direct, false);
+        self.add_identity(path,name,append,direct,crate::bookmarks::source_key(name));
+    }
+    pub(crate) fn add_identity(&mut self,path:&str,name:&str,append:bool,direct:bool,key:Option<crate::bookmarks::Key>){
+        self.add_entry(path,name,append,direct,false,key);
+    }
+    pub(crate) fn add_archive_preview(&mut self, path: &str, name: &str, append: bool,key:Option<crate::bookmarks::Key>) {
+        self.add_entry(path, name, append, false, true,key);
     }
 
-    pub(crate) fn add_archive_preview(&mut self, path: &str, name: &str, append: bool) {
-        self.add_entry(path, name, append, false, true);
-    }
-
-    fn add_entry(&mut self, path: &str, name: &str, append: bool, direct: bool, provisional: bool) {
+    fn add_entry(&mut self, path: &str, name: &str, append: bool, direct: bool, provisional: bool, key:Option<crate::bookmarks::Key>) {
+        if append&&key.is_some()&&self.list.iter().any(|e|e.bookmark==key){return;}
         let row = PlaylistRow {
             name: name.into(),
             path: path.into(),
@@ -1289,7 +1297,7 @@ impl Playback {
             row,
             direct,
             external: vec![],
-            resume_at: 0.0,
+            resume_at: self.bookmarks.get(key),bookmark:key,
         });
         if self.list.len() == 1 {
             self.load_index(0);
@@ -1388,12 +1396,15 @@ impl Playback {
             || self.preroll.is_some() || self.resume_ticket.is_some() || self.restart_failed {return;}
         let at=self.position();
         if at.is_finite() && at>=0.0 {
-            if let Some(entry)=self.list.get_mut(self.index){entry.resume_at=at;}
+            self.record_position(at);
         }
     }
+    fn record_position(&mut self,at:f64){if let Some(entry)=self.list.get_mut(self.index){entry.resume_at=at;self.bookmarks.record(entry.bookmark,at);}}
+    pub(crate) fn save_positions(&mut self){self.checkpoint_current();self.bookmarks.flush();self.last_bookmark=Instant::now();}
+    pub(crate) fn bookmark_tick(&mut self){if !self.paused&&!self.ended&&self.last_bookmark.elapsed()>=Duration::from_secs(30){self.save_positions();}}
     pub fn load_index(&mut self, index: usize) {
         if index >= self.list.len() {return;}
-        self.checkpoint_current();
+        self.save_positions();
         self.load_index_fresh(index,true);
     }
     fn load_index_fresh(&mut self,index:usize,restore:bool){
@@ -1496,7 +1507,7 @@ impl Playback {
                     if self.seek_control.newer_than(request){self.resume_ticket=None;return;}
                     let duration=self.file.as_ref().map_or(0.0,|f|f.duration);
                     if duration>0.0 && saved>=duration-0.001 {
-                        self.list[index].resume_at=0.0;self.resume_ticket=None;
+                        self.record_position(0.0);self.bookmarks.flush();self.resume_ticket=None;
                         self.seek_control.settle(request,Ok((None,self.present_epoch)));
                     }else{
                         let seekable=self.file.as_ref().is_some_and(|f| unsafe {
@@ -1922,7 +1933,7 @@ impl Playback {
     }
     pub fn command(&mut self, a: &str, b: &str, c: &str) -> Result<(), ffmpeg::Error> {
         match a {
-            "stop" => {self.checkpoint_current();self.stop();},
+            "stop" => {self.save_positions();self.stop();},
             "playlist-next" => self.load_index(self.index.saturating_add(1)),
             "playlist-prev" => {
                 if self.index > 0 {
@@ -2084,6 +2095,7 @@ impl Playback {
             "show-text" => {}
             _ => return Err(ffmpeg::Error::InvalidData),
         }
+        if a=="set"&&b=="pause"&&c=="yes"{self.save_positions();}
         Ok(())
     }
     pub fn use_seek_control(&mut self, seek_control: Arc<SeekControl>) {
@@ -2172,7 +2184,7 @@ impl Playback {
                     self.active_seek = Some(request);
                     self.retargetable_demux = !request.preview;
                 } else {
-                    if self.resume_ticket.take()==Some(request.ticket){self.list[self.index].resume_at=target;}
+                    if self.resume_ticket.take()==Some(request.ticket){self.record_position(target);}
                     self.seek_control.settle(request, Ok((None, self.present_epoch)));
                 }
             }
@@ -2807,7 +2819,8 @@ impl Playback {
         {
             if self.restart_scan.is_some()||self.resume_scan{if seek_result.is_none(){seek_result=Some(Err(()));}}
             else if file.duration == 0.0 || position + 0.03 >= file.duration {
-                self.list[self.index].resume_at=0.0;
+                // The file borrow ends before touching the bookmark store.
+                self.list[self.index].resume_at=0.0;self.bookmarks.record(self.list[self.index].bookmark,0.0);self.bookmarks.flush();
                 if self.index + 1 < self.list.len() {
                     self.load_index_fresh(self.index + 1,true);
                 } else {
@@ -2828,7 +2841,7 @@ impl Playback {
                         self.floor = self.floor.max(pts);
                         self.anchor = (Instant::now(), pts);
                         self.paused_target_ready = self.paused;
-                        if !request.preview {self.list[self.index].resume_at=pts;}
+                        if !request.preview {self.record_position(pts);if self.paused{self.bookmarks.flush();}}
                         if resumed{self.resume_ticket=None;self.status.clear();}
                         if restarted{self.status.clear();self.restart_failed=false;}
                         if request.preview {
@@ -3198,6 +3211,8 @@ impl Playback {
                 status.to_owned()
             } else if !self.status.is_empty() {
                 self.status.clone()
+            } else if self.bookmarks.failed() {
+                "Could not save playback position".into()
             } else {
                 self.subtitle_warning.clone()
             },
