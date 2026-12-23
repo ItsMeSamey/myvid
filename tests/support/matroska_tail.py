@@ -111,19 +111,24 @@ def test_startup(data, run):
                 self.send_header("Content-Range", f"bytes {lo}-{hi}/{total}")
             self.end_headers()
             self.connection.settimeout(2)
+            filler_sent = 0
             try:
                 while lo <= hi and not stop.is_set():
                     size = min(65536, hi - lo + 1)
                     if lo < len(prefix):
                         chunk = prefix[lo:lo + size]
                     elif lo < TAIL:
-                        # A bounded stalled origin: the decoder must not scan
-                        # through this padding just to load optional Chapters.
-                        if lo >= len(prefix) + 1024 * 1024:
+                        # Bound transfer bytes, not the requested absolute
+                        # offset: a verified range immediately before the
+                        # tail legitimately includes one byte of EBML Void.
+                        # The initial sequential origin still cannot scan
+                        # the virtually huge padding to read Chapters.
+                        if filler_sent >= 1024 * 1024:
                             stop.wait(20)
                             return
-                        chunk = bytes(min(size, TAIL - lo))
-                        if stop.wait(.04):
+                        chunk = bytes(min(size, TAIL - lo, 1024 * 1024 - filler_sent))
+                        filler_sent += len(chunk)
+                        if not (strong and match) and stop.wait(.04):
                             return
                     else:
                         chunk = suffix[lo - TAIL:lo - TAIL + size]
