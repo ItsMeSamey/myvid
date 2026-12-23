@@ -1298,9 +1298,8 @@ class Window:public QMainWindow{
  FrostHints* hints=nullptr;bool ambient=true;PhysicalWheelScale physicalWheel;bool wheelTesting=false;qint64 testWheelAngle=0;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
  void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek=nullptr;QSlider *volume=nullptr;QLabel *time=nullptr,*status=nullptr;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr,*audioControls=nullptr,*auxControls=nullptr,*extraHost=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr,*rightGroup=nullptr,*extraRow=nullptr;bool wideTitle=false,compactTransport=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup,subtitleSearchPanel,nativeScrollProbe;qint64 nativeScrollWire=0;quint64 subtitleSearchSerial=0;QString subtitleSearchPath;QList<QPointer<QWidget>> popupStack; SubtitleLabel* sampleSubtitle=nullptr; SubtitleLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black,subtitleOutlineColor=Qt::black;int subtitleBgAlpha=0;double subtitleOutlineWidth=1.5;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
  QString lastSeekOutcome;
- // Reserve the GL composition path before the top-level has a native
- // surface. Keep the active pointer null until media is actually queued:
- // this preserves all idle/dashboard and exposure semantics.
+ // Adopt a single native video host on first media. All video/overlay
+ // children remain ordinary Qt widgets within that same host.
  Video* preparedVideo=nullptr;
  QPointF lastControlPointer;bool controlPointerKnown=false;
  QTimer scrubTimer;
@@ -2180,6 +2179,12 @@ class Window:public QMainWindow{
  void keyPressEvent(QKeyEvent* e)override{if(handleKey(e)){if(isVisible())reveal();e->accept();}else QMainWindow::keyPressEvent(e);}
  void prepareVideo(){
   if(preparedVideo||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))return;
+  // Only the video host needs a new native rendering surface. Its
+  // containing raster top-level (and xdg_toplevel role) must remain.
+  // Keep all controls, subtitles and popups in the same GL-composited
+  // child rather than creating a native surface per overlay.
+  videoHost->setAttribute(Qt::WA_DontCreateNativeAncestors);
+  videoHost->setAttribute(Qt::WA_NativeWindow);
   preparedVideo=new Video(p,videoHost);
   preparedVideo->setSurfaceExposed(false);
   preparedVideo->setAmbient(ambient);
@@ -2190,6 +2195,7 @@ class Window:public QMainWindow{
  }
  void activateVideo(){
   if(video)return;
+  prepareVideo();
   video=preparedVideo;
   if(video)video->setSurfaceExposed(visualExposed);
  }
@@ -2591,16 +2597,12 @@ public:
    idleUiEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
    connect(idleUiEvents,&QSocketNotifier::activated,this,[this]{my_idle_ui_drain(this->p);tick();});
   }
-  // Adding a first QOpenGLWidget to an already mapped raster Qt6 window
-  // can recreate its platform surface. Attach the hidden child now, but
-  // don't initialize its renderer, demand frames, or show it until open.
-  prepareVideo();
   timer.start(50);videoHost->setFocus();
   if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return !visualExposed&&qstrcmp(k,"time-pos")==0?take(my_prop(this->p,k)):get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="open"){initial({b});return;}if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
    mediaBus->enqueue=[this](const QStringList& urls){enqueue(urls.join("\n"));};
    mediaBus->diagnostics=[this]{QVariantMap out;
     if(qEnvironmentVariableIsSet("MYVID_TEST_FIRST_PASTE")&&qEnvironmentVariableIsSet("MYVID_ISOLATED_TEST")){
-     out.insert("first-paste-prepared-idle",preparedVideo&&!video&&preparedVideo->preparedIdle());
+     out.insert("first-paste-prepared-idle",!preparedVideo&&!video&&!videoHost->windowHandle());
      out.insert("first-paste-queue-count",get("playlist-count"));
     }
     for(auto k:{"cache-health","cache-cursor-bytes","cache-window-start-bytes","cache-window-end-bytes","restart-state","time-pos","speed","pause","hwdec-current","video-fps","decoded-video-frames","gpu-decoded-video-frames","dequeued-video-frames","dropped-video-frames","late-video-frames","fifo-overwrite-video-frames","video-read-max-us","video-read-total-us","played-audio-frames","cache-retained-ahead-bytes","rebuffer-events","rebuffer-wall-ms","playback-eof","seek-count","seek-ticket","seek-pending","seek-target","seek-outcome","cache-retained-backward-bytes","cache-strong-validator","cache-range-verified","cache-source-length-bytes"})out.insert(QString::fromLatin1(k),get(k));
@@ -3631,7 +3633,7 @@ public:
   changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
   connect(check,&QTimer::timeout,this,[this,check,elapsed,step=0,started=qint64{},raw=quint64{},frames=quint64{}]()mutable{
    auto finish=[&](bool ok){fprintf(stderr,"BLUR_SELFTEST %s step=%d history=%llu\n",ok?"PASS":"FAIL",step,static_cast<unsigned long long>(video?video->effectHistoryUpdates():0));check->stop();QCoreApplication::exit(ok?0:93);};
-   if(elapsed->elapsed()>7000){finish(false);return;}
+   if(elapsed->elapsed()>15000){fprintf(stderr,"blur test global timeout after %lldms at step %d\n",static_cast<long long>(elapsed->elapsed()),step);finish(false);return;}
    if(step==0){if(!canHideControls()||!video||video->presentedFrames()<20||elapsed->elapsed()<1800)return;
     // The one-shot artwork sample has already run; test invisible steady
     // playback rather than classify an explicit artwork request as blur.
@@ -3646,7 +3648,16 @@ public:
     auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||!effect->isEnabled()){finish(false);return;}
     step=3;started=elapsed->elapsed();return;}
    if(step==3&&elapsed->elapsed()-started>250){
-    auto* lower=popupStack.first().data();auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());if(!effect||effect->builds()==0||!video->composedStackBuilds()||!video->hasStackStorage()){finish(false);return;}
+    auto* lower=popupStack.first().data();auto* effect=dynamic_cast<OverlapBlur*>(lower->graphicsEffect());
+    if(!effect||effect->builds()==0||!video->composedStackBuilds()||!video->hasStackStorage()){
+     // The first stack shader can be compiled lazily by the Mesa driver.
+     // Do not confuse a fixed 250ms software-rendered test deadline with
+     // a missing composition; still require actual crops and GPU storage.
+     if(elapsed->elapsed()-started<8000)return;
+     fprintf(stderr,"stack crop timeout effect=%d cpu_builds=%u gpu_builds=%llu storage=%d\n",bool(effect),effect?effect->builds():0,static_cast<unsigned long long>(video->composedStackBuilds()),video->hasStackStorage());
+     finish(false);return;
+    }
+    fprintf(stderr,"stack crop ready after %lldms cpu_builds=%u gpu_builds=%llu\n",static_cast<long long>(elapsed->elapsed()-started),effect->builds(),static_cast<unsigned long long>(video->composedStackBuilds()));
     const auto size=effect->sampleSize();if(size.width()>192||size.height()>128){finish(false);return;}
     closeTopPopup();if(popupStack.size()!=1||lower->graphicsEffect()){finish(false);return;}
     closeInline();step=4;started=elapsed->elapsed();return;}

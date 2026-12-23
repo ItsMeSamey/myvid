@@ -23,6 +23,7 @@ ap.add_argument("clip", type=pathlib.Path)
 ap.add_argument("--baseline", action="store_true")
 ap.add_argument("--idle-only", action="store_true")
 ap.add_argument("--intel-idle", action="store_true")
+ap.add_argument("--native-host", action="store_true")
 args = ap.parse_args()
 rt = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]).resolve()
 ctl = pathlib.Path(os.environ["MYWM_FIXTURE_CTL"]).resolve()
@@ -179,6 +180,18 @@ def retirement(text, role):
     return events
 
 
+def live_subsurfaces(text, parent):
+    # Qt can retire an initial SHM child before its EGL child maps. Count
+    # the live subsurface relations, rather than every historical ID.
+    created = {}
+    for line in text.splitlines():
+        if m := re.search(r"wl_subcompositor[@#]\d+\.get_subsurface\(new id wl_subsurface[@#](\d+), wl_surface[@#](\d+), wl_surface[@#](\d+)\)", line):
+            created[m[1]] = (m[2], m[3])
+        if m := re.search(r"wl_subsurface[@#](\d+)\.destroy\(", line):
+            created.pop(m[1], None)
+    return sorted(s for s, p in created.values() if p == parent)
+
+
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -248,6 +261,7 @@ try:
 
     offer(url + "first.mp4")
     focus(original["id"])
+    before_first = set(windows())
     subprocess.check_call([wheel, "ctrl-v"])
     first = wait(lambda: (s if number(s := stats(), "unique-swaps") >= 3 else None), 20)
     serial = number(first, "serial")
@@ -256,6 +270,18 @@ try:
           "native retirement", events, "original", role, flush=True)
     if args.baseline:
         assert events, "baseline did not detect native recreation"
+        # Also sample baseline's established playback after identical
+        # clipboard/queue operations, not during a transient startup.
+        replacement = wait(lambda: next((w for w in windows().values()
+                                         if w["id"] not in before_first and visible(w)), None))
+        offer(url + "first.mp4\n" + url + "second.mp4\n" + url + "second.mp4")
+        focus(replacement["id"])
+        subprocess.check_call([wheel, "ctrl-v"])
+        wait(lambda: "true" in call("org.freedesktop.DBus.Properties.Get",
+                                    "org.mpris.MediaPlayer2.Player", "CanGoNext"))
+        assert number(stats(), "serial") == serial
+        wait(lambda: number(stats(), "unique-swaps") > number(first, "unique-swaps") + 3)
+        print("ACTIVE_MEMORY KiB", sample_resources(), "replacement window", replacement, flush=True)
         call("org.mpris.MediaPlayer2.Quit")
         assert player.wait(timeout=5) == 0
         print("BASELINE native recreation detected", flush=True)
@@ -273,6 +299,10 @@ try:
         current = windows()[original["id"]]
         assert current["workspace"] == original["workspace"] and current["focused"], current
         assert not retirement(log.read_text(errors="replace")[mark:], role)
+        active_trace = log.read_text(errors="replace")
+        children = live_subsurfaces(active_trace, initial_surface)
+        print("ACTIVE_MEMORY KiB", sample_resources(), "native children", children, flush=True)
+        assert len(children) == int(args.native_host), children
         endmark = len(log.read_text(errors="replace"))
         call("org.mpris.MediaPlayer2.Quit")
         assert player.wait(timeout=5) == 0
