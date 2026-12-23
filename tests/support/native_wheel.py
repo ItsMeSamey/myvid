@@ -31,9 +31,12 @@ before={w['id'] for w in ipc('windows')}
 with log.open('w') as stream:
     p=subprocess.Popen([binary,'--self-test',clip],env=env,stdout=stream,stderr=subprocess.STDOUT)
     try:
-        window=wait(lambda:next((w for w in ipc('windows') if w['id'] not in before and w.get('rect')),None))
         wait(lambda:'WHEEL_READY up20' in log.read_text())
-        ipc('focus',id=window['id'])
+        # Qt can replace a provisional startup surface during initial GL
+        # map. Resolve the live toplevel only after the player is ready.
+        time.sleep(.25)
+        window=wait(lambda:next((w for w in ipc('windows') if w['id'] not in before and w.get('rect')),None))
+        ipc('focus',id=window['id']);time.sleep(.25)
         x,y,w,h=window['rect'];point=[str(x+w//2),str(y+h//2)]
         subprocess.check_call([wheel,*point,'4','10'])
         wait(lambda:'WHEEL_READY down20' in log.read_text())
