@@ -25,6 +25,9 @@ run windowed MYVID_CONTROL_TEST=1
 run fullscreen MYVID_CONTROL_TEST=1 MYVID_CONTROL_TEST_FULLSCREEN=1
 run tooltip MYVID_TOOLTIP_TEST=1
 run layout MYVID_LAYOUT_TEST=1
+cp "$tmp/source.mp4" "$tmp/second.mp4"
+MYVID_TEST_BIN="$binary" timeout 35 tests/ui_prefs.sh "$tmp/source.mp4" "$tmp/second.mp4" >"$tmp/prefs.log" 2>&1 || { cat "$tmp/prefs.log"; exit 1; }
+cat "$tmp/prefs.log"
 run idle MYVID_IDLE_WAKE_TEST=1
 python3 tests/queue_ui.py --binary "$binary" >"$tmp/queue.log" 2>&1 || { cat "$tmp/queue.log"; exit 1; }
 cat "$tmp/queue.log"

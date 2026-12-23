@@ -1556,7 +1556,8 @@ class Window:public QMainWindow{
    auto button=new MenuRow(action->icon(),action->text(),action->isCheckable()&&action->isChecked(),action->menu()!=nullptr);
    button->setEnabled(action->isEnabled());button->setProperty("myvidMenuRow",true);button->setProperty("myvidSubmenu",action->menu()!=nullptr);button->setFocusPolicy(Qt::StrongFocus);button->setCursor(Qt::PointingHandCursor);button->setAccessibleName(action->text());button->installEventFilter(this);
    if(action->isCheckable())button->setAccessibleDescription(action->isChecked()?tr("Selected"):tr("Not selected"));
-   if(button->isEnabled())choices.append(button);rows->addWidget(button);cascades|=action->menu()!=nullptr;
+   if(button->isEnabled())choices.append(button);
+   rows->addWidget(button);cascades|=action->menu()!=nullptr;
    connect(button,&QPushButton::clicked,pop,[=,this]{
     if(!popupStack.contains(pop))return;
     if(action->menu()){
@@ -2385,12 +2386,13 @@ public:
    }
    if(step==6){
     if(elapsed->elapsed()-started<150)return;
-    if(!inlinePopup||bar->isHidden()){finish(false);return;}
-    closeInline();hideTimer.start(40);step=7;started=elapsed->elapsed();return;
+    if(!inlinePopup||!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+    closeInline();step=7;started=elapsed->elapsed();return;
    }
-   if(!bar->isHidden()){if(elapsed->elapsed()-started>1000)finish(false);return;}
+   if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
    // The pointer has not moved since the paused interaction. A same-point
    // synthetic event must not re-open the overlay after a popup closes.
+   move(video,bottom());if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
    move(video,bottom()+QPoint(20,0));finish(!bar->isHidden()&&hideTimer.isActive());
   });check->start(25);
  }
@@ -2440,11 +2442,14 @@ public:
     source->click();
     auto child=inlinePopup;
     if(!child||popupStack.size()!=2||!child->property("myvidCascade").toBool()||activeCascade!=source||!source->property("myvidCascadeOpen").toBool()||parent->geometry().intersects(child->geometry())||
-      !videoHost->rect().contains(parent->geometry())||!videoHost->rect().contains(child->geometry())||(previous&&previous->isVisible()))return false;
+      !videoHost->rect().contains(parent->geometry())||!videoHost->rect().contains(child->geometry())||(previous&&previous->isVisible())){
+      fprintf(stderr,"cascade %s stack=%lld parent=%d,%d %dx%d child=%d,%d %dx%d host=%dx%d oldVisible=%d\n",qPrintable(source->text()),static_cast<long long>(popupStack.size()),parent->x(),parent->y(),parent->width(),parent->height(),child?child->x():-1,child?child->y():-1,child?child->width():0,child?child->height():0,videoHost->width(),videoHost->height(),int(previous&&previous->isVisible()));return false;
+    }
     const bool left=child->geometry().right()<parent->geometry().left();
-    if(left!=fromRight)return false;
+    if(left!=fromRight){fprintf(stderr,"cascade wrong side %s left=%d expected=%d\n",qPrintable(source->text()),int(left),int(fromRight));return false;}
     previous=child;
    }
+   if(const auto dir=qEnvironmentVariable("MYVID_LAYOUT_SCREENSHOTS_DIR");!dir.isEmpty())grab().save(QDir(dir).filePath(QString("menu-%1-%2.png").arg(videoHost->width()).arg(fromRight?"left":"right")));
    auto first=inlinePopup->findChild<QPushButton*>();if(!first)return false;
    QKeyEvent back(QEvent::KeyPress,Qt::Key_Left,Qt::NoModifier);QApplication::sendEvent(first,&back);
    if(inlinePopup!=parent||popupStack.size()!=1||activeCascade)return false;
@@ -2457,23 +2462,23 @@ public:
  bool verifyStablePanel(){
   const auto before=bar->geometry();const auto text=status->text();const bool restart=!restartButton->isHidden();
   const auto original=get("media-title");properties.set("media-title",QStringLiteral("A deliberately long title & subtitle").repeated(40));positionBar();
-  if(bar->geometry()!=before){properties.set("media-title",original);return false;}
+  if(bar->geometry()!=before){fprintf(stderr,"long title changed bar %d -> %d\n",before.height(),bar->height());properties.set("media-title",original);return false;}
   properties.set("media-title",original);positionBar();
   for(const auto& state:{tr("Seeking…"),tr("Opening…"),tr("Connection failed; restart required. A long diagnostic must not move the transport.")}){
    setStatus(state);restartButton->setVisible(state.startsWith(tr("Connection failed")));placeOsd();positionBar();
-   if(bar->geometry()!=before||!osdHost->isVisible()||bar->isAncestorOf(status))return false;
+   if(bar->geometry()!=before||!osdHost->isVisible()||bar->isAncestorOf(status)){fprintf(stderr,"status changed bar %d -> %d overlay=%d\n",before.height(),bar->height(),int(osdHost->isVisible()));return false;}
   }
   setStatus(text);restartButton->setVisible(restart);placeOsd();positionBar();return bar->geometry()==before;
  }
  bool verifyTextControlHover(QPushButton* button){
   videoHost->setFocus(Qt::OtherFocusReason);
   const bool prior=button->testAttribute(Qt::WA_UnderMouse);button->setAttribute(Qt::WA_UnderMouse,false);
-  const auto before=button->grab().toImage();button->setAttribute(Qt::WA_UnderMouse,true);
-  const auto after=button->grab().toImage();button->setAttribute(Qt::WA_UnderMouse,prior);
-  if(before.size()!=after.size()||before==after||button->cursor().shape()!=Qt::PointingHandCursor||button->focusPolicy()==Qt::NoFocus)return false;
+  const auto before=button->grab().toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);button->setAttribute(Qt::WA_UnderMouse,true);
+  const auto after=button->grab().toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);button->setAttribute(Qt::WA_UnderMouse,prior);
+  if(before.size()!=after.size()||before==after||button->cursor().shape()!=Qt::PointingHandCursor||button->focusPolicy()==Qt::NoFocus){fprintf(stderr,"hover absent or input invalid for %s\n",qPrintable(button->objectName()));return false;}
   for(int y=0;y<before.height();++y)for(int x=0;x<before.width();++x){
-   const auto a=before.pixelColor(x,y),b=after.pixelColor(x,y);
-   if(std::max({qAbs(a.red()-b.red()),qAbs(a.green()-b.green()),qAbs(a.blue()-b.blue())})>70)return false;
+   const auto a=before.pixel(x,y),b=after.pixel(x,y);
+   if(std::max({qAbs(qRed(a)-qRed(b)),qAbs(qGreen(a)-qGreen(b)),qAbs(qBlue(a)-qBlue(b)),qAbs(qAlpha(a)-qAlpha(b))})>70){fprintf(stderr,"hover not subtle for %s at %d,%d\n",qPrintable(button->objectName()),x,y);return false;}
   }return true;
  }
  void layoutSelftest(const QString& file){
@@ -2487,7 +2492,10 @@ public:
     // genuinely narrow now-fit transport rather than the former 620px.
     resize(480,480);step=1;started=elapsed->elapsed();return;}
    if(step==1){if(elapsed->elapsed()-started<250)return;positionBar();
-    if(wideTitle||metaRow->indexOf(titleLabel)<0||controlRow->indexOf(titleLabel)>=0||!verifyStablePanel()||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
+    if(wideTitle||metaRow->indexOf(titleLabel)<0||controlRow->indexOf(titleLabel)>=0){fprintf(stderr,"narrow title layout failed\n");finish(false);return;}
+    if(!verifyStablePanel()){fprintf(stderr,"narrow stable panel failed\n");finish(false);return;}
+    if(!verifyCascades()){fprintf(stderr,"narrow cascade failed\n");finish(false);return;}
+    if(!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){fprintf(stderr,"narrow hover failed\n");finish(false);return;}
     resize(1180,700);step=2;started=elapsed->elapsed();return;}
    if(step==2){if(elapsed->elapsed()-started<250)return;positionBar();
     if(!wideTitle||controlRow->indexOf(titleLabel)!=1||metaRow->indexOf(titleLabel)>=0||!verifyStablePanel()||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
@@ -2534,7 +2542,7 @@ public:
     click(subButton,QPoint(subButton->width()-2,subButton->height()-2));
     if(!inlinePopup||inlinePopup->geometry()!=first){finish(false);return;}closeInline();
     speedButton->click();if(!inlinePopup){finish(false);return;}closeInline();
-    subtitleSettings();auto fontButton=inlinePopup?inlinePopup->findChild<QPushButton*>("subtitleFontPicker"):nullptr;if(!fontButton){finish(false);return;}fontButton->click();
+    subtitleSettings();if(const auto dir=qEnvironmentVariable("MYVID_LAYOUT_SCREENSHOTS_DIR");!dir.isEmpty()&&inlinePopup)grab().save(QDir(dir).filePath("subtitle-appearance.png"));auto fontButton=inlinePopup?inlinePopup->findChild<QPushButton*>("subtitleFontPicker"):nullptr;if(!fontButton){finish(false);return;}fontButton->click();
     if(popupStack.size()!=2||!inlinePopup->property("subtitleFontPanel").toBool()||!inlinePopup->findChild<QListView*>()){finish(false);return;}
     auto fontSearch=inlinePopup->findChild<QLineEdit*>();auto fontView=inlinePopup->findChild<QListView*>();if(!fontSearch||fontView->model()->rowCount()==0){finish(false);return;}
     auto item=fontView->model()->index(0,0);const auto family=item.data().toString();fontSearch->setText(family);QMetaObject::invokeMethod(fontSearch,"returnPressed");if(popupStack.size()!=1||fontButton->text()!=family){finish(false);return;}closeInline();
@@ -2544,6 +2552,7 @@ public:
     pausedAt=get("time-pos").toDouble();showMenuPanel(subtitleMenu(),controlAnchor(subButton));
     auto reset=inlinePopup?inlinePopup->findChild<QPushButton*>("subtitleDelayReset"):nullptr;
     if(!subtitleDelayControl||!reset||subtitleDelayControl->parentWidget()!=reset->parentWidget()||!subtitleDelayControl->isVisible()||!reset->isVisible()||subtitleDelayControl->geometry().right()>=reset->geometry().left()){finish(false);return;}
+    if(const auto dir=qEnvironmentVariable("MYVID_LAYOUT_SCREENSHOTS_DIR");!dir.isEmpty())grab().save(QDir(dir).filePath("subtitle-timing.png"));
     subtitleDelayControl->setValue(.7);step=4;return;
    }
    if(step==4){
