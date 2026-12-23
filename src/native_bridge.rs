@@ -804,6 +804,26 @@ pub unsafe extern "C" fn my_video_release_textures(renderer: *mut PlaybackRender
         r.context = std::ptr::null_mut();
     }
 }
+/// The GUI has stopped demand and released GL imports in the owning
+/// context. Return the exact current still to the shared one-frame parking
+/// slot (a newer due frame wins), then release only recreatable scratch.
+/// No hardware decoder flush, media seek, or native client BO release.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_suspend(renderer:*mut PlaybackRenderer){
+    if let Some(r)=renderer.as_mut(){
+        r.cpu_upload.take();
+        if let Ok(mut frames)=r.frames.lock(){
+            frames.park_latest(r.current.take(),r.present_revision.load(std::sync::atomic::Ordering::Acquire));
+        }
+        r.retry_transfer=r.current.is_some(); // poison fallback: keep exact owned frame
+        r.import_busy_at=None;
+        r.bitmap.take();
+        r.clear_transfer();
+        r.scale.take();
+        r.scale_color=None;
+        ffmpeg::ffi::av_frame_unref(r.rgba.as_mut_ptr());
+    }
+}
 /// The actor snapshot must still describe this exact source generation.
 #[no_mangle]
 pub extern "C" fn my_video_idle_current(player: *mut c_void) -> bool {

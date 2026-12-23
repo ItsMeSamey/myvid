@@ -85,6 +85,7 @@ enum Work {
     SubtitleAttach { path: String, serial: u64, epoch: u64 },
     Pause { source: u64, ticket: u64, paused: bool },
     SeekWake,
+    Visibility,
     Stop,
 }
 struct Frontend {
@@ -270,6 +271,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                     true
                 }
                 Ok(Work::SeekWake) => true,
+                Ok(Work::Visibility) => {p.engine.note_visibility();true},
                 Ok(Work::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => false,
             };
@@ -285,12 +287,16 @@ pub extern "C" fn my_new() -> *mut c_void {
             } else {
                 false
             };
+            p.engine.sync_visibility();
             {
                 let _interrupt = out_seeks.enable_io();
                 if let Err(e) = p.engine.pump() {
                     p.engine.playback_error(e);
                 }
             }
+            // An exact hidden seek/source transition may have just settled.
+            // Re-enter video-only hold before a new clock tick or snapshot.
+            p.engine.sync_visibility();
             // Demuxers may legitimately finish without consuming trailing padding.
             // This grants only extraction demand, never verification authority.
             if let Some(path) = p.engine.drained_archive_preview() {
@@ -306,7 +312,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 let latest = p.engine.display_activity();
                 if latest != display_activity {
                     display_activity = latest;
-                    signal_readiness(waker);
+                    if p.engine.display_wakeup_enabled(){signal_readiness(waker);}
                 }
             }
             let path = p.engine.subtitle_path();
@@ -388,7 +394,15 @@ pub extern "C" fn my_new() -> *mut c_void {
 #[no_mangle]
 pub extern "C" fn my_video_expect(p: *mut c_void, visible: bool) {
     if let Some(front) = frontend(p) {
-        front.visible_renderer.store(visible, Ordering::Release);
+        front.visible_renderer.store(visible,Ordering::Release);
+        if !visible{
+            if let Ok(mut frames)=front.frames.lock(){
+                frames.park_latest(None,front.present_revision.load(Ordering::Acquire));
+            }
+        }
+        // Only actual UI transitions/open/hide call this, not paint or tick.
+        // Wake parked video-only hold; initial headless actor remains unknown.
+        let _=front.tx.send(Work::Visibility);
     }
 }
 

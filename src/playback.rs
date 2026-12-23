@@ -40,6 +40,16 @@ impl FrameQueue {
     pub fn is_some(&self) -> bool {
         !self.due.is_empty()
     }
+    /// Withdrawn surfaces retain only the latest due native frame, with
+    /// no visible drop/overwrite receipt and no display-fd wake. A still
+    /// returned by the renderer competes by epoch/PTS with the queue.
+    pub(crate) fn park_latest(&mut self,frame:Option<PresentedFrame>,epoch:u64){
+        let mut latest=frame.filter(|f|f.epoch==epoch);
+        while let Some(old)=self.due.pop_front(){
+            if old.epoch==epoch&&latest.as_ref().is_none_or(|f|old.pts>=f.pts){latest=Some(old);}
+        }
+        if let Some(frame)=latest{self.due.push_back(frame);}
+    }
     fn clear(&mut self) {
         self.invalidated = self.invalidated.saturating_add(self.due.len() as u64);
         self.due.clear();
@@ -1170,6 +1180,8 @@ pub struct Playback {
     audio_clock_probe: AudioClockProbe,
     buffer_diagnostics: bool,
     paused: bool,
+    hidden_hold:bool,
+    visibility_seen:bool,
     ended: bool,
     anchor: (Instant, f64),
     floor: f64,
@@ -1274,6 +1286,8 @@ impl Playback {
                 ..AudioClockProbe::default()
             },
             paused: true,
+            hidden_hold:false,
+            visibility_seen:false,
             ended: false,
             anchor: (Instant::now(), 0.0),
             floor: 0.0,
@@ -1302,6 +1316,7 @@ impl Playback {
             }
         }
         self.file = None;
+        self.hidden_hold=false;
         self.paused = true;
         self.ended = false;
         self.anchor = (Instant::now(), 0.0);
@@ -1710,6 +1725,7 @@ impl Playback {
     fn unclamped_position(&self) -> f64 {
         self.anchor.1
             + if self.paused
+                || self.hidden_hold
                 || self.ended
                 || self.preroll.is_some()
                 || self.active_seek.is_some()
@@ -2219,13 +2235,30 @@ impl Playback {
     // sleeps. Pending seeks, preroll, previews, and visible frame delivery
     // still require pump progress.
     pub(crate) fn can_park(&self) -> bool {
-        self.file.is_none() || ((self.paused || self.ended)
+        self.file.is_none() || ((self.paused || self.ended || self.hidden_hold)
             && self.active_seek.is_none() && self.preroll.is_none()
             && self.scrub_preview.is_none()
             && !self.seek_control.waiting(self.epoch)
             && !self.seek_control.pause_waiting()
             && (!self.visible_renderer.load(Ordering::Acquire)
                 || self.frames.lock().is_ok_and(|f| !f.is_some())))
+    }
+    /// Only video-only sources are held while genuinely unexposed. Audio
+    /// (including muted audio) keeps its existing clock; explicit pause and
+    /// the seek/recovery machinery remain independent of the internal hold.
+    pub(crate) fn note_visibility(&mut self){self.visibility_seen=true;}
+    pub(crate) fn sync_visibility(&mut self){
+        let hold=self.visibility_seen&&!self.headless&&!self.visible_renderer.load(Ordering::Acquire)
+            &&!self.paused&&!self.ended
+            &&self.file.as_ref().is_some_and(|f|f.video.is_some()&&f.audio.is_none()&&f.external_audio.is_none())
+            &&self.preroll.is_none()&&self.active_seek.is_none()
+            &&self.scrub_preview.is_none()&&self.restart_scan.is_none()&&!self.resume_scan
+            &&self.pause_read_cut.is_none()&&!self.seek_control.waiting(self.epoch);
+        if hold!=self.hidden_hold{
+            let at=self.position();
+            self.hidden_hold=hold;
+            self.anchor=(Instant::now(),at);
+        }
     }
     pub fn source_epoch(&self) -> u64 {
         self.epoch
@@ -2324,6 +2357,7 @@ impl Playback {
     pub fn pump(&mut self) -> Result<(), ffmpeg::Error> {
         if self.revision.load(Ordering::Acquire) != self.epoch
             || self.ended
+            || self.hidden_hold
             || self.seek_control.waiting(self.epoch)
             || self.seek_control.pause_waiting()
             || self.pause_read_cut.is_some()
@@ -2356,19 +2390,8 @@ impl Playback {
         let mut overwrite_clock = if !warming
             && !self.paused
             && !self.visible_renderer.load(Ordering::Acquire)
-            && self
-                .file
-                .as_ref()
-                .is_some_and(|f| f.duration > 0.0 && position >= f.duration)
-        {
-            // A withdrawn renderer cannot drain its queue. At known EOF the
-            // public position stops, but earlier queued frames must still age
-            // so the actual tail can replace them and finish demuxing. Keep
-            // the last frames for restore; do not age them out or move audio.
-            self.unclamped_position()
-        } else {
-            position
-        };
+            && self.file.as_ref().is_some_and(|f|f.duration>0.0&&position>=f.duration)
+        { self.unclamped_position() } else { position };
         let speed = self.num("speed", 1.0);
         let pitch = self
             .controls
@@ -2451,13 +2474,10 @@ impl Playback {
                             if let Ok(mut out) = self.frames.lock() {
                                 let (frame, pts) = v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                if let Some(evicted) = out.submit(PresentedFrame {
-                                    epoch: self.present_epoch,
-                                    pts,
-                                    frame,
-                                }) {
-                                    self.overwritten_frames.at(evicted);
-                                }
+                                let candidate=PresentedFrame{epoch:self.present_epoch,pts,frame};
+                                if !self.visibility_seen||self.visible_renderer.load(Ordering::Acquire){
+                                    if let Some(evicted)=out.submit(candidate){self.overwritten_frames.at(evicted);}
+                                }else{out.park_latest(Some(candidate),self.present_epoch);}
                                 if let Some(preroll) = self.preroll.as_mut() {
                                     preroll.submitted = true;
                                 }
@@ -2496,14 +2516,20 @@ impl Playback {
                     } else if self.headless {
                         v.next.take();
                         activity = true;
-                    } else if position - pts >= 0.160 {
-                        v.next.take();
-                        self.late_frames.at(pts);
-                        activity = true;
                     } else if self.present_revision.load(Ordering::Acquire) == self.present_epoch
                         && self.revision.load(Ordering::Relaxed) == self.epoch
                     {
                         if let Ok(mut out) = self.frames.lock() {
+                            if self.visibility_seen&&!self.visible_renderer.load(Ordering::Acquire){
+                                let (frame,pts)=v.next.take().unwrap();
+                                v.last_due_pts=Some(pts);
+                                out.park_latest(Some(PresentedFrame{epoch:self.present_epoch,pts,frame}),self.present_epoch);
+                                activity=true;
+                            }else if position-pts>=0.160{
+                                v.next.take();
+                                self.late_frames.at(pts);
+                                activity=true;
+                            }else{
                             // Keep a due frame pending while the renderer catches
                             // a short stall. After two actual frame durations,
                             // newest content replaces only the oldest queued one.
@@ -2519,6 +2545,7 @@ impl Playback {
                                     self.overwritten_frames.at(evicted);
                                 }
                                 activity = true;
+                            }
                             }
                         }
                     }
@@ -2983,6 +3010,9 @@ impl Playback {
     }
     // Frame/cue publication and terminal invalidation share one wake
     // observation without moving a frame or granting a new renderer epoch.
+    pub(crate) fn display_wakeup_enabled(&self)->bool{
+        !self.visibility_seen||self.visible_renderer.load(Ordering::Acquire)
+    }
     pub(crate) fn display_activity(&self) -> (u64, u64, u64) {
         (
             0, // Frames wake the display immediately through the queue.
@@ -3149,6 +3179,7 @@ impl Playback {
         }
         p.put("seek-count", self.seek_count);
         if self.buffer_diagnostics {
+            p.put("video-hidden-hold", if self.hidden_hold{"yes"}else{"no"});
             p.put("seek-forward-reused", self.seek_forward_reused);
             p.put("seek-nonref-prefix-packets", self.seek_nonref_prefix_packets);
         }
@@ -3195,7 +3226,7 @@ impl Playback {
             p.put("dequeued-video-frames", frames.dequeued);
             if self.buffer_diagnostics {
                 p.put("video-present-queued", frames.due.len());
-                p.put("video-present-queue-limit", frames.limit());
+                p.put("video-present-queue-limit", if self.visibility_seen&&!self.visible_renderer.load(Ordering::Acquire){1}else{frames.limit()});
             }
             p.put("invalidated-video-frames", frames.invalidated);
         }
@@ -3440,4 +3471,26 @@ mod nonref_timestamp_tests {
             assert!(!packet_is_wholly_early(&packet(pts,dts,duration,flags),100));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_frame_slot_keeps_latest_epoch_without_visible_drop_receipts(){
+    let frame=|epoch,pts|PresentedFrame{epoch,pts,frame:ffmpeg::frame::Video::empty()};
+    let mut queue=FrameQueue::default();
+    assert!(queue.submit(frame(1,1.0)).is_none());
+    assert!(queue.submit(frame(1,2.0)).is_none());
+    queue.park_latest(Some(frame(1,0.5)),1);
+    assert_eq!(queue.due.len(),1);
+    assert_eq!(queue.due[0].pts,2.0);
+    queue.park_latest(Some(frame(2,20.0)),1); // stale renderer epoch cannot win
+    assert_eq!(queue.due[0].pts,2.0);
+    queue.park_latest(Some(frame(1,3.0)),1);
+    assert_eq!(queue.due[0].pts,3.0);
+    queue.park_latest(Some(frame(2,0.0)),2); // source seek replaces old epoch
+    assert_eq!(queue.due.len(),1);
+    assert_eq!(queue.due[0].epoch,2);
+    assert_eq!(queue.invalidated,0);
+    assert_eq!(queue.dequeued,0);
+    assert_eq!(queue.take().unwrap().pts,0.0);
 }

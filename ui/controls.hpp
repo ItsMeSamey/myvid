@@ -72,7 +72,7 @@ TimelineView my_ui_timeline_view(void*,uint64_t,double,uint8_t);
 class Timeline final : public QSlider {
  static constexpr int fineRange=1000000000;
  void* const model=my_ui_timeline_new();
- bool previewing=false,estimatedRanges=false;
+ bool previewing=false,estimatedRanges=false,presentationEnabled=true;
  QString cacheHint;
  QElapsedTimer clock;
  QTimer animation;
@@ -80,6 +80,7 @@ class Timeline final : public QSlider {
  uint64_t now()const{return uint64_t(clock.nsecsElapsed());}
  TimelineView view(bool animation=false)const{return my_ui_timeline_view(model,now(),animation?qMax(0,width()-14)*devicePixelRatioF():0.,!animation||!isVisible()||isSliderDown()||previewing);}
  void refreshAnimation(){
+  if(!presentationEnabled){animation.stop();return;}
   const auto interval=view(true).interval;
   if(!interval){animation.stop();return;}
   if(!animation.isActive()||animation.interval()!=interval)animation.start(interval);
@@ -88,9 +89,10 @@ public:
  std::function<void(QWidget*,QPoint,const QString&)> hint;
  explicit Timeline(QWidget* parent=nullptr):QSlider(Qt::Horizontal,parent){
   clock.start();setRange(0,fineRange);setFixedHeight(20);setMouseTracking(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);
-  animation.setTimerType(Qt::PreciseTimer);connect(&animation,&QTimer::timeout,this,[this]{update();refreshAnimation();});
+  animation.setTimerType(Qt::PreciseTimer);connect(&animation,&QTimer::timeout,this,[this]{if(presentationEnabled)update();refreshAnimation();});
  }
  ~Timeline()override{my_ui_timeline_drop(model);}
+ void setPresentationEnabled(bool enabled){if(presentationEnabled==enabled)return;presentationEnabled=enabled;if(enabled){refreshAnimation();update();}else animation.stop();}
  void setDuration(double n){if(my_ui_timeline_duration(model,n)){refreshAnimation();update();}}
  void setFrameRate(double n,double timeBase=0){setSingleStep(my_ui_timeline_rate(model,n,timeBase));}
  int sliderForSeconds(double seconds)const{return my_ui_timeline_slider(model,seconds,0);}

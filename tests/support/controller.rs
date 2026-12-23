@@ -1362,10 +1362,10 @@ fn hidden_full_video_queue_reaches_eof_and_restore_accepts_an_exact_frame() {
     my_video_expect(player.0, false);
     player.open(path.to_str().unwrap());
     player.wait(
-        "the unattended production presentation queue to fill",
+        "the withdrawn renderer to retain just its latest due frame",
         |state| {
-            count(state, "video-present-queued") == 2
-                && count(state, "video-present-queue-limit") == 2
+            count(state, "video-present-queued") == 1
+                && count(state, "video-present-queue-limit") == 1
                 && count(state, "dequeued-video-frames") == 0
         },
     );
@@ -1374,6 +1374,8 @@ fn hidden_full_video_queue_reaches_eof_and_restore_accepts_an_exact_frame() {
         |state| prop(state, "playback-eof") == "yes",
     );
     assert_eq!(count(&eof, "dequeued-video-frames"), 0);
+    assert_eq!(count(&eof,"video-present-queued"),1);
+    assert_eq!(count(&eof,"dropped-video-frames"),0);
     assert_eq!(prop(&eof, "time-pos"), prop(&eof, "duration"));
 
     struct Renderer(*mut PlaybackRenderer);
@@ -1977,4 +1979,92 @@ fn reused_snapshot_properties_follow_local_remote_and_audio_only_sources() {
     assert_eq!(prop(&reopened,"video-fps"),"24");
     assert!(reopened["properties"].get("cache-kind").is_none());
     assert!(reopened["properties"].get("ui-dormant").is_none());
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn genuine_hidden_actor_preserves_audio_and_holds_video_only_clock() {
+    const TEST:&str="controller_tests::genuine_hidden_actor_preserves_audio_and_holds_video_only_clock";
+    if std::env::var_os("MYVID_TEST_HIDDEN_ACTOR_CHILD").is_none(){
+        secure_test_audio();
+        let out=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",TEST,"--ignored","--nocapture"])
+            .env_remove("MYVID_HEADLESS_TEST").env("MYVID_TEST_HIDDEN_ACTOR_CHILD","1")
+            .env("MYVID_HW_MEMORY_PROFILE","1").env("MYVID_HWDEC","software").output().unwrap();
+        eprint!("{}",String::from_utf8_lossy(&out.stdout));eprint!("{}",String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(),"hidden actor subprocess failed");
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(),Ok("1"));
+    assert_eq!(std::env::var("PULSE_SINK").as_deref(),Ok("myvid_null"));
+    assert!(std::env::var_os("MYVID_HEADLESS_TEST").is_none());
+    use crate::native_bridge::{my_video_renderer_new,my_video_renderer_drop,my_video_suspend,my_video_next,PlaybackRenderer,PlaybackFrameInfo};
+    struct Render(*mut PlaybackRenderer);
+    impl Drop for Render{fn drop(&mut self){unsafe{my_video_renderer_drop(self.0)}}}
+    impl Render{
+        fn take(&self,p:&Player)->Option<f64>{
+            let mut info=std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+            let r=unsafe{my_video_next(self.0,info.as_mut_ptr())};
+            assert!(r>=0);
+            if r==1{let i=unsafe{info.assume_init()};assert_eq!(i.software,1);
+                assert!(crate::my_video_presented(p.0,i.epoch));Some(i.pts)}
+            else{None}
+        }
+    }
+    let fixtures=Fixtures::new();
+    let av=fixtures.0.join("hidden-av.mp4");let only=fixtures.0.join("hidden-video.mp4");
+    fixtures.ffmpeg(["-f","lavfi","-i","testsrc2=size=160x90:rate=24","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","6","-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",av.to_str().unwrap()]);
+    fixtures.ffmpeg(["-f","lavfi","-i","testsrc2=size=160x90:rate=24","-t","5","-c:v","libx264","-preset","ultrafast","-threads","1","-an",only.to_str().unwrap()]);
+    let player=Player::new();
+    let render=Render(my_video_renderer_new(player.0,false));
+    assert!(!render.0.is_null());
+    let pos=|s:&Value|prop(s,"time-pos").parse::<f64>().unwrap_or(0.);
+    let visible_wait=|ready:&dyn Fn(&Value)->bool|{
+        let deadline=Instant::now()+TIMEOUT;
+        loop{render.take(&player);let s=player.snapshot();if ready(&s){return s}
+            assert!(Instant::now()<deadline,"visible wait: {s}");thread::sleep(Duration::from_millis(8));}
+    };
+    let hide=||{crate::my_video_expect(player.0,false);unsafe{my_video_suspend(render.0)};};
+    crate::my_video_expect(player.0,true);
+    player.open(av.to_str().unwrap());
+    visible_wait(&|s|count(s,"played-audio-frames")>8_000&&count(s,"dequeued-video-frames")>5);
+    hide();
+    let hidden=player.wait("hidden audio advances",|s|count(s,"video-present-queued")==1&&pos(s)>0.3);
+    assert_eq!(prop(&hidden,"video-hidden-hold"),"no");
+    thread::sleep(Duration::from_millis(550));
+    let advanced=player.snapshot();
+    assert!(pos(&advanced)>pos(&hidden)+0.25);
+    assert!(count(&advanced,"played-audio-frames")>count(&hidden,"played-audio-frames")+8_000);
+    assert_eq!(count(&advanced,"dropped-video-frames"),count(&hidden,"dropped-video-frames"));
+    assert_eq!(count(&advanced,"video-present-queued"),1);
+    player.command("seek","5.4","absolute+exact");
+    player.wait("hidden exact seek",|s|prop(s,"seek-outcome")=="presented"&&pos(s)>=5.4);
+    let eof=player.wait("hidden real audio EOF",|s|prop(s,"playback-eof")=="yes");
+    assert_eq!(count(&eof,"video-present-queued"),1);
+    crate::my_video_expect(player.0,true);
+    let pts=render.take(&player).expect("hidden EOF final frame");
+    assert!(pts>=5.8&&pts<=6.0);
+    hide();
+    player.open(only.to_str().unwrap());
+    let held=player.wait("video-only unexposed hold",|s|prop(s,"path")==only.to_str().unwrap()&&prop(s,"video-hidden-hold")=="yes"&&prop(s,"ui-dormant")=="yes");
+    assert_eq!(prop(&held,"pause"),"no");
+    thread::sleep(Duration::from_millis(450));
+    let still=player.snapshot();assert_eq!(pos(&still),pos(&held));
+    assert_eq!(count(&still,"decoded-video-frames"),count(&held,"decoded-video-frames"));
+    player.command("seek","2.25","absolute+exact");
+    let seek=player.wait("hidden video-only exact seek",|s|prop(s,"seek-outcome")=="presented"&&prop(s,"video-hidden-hold")=="yes");
+    assert!((pos(&seek)-2.25).abs()<0.05);assert_eq!(count(&seek,"video-present-queued"),1);
+    crate::my_video_expect(player.0,true);
+    let resumed=visible_wait(&|s|pos(s)>2.55&&prop(s,"video-hidden-hold")=="no");
+    assert_eq!(prop(&resumed,"pause"),"no");
+    hide();
+    player.wait("new internal hold",|s|prop(s,"video-hidden-hold")=="yes");
+    player.command("set","pause","yes");
+    let paused=player.wait("explicit hidden pause",|s|prop(s,"pause")=="yes"&&prop(s,"video-hidden-hold")=="no");
+    crate::my_video_expect(player.0,true);
+    render.take(&player);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(pos(&player.snapshot()),pos(&paused));
+    assert_eq!(prop(&player.snapshot(),"pause"),"yes");
+    eprintln!("HIDDEN_ACTOR PASS audio clock/PCM/EOF, one parked frame, video-only hold, hidden seek and explicit pause");
 }
