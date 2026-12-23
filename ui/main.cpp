@@ -1887,20 +1887,33 @@ class Window:public QMainWindow{
   // The QWidget is a videoHost child; use the polished layout's real
   // natural size instead of a pre-style or top-level size hint.
   if(auto layout=pop->layout()){
-   layout->invalidate();layout->activate();
-   const QSize minimum=layout->minimumSize(),wanted=layout->sizeHint().expandedTo(minimum);
    const QSize cap(qMax(1,videoHost->width()-8),qMax(1,videoHost->height()-8));
-   if(wanted.isValid()&&(minimum.width()>cap.width()||minimum.height()>cap.height())){
-    // Keep the original panel identity, its signals, blur layer and child
-    // pointers. Transfer only the layout into a scroll viewport when the
-    // real natural size cannot fit the canvas, even after overlaying controls.
-    auto content=new QWidget;content->setObjectName("popupRows");content->setAutoFillBackground(false);
-    content->setLayout(layout);
-    auto scroll=new QScrollArea(pop);scroll->setObjectName("myvidOverflow");scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setWidgetResizable(true);scroll->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);scroll->viewport()->setObjectName("popupViewport");scroll->viewport()->setAutoFillBackground(false);
-    scroll->setWidget(content);content->setAutoFillBackground(false);auto outer=new QVBoxLayout(pop);outer->setContentsMargins(4,4,4,4);outer->setSizeConstraint(QLayout::SetNoConstraint);outer->addWidget(scroll);
-    pop->setMinimumSize(0,0);pop->resize(wanted.boundedTo(cap));outer->activate();
-   }else if(wanted.isValid())pop->resize(wanted.boundedTo(cap));
+   // A retained search panel might already own an overflow viewport from a
+   // previous smaller window. The outer layout deliberately ignores that
+   // viewport's size hint; measuring it again would collapse the reopened
+   // panel to its margins. Measure the original content, not the wrapper.
+   if(auto* overflow=pop->findChild<QScrollArea*>("myvidOverflow",Qt::FindDirectChildrenOnly)){
+    if(auto* content=overflow->widget()){
+     content->ensurePolished();if(content->layout()){content->layout()->invalidate();content->layout()->activate();}
+     const auto margins=layout->contentsMargins();
+     const QSize frame(margins.left()+margins.right(),margins.top()+margins.bottom());
+     QSize wanted=content->sizeHint().expandedTo(content->minimumSizeHint()).expandedTo(content->minimumSize())+frame;
+     if(wanted.isValid())pop->resize(wanted.boundedTo(cap));
+     layout->activate();
+    }
+   }else{
+    layout->invalidate();layout->activate();
+    const QSize minimum=layout->minimumSize(),wanted=layout->sizeHint().expandedTo(minimum);
+    if(wanted.isValid()&&(minimum.width()>cap.width()||minimum.height()>cap.height())){
+     // Keep panel identity, its signals, blur layer and child pointers.
+     auto content=new QWidget;content->setObjectName("popupRows");content->setAutoFillBackground(false);
+     content->setLayout(layout);
+     auto scroll=new QScrollArea(pop);scroll->setObjectName("myvidOverflow");scroll->setFrameShape(QFrame::NoFrame);
+     scroll->setWidgetResizable(true);scroll->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);scroll->viewport()->setObjectName("popupViewport");scroll->viewport()->setAutoFillBackground(false);
+     scroll->setWidget(content);content->setAutoFillBackground(false);auto outer=new QVBoxLayout(pop);outer->setContentsMargins(4,4,4,4);outer->setSizeConstraint(QLayout::SetNoConstraint);outer->addWidget(scroll);
+     pop->setMinimumSize(0,0);pop->resize(wanted.boundedTo(cap));outer->activate();
+    }else if(wanted.isValid())pop->resize(wanted.boundedTo(cap));
+   }
   }
   auto a=videoHost->mapFromGlobal(anchor);
   const int hostW=videoHost->width(),above=qMax(0,videoHost->height()-(bar->isVisible()?bar->height():0));
@@ -2241,7 +2254,7 @@ class Window:public QMainWindow{
   auto pop=new QWidget(videoHost,Qt::Widget);subtitleSearchPanel=pop;subtitleSearchSerial=sourceSerial;subtitleSearchPath=original;
   // Closing this panel hides one session, including its explicitly searched
   // results. Source changes destroy it and any stale response cannot attach.
-  auto l=new QVBoxLayout(pop);auto form=new QFormLayout;l->addWidget(new QLabel(tr("Download subtitles")));l->addLayout(form);
+  auto l=new QVBoxLayout(pop);auto form=new QFormLayout;form->setRowWrapPolicy(QFormLayout::WrapLongRows);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);l->addWidget(new QLabel(tr("Download subtitles")));l->addLayout(form);
   auto query=new QLineEdit(defaults.value("title").toString());query->setObjectName("subtitleQuery");query->setPlaceholderText(tr("Movie or episode title"));query->setMaxLength(512);
   auto lang=new QLineEdit("en"),season=new QLineEdit,episode=new QLineEdit;
   if(defaults.value("season").isDouble())season->setText(QString::number(defaults.value("season").toInt()));
@@ -2250,7 +2263,7 @@ class Window:public QMainWindow{
   auto hash=new QLineEdit;hash->setObjectName("subtitleMovieHash");hash->setReadOnly(true);hash->setPlaceholderText(tr("Hash unavailable for streamed media"));
   lang->setPlaceholderText(tr("en, fr, pt-br (blank: all)"));form->addRow(tr("Title"),query);form->addRow(tr("Movie hash"),hash);form->addRow(includeHash);form->addRow(tr("Languages"),lang);form->addRow(tr("Season"),season);form->addRow(tr("Episode"),episode);form->addRow(hi);
   auto search=new QPushButton(tr("Search")),download=new QPushButton(tr("Download selected")),account=new QPushButton(tr("Optional Sign In"));search->setObjectName("subtitleSearchButton");download->setObjectName("subtitleDownloadButton");
-  auto results=new QListWidget;results->setObjectName("subtitleResults");results->setMinimumSize(460,180);auto message=new QLabel;message->setWordWrap(true);auto actions=new QHBoxLayout;actions->addWidget(search);actions->addWidget(account);l->addLayout(actions);l->addWidget(results);
+  auto results=new QListWidget;results->setObjectName("subtitleResults");results->setMinimumSize(160,180);auto message=new QLabel;message->setWordWrap(true);auto actions=new QHBoxLayout;actions->addWidget(search);actions->addWidget(account);l->addLayout(actions);l->addWidget(results);
   auto pages=new QHBoxLayout;auto previous=new QPushButton(tr("Previous")),next=new QPushButton(tr("Next"));auto pageLabel=new QLabel(tr("Page 1"));pages->addWidget(previous);pages->addWidget(pageLabel,1,Qt::AlignCenter);pages->addWidget(next);l->addLayout(pages);l->addWidget(download);l->addWidget(message);
   auto watcher=new QFutureWatcher<QString>(pop),down=new QFutureWatcher<QString>(pop);
   download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);
@@ -3326,7 +3339,7 @@ public:
  void extremeLayoutSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(88);return;}
   changeVolume(5);open(file);auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
-  connect(check,&QTimer::timeout,this,[this,check,clock,index=-1,at=qint64{},swaps=quint64{}]()mutable{
+  connect(check,&QTimer::timeout,this,[this,check,clock,index=-1,at=qint64{},swaps=quint64{},retained=QPointer<QWidget>{}]()mutable{
    const std::array<QSize,6> sizes{QSize(320,180),QSize(320,700),QSize(1100,180),QSize(480,480),QSize(1100,700),QSize(320,180)};
    auto fail=[&](const char* what){fprintf(stderr,"EXTREME_LAYOUT FAIL index=%d host=%dx%d %s\n",index,videoHost->width(),videoHost->height(),what);check->stop();QCoreApplication::exit(96);};
    if(clock->elapsed()>20000){fail("timeout");return;}
@@ -3360,7 +3373,18 @@ public:
    queue();if(!popup()){fail("queue");return;}closeInline();
    paste();if(!popup()){fail("paste");return;}closeInline();
    adjustments();if(!popup()){fail("adjustments");return;}closeInline();
-   subtitles();if(!popup()){fail("subtitle search");return;}closeInline();
+   subtitles();if(!popup()){fail("subtitle search");return;}
+   if(index==0)retained=subtitleSearchPanel;
+   if(!retained||retained!=subtitleSearchPanel||inlinePopup!=retained||retained->findChildren<QScrollArea*>("myvidOverflow",Qt::FindDirectChildrenOnly).size()>1){fail("retained subtitle panel identity");return;}
+   for(auto name:{"subtitleQuery","subtitleMovieHash","subtitleIncludeHash"}){
+    auto* child=retained->findChild<QWidget*>(name);if(!child){fail("missing retained subtitle control");return;}
+    if(auto* scroll=retained->findChild<QScrollArea*>("myvidOverflow",Qt::FindDirectChildrenOnly)){
+     scroll->ensureWidgetVisible(child,2,2);
+     if(!scroll->viewport()->rect().contains(QRect(child->mapTo(scroll->viewport(),QPoint()),child->size()))){fail("clipped retained subtitle control");return;}
+    }else if(!retained->rect().contains(QRect(child->mapTo(retained,QPoint()),child->size()))){fail("clipped subtitle control");return;}
+    if(!inside(child)){fail("subtitle control outside host");return;}
+   }
+   closeInline();
    subtitleSettings();if(!popup()){fail("subtitle appearance");return;}
    auto* font=inlinePopup->findChild<QPushButton*>("subtitleFontPicker");if(!font){fail("font control");return;}font->click();
    if(popupStack.size()!=2||!popup()){fail("nested font picker");return;}closeInline();
