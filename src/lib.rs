@@ -171,10 +171,11 @@ pub extern "C" fn my_new() -> *mut c_void {
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
         let mut display_activity = p.engine.display_activity();
         let mut initialized = false;
+        let mut published_dormant = false;
         while !out_shutdown.load(Ordering::Acquire) {
-            let dormant_before = !p.engine.has_media() && p.adapter.is_none();
-            let work = if !initialized {
-                // Publish the initial idle state without delaying a queued Open.
+            let dormant_before = p.adapter.is_none() && p.engine.can_park();
+            let work = if !initialized || (dormant_before && !published_dormant) {
+                // Publish new dormancy before blocking, including after renderer drain.
                 rx.recv_timeout(Duration::ZERO)
             } else if dormant_before {
                 // No demux/presentation work or out-of-band adapter notices
@@ -278,12 +279,12 @@ pub extern "C" fn my_new() -> *mut c_void {
             }
             let path = p.engine.subtitle_path();
             if path != p.loaded_path {
-                p.loaded_path = path;
+                p.loaded_path = path.to_owned();
                 p.loaded_subs.clear();
                 attach_subs(&mut p);
             }
-            let dormant_after = !p.engine.has_media() && p.adapter.is_none();
-            if changed || sought || dormant_before != dormant_after
+            let dormant_after = p.adapter.is_none() && p.engine.can_park();
+            if changed || sought || published_dormant != dormant_after
                 || last_snapshot.elapsed() >= Duration::from_millis(35)
             {
                 let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
@@ -303,11 +304,12 @@ pub extern "C" fn my_new() -> *mut c_void {
                     .ok()
                     .map(|mut out| std::mem::replace(&mut *out, next));
                 drop(retired);
-                if dormant_before || dormant_after {
+                if published_dormant || dormant_after {
                     if let Some(waker) = idle_ui_waker.as_mut() {
                         signal_readiness(waker);
                     }
                 }
+                published_dormant = dormant_after;
                 last_snapshot = Instant::now();
             }
         }

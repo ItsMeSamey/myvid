@@ -1368,17 +1368,19 @@ public:
      texture=video->videoPlaneName();reclaims=video->confirmedIdleReclaims();
      cmd("set","pause","yes");phase=1;return;
     case 1:
-     if(get("pause")!="yes")return;
+     if(get("pause")!="yes"||get("ui-dormant")!="yes"||this->timer.isActive())return;
      phase=2;entered=now;return;
     case 2:
      if(now-entered<550)return;
+     if(get("ui-dormant")!="yes"||this->timer.isActive()){fail("idle timer remained active");return;}
      if(texture!=video->videoPlaneName()||reclaims!=video->confirmedIdleReclaims()){fail("pause retired target");return;}
      cmd("set","pause","no");phase=3;return;
     case 3:
-     if(get("playback-eof")!="yes")return;
+     if(get("playback-eof")!="yes"||get("ui-dormant")!="yes"||this->timer.isActive())return;
      phase=4;entered=now;return;
     case 4:
      if(now-entered<550)return;
+     if(get("ui-dormant")!="yes"||this->timer.isActive()){fail("idle timer remained active");return;}
      if(texture!=video->videoPlaneName()||reclaims!=video->confirmedIdleReclaims()){fail("EOF retired target");return;}
      cmd("stop");phase=5;return;
     case 5:
@@ -1413,11 +1415,11 @@ public:
        get("decoded-video-frames").toULongLong()>1){
     opened=loadedSerial;togglePause();step++;return;
    }
-   if(step==3&&get("pause")=="yes"){
+   if(step==3&&get("pause")=="yes"&&get("ui-dormant")=="yes"&&!timer.isActive()){
     seekTicket=cmd("seek","0.75","absolute+exact");if(!seekTicket){finish(76);return;}
     step++;return;
    }
-   if(step==4&&get("seek-ticket").toULongLong()==seekTicket&&get("seek-outcome")=="presented"){
+   if(step==4&&get("seek-ticket").toULongLong()==seekTicket&&get("seek-outcome")=="presented"&&get("ui-dormant")=="yes"&&!timer.isActive()&&!requestedSeekTicket){
     cmd("stop");step++;return;
    }
    if(step==5&&get("ui-dormant")=="yes"&&!timer.isActive()&&

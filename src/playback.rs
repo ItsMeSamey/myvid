@@ -1920,6 +1920,18 @@ impl Playback {
     pub fn has_media(&self) -> bool {
         self.file.is_some()
     }
+    // Keep the decoder and final presentation while a settled local still
+    // sleeps. Pending seeks, preroll, previews, and visible frame delivery
+    // still require pump progress.
+    pub(crate) fn can_park(&self) -> bool {
+        self.file.is_none() || ((self.paused || self.ended)
+            && self.active_seek.is_none() && self.preroll.is_none()
+            && self.scrub_preview.is_none()
+            && !self.seek_control.waiting(self.epoch)
+            && !self.seek_control.pause_waiting()
+            && (!self.visible_renderer.load(Ordering::Acquire)
+                || self.frames.lock().is_ok_and(|f| !f.is_some())))
+    }
     pub fn source_epoch(&self) -> u64 {
         self.epoch
     }
@@ -2708,14 +2720,14 @@ impl Playback {
         self.anchor = (Instant::now(), self.position());
         self.paused = true;
     }
-    pub fn subtitle_path(&self) -> String {
+    pub fn subtitle_path(&self) -> &str {
         if self.file.is_some() {
             self.list
                 .get(self.index)
-                .map(|e| e.row.path.to_string())
+                .map(|e| e.row.path.as_ref())
                 .unwrap_or_default()
         } else {
-            String::new()
+            ""
         }
     }
     pub fn properties(&self) -> HashMap<String, String> {
@@ -2826,7 +2838,7 @@ impl Playback {
             "decoded-audio-frames".into(),
             self.decoded_audio_frames.to_string(),
         );
-        p.insert("path".into(), self.subtitle_path());
+        p.insert("path".into(), self.subtitle_path().to_owned());
         if self.file.is_some()
             && self.source_current()
             && self
