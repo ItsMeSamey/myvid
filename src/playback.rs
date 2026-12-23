@@ -147,6 +147,8 @@ struct Audio {
     drained: bool,
     sink: Option<RealtimeAudioSink>,
     sink_creations: u64,
+    diagnostic_sink_written: u64,
+    diagnostic_rate_boundary: Option<(f64, u64, f64)>,
     reconnect_audio_at: Option<Instant>,
     audio_not_writable_since: Option<Instant>,
     last_write: Option<(Instant, f64)>,
@@ -507,6 +509,8 @@ impl Audio {
             drained: false,
             sink: None,
             sink_creations: 0,
+            diagnostic_sink_written: 0,
+            diagnostic_rate_boundary: None,
             reconnect_audio_at: None,
             audio_not_writable_since: None,
             last_write: None,
@@ -650,7 +654,7 @@ impl Audio {
         enabled: bool,
         at: f64,
         lead: f64,
-        _measure_clock: bool,
+        measure_clock: bool,
     ) -> Result<Option<AudioWrite>, ffmpeg::Error> {
         let Some((_, pts)) = self.next.as_ref() else {
             return Ok(None);
@@ -682,12 +686,21 @@ impl Audio {
         }
         if self.sink.is_none() {
             self.sink = RealtimeAudioSink::new().ok();
-            if self.sink.is_some() { self.sink_creations=self.sink_creations.saturating_add(1); }
+            if self.sink.is_some() {
+                self.sink_creations=self.sink_creations.saturating_add(1);
+                self.diagnostic_sink_written=0;self.diagnostic_rate_boundary=None;
+            }
         }
         match self.sink.as_mut().ok_or(()).and_then(|sink| sink.try_write(bytes)) {
             Ok(n @ 1..) => {
                 self.audio_not_writable_since = None;
                 let played = (n / 8) as u64;
+                if measure_clock {
+                    if self.diagnostic_rate_boundary.is_none_or(|(old,_,_)|(old-rate).abs()>1e-8) {
+                        self.diagnostic_rate_boundary=Some((rate,self.diagnostic_sink_written,start));
+                    }
+                    self.diagnostic_sink_written=self.diagnostic_sink_written.saturating_add(played);
+                }
                 let end = *pts + played as f64 * rate / 48_000.0;
                 // Track the accepted media horizon even when expensive Pulse
                 // latency diagnostics are disabled. A stalled demux must not
@@ -3384,6 +3397,11 @@ impl Playback {
             p.put("audio-rate-boundaries", self.rate_clock.cuts.len());
             if let Some(a)=self.file.as_ref().and_then(|f|f.external_audio.as_ref().map(|a|&a.track).or(f.audio.as_ref())){
                 p.put("audio-sink-creations",a.sink_creations);
+                if let Some((rate,sample,media))=a.diagnostic_rate_boundary {
+                    p.put("audio-rate-boundary-speed",rate);
+                    p.put("audio-rate-boundary-sample",sample);
+                    p.put("audio-rate-boundary-media",media);
+                }
                 if let Some(index)=a.sink.as_ref().and_then(|sink|sink.underflow_index()){
                     p.put("audio-underflow-index",index);
                 }

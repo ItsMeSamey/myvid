@@ -2097,14 +2097,25 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
         }
     }
     let fixtures=Fixtures::new();
-    for fps in [24,60] {
-        let path=fixtures.0.join(format!("rate-{fps}.mp4"));
-        fixtures.ffmpeg(["-f","lavfi","-i",&format!("testsrc2=size=160x90:rate={fps}"),
-            "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","12",
-            "-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",path.to_str().unwrap()]);
+    for (fps,network) in [(24,false),(60,false),(24,true)] {
+        let path=fixtures.0.join(format!("rate-{fps}-{}.mp4",if network{"network-main10"}else{"local"}));
+        if network {
+            fixtures.ffmpeg(["-f","lavfi","-i",&format!("testsrc2=size=160x90:rate={fps}"),
+                "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","12",
+                "-pix_fmt","yuv420p10le","-c:v","libx265","-preset","ultrafast","-threads","1",
+                "-x265-params","pools=1:frame-threads=1:log-level=error","-c:a","aac","-movflags","+faststart",path.to_str().unwrap()]);
+        } else {
+            fixtures.ffmpeg(["-f","lavfi","-i",&format!("testsrc2=size=160x90:rate={fps}"),
+                "-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","12",
+                "-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac",path.to_str().unwrap()]);
+        }
+        // Healthy progressive HTTP origin, not an artificial stall: rate
+        // changes themselves must not cause a network/demux seek.
+        let origin=network.then(||SeekRangeHttp::new(std::fs::read(&path).unwrap(),usize::MAX));
+        let source=origin.as_ref().map_or(path.to_str().unwrap(),|http|http.url.as_str());
         let player=Player::new();let render=Render(my_video_renderer_new(player.0,false));
         assert!(!render.0.is_null());
-        crate::my_video_expect(player.0,true);player.open(path.to_str().unwrap());
+        crate::my_video_expect(player.0,true);player.open(source);
         let mut frames=Vec::<(f64,u64)>::new();
         let pump=|frames:&mut Vec<(f64,u64)>|{if let Some(f)=render.take(&player){frames.push(f);}};
         let wait=|frames:&mut Vec<(f64,u64)>,ready:&dyn Fn(&Value)->bool|{
@@ -2132,10 +2143,14 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
             (1220,"1.8"),(1240,"0.6"),(1260,"1.4"),(1500,"1"),(1800,"1.25"),(2100,"1")
         ];
         let mut i=0;let mut sample=Instant::now();
+        let mut pending:Option<(f64,Instant)>=None;
+        let mut max_rate_delay=Duration::ZERO;let mut max_device_boundary_ms=0.0f64;
+        let mut observed_boundaries=0u32;
         while start.elapsed()<Duration::from_millis(2550){
             pump(&mut frames);
             while i<schedule.len()&&start.elapsed()>=Duration::from_millis(schedule[i].0){
-                player.command("set","speed",schedule[i].1);i+=1;
+                player.command("set","speed",schedule[i].1);
+                pending=Some((schedule[i].1.parse().unwrap(),Instant::now()));i+=1;
             }
             if sample.elapsed()>=Duration::from_millis(10){
                 let s=player.snapshot();let n=count(&s,"played-audio-frames");
@@ -2151,6 +2166,18 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
                 assert!(device>=device_samples,"device clock regressed: {s}");
                 if device>device_samples{max_device_gap=max_device_gap.max(last_device.elapsed());last_device=Instant::now();device_samples=device;}
                 assert!(last_device.elapsed()<Duration::from_millis(160),"Pulse device stopped playing: {s}");
+                if let Some((rate,when))=pending {
+                    if prop(&s,"effective-speed").parse::<f64>().is_ok_and(|v|(v-rate).abs()<1e-8)
+                        && prop(&s,"speed").parse::<f64>().is_ok_and(|v|(v-rate).abs()<1e-8)
+                        && prop(&s,"audio-rate-boundary-speed").parse::<f64>().is_ok_and(|v|(v-rate).abs()<1e-8)
+                    {
+                        let boundary=count(&s,"audio-rate-boundary-sample");
+                        let offset_ms=(device as i128-boundary as i128) as f64/48.0;
+                        max_device_boundary_ms=max_device_boundary_ms.max(offset_ms.abs());
+                        max_rate_delay=max_rate_delay.max(when.elapsed());
+                        observed_boundaries+=1;pending=None;
+                    }
+                }
                 sample=Instant::now();
             }
             thread::sleep(Duration::from_millis(2));
@@ -2159,6 +2186,10 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
         let settled=wait(&mut frames,&|s|prop(s,"speed")=="1"&&prop(s,"effective-speed")=="1"&&count(s,"audio-rate-boundaries")==0);
         assert_eq!(count(&settled,"seek-count"),seeks);
         assert_eq!(count(&settled,"audio-sink-creations"),sink);
+        assert_eq!(count(&settled,"rebuffer-events"),count(&base,"rebuffer-events"),"healthy origin starved during rate change");
+        assert!(observed_boundaries>=5&&pending.is_none(),"final requested rate did not reach audible boundary");
+        assert!(max_rate_delay<Duration::from_millis(300),"rate transition delay {max_rate_delay:?}");
+        assert!(max_device_boundary_ms<175.0,"device/media boundary offset {max_device_boundary_ms}ms");
         assert_eq!(count(&settled,"decoded-audio-frames").saturating_sub(count(&settled,"played-audio-frames")),discarded,
             "rate discarded generated PCM: {settled}");
         if !underflow.is_empty(){
@@ -2171,7 +2202,7 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
             assert!(((pair[1].0-pair[0].0)-1.0/fps as f64).abs()<0.001,"missing/duplicated frame at rate transition: {pair:?}");
         }
         assert!(device_samples-device_start>96_000,"Pulse did not actually play approximately 2.5s of samples");
-        eprintln!("RATE_CONTINUITY {fps}fps {} exact adjacent frames, max PCM-write gap {max_gap:?}, device played {} samples max observed device-clock gap {max_device_gap:?}, sink={sink}, underflow={underflow}, seek/invalidated/dropped unchanged",frames.len()-first,device_samples-device_start);
+        eprintln!("RATE_CONTINUITY {fps}fps network={network} {} exact adjacent frames, max PCM-write gap {max_gap:?}, device played {} samples max observed device-clock gap {max_device_gap:?}, sink={sink}, underflow={underflow}, {observed_boundaries} audible boundaries max request delay {max_rate_delay:?} device-vs-media offset {max_device_boundary_ms:.1}ms, seek/invalidated/dropped unchanged",frames.len()-first,device_samples-device_start);
 
         // Explicit pause freezes the clock and PCM. A rate update while
         // paused is deferred through the old audible tail on resume.
