@@ -2121,10 +2121,14 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
         let discarded=count(&base,"decoded-audio-frames").saturating_sub(count(&base,"played-audio-frames"));
         let mut played=count(&base,"played-audio-frames");let mut last_write=Instant::now();
         let mut max_gap=Duration::ZERO;
+        let mut device_samples=count(&base,"audio-device-played-samples");
+        assert!(device_samples>0,"Pulse device position not available: {base}");
+        let device_start=device_samples;let mut last_device=Instant::now();let mut max_device_gap=Duration::ZERO;
         // Normal changes, a rapid slider burst within one filter startup,
         // both faster and slower than 1x, then return to normal.
-        let start=Instant::now();let schedule=[
-            (0,"1.5"),(300,"0.75"),(600,"2"),(900,"0.5"),(1200,"1.2"),
+        let start=Instant::now();let high=if fps==24{"2.2"}else{"2"};
+        let schedule=[
+            (0,"1.5"),(300,"0.8"),(600,high),(900,"0.5"),(1200,"1.2"),
             (1220,"1.8"),(1240,"0.6"),(1260,"1.4"),(1500,"1"),(1800,"1.25"),(2100,"1")
         ];
         let mut i=0;let mut sample=Instant::now();
@@ -2143,6 +2147,10 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
                 assert!(n>=played);
                 if n>played{max_gap=max_gap.max(last_write.elapsed());played=n;last_write=Instant::now();}
                 assert!(last_write.elapsed()<Duration::from_millis(160),"rate stopped accepting PCM: {s}");
+                let device=count(&s,"audio-device-played-samples");
+                assert!(device>=device_samples,"device clock regressed: {s}");
+                if device>device_samples{max_device_gap=max_device_gap.max(last_device.elapsed());last_device=Instant::now();device_samples=device;}
+                assert!(last_device.elapsed()<Duration::from_millis(160),"Pulse device stopped playing: {s}");
                 sample=Instant::now();
             }
             thread::sleep(Duration::from_millis(2));
@@ -2162,7 +2170,8 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
             assert_eq!(pair[0].1,epoch);assert_eq!(pair[1].1,epoch);
             assert!(((pair[1].0-pair[0].0)-1.0/fps as f64).abs()<0.001,"missing/duplicated frame at rate transition: {pair:?}");
         }
-        eprintln!("RATE_CONTINUITY {fps}fps {} exact adjacent frames, max PCM-write gap {max_gap:?}, sink={sink}, underflow={underflow}, seek/invalidated/dropped unchanged",frames.len()-first);
+        assert!(device_samples-device_start>96_000,"Pulse did not actually play approximately 2.5s of samples");
+        eprintln!("RATE_CONTINUITY {fps}fps {} exact adjacent frames, max PCM-write gap {max_gap:?}, device played {} samples max observed device-clock gap {max_device_gap:?}, sink={sink}, underflow={underflow}, seek/invalidated/dropped unchanged",frames.len()-first,device_samples-device_start);
 
         // Explicit pause freezes the clock and PCM. A rate update while
         // paused is deferred through the old audible tail on resume.

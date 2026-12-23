@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="rate-ui-",dir=R/".tmp") as d:
                 # Never ask a 60fps source to exceed a 60Hz output in this
                 # visual gate. The actor test independently covers 2x at
                 # both rates, without a physical refresh-rate ceiling.
-                rates=[1.5,.75,1.8,.6,1.0] if fps==24 else [.75,.5,.9,.6,1.0]
+                rates=[1.5,.8,2.2,.6,1.0] if fps==24 else [.75,.5,.9,.6,1.0]
                 last=before;last_audio=time.monotonic();last_video=last_audio;max_audio=0.;max_video=0.
                 for rate in rates:
                     subprocess.check_call(base+["org.freedesktop.DBus.Properties.Set","org.mpris.MediaPlayer2.Player","Rate",f"<double {rate}>"],stdout=subprocess.DEVNULL)

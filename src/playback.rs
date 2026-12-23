@@ -3387,6 +3387,9 @@ impl Playback {
                 if let Some(index)=a.sink.as_ref().and_then(|sink|sink.underflow_index()){
                     p.put("audio-underflow-index",index);
                 }
+                if let Some(time)=a.sink.as_ref().and_then(|sink|sink.playback_time_us()){
+                    p.put("audio-device-played-samples", (u128::from(time)*48_000/1_000_000).min(u128::from(u64::MAX)));
+                }
             }
             p.put("audio-clock-samples", probe.samples);
             if probe.samples > 0 {
