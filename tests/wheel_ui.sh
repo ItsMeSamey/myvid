@@ -8,13 +8,13 @@ work=$(mktemp -d "$root/.tmp/wheel-ui.XXXXXX")
 ffmpeg -nostdin -v error -threads 1 -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i anullsrc=r=48000:cl=stereo -t 24 -c:v libx264 -preset ultrafast -threads 1 -c:a aac "$work/source.mp4"
 export LIBGL_ALWAYS_SOFTWARE=1 MYVID_HWDEC=software CUDA_VISIBLE_DEVICES=-1 LIBVA_DRIVER_NAME=invalid LP_NUM_THREADS=1
 export MYVID_WESTON_SHELL=desktop MYVID_WHEEL_TEST=1
-for variant in generic mywm; do
+for variant in generic inherited; do
  "$root/tests/sandbox.sh" wayland /bin/sh -c '
 set -eu
-if [ "$1" = mywm ]; then
+if [ "$1" = inherited ]; then
   mkdir -p "$XDG_CONFIG_HOME/mywm"
   printf "mouse_scroll_multiplier = 2.5\\n" > "$XDG_CONFIG_HOME/mywm/input.conf"
-  export XDG_CURRENT_DESKTOP=mywm XDG_SESSION_DESKTOP=mywm MYVID_WHEEL_EXPECT_FACTOR=2500000
+  export XDG_CURRENT_DESKTOP=mywm XDG_SESSION_DESKTOP=mywm MYVID_WHEEL_EXPECT_FACTOR=1000000
 else
   export XDG_CURRENT_DESKTOP=weston XDG_SESSION_DESKTOP=weston MYVID_WHEEL_EXPECT_FACTOR=1000000
 fi

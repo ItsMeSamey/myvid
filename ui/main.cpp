@@ -21,6 +21,11 @@
 #include <cstring>
 #include <cstdio>
 #include <utility>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <unistd.h>
+#include <cerrno>
 #include "controls.hpp"
 #include "ui_controls_abi.hpp"
 #include "ui_presentation_abi.hpp"
@@ -97,39 +102,108 @@ static QStringList clipboardSources(const QMimeData* mime){
 // touchpad gestures retain their native deltas; no per-event config I/O.
 class PhysicalWheelScale {
  static constexpr int one=1000000;
- std::unique_ptr<QFileSystemWatcher> watch;
- QString file,dir,parent;
- int factor=one;
- void reload(){
-  int next=one;QFile f(file);
-  if(f.open(QIODevice::ReadOnly)&&f.size()<=65536){
-   bool seen=false;
-   while(!f.atEnd()){
-    const auto row=QString::fromUtf8(f.readLine()).section('#',0,0);
-    const auto eq=row.indexOf('=');
-    if(eq<0||row.left(eq).trimmed()!="mouse_scroll_multiplier")continue;
-    bool ok=false;const auto n=row.mid(eq+1).trimmed().toDouble(&ok);
-    if(seen||!ok||!std::isfinite(n)||n<.01||n>20){next=one;break;}
-    seen=true;next=qRound(n*one);
-   }
+ struct Socket {
+  int fd=-1;
+  ~Socket(){if(fd>=0)::close(fd);}
+  Socket()=default;Socket(const Socket&)=delete;Socket& operator=(const Socket&)=delete;
+ };
+ // One total deadline for connect, send and response. Never wait on the GUI
+ // thread or an input event; a stalled compositor cannot stall the controls.
+ static bool ready(int fd,short events,QDeadlineTimer& deadline){
+  while(deadline.remainingTime()>0){
+   pollfd p{fd,events,0};const auto n=::poll(&p,1,int(deadline.remainingTime()));
+   if(n>0)return (p.revents&events)!=0;
+   if(n==0||errno!=EINTR)return false;
   }
-  factor=next;
+  return false;
+ }
+ static bool connectTo(Socket& socket,const QString& path,QDeadlineTimer& deadline,ucred& peer){
+  const auto name=QFile::encodeName(path);sockaddr_un addr{};addr.sun_family=AF_UNIX;
+  if(name.isEmpty()||name.size()>=qsizetype(sizeof(addr.sun_path))||name.contains('\0'))return false;
+  memcpy(addr.sun_path,name.constData(),size_t(name.size()));
+  socket.fd=::socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+  if(socket.fd<0)return false;
+  if(::connect(socket.fd,reinterpret_cast<const sockaddr*>(&addr),sizeof(addr))<0){
+   if(errno!=EINPROGRESS||!ready(socket.fd,POLLOUT,deadline))return false;
+   int error=0;socklen_t len=sizeof(error);
+   if(::getsockopt(socket.fd,SOL_SOCKET,SO_ERROR,&error,&len)<0||error)return false;
+  }
+  socklen_t len=sizeof(peer);
+  return ::getsockopt(socket.fd,SOL_SOCKET,SO_PEERCRED,&peer,&len)==0&&len==sizeof(peer)&&peer.uid==geteuid()&&peer.pid>0;
+ }
+ static int query(const QString& display,const QString& control){
+  QDeadlineTimer deadline(500);
+  Socket wayland,ipc;ucred wl{},ctl{};
+  if(!connectTo(wayland,display,deadline,wl)||!connectTo(ipc,control,deadline,ctl)||wl.pid!=ctl.pid)return 0;
+  // Match the actual display server, not inherited desktop environment
+  // labels or a similarly-named file belonging to another compositor.
+  if(QFileInfo(QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(wl.pid))).fileName()!="mywm")return 0;
+  constexpr char request[]="{\"action\":\"settings\"}\n";
+  qsizetype sent=0;
+  while(sent<qsizetype(sizeof(request)-1)){
+   if(!ready(ipc.fd,POLLOUT,deadline))return 0;
+   const auto n=::send(ipc.fd,request+sent,sizeof(request)-1-size_t(sent),MSG_NOSIGNAL);
+   if(n>0)sent+=n;else if(n==0||(errno!=EINTR&&errno!=EAGAIN&&errno!=EWOULDBLOCK))return 0;
+  }
+  QByteArray bytes;char chunk[512];
+  while(bytes.size()<65536){
+   if(!ready(ipc.fd,POLLIN,deadline))return 0;
+   const auto n=::recv(ipc.fd,chunk,sizeof(chunk),0);
+   if(n<=0){if(n<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK))continue;return 0;}
+   bytes.append(chunk,n);const auto end=bytes.indexOf('\n');
+   if(end<0)continue;
+   const auto response=QJsonDocument::fromJson(bytes.left(end)).object();
+   if(!response.value("ok").toBool())return 0;
+   int found=0;
+   for(const auto& value:response.value("result").toArray()){
+    const auto row=value.toString();const auto eq=row.indexOf('=');
+    if(eq<0||row.left(eq).trimmed()!="mouse_scroll_multiplier")continue;
+    bool ok=false;const double n=row.mid(eq+1).trimmed().toDouble(&ok);
+    if(found||!ok||!std::isfinite(n)||n<.01||n>20)return 0;
+    found=qRound(n*one);
+   }
+   return found;
+  }
+  return 0;
+ }
+ std::unique_ptr<QFutureWatcher<int>> request;
+ std::unique_ptr<QFileSystemWatcher> watch;
+ QString display,control,file,dir,parent;
+ int factor=one;bool pending=false,busy=false;
+ void paths(){
   if(QFileInfo::exists(dir)){
    if(!watch->directories().contains(dir))watch->addPath(dir);
    if(watch->directories().contains(parent))watch->removePath(parent);
   }else if(QFileInfo::exists(parent)&&!watch->directories().contains(parent))watch->addPath(parent);
   if(QFileInfo::exists(file)&&!watch->files().contains(file))watch->addPath(file);
  }
+ void refresh(){
+  if(busy){pending=true;return;}
+  pending=false;busy=true;
+  request->setFuture(QtConcurrent::run([display=display,control=control]{return query(display,control);}));
+ }
 public:
  PhysicalWheelScale(){
-  if(!QGuiApplication::platformName().startsWith("wayland")||qEnvironmentVariable("XDG_CURRENT_DESKTOP")!="mywm")return;
-  const auto session=qEnvironmentVariable("XDG_SESSION_DESKTOP");
-  if(!session.isEmpty()&&session!="mywm")return;
-  dir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm";file=dir+"/input.conf";
-  parent=QFileInfo(dir).absolutePath();watch=std::make_unique<QFileSystemWatcher>();
-  QObject::connect(watch.get(),&QFileSystemWatcher::fileChanged,watch.get(),[this]{reload();});
-  QObject::connect(watch.get(),&QFileSystemWatcher::directoryChanged,watch.get(),[this]{reload();});
-  reload();
+  if(!QGuiApplication::platformName().startsWith("wayland")||qEnvironmentVariableIsSet("WAYLAND_SOCKET"))return;
+  const auto runtime=qEnvironmentVariable("XDG_RUNTIME_DIR"),name=qEnvironmentVariable("WAYLAND_DISPLAY",QStringLiteral("wayland-0"));
+  if(runtime.isEmpty()||name.isEmpty()||name.contains('/'))return;
+  display=runtime+"/"+name;control=runtime+"/mywm-"+name+".ctl";
+  if(!QFileInfo::exists(control))return;
+  request=std::make_unique<QFutureWatcher<int>>();
+  QObject::connect(request.get(),&QFutureWatcher<int>::finished,request.get(),[this]{
+   const auto live=request->result();busy=false;
+   // Failure is not a new setting. Retain a previously verified live value.
+   if(live){factor=live;if(!watch){
+    dir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm";file=dir+"/input.conf";
+    parent=QFileInfo(dir).absolutePath();watch=std::make_unique<QFileSystemWatcher>();
+    auto changed=[this]{paths();refresh();};
+    QObject::connect(watch.get(),&QFileSystemWatcher::fileChanged,watch.get(),changed);
+    QObject::connect(watch.get(),&QFileSystemWatcher::directoryChanged,watch.get(),changed);
+    paths();pending=true; // cover setting changes between initial query and watcher registration
+   }}
+   if(pending)refresh();
+  });
+  refresh();
  }
  int multiplier(const QWheelEvent* event)const{
   if(event->phase()!=Qt::NoScrollPhase||event->angleDelta().isNull())return one;
@@ -2626,17 +2700,16 @@ public:
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
   changeVolume(0);open(file);wheelTesting=true;
   const bool native=qEnvironmentVariableIsSet("MYVID_WHEEL_TEST_NATIVE");
-  const auto config=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)+"/mywm/input.conf";
   const auto expected=qEnvironmentVariableIntValue("MYVID_WHEEL_EXPECT_FACTOR");
   auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
-  connect(check,&QTimer::timeout,this,[this,check,clock,native,config,expected,step=0,phaseAt=qint64{}]() mutable{
+  connect(check,&QTimer::timeout,this,[this,check,clock,native,expected,step=0,phaseAt=qint64{}]() mutable{
    auto finish=[&](bool ok){fprintf(stderr,"WHEEL_SELFTEST %s step=%d volume=%d angle=%lld\n",ok?"PASS":"FAIL",step,volume->value(),static_cast<long long>(testWheelAngle));check->stop();QCoreApplication::exit(ok?0:88);};
    auto event=[&](int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){return QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,phase,false);};
    auto send=[&](QWidget* target,int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){auto e=event(angle,pixel,phase);e.ignore();QApplication::sendEvent(target,&e);};
    if(clock->elapsed()>20000){finish(false);return;}
    if(step==0){
     if(!loadedSerial()||!video||video->presentedFrames()<2)return;
-    auto probe=event(120,0);if(physicalWheel.multiplier(&probe)!=expected){finish(false);return;}
+    auto probe=event(120,0);if(physicalWheel.multiplier(&probe)!=expected){if(clock->elapsed()>4000)finish(false);return;}
     changeVolume(0);testWheelAngle=0;
     if(native){fprintf(stderr,"WHEEL_READY up20\n");step=1;return;}
     const int a=qRound(120.0*expected/1000000.);
@@ -2661,9 +2734,8 @@ public:
    }
    if(step==3){
     if(expected==1000000){finish(true);return;}
-    // Atomic replacement is how MyWM persists its config. The app watches
-    // it once, rather than reading this file on every wheel event.
-    QSaveFile file(config);if(!file.open(QIODevice::WriteOnly)||file.write("mouse_scroll_multiplier = 3.3\n")<0||!file.commit()){finish(false);return;}
+    // Only the real compositor may change its live wheel factor.
+    fprintf(stderr,"WHEEL_READY live3.3\n");
     phaseAt=clock->elapsed();step=4;return;
    }
    if(step==4){

@@ -23,6 +23,8 @@ def wait(f,seconds=12):
         if x:return x
         time.sleep(.05)
     raise RuntimeError('timeout')
+def live():
+    return float(next(r.split('=',1)[1] for r in ipc('settings') if r.startswith('mouse_scroll_multiplier =')))
 log=rt/'myvid-wheel.log'
 factor=round(float(os.environ.get('MYVID_FIXTURE_WHEEL_FACTOR','2.5'))*1_000_000)
 env=dict(os.environ,XDG_CURRENT_DESKTOP='mywm',XDG_SESSION_DESKTOP='mywm',
@@ -38,9 +40,22 @@ with log.open('w') as stream:
         window=wait(lambda:next((w for w in ipc('windows') if w['id'] not in before and w.get('rect')),None))
         ipc('focus',id=window['id']);time.sleep(.25)
         x,y,w,h=window['rect'];point=[str(x+w//2),str(y+h//2)]
+        if os.environ.get('MYVID_TEST_REJECTED_FILE')=='1':
+            config=pathlib.Path(os.environ['XDG_CONFIG_HOME'])/'mywm/input.conf'
+            assert os.environ.get('MYVID_ISOLATED_TEST')=='1'
+            assert config.resolve().is_relative_to(rt.parent.resolve())
+            replacement=config.with_suffix('.invalid')
+            replacement.write_text('mouse_scroll_multiplier = invalid\n')
+            os.replace(replacement,config);time.sleep(.65)
+            assert live()==factor/1_000_000
         subprocess.check_call([wheel,*point,'4','10'])
         wait(lambda:'WHEEL_READY down20' in log.read_text())
         subprocess.check_call([wheel,*point,'5','10'])
+        if factor!=1_000_000:
+            wait(lambda:'WHEEL_READY live3.3' in log.read_text())
+            assert live()==factor/1_000_000
+            ipc('adjust_setting',index=2,delta=round((3.3-live())*10))
+            assert abs(live()-3.3)<1e-8
         assert p.wait(timeout=10)==0
         assert 'WHEEL_SELFTEST PASS' in log.read_text()
         print(log.read_text(),flush=True)
