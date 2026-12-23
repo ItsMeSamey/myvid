@@ -2927,7 +2927,7 @@ public:
    const auto now=elapsed->elapsed();
    auto fail=[&](const char* why){fprintf(stderr,"EXPOSURE_SELFTEST FAIL step=%d %s\n",step,why);check->stop();QCoreApplication::exit(95);};
    auto marker=[&](const char* action){fprintf(stderr,"EXPOSURE_READY %s step=%d\n",action,step);fflush(stderr);};
-   if(now>45000){fail("timeout");return;}
+   if(now>60000){fail("timeout");return;}
    if(step==0){
     if(!video||!visualExposed||video->actualSwaps()<10||get("played-audio-frames").toULongLong()<8000)return;
     if(external&&unfocus&&!focusChecked){swaps=video->actualSwaps();step=10;marker("unfocus");started=now;return;}
@@ -2997,7 +2997,30 @@ public:
      fprintf(stderr,"EXPOSURE_SELFTEST PASS hidden reclaims=%u paused changed=%d frame=%llu\n",video->hiddenVisualReclaims(),changed,static_cast<unsigned long long>(frames));
      check->stop();QCoreApplication::exit(0);return;
     }
-    fprintf(stderr,"EXPOSURE paused exact changed=%d; opening video-only\n",changed);
+    fprintf(stderr,"EXPOSURE paused exact changed=%d; testing hidden EOF\n",changed);
+    cmd("set","pause","no");step=14;marker("hide");if(!external)hide();started=now;return;
+   }
+   if(step==14){
+    if(now-started>3000){fail("hidden EOF setup");return;}
+    if(visualExposed||get("pause")!="no")return;
+    frames=video->presentedFrames();swaps=video->actualSwaps();drops=get("dropped-video-frames").toULongLong();
+    target=get("duration").toDouble()-.8;
+    if(!(target>1)){fail("hidden EOF fixture");return;}
+    cmd("seek",QString::number(target,'f',6),"absolute+exact");step=15;started=now;return;
+   }
+   if(step==15){
+    if(now-started>6000){fail("hidden EOF timeout");return;}
+    if(get("seek-outcome")!="presented"||seekView().requestedTicket||get("playback-eof")!="yes")return;
+    if(video->presentedFrames()!=frames||video->actualSwaps()!=swaps||
+       get("dropped-video-frames").toULongLong()!=drops){fail("hidden EOF fake visual/drop");return;}
+    seekCount=get("seek-count").toULongLong();step=16;marker("show");if(!external)show();started=now;return;
+   }
+   if(step==16){
+    if(now-started>3000){fail("hidden EOF restore timeout");return;}
+    if(!visualExposed||!video->hasVisualPlanes()||video->actualSwaps()<=swaps)return;
+    if(video->presentedPts()<get("duration").toDouble()-.25||
+       get("playback-eof")!="yes"||get("seek-count").toULongLong()!=seekCount){fail("hidden EOF final frame/seek");return;}
+    fprintf(stderr,"EXPOSURE hidden EOF final PTS=%.3f; opening video-only\n",video->presentedPts());
     swaps=video->actualSwaps();open(only);step=8;started=now;return;
    }
    if(step==8){

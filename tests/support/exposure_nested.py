@@ -1,6 +1,9 @@
 """Drive actual xdg suspended events on a private nested MyWM.
 Only run inside tests/sandbox.sh's private Weston/DBus/Pulse environment.
-Optional MYVID_EXPOSURE_FOCUS_CLIENT is the MyWM synthetic v6 client.
+Optional MYVID_EXPOSURE_FOCUS_CLIENT is a synthetic v6 client.
+With MYWM_FIXTURE_CTL set by the isolated native MyWM fixture wrapper,
+reuse its private compositor instead of launching another nested instance.
+MYVID_EXPOSURE_FOCUS_QT may point to its plain Qt probe client.
 """
 import json, os, pathlib, queue, re, signal, socket, subprocess, sys, threading, time
 binary,wm_binary,fixture,evidence=map(pathlib.Path,sys.argv[1:])
@@ -8,7 +11,7 @@ assert os.environ.get("MYVID_ISOLATED_TEST")=="1"
 assert os.environ.get("PULSE_SINK")=="myvid_null"
 assert os.environ.get("LIBGL_ALWAYS_SOFTWARE")=="1"
 root=pathlib.Path(evidence).resolve();runtime=pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
-home=root/"home";home.mkdir(mode=0o700)
+home=root/"home";home.mkdir(mode=0o700,exist_ok=True)
 env=dict(os.environ,HOME=str(home))
 processes=[]
 def launch(cmd,environment,**kw):
@@ -22,12 +25,19 @@ def wait(pred,timeout=8):
         time.sleep(.03)
     raise AssertionError("timeout")
 try:
-    with (root/"wm.log").open("w") as log:
-        wm=launch([str(wm_binary)],env,stdout=log,stderr=subprocess.STDOUT)
-    def ready():
-        m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
-        return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
-    display=wait(ready,12);ctl=runtime/f"mywm-{display}.ctl";clientenv=dict(env,WAYLAND_DISPLAY=display)
+    external_ctl=os.environ.get("MYWM_FIXTURE_CTL")
+    if external_ctl:
+        ctl=pathlib.Path(external_ctl)
+        assert ctl.resolve().is_relative_to(runtime.resolve()) and ctl.is_socket()
+        display=os.environ["WAYLAND_DISPLAY"]
+    else:
+        with (root/"wm.log").open("w") as log:
+            wm=launch([str(wm_binary)],env,stdout=log,stderr=subprocess.STDOUT)
+        def ready():
+            m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
+            return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
+        display=wait(ready,12);ctl=runtime/f"mywm-{display}.ctl"
+    clientenv=dict(env,WAYLAND_DISPLAY=display)
     def ipc(action,**args):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(3);s.connect(str(ctl));s.sendall(json.dumps(dict(action=action,**args)).encode()+b"\n")
@@ -35,7 +45,8 @@ try:
             return result["result"]
     def windows():return {w["id"]:w for w in ipc("windows")}
     before=set(windows())
-    focus_client=os.environ.get("MYVID_EXPOSURE_FOCUS_CLIENT")
+    focus_qt=os.environ.get("MYVID_EXPOSURE_FOCUS_QT")
+    focus_client=os.environ.get("MYVID_EXPOSURE_FOCUS_CLIENT") or focus_qt
     if focus_client:clientenv["MYVID_EXPOSURE_UNFOCUSED"]="1"
     player=launch([str(binary),"--self-test",str(fixture)],clientenv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
     lines=queue.Queue()
@@ -46,17 +57,25 @@ try:
                 lines.put(line.rstrip())
         lines.put(None)
     threading.Thread(target=reader,daemon=True).start()
-    ids=wait(lambda:set(windows())-before);assert len(ids)==1,ids
-    vid=ids.pop();workspace=0;hidden=False
-    deadline=time.monotonic()+50
+    # Qt's initial GL map may retire a provisional first toplevel.
+    # Resolve the actual live one only after the player's first ready marker.
+    vid=None;workspace=0;hidden=False
+    deadline=time.monotonic()+70
     while True:
         line=lines.get(timeout=max(1,deadline-time.monotonic()))
         if line is None:break
+        if line.startswith("EXPOSURE_READY") and vid is None:
+            time.sleep(.1)
+            candidates=wait(lambda:{id for id,w in windows().items() if id not in before and w.get("rect")})
+            assert len(candidates)==1,candidates
+            vid=candidates.pop()
         if line.startswith("EXPOSURE_READY unfocus"):
             assert focus_client
             old=set(windows())
-            other=launch([str(pathlib.Path(focus_client).resolve()),"6"],dict(env,WAYLAND_DISPLAY=display),stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True)
-            other.stdin.write("make 0\n");other.stdin.flush()
+            command=[str(pathlib.Path(focus_client).resolve())]
+            if not focus_qt:command.append("6")
+            other=launch(command,dict(env,WAYLAND_DISPLAY=display),stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True)
+            if not focus_qt:other.stdin.write("make 0\n");other.stdin.flush()
             new=wait(lambda:set(windows())-old);assert len(new)==1,new
             other_id=new.pop();ipc("focus",id=other_id)
             assert windows()[vid]["rect"] is not None
