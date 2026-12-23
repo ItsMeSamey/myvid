@@ -5,20 +5,38 @@
 #include <functional>
 #include <cmath>
 
+inline void paintTransportHover(QPainter& p,const QWidget* widget,bool down,bool focused=false){
+ if(widget->underMouse()||down){auto tint=widget->palette().color(QPalette::Highlight);tint.setAlpha(down?95:56);p.setPen(Qt::NoPen);p.setBrush(tint);p.drawRoundedRect(widget->rect().adjusted(1,1,-1,-1),6,6);}
+ if(focused){p.setPen(QPen(widget->palette().color(QPalette::Mid),1));p.setBrush(Qt::NoBrush);p.drawRoundedRect(QRectF(widget->rect()).adjusted(1.5,1.5,-1.5,-1.5),6,6);}
+}
+class TransportTextButton final:public QPushButton {
+public:
+ explicit TransportTextButton(const QString& text,QWidget* parent=nullptr):QPushButton(text,parent){setFlat(true);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::StrongFocus);setAutoDefault(false);}
+protected:
+ void paintEvent(QPaintEvent*)override{
+  QPainter p(this);p.setRenderHint(QPainter::Antialiasing);paintTransportHover(p,this,isDown(),hasFocus());
+  p.setPen(palette().color(isEnabled()?QPalette::Active:QPalette::Disabled,QPalette::WindowText));p.setFont(font());
+  p.drawText(rect().adjusted(6,0,-6,0),Qt::AlignCenter|Qt::TextHideMnemonic,text());
+ }
+};
+
 class IconButton final : public QAbstractButton {
- QString glyph;
+ QString glyph;QIcon folderIcon;
+ void refreshFolderIcon(){if(glyph=="open"){folderIcon=QIcon::fromTheme("folder-open");if(folderIcon.isNull())folderIcon=QIcon::fromTheme("document-open");}}
  static QPainterPath trianglePath(qreal x,bool right){
   QPainterPath path;path.moveTo(x,5);path.lineTo(x+(right?11:-11),12);path.lineTo(x,19);path.closeSubpath();return path;
  }
 public:
  explicit IconButton(QString icon,QString tip,QWidget* parent=nullptr):QAbstractButton(parent),glyph(std::move(icon)){
-  setToolTip(tip);setAccessibleName(tip);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);setFixedSize(34,34);
+  setToolTip(tip);setAccessibleName(tip);setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::NoFocus);setFixedSize(34,34);refreshFolderIcon();
  }
  void icon(const char* value){const QLatin1StringView text(value);if(glyph!=text){glyph=QString(text);update();}}
 protected:
+ void changeEvent(QEvent* e)override{QAbstractButton::changeEvent(e);if(e->type()==QEvent::PaletteChange||e->type()==QEvent::ThemeChange){refreshFolderIcon();update();}}
  void paintEvent(QPaintEvent*) override {
   QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
-  if(underMouse()||isDown()){p.setPen(Qt::NoPen);p.setBrush(palette().color(isDown()?QPalette::Mid:QPalette::Midlight));p.drawRoundedRect(rect().adjusted(1,1,-1,-1),8,8);}
+  paintTransportHover(p,this,isDown(),hasFocus());
+  if(glyph=="open"&&!folderIcon.isNull()){folderIcon.paint(&p,QRect((width()-24)/2,(height()-24)/2,24,24));return;}
   p.translate(width()/2.0-12,height()/2.0-12);p.setPen(QPen(palette().color(QPalette::ButtonText),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.setBrush(Qt::NoBrush);
   auto line=[&](qreal a,qreal b,qreal c,qreal d){p.drawLine(QPointF(a,b),QPointF(c,d));};
   if(glyph=="play"){static const auto path=trianglePath(8,true);p.fillPath(path,palette().color(QPalette::ButtonText));}

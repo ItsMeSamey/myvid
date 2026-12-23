@@ -241,6 +241,9 @@ struct Entry {
     row: PlaylistRow,
     direct: bool,
     external: Vec<ExternalTrack>,
+    // Explicit selections belong to the playlist entry, not the next file's
+    // automatic language policy. "no" is a real saved choice.
+    track_choices: [Option<String>; 3],
     resume_at: f64,
     bookmark: Option<crate::bookmarks::Key>,
 }
@@ -919,11 +922,55 @@ fn local_caption_paths(media: &str) -> Vec<String> {
             matches.push(path.to_owned());
         }
     }
-    matches.sort_unstable();
+    let english = |path: &str| std::path::Path::new(path).file_stem()
+        .and_then(|name| name.to_str()).and_then(|name| name.get(stem.len()+1..))
+        .is_some_and(|suffix| suffix.split('.').any(english_tag));
+    matches.sort_unstable_by(|a,b| english(b).cmp(&english(a)).then_with(||a.cmp(b)));
     matches.truncate(16);
     matches
 }
 
+fn english_tag(language: &str) -> bool {
+    language.trim().split(['-', '_']).next().is_some_and(|tag|
+        tag.eq_ignore_ascii_case("en") || tag.eq_ignore_ascii_case("eng"))
+}
+
+fn choice_index(key: &str) -> Option<usize> {
+    match key { "vid" => Some(0), "aid" => Some(1), "sid" => Some(2), _ => None }
+}
+
+fn preferred_track<'a>(
+    input: &'a ffmpeg::format::context::Input,
+    kind: ffmpeg::media::Type,
+) -> Option<ffmpeg::Stream<'a>> {
+    use ffmpeg::format::stream::Disposition as D;
+    let best = input.streams().best(kind).map(|s| s.index());
+    // A regular English stream ranks above a foreign default. Avoid
+    // automatically choosing commentary/descriptive audio over the original.
+    // For captions, full English beats forced-only English, with default
+    // full English first. If no English exists, accept forced/default
+    // original or an untagged stream, not arbitrary foreign text.
+    input.streams().filter(|s| s.parameters().medium() == kind).filter_map(|stream| {
+        let d = stream.disposition();
+        let metadata = stream.metadata();
+        let lang = metadata.get("language").unwrap_or("").trim();
+        let eng = english_tag(lang);
+        let score = if kind == ffmpeg::media::Type::Audio {
+            let regular = !d.intersects(D::COMMENT | D::DESCRIPTIONS | D::VISUAL_IMPAIRED);
+            let preferred = eng && regular;
+            (preferred as u8, (preferred && d.contains(D::DEFAULT)) as u8,
+             (Some(stream.index()) == best) as u8, 0)
+        } else {
+            let forced = d.contains(D::FORCED);
+            let default = d.contains(D::DEFAULT);
+            let unknown = lang.is_empty() || lang.eq_ignore_ascii_case("und");
+            if !eng && !forced && !default && !unknown { return None; }
+            (if eng { if forced { 2 } else { 3 } } else { 1 },
+             (default || forced) as u8, default as u8, (Some(stream.index()) == best) as u8)
+        };
+        Some((score, std::cmp::Reverse(stream.index()), stream))
+    }).max_by_key(|(score, index, _)| (*score, *index)).map(|(_, _, stream)| stream)
+}
 fn track(stream: ffmpeg::Stream, id: usize, external: Option<&str>) -> Option<Value> {
     let t = match stream.parameters().medium() {
         ffmpeg::media::Type::Video => "video",
@@ -1306,6 +1353,7 @@ impl Playback {
             row,
             direct,
             external: vec![],
+            track_choices: [None, None, None],
             resume_at: self.bookmarks.get(key),bookmark:key,
         });
         if self.list.len() == 1 {
@@ -1492,7 +1540,8 @@ impl Playback {
                 let external = self.list[index]
                     .external
                     .iter()
-                    .filter(|e| e.selected)
+                    .filter(|e| e.selected && (e.kind != ffmpeg::media::Type::Subtitle ||
+                        self.controls.get("sub-visibility").is_none_or(|v| v != "no")))
                     .map(|e| (e.id, e.kind))
                     .collect::<Vec<_>>();
                 for (id, kind) in external {
@@ -1505,11 +1554,19 @@ impl Playback {
                         &id.to_string(),
                     );
                 }
+                let choices = self.list[index].track_choices.clone();
+                for (key, choice) in ["vid", "aid", "sid"].into_iter().zip(choices) {
+                    if let Some(choice) = choice {
+                        if self.controls.get(key) != Some(&choice) {
+                            let _ = self.select(key, &choice);
+                        }
+                    }
+                }
                 if self.list[index].external.is_empty() {
                     let path = self.list[index].row.path.clone();
                     let candidates = local_caption_paths(&path);
                     for path in candidates {
-                        let select = self.controls.get("sid").is_none_or(|s| s == "no");
+                        let select = self.can_auto_subtitle();
                         let _ = self.add_external(&path, ffmpeg::media::Type::Subtitle, select);
                     }
                 }
@@ -1567,17 +1624,27 @@ impl Playback {
             .streams()
             .best(ffmpeg::media::Type::Video)
             .and_then(|s| Video::new(s, &self.hw()).ok());
-        let audio = input
-            .streams()
-            .best(ffmpeg::media::Type::Audio)
-            .and_then(|s| Audio::new(s).ok());
+        let explicit_audio = entry.track_choices[1].as_deref();
+        let audio = explicit_audio.and_then(|id| id.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1)).and_then(|n| input.stream(n))
+            .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
+            .and_then(|s| Audio::new(s).ok())
+            .or_else(|| preferred_track(&input, ffmpeg::media::Type::Audio).and_then(|s| Audio::new(s).ok()))
+            .or_else(|| input.streams().best(ffmpeg::media::Type::Audio).and_then(|s| Audio::new(s).ok()));
         if video.is_none() && audio.is_none() {
             return Err(ffmpeg::Error::StreamNotFound);
         }
-        let subtitle = input
-            .streams()
-            .best(ffmpeg::media::Type::Subtitle)
-            .and_then(|s| Subtitle::new(s).ok());
+        let explicit_sub = entry.track_choices[2].as_deref();
+        let subtitle = if explicit_sub == Some("no")
+            || self.controls.get("sub-visibility").is_some_and(|v| v == "no") {
+            None
+        } else if let Some(id) = explicit_sub {
+            id.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| input.stream(n))
+              .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Subtitle)
+              .and_then(|s| Subtitle::new(s).ok())
+        } else {
+            preferred_track(&input, ffmpeg::media::Type::Subtitle).and_then(|s| Subtitle::new(s).ok())
+        };
         let title = input
             .metadata()
             .get("title")
@@ -1901,6 +1968,25 @@ impl Playback {
         }
         Ok(())
     }
+    pub(crate) fn can_auto_subtitle(&self) -> bool {
+        self.list.get(self.index).is_some_and(|entry| entry.track_choices[2].is_none())
+            && self.controls.get("sub-visibility").is_none_or(|v| v != "no")
+            && self.controls.get("sid").is_none_or(|v| v == "no")
+    }
+    fn remember_track(&mut self, key: &str) {
+        if let (Some(slot), Some(entry)) = (choice_index(key), self.list.get_mut(self.index)) {
+            entry.track_choices[slot] = self.controls.get(key).cloned();
+        }
+    }
+    fn select_user(&mut self, key: &str, id: &str) -> Result<(), ffmpeg::Error> {
+        if self.file.is_none() { return Ok(()); }
+        self.select(key, id)?;
+        self.remember_track(key);
+        if key == "sid" && id != "no" {
+            self.controls.insert("sub-visibility".into(), "yes".into());
+        }
+        Ok(())
+    }
     fn add_external(
         &mut self,
         path: &str,
@@ -2012,7 +2098,7 @@ impl Playback {
                     .iter()
                     .position(|id| self.controls.get(b) == Some(id))
                     .map_or(0, |i| (i + 1) % ids.len());
-                self.select(b, &ids[next])?;
+                self.select_user(b, &ids[next])?;
             }
             "set" => match b {
                 "pause" => {
@@ -2060,7 +2146,7 @@ impl Playback {
                         }
                     }
                 }
-                "vid" | "aid" | "sid" => self.select(b, c)?,
+                "vid" | "aid" | "sid" => self.select_user(b, c)?,
                 "volume" => {
                     let value = c
                         .parse::<f64>()
@@ -2108,15 +2194,15 @@ impl Playback {
                     self.controls.insert(b.into(), c.into());
                 }
             },
-            "audio-add" | "sub-add" => self.add_external(
-                b,
-                if a == "audio-add" {
-                    ffmpeg::media::Type::Audio
-                } else {
-                    ffmpeg::media::Type::Subtitle
-                },
-                c == "select",
-            )?,
+            "audio-add" | "sub-add" => {
+                let kind = if a == "audio-add" { ffmpeg::media::Type::Audio } else { ffmpeg::media::Type::Subtitle };
+                let select = c == "select" || (a == "sub-add" && c == "auto-select" && self.can_auto_subtitle());
+                self.add_external(b, kind, select)?;
+                if c == "select" {
+                    self.remember_track(if a == "audio-add" { "aid" } else { "sid" });
+                    if a == "sub-add" { self.controls.insert("sub-visibility".into(), "yes".into()); }
+                }
+            },
             "show-text" => {}
             _ => return Err(ffmpeg::Error::InvalidData),
         }

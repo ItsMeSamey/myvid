@@ -1015,9 +1015,8 @@ fn attach_subs(p: &mut Player) {
     if let Some(subs) = p.subtitles.get(&p.loaded_path) {
         for sub in subs {
             if !p.loaded_subs.contains(sub) {
-                let no_track = p.engine.properties().get("sid").is_none_or(|s| s == "no");
                 if p.engine
-                    .command("sub-add", sub, if no_track { "select" } else { "auto" })
+                    .command("sub-add", sub, "auto-select")
                     .is_ok()
                 {
                     p.loaded_subs.insert(sub.clone());
