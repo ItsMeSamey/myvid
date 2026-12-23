@@ -2382,7 +2382,7 @@ public:
    }
    if(step==2){
     if(bar->isHidden()||hideTimer.isActive()||!controlModel.hovered()){finish(false);return;}
-    if(elapsed->elapsed()-started<3200)return;
+    if(elapsed->elapsed()-started<UiControlsModel::hideMs()+200)return;
     // Leaving into the top half starts a fresh full timeout, then top-half
     // motion must not keep it alive. A pending released seek is not a hold.
     move(video,top(120));
@@ -2393,12 +2393,12 @@ public:
    }
    if(step==3){
     const auto age=elapsed->elapsed()-started;
-    if(age<2750){
+    if(age<UiControlsModel::hideMs()-250){
      move(video,top(120+int(age%100)));
      if(bar->isHidden()||!hideTimer.isActive()){finish(false);return;}
      return;
     }
-    if(!bar->isHidden()){if(age>3500)finish(false);return;}
+    if(!bar->isHidden()){if(age>UiControlsModel::hideMs()+500)finish(false);return;}
     move(video,top(240));if(!bar->isHidden()){finish(false);return;}
     cmd("set","pause","yes");step=4;return;
    }
