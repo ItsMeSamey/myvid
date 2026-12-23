@@ -1507,7 +1507,9 @@ class Window:public QMainWindow{
  static QString trackLanguage(const QString& lang){
   const auto first=lang.section(QRegularExpression("[-_]"),0,0);
   if(first.compare("en",Qt::CaseInsensitive)==0||first.compare("eng",Qt::CaseInsensitive)==0)return tr("English");
-  return lang.isEmpty()||lang=="und"?QString():lang;
+  if(lang.isEmpty()||lang=="und")return {};
+  const auto language=QLocale::codeToLanguage(first);
+  return language==QLocale::AnyLanguage||language==QLocale::C?lang:QLocale::languageToString(language);
  }
  static QIcon menuGlyph(bool globe){
   QPixmap pix(36,36);pix.setDevicePixelRatio(2);pix.fill(Qt::transparent);QPainter p(&pix);p.setRenderHint(QPainter::Antialiasing);
@@ -2481,7 +2483,9 @@ public:
    auto finish=[&](bool ok){fprintf(stderr,"LAYOUT_SELFTEST %s step=%d width=%d wide=%d\n",ok?"PASS":"FAIL",step,videoHost->width(),wideTitle);check->stop();QCoreApplication::exit(ok?0:89);};
    if(elapsed->elapsed()>11000){finish(false);return;}
    if(step==0){if(!loadedSerial()||!video||video->presentedFrames()<2)return;
-    resize(620,480);step=1;started=elapsed->elapsed();return;}
+    // Removing duplicate controls reduced the width threshold; test a
+    // genuinely narrow now-fit transport rather than the former 620px.
+    resize(480,480);step=1;started=elapsed->elapsed();return;}
    if(step==1){if(elapsed->elapsed()-started<250)return;positionBar();
     if(wideTitle||metaRow->indexOf(titleLabel)<0||controlRow->indexOf(titleLabel)>=0||!verifyStablePanel()||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
     resize(1180,700);step=2;started=elapsed->elapsed();return;}
