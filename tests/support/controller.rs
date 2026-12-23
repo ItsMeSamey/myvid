@@ -1830,3 +1830,53 @@ fn delayed_subtitle_cannot_attach_to_reopened_same_media() {
         1
     );
 }
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn english_tracks_and_explicit_disabled_choices_survive_playlist_revisit() {
+    secure_test_audio();
+    let fixtures = Fixtures::new();
+    let foreign = fixtures.0.join("foreign.srt");
+    let forced = fixtures.0.join("forced.srt");
+    let full = fixtures.0.join("full.srt");
+    for (path, text) in [(&foreign,"foreign caption"),(&forced,"forced English"),(&full,"full English caption")] {
+        std::fs::write(path, format!("1\n00:00:00,000 --> 00:00:07,000\n{text}\n")).unwrap();
+    }
+    let first=fixtures.0.join("multi.mkv");
+    fixtures.ffmpeg([
+        "-f","lavfi","-i","testsrc2=size=160x90:rate=12",
+        "-f","lavfi","-i","sine=frequency=440:sample_rate=48000",
+        "-i",foreign.to_str().unwrap(),"-i",forced.to_str().unwrap(),"-i",full.to_str().unwrap(),
+        "-map","0:v","-map","1:a","-map","1:a","-map","2:s","-map","3:s","-map","4:s",
+        "-t","7","-c:v","libx264","-preset","ultrafast","-threads","1","-c:a","aac","-c:s","srt",
+        "-metadata:s:a:0","language=jpn","-metadata:s:a:1","language=eng",
+        "-metadata:s:s:0","language=jpn","-metadata:s:s:1","language=eng","-metadata:s:s:2","language=en-US",
+        "-disposition:a:0","default","-disposition:a:1","0",
+        "-disposition:s:0","default","-disposition:s:1","forced","-disposition:s:2","0",
+        first.to_str().unwrap(),
+    ]);
+    let second=fixtures.0.join("second.mkv");std::fs::copy(&first,&second).unwrap();
+    let player=Player::new();player.open(first.to_str().unwrap());
+    let selected=player.wait("full English instead of foreign default/forced",|s|prop(s,"sub-text").contains("full English caption"));
+    let aid=count(&selected,"aid");let sid=count(&selected,"sid");
+    let track=|id,kind:&str|selected["tracks"].as_array().unwrap().iter().find(|t|t["id"].as_u64()==Some(id)&&t["type"]==kind).unwrap();
+    assert_eq!(track(aid,"audio")["lang"],"eng");
+    assert!(matches!(track(sid,"sub")["lang"].as_str(),Some("en-US"|"eng"|"en")));
+    let foreign_sub=selected["tracks"].as_array().unwrap().iter().find(|t|t["type"]=="sub"&&t["lang"]=="jpn").unwrap()["id"].as_u64().unwrap().to_string();
+    let foreign_audio=selected["tracks"].as_array().unwrap().iter().find(|t|t["type"]=="audio"&&t["lang"]=="jpn").unwrap()["id"].as_u64().unwrap().to_string();
+    player.command("set","pause","yes");player.command("set","sid",&foreign_sub);player.command("set","aid",&foreign_audio);
+    player.wait("explicit foreign choices",|s|prop(s,"sid")==foreign_sub&&prop(s,"aid")==foreign_audio);
+    player.enqueue(second.to_str().unwrap());player.wait("two files queued",|s|count(s,"playlist-count")==2);
+    player.command("playlist-next","","");
+    player.wait("next file automatic English",|s|prop(s,"path")==second.to_str().unwrap()&&count(s,"sid")==sid&&count(s,"aid")==aid);
+    player.command("playlist-prev","","");
+    player.wait("previous explicit choices restored",|s|prop(s,"path")==first.to_str().unwrap()&&prop(s,"sid")==foreign_sub&&prop(s,"aid")==foreign_audio);
+    player.command("set","sid","no");player.wait("explicit subtitles Off",|s|prop(s,"sid")=="no");
+    player.command("playlist-next","","");player.wait("next automatic subtitles",|s|prop(s,"path")==second.to_str().unwrap()&&count(s,"sid")==sid);
+    player.command("playlist-prev","","");player.wait("previous subtitles still Off",|s|prop(s,"path")==first.to_str().unwrap()&&prop(s,"sid")=="no");
+    player.command("set","sub-visibility","no");player.command("playlist-next","","");
+    player.wait("global subtitle visibility disabled prevents automatic caption",|s|prop(s,"path")==second.to_str().unwrap()&&prop(s,"sid")=="no"&&prop(s,"sub-visibility")=="no");
+    player.command("sub-add",full.to_str().unwrap(),"select");
+    let explicit=player.wait("explicit external selection remains available while automatic disabled",|s|prop(s,"sub-visibility")=="yes"&&s["tracks"].as_array().is_some_and(|tracks|tracks.iter().any(|t|t["external"]==true&&t["type"]=="sub"&&t["id"].as_u64()==Some(count(s,"sid")))));
+    assert!(count(&explicit,"sid")>0);
+}

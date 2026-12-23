@@ -3346,6 +3346,16 @@ mod presentation_preroll_tests {
     use super::*;
 
     #[test]
+    fn english_language_tags_are_exact_and_case_insensitive() {
+        for tag in ["en", "ENG", "en-US", "en_GB", " eng-Latn "] {
+            assert!(english_tag(tag), "{tag}");
+        }
+        for tag in ["", "und", "enochian", "french", "ben", "england"] {
+            assert!(!english_tag(tag), "{tag}");
+        }
+    }
+
+    #[test]
     fn stale_swap_cannot_unfreeze_a_new_generation() {
         let wanted = Arc::new(AtomicU64::new(43));
         let shown = Arc::new(AtomicU64::new(42));

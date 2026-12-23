@@ -924,7 +924,7 @@ protected:
 };
 class Window:public QMainWindow{
  DesktopTheme& theme;FrostHints* hints=nullptr;bool ambient=true;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
- void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr;bool wideTitle=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
+ void* p;Video* video=nullptr;QWidget* videoHost;Timeline *seek;QSlider *volume;QLabel *time,*status;QPushButton *titleLabel=nullptr,*endTime=nullptr,*speedButton=nullptr,*restartButton=nullptr;QWidget *metaHost=nullptr,*leftControls=nullptr,*rightControls=nullptr;QHBoxLayout *metaRow=nullptr,*controlRow=nullptr;bool wideTitle=false;UiPresentationModel presentationModel;IconButton *play,*mute,*fullButton=nullptr; QPointer<QWidget> effectPopup,inlinePopup;QList<QPointer<QWidget>> popupStack; QLabel* sampleSubtitle=nullptr; QLabel* liveSubtitle=nullptr; bool previewActive=false; IconButton* queueButton=nullptr,*subButton=nullptr,*moreButton=nullptr;QPointer<QPushButton> keyboardMenuRow,activeCascade,hoverCascade;QPointer<QDoubleSpinBox> subtitleDelayControl;QTimer cascadeTimer;QWidget* osdHost=nullptr;QLabel* osdLabel=nullptr;QTimer osdTimer,subtitlePrefsTimer,controlPrefsTimer;QString subtitleFamily;QColor subtitleForeground=Qt::white,subtitleBackground=Qt::black;int subtitleBgAlpha=170;bool subtitleBold=true,subtitleItalic=false; QTimer effectTimer; static constexpr const char* effectKeys[5]={"brightness","contrast","saturation","gamma","hue"};QWidget* bar=nullptr;QTimer timer,speedTimer,hideTimer; void* const seekModel=my_ui_seek_new();
  QString lastSeekOutcome;
  QPointF lastControlPointer;bool controlPointerKnown=false;
  QTimer scrubTimer;
@@ -936,7 +936,11 @@ class Window:public QMainWindow{
  void refreshMedia(){
   auto path=get("path");if(path.isEmpty()||tracksSnapshot.isEmpty())return;
   if(movingTrackRevision!=tracksRevision){movingTrackRevision=tracksRevision;movingTrack=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("type")=="video"&&!o.value("albumart").toBool()&&!o.value("image").toBool()){movingTrack=true;break;}}}
-  if(controlModel.media(loadedSerial(),movingTrack))cmd("set","speed",QString::number(controlModel.speed()/10.0));
+  if(controlModel.media(loadedSerial(),movingTrack)){
+   const auto prefs=controlModel.prefs();
+   if(qAbs(get("speed").toDouble()-prefs.speed/10.0)>.01)cmd("set","speed",QString::number(prefs.speed/10.0,'f',1));
+   if(qAbs(get("volume").toDouble()-backendVolume(prefs.volume))>.01)cmd("set","volume",QString::number(backendVolume(prefs.volume)));
+  }
   if(!loadedSerial()||(artSource==path&&artGeneration==loadedSerial()))return;
   artSource=path;artGeneration=loadedSerial();artPath.clear();
   if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||!artworkDir.isValid())return;
@@ -973,7 +977,10 @@ class Window:public QMainWindow{
  QPoint controlAnchor(QWidget* w)const{return w?w->mapToGlobal(QPoint(w->width()/2,0)):videoHost->mapToGlobal(QPoint(videoHost->width()/2,videoHost->height()-bar->height()));}
  void placeOsd(){
   if(!osdHost)return;
-  const bool visible=!osdLabel->isHidden()||!status->isHidden()||!restartButton->isHidden();
+  const bool hasStatus=!status->isHidden()||!restartButton->isHidden();status->parentWidget()->setVisible(hasStatus);
+  const bool visible=!osdLabel->isHidden()||hasStatus;
+  osdHost->setAttribute(Qt::WA_TransparentForMouseEvents,restartButton->isHidden());
+  osdLabel->setMaximumWidth(qMax(80,videoHost->width()-32));
   if(!visible){if(!osdHost->isHidden())osdHost->hide();if(video)video->blurOsd({});refreshStackBlur();return;}
   osdHost->adjustSize();osdHost->move(qMax(0,(videoHost->width()-osdHost->width())/2),12);osdHost->show();osdHost->raise();if(hints)hints->raiseTip();if(video)video->blurOsd(osdHost->geometry());refreshStackBlur();
  }
@@ -1037,23 +1044,34 @@ class Window:public QMainWindow{
    if(id==get(type=="video"?"vid":type=="audio"?"aid":"sid"))add(type=="video"?tr("Video"):type=="audio"?tr("Audio"):tr("Subtitle"),QStringList{trk["codec"].toString(),trk["lang"].toString(),trk["title"].toString()}.filter(QRegularExpression(".+")).join(" · "));}
   placePopup(pop,controlAnchor(titleLabel));
  }
- void persistSpeed(bool audio,int rate){if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue(audio?"audioSpeed":"videoSpeed",rate);}
- void changeSpeedProfile(bool audio,int n){
-  const bool changed=controlModel.setSpeed(audio,n);const int rate=controlModel.speed(audio);
-  if(changed)persistSpeed(audio,rate);
-  if(controlModel.audioOnly()!=audio)return;
+ bool controlPrefsEnabled()const{return !qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")&&!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS");}
+ int backendVolume(int requested)const{return qEnvironmentVariableIsSet("MYVID_QUIET_TEST")?qMin(requested,5):requested;}
+ void persistControlPrefs(){
+  controlPrefsTimer.stop();if(!controlPrefsEnabled())return;const auto prefs=controlModel.prefs();if(!prefs.dirty)return;
+  QSettings settings("myvid","myvid");
+  if(prefs.dirty&1)settings.setValue("speed",prefs.speed);
+  if(prefs.dirty&2)settings.setValue("volume",prefs.volume);
+  settings.sync();
+  if(settings.status()==QSettings::NoError)controlModel.commitPrefs(prefs.speed,prefs.volume,prefs.dirty);
+  else qWarning("Could not persist playback speed/volume preferences");
+ }
+ void scheduleControlPrefs(){
+  if(controlPrefsEnabled()&&controlModel.prefs().dirty)controlPrefsTimer.start(250);else controlPrefsTimer.stop();
+ }
+ void setSpeed(int n){
+  if(!controlModel.setSpeed(false,n))return;const int rate=controlModel.speed();scheduleControlPrefs();
   speedButton->setText(QString::number(rate/10.0,'f',1)+"×");
-  cmd("set","speed",QString::number(rate/10.0,'f',1));
-  showOsd(tr("Speed: %1×").arg(rate/10.0,0,'f',1));
+  cmd("set","speed",QString::number(rate/10.0,'f',1));showOsd(tr("Speed: %1×").arg(rate/10.0,0,'f',1));
  }
  void speedSettings(){
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);
-  for(bool isAudio:{true,false}){auto box=new QDoubleSpinBox;box->setRange(0.3,4);box->setDecimals(1);box->setSingleStep(0.1);box->setSuffix("x");box->setValue(controlModel.speed(isAudio)/10.0);auto hint=new QLabel;auto explain=[=]{hint->setText(QString("1 minute plays in %1 seconds").arg(60/box->value(),0,'f',1));};explain();form->addRow(isAudio?"Audio":"Video",box);form->addRow("",hint);connect(box,&QDoubleSpinBox::valueChanged,pop,[=,this](double n){changeSpeedProfile(isAudio,qRound(n*10));explain();});}
+  auto box=new QDoubleSpinBox;box->setRange(.3,4);box->setDecimals(1);box->setSingleStep(.1);box->setSuffix("×");box->setValue(controlModel.speed()/10.0);
+  auto hint=new QLabel;auto explain=[=]{hint->setText(tr("1 minute plays in %1 seconds").arg(60/box->value(),0,'f',1));};explain();
+  form->addRow(tr("Playback speed"),box);form->addRow("",hint);connect(box,&QDoubleSpinBox::valueChanged,pop,[=,this](double rate){setSpeed(qRound(rate*10));explain();});
   placePopup(pop,controlAnchor(speedButton));
  }
- void setSpeed(int n){changeSpeedProfile(controlModel.audioOnly(),n);}
  void togglePause(){reveal();const bool paused=controlModel.toggle(UiControlsModel::Pause,properties.get(QLatin1StringView("pause"))=="yes",seekNow());play->icon(paused?"play":"pause");cmd("set","pause",paused?"yes":"no");}
- void changeVolume(int n){n=controlModel.setVolume(n,seekNow());{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(QString("Volume: %1%").arg(n));cmd("set","volume",QString::number(qEnvironmentVariableIsSet("MYVID_QUIET_TEST")?qMin(n,5):n));showOsd(tr("Volume: %1%").arg(n));}
+ void changeVolume(int n){const int old=controlModel.prefs().volume;n=controlModel.setVolume(n,seekNow());{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(tr("Volume: %1%").arg(n));if(old==n)return;scheduleControlPrefs();cmd("set","volume",QString::number(backendVolume(n)));showOsd(tr("Volume: %1%").arg(n));}
  void seekBy(int seconds){cmd("seek",QString::number(seconds),"relative");}
  void toggleMute(){const bool muted=controlModel.toggle(UiControlsModel::Mute,properties.get(QLatin1StringView("mute"))=="yes",seekNow());mute->icon(muted?"mute":"volume");cmd("set","mute",muted?"yes":"no");showOsd(muted?tr("Muted"):tr("Unmuted"));}
 
@@ -1598,7 +1616,7 @@ class Window:public QMainWindow{
   if(o==this&&e->type()==QEvent::WindowDeactivate){controlPointerKnown=false;setControlsHovered(false);controlModel.alt(false,true,false);}
   if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
    reveal();auto w=static_cast<QWheelEvent*>(e);
-   const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull(),QApplication::wheelScrollLines());
+   const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull());
    if(delta)changeVolume(volume->value()+delta);
    return true;
   }
@@ -1820,7 +1838,7 @@ class Window:public QMainWindow{
   }
   if(lastRate!=controlModel.speed()){lastRate=controlModel.speed();const auto rateText=QString::number(controlModel.speed()/10.0,'f',1)+"×";if(speedButton->text()!=rateText)speedButton->setText(rateText);}
   const int width=qMax(96,qMin(640,videoHost->width()-40-(canRestart?restartButton->sizeHint().width()+8:0)));const auto f=status->font();
-  if(statusSource!=state||statusWidth!=width||statusFont!=f){statusSource=state;statusWidth=width;statusFont=f;statusBrief=status->fontMetrics().elidedText(state.simplified(),Qt::ElideRight,width);}
+  if(statusSource!=state||statusWidth!=width||statusFont!=f){statusSource=state;statusWidth=width;statusFont=f;status->setMaximumWidth(width);status->setAccessibleDescription(state);statusBrief=state.simplified();if(statusBrief.size()>360)statusBrief=statusBrief.left(359)+QStringLiteral("…");}
   if(status->text()!=statusBrief)setStatus(statusBrief);
   if(mediaBus)mediaBus->publish();
   // During media/seek/adapter work, keep the established UI cadence.
@@ -1838,10 +1856,10 @@ public:
   titleLabel=new TransportTextButton(tr("Ready to play"));titleLabel->setObjectName("mediaTitle");titleLabel->setMinimumWidth(0);titleLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);titleLabel->setCursor(Qt::PointingHandCursor);titleLabel->setFlat(true);connect(titleLabel,&QPushButton::clicked,this,[this]{mediaInfo();});metaRow->addWidget(titleLabel,1);
   osdHost=new FrostOverlay(videoHost);osdHost->setObjectName("statusOverlay");auto osdLayout=new QVBoxLayout(osdHost);osdLayout->setContentsMargins(10,5,10,5);osdLayout->setSpacing(4);
   auto statusRow=new QWidget(osdHost);auto statusLayout=new QHBoxLayout(statusRow);statusLayout->setContentsMargins(0,0,0,0);statusLayout->setSpacing(6);
-  status=new QLabel(statusRow);status->setObjectName("status");status->setTextFormat(Qt::PlainText);status->hide();statusLayout->addWidget(status);
+  status=new QLabel(statusRow);status->setObjectName("status");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);status->hide();statusLayout->addWidget(status);
   restartButton=new QPushButton(QIcon::fromTheme("view-refresh"),tr("Restart stream"),statusRow);restartButton->hide();restartButton->setToolTip(tr("Download the stream again from the beginning to the current media position"));statusLayout->addWidget(restartButton);
   connect(restartButton,&QPushButton::clicked,this,[this]{if(my_restart(this->p)==0){restartButton->hide();setStatus(tr("Restarting stream…"));}});
-  osdLayout->addWidget(statusRow);osdLabel=new QLabel(osdHost);osdLabel->setTextFormat(Qt::PlainText);osdLabel->setAlignment(Qt::AlignCenter);osdLabel->hide();osdLayout->addWidget(osdLabel);osdHost->hide();
+  osdLayout->addWidget(statusRow);osdLabel=new QLabel(osdHost);osdLabel->setTextFormat(Qt::PlainText);osdLabel->setAlignment(Qt::AlignCenter);osdLabel->setWordWrap(true);osdLabel->hide();osdLayout->addWidget(osdLabel);osdHost->hide();
   controls->addWidget(metaHost);
   auto timeline=new QHBoxLayout;timeline->setSpacing(6);
   time=new QLabel("0:00");time->setObjectName("time");time->setMinimumWidth(40);timeline->addWidget(time);
@@ -1883,7 +1901,15 @@ public:
    if(!seekView().scrubbing&&action!=QAbstractSlider::SliderMove)cmd("seek",QString::number(seek->seekSecondsForSlider(seek->sliderPosition()),'f',9),"absolute+exact");
   });
   connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
-  if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){auto prefs=QSettings("myvid","myvid");if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")){controlModel.setSpeed(true,prefs.value("audioSpeed",10).toInt());controlModel.setSpeed(false,prefs.value("videoSpeed",10).toInt());}presentationModel.setPos(prefs.value("subtitlePosition",100).toInt());presentationModel.setScale(prefs.value("subtitleScale",0.85).toDouble());}cmd("set","sub-scale",QString::number(presentationModel.scale()));setupMenus();videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
+  controlPrefsTimer.setSingleShot(true);connect(&controlPrefsTimer,&QTimer::timeout,this,[this]{persistControlPrefs();});
+  if(controlPrefsEnabled()){
+   QSettings prefs("myvid","myvid");controlModel.initPrefs(prefs.value("speed",prefs.value("videoSpeed",prefs.value("audioSpeed",10))).toInt(),prefs.value("volume",100).toInt());
+   presentationModel.setPos(prefs.value("subtitlePosition",100).toInt());presentationModel.setScale(prefs.value("subtitleScale",0.85).toDouble());
+  }else controlModel.initPrefs(10,100);
+  {const auto prefs=controlModel.prefs();QSignalBlocker b(volume);volume->setValue(prefs.volume);volume->setToolTip(tr("Volume: %1%").arg(prefs.volume));speedButton->setText(QString::number(prefs.speed/10.0,'f',1)+"×");
+   // Command FIFO initializes the desired global controls before any open.
+   cmd("set","volume",QString::number(backendVolume(prefs.volume)));cmd("set","speed",QString::number(prefs.speed/10.0,'f',1));}
+  cmd("set","sub-scale",QString::number(presentationModel.scale()));setupMenus();videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
   speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{const auto action=controlModel.retry(get("speed").toDouble());if(action){cmd("set","speed",QString::number(controlModel.speed()/10.0,'f',1));if(action==2)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.set(QString::fromLatin1(k),{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});
   if(const auto fd=my_idle_ui_fd(p);fd>=0){
    idleUiEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
@@ -1897,7 +1923,7 @@ public:
     out.insert("last-seek-ms",seekView().lastMs);out.insert("last-seek-outcome",lastSeekOutcome);out.insert("serial",qulonglong(loadedSerial()));out.insert("unique-paints",qulonglong(video?video->presentedFrames():0));out.insert("unique-swaps",qulonglong(video?video->actualSwaps():0));out.insert("last-frame-pts",video?video->presentedPts():0.0);out.insert("max-unique-swap-gap-ms",video?video->maximumUniqueSwapGapMs():0.0);return out;
    };});
  }
- ~Window()override{timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}
+ ~Window()override{persistControlPrefs();timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(video)video->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}
  void dragEnterEvent(QDragEnterEvent* e)override{if(e->mimeData()->hasUrls()||e->mimeData()->hasText())e->acceptProposedAction();}
  void dropEvent(QDropEvent* e)override{
   QStringList s;for(auto u:e->mimeData()->urls())s<<(u.isLocalFile()?u.toLocalFile():u.toString());
@@ -2240,6 +2266,14 @@ public:
     QEnterEvent enter(QPointF(top(100)),QPointF(top(100)),video->mapToGlobal(top(100)));
     QApplication::sendEvent(video,&enter);
     if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+    // Right-click in the dead zone must open only the menu, not transport.
+    for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
+     const auto at=top(110);QMouseEvent right(type,QPointF(at),video->mapToGlobal(at),Qt::RightButton,type==QEvent::MouseButtonPress?Qt::RightButton:Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(video,&right);
+    }
+    if(!inlinePopup||!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
+    auto themeRow=inlinePopup->findChildren<QPushButton*>();for(auto row:themeRow)if(row->text()==tr("Theme")){row->click();break;}
+    if(popupStack.size()!=2||!bar->isHidden()){finish(false);return;}closeInline();
+    if(!bar->isHidden()||hideTimer.isActive()){finish(false);return;}
     move(video,bottom());
     if(bar->isHidden()||!hideTimer.isActive()||hideTimer.interval()!=UiControlsModel::hideMs()){finish(false);return;}
     // Enter a real child of the visible control bar and remain entirely still.
@@ -2358,6 +2392,14 @@ public:
   }
   return true;
  }
+ bool verifyStablePanel(){
+  const auto before=bar->geometry();const auto text=status->text();const bool restart=!restartButton->isHidden();
+  for(const auto& state:{tr("Seeking…"),tr("Opening…"),tr("Connection failed; restart required. A long diagnostic must not move the transport.")}){
+   setStatus(state);restartButton->setVisible(state.startsWith(tr("Connection failed")));placeOsd();positionBar();
+   if(bar->geometry()!=before||!osdHost->isVisible()||bar->isAncestorOf(status))return false;
+  }
+  setStatus(text);restartButton->setVisible(restart);placeOsd();positionBar();return bar->geometry()==before;
+ }
  bool verifyTextControlHover(QPushButton* button){
   videoHost->setFocus(Qt::OtherFocusReason);
   const bool prior=button->testAttribute(Qt::WA_UnderMouse);button->setAttribute(Qt::WA_UnderMouse,false);
@@ -2378,10 +2420,10 @@ public:
    if(step==0){if(!loadedSerial()||!video||video->presentedFrames()<2)return;
     resize(620,480);step=1;started=elapsed->elapsed();return;}
    if(step==1){if(elapsed->elapsed()-started<250)return;positionBar();
-    if(wideTitle||metaRow->indexOf(titleLabel)<0||controlRow->indexOf(titleLabel)>=0||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
+    if(wideTitle||metaRow->indexOf(titleLabel)<0||controlRow->indexOf(titleLabel)>=0||!verifyStablePanel()||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
     resize(1180,700);step=2;started=elapsed->elapsed();return;}
    if(step==2){if(elapsed->elapsed()-started<250)return;positionBar();
-    if(!wideTitle||controlRow->indexOf(titleLabel)!=1||metaRow->indexOf(titleLabel)>=0||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
+    if(!wideTitle||controlRow->indexOf(titleLabel)!=1||metaRow->indexOf(titleLabel)>=0||!verifyStablePanel()||!verifyCascades()||!verifyTextControlHover(titleLabel)||!verifyTextControlHover(speedButton)){finish(false);return;}
     PropertyCache cache;
     // Test the actual packed view: unused diagnostics do not become
     // QStrings, missing/evicted fields clear, raw bytes preserve Unicode.
@@ -2451,6 +2493,42 @@ public:
    if(step==6&&elapsed->elapsed()-started>1700)finish(osdLabel->isHidden()&&!osdTimer.isActive());
   });check->start(25);
  }
+ void prefsSelftest(const QString& file){
+  const auto mode=qEnvironmentVariable("MYVID_PREFS_TEST");
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||!controlPrefsEnabled()||(mode!="write"&&mode!="read")){QCoreApplication::exit(92);return;}
+  auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  const bool write=mode=="write";const int expectedSpeed=write?14:18,expectedVolume=write?35:67;
+  const auto initial=controlModel.prefs();if(initial.speed!=expectedSpeed||initial.volume!=expectedVolume||initial.dirty||volume->value()!=expectedVolume){QCoreApplication::exit(93);return;}
+  open(file);
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,write,step=0,serial=quint64{},savedBytes=QByteArray{},stamp=QDateTime{},changedAt=qint64{}]()mutable{
+   auto finish=[&](bool ok){fprintf(stderr,"PREFS_SELFTEST %s step=%d speed=%d volume=%d backend=%s dirty=%d\n",ok?"PASS":"FAIL",step,controlModel.prefs().speed,controlModel.prefs().volume,qPrintable(get("volume")),int(controlModel.prefs().dirty));check->stop();QCoreApplication::exit(ok?0:93);};
+   if(elapsed->elapsed()>9000){finish(false);return;}
+   const auto prefs=controlModel.prefs();QSettings settings("myvid","myvid");const auto config=settings.fileName();
+   auto contents=[&]{QFile f(config);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray();};
+   if(step==0){
+    if(!loadedSerial()||qAbs(get("speed").toDouble()-prefs.speed/10.)>.01)return;
+    if(!write){finish(prefs.speed==18&&prefs.volume==67&&volume->value()==67&&prefs.dirty==0);return;}
+    serial=loadedSerial();setSpeed(18);changeVolume(67);step=1;return;
+   }
+   if(step==1){
+    if(controlPrefsTimer.isActive()||prefs.dirty)return;
+    settings.sync();if(settings.value("speed").toInt()!=18||settings.value("volume").toInt()!=67){finish(false);return;}
+    savedBytes=contents();stamp=QFileInfo(config).lastModified();
+    // A->B->A inside a debounce period must not rewrite the file.
+    setSpeed(19);changeVolume(68);setSpeed(18);changeVolume(67);
+    if(controlPrefsTimer.isActive()||controlModel.prefs().dirty){finish(false);return;}
+    changedAt=elapsed->elapsed();step=2;return;
+   }
+   if(step==2&&elapsed->elapsed()-changedAt>=350){
+    if(contents()!=savedBytes||QFileInfo(config).lastModified()!=stamp){finish(false);return;}
+    const auto second=qEnvironmentVariable("MYVID_PREFS_SECOND");if(second.isEmpty()){finish(false);return;}
+    open(second);step=3;return;
+   }
+   if(step==3&&loadedSerial()!=serial&&loadedSerial()&&qAbs(get("speed").toDouble()-1.8)<.01){
+    finish(prefs.speed==18&&prefs.volume==67&&volume->value()==67&&prefs.dirty==0);
+   }
+  });check->start(25);
+ }
  void recoverySelftest(const QString& url){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(90);return;}
   changeVolume(5);open(url);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
@@ -2497,6 +2575,7 @@ public:
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_LAYOUT_TEST")){layoutSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_QUEUE_TEST_URL")){queueSelftest(file);return;}
+  if(qEnvironmentVariableIsSet("MYVID_PREFS_TEST")){prefsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_CONTROL_TEST")){controlsSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_TOOLTIP_TEST")){tooltipSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_IDLE_WAKE_TEST")){idleWakeSelftest(file);return;}
@@ -2546,7 +2625,7 @@ public:
     testKey(Qt::Key_Backspace);if(controlModel.speed()!=10){QCoreApplication::exit(11);return;}testKey(Qt::Key_Plus);testKey(Qt::Key_Minus);if(controlModel.speed()!=10){QCoreApplication::exit(11);return;}setSpeed(13);
     testKey(Qt::Key_Down);testKey(Qt::Key_Up);
     changeVolume(100);QWheelEvent wheel(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,240),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);eventFilter(video?static_cast<QWidget*>(video):videoHost,&wheel);
-    if(volume->value()!=qMin(200,100+2*QApplication::wheelScrollLines())){QCoreApplication::exit(6);return;}
+    if(volume->value()!=110){QCoreApplication::exit(6);return;}
     changeVolume(250);if(volume->value()!=200){QCoreApplication::exit(6);return;}if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")){setSubtitleScale(1.5);setSubtitlePosition(65);}
     setAudioDelay(250);cmd("set","saturation","15");cmd("seek","2","absolute+exact");controlModel.retryStart(5);speedTimer.start(100);
     check->stop();
@@ -2572,7 +2651,7 @@ int main(int argc,char** argv){
  if(argc==2&&std::strcmp(argv[1],"--version")==0){
   std::puts("myvid " MYVID_BUILD_VERSION);return 0;
  }
- qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
+ qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&(qEnvironmentVariable("MYVID_PREFS_TEST")=="write"||qEnvironmentVariable("MYVID_PREFS_TEST")=="read"))qunsetenv("MYVID_TEST_NO_PREFS");else qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
  const auto arguments=app.arguments().mid(1);
  if(!arguments.isEmpty()&&std::all_of(arguments.begin(),arguments.end(),[](const QString& v){auto scheme=QUrl(v).scheme();return scheme=="http"||scheme=="https";})){
   auto bus=QDBusConnection::sessionBus();
