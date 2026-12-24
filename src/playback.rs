@@ -1358,6 +1358,7 @@ pub struct Playback {
     next_row_id: u64,
     resolution_generation: u64,
     resolving: Option<ResolutionRequest>,
+    resolution_hold: bool,
     open_groups: std::collections::HashSet<(QueueRowId, u64)>,
     archive_wait: Option<bool>, // Some(user explicitly paused at the group fence)
     empty_tracks: List<Value>,
@@ -1467,6 +1468,7 @@ impl Playback {
             next_row_id: 0,
             resolution_generation: 0,
             resolving: None,
+            resolution_hold: false,
             open_groups: Default::default(),
             archive_wait: None,
             empty_tracks: List::default(),
@@ -1540,6 +1542,7 @@ impl Playback {
     }
     pub fn stop(&mut self) {
         self.resolving = None;
+        self.resolution_hold = false;
         self.archive_wait = None;
         self.active_seek = None;
         self.restart_scan=None;self.restart_failed=false;
@@ -1579,6 +1582,7 @@ impl Playback {
     pub fn set_epoch(&mut self, epoch: u64) {
         if epoch != self.epoch {
             self.resolving = None;
+            self.resolution_hold = false;
             self.open_groups.clear();
             self.archive_wait = None;
         }
@@ -1689,6 +1693,9 @@ impl Playback {
                 bookmark: item.bookmark,
             });
         }
+        // An externally queued Stop/Open can advance the source epoch
+        // while allocation/bookmark lookups are in progress.
+        if self.resolution_index(request) != Some(index) { return None; }
         self.playlist.splice_at(index, entries.iter().map(|e| e.row.clone()));
         self.list.splice(index..index+1, entries);
         self.resolving = None;
@@ -1697,9 +1704,13 @@ impl Playback {
 
     pub(crate) fn complete_resolution(&mut self, request: &ResolutionRequest, rows: Vec<ResolvedQueueRow>,
         more_members: bool) -> bool {
+        let held = self.resolution_hold;
         let Some(index) = self.splice_resolution(request, rows) else { return false; };
         if more_members { self.open_groups.insert((request.row, request.selection)); }
         self.load_index_fresh(index, true);
+        // Loading has not pumped audio/video yet. Honor an explicit Pause
+        // sent while the selected origin was still resolving.
+        if held { let _ = self.command("set", "pause", "yes"); }
         true
     }
 
@@ -1739,6 +1750,9 @@ impl Playback {
             });
         }
         let count = entries.len();
+        if !self.source_current() || self.epoch != request.epoch || !self.open_groups.contains(&group) {
+            return None;
+        }
         self.playlist.insert_many(at, entries.iter().map(|entry| entry.row.clone()));
         self.list.splice(at..at, entries);
         if self.index >= at { self.index += count; }
@@ -1789,6 +1803,7 @@ impl Playback {
     pub(crate) fn fail_resolution(&mut self, request: &ResolutionRequest, error: String) -> bool {
         if self.resolution_index(request).is_none() { return false; }
         self.resolving = None;
+        self.resolution_hold = false;
         self.status = error;
         true
     }
@@ -2625,6 +2640,10 @@ impl Playback {
             "set" => match b {
                 "pause" => {
                     let pause = c == "yes";
+                    if self.resolving.is_some() {
+                        self.resolution_hold = pause;
+                        return Ok(());
+                    }
                     if let Some(held) = self.archive_wait.as_mut() {
                         // Play during an unfinished archive means resume
                         // waiting/advance, not replay the drained member.
@@ -4001,6 +4020,23 @@ mod lazy_queue_tests {
         assert_eq!(p.list.len(), 4);
         let retained = p.current_resolution().unwrap().clone();
         assert_eq!(retained, next);
+    }
+
+    #[test]
+    fn pause_while_resolving_is_selection_local_not_a_new_generation() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/slow", false);
+        let request = p.current_resolution().unwrap().clone();
+        p.command("set", "pause", "yes").unwrap();
+        assert!(p.resolution_hold);
+        assert_eq!(p.current_resolution(), Some(&request));
+        p.command("set", "pause", "no").unwrap();
+        assert!(!p.resolution_hold);
+        p.command("set", "pause", "yes").unwrap();
+        p.add_deferred("http://127.0.0.1:9/next", true);
+        p.command("playlist-next", "", "").unwrap();
+        assert!(!p.resolution_hold);
+        assert_ne!(p.current_resolution(), Some(&request));
     }
 
     #[test]
