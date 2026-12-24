@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
         split = z.getinfo("second.mkv").header_offset + 128
     body = archive.read_bytes()
     release = threading.Event()
+    cancelled_origin = threading.Event()
     requests = []
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_): pass
@@ -58,6 +59,14 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
                     self.wfile.write(payload[:split]); self.wfile.flush()
                     assert release.wait(20), "archive continuation not released"
                     self.wfile.write(payload[split:])
+                elif self.path == "/stall":
+                    # The selected origin starts but never completes its
+                    # signature. A later selection must close it, not wait
+                    # for the origin's ordinary 30-second inactivity timeout.
+                    self.wfile.write(payload[:1]); self.wfile.flush()
+                    self.connection.settimeout(6)
+                    if self.connection.recv(1) == b"":
+                        cancelled_origin.set()
                 else:
                     self.wfile.write(payload)
             except (BrokenPipeError, ConnectionResetError): pass
@@ -120,7 +129,26 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
             wait(lambda s: s.get("serial") != expanded.get("serial")
                 and num(s, "unique-swaps") >= num(expanded, "unique-swaps") + 2)
             assert len(requests) == 4, requests
-            print("LAZY_QUEUE PASS no eager requests; independent selection; adjacent late member", flush=True)
+            # A future unresolved row must be selected by the normal EOF
+            # path, not merely by explicit Next.
+            call("org.myvid.Queue.Enqueue", f"['{host}/eof']")
+            wait(lambda s: s.get("first-paste-queue-count") == "5")
+            assert len(requests) == 4, requests
+            call("org.mpris.MediaPlayer2.Player.Next")  # existing future
+            eof = wait(lambda s: ("GET", "/eof") in requests and num(s, "time-pos") > .2, seconds=20)
+            assert requests[-2:] == [("HEAD", "/eof"), ("GET", "/eof")], requests
+            # Cancel a pending selection before its prefix is available.
+            call("org.myvid.Queue.Enqueue", f"['{host}/stall', '{host}/cancel-next']")
+            wait(lambda s: s.get("first-paste-queue-count") == "7")
+            assert ("GET", "/stall") not in requests and ("GET", "/cancel-next") not in requests
+            call("org.mpris.MediaPlayer2.Player.Next")
+            wait(lambda s: ("GET", "/stall") in requests and s.get("serial") != eof.get("serial"))
+            call("org.mpris.MediaPlayer2.Player.Next")
+            wait(lambda s: ("GET", "/cancel-next") in requests and num(s, "time-pos") > .2)
+            assert cancelled_origin.wait(6), "superseded selected GET remained active"
+            assert requests.count(("GET", "/stall")) == 1
+            assert requests.count(("GET", "/cancel-next")) == 1
+            print("LAZY_QUEUE PASS no eager requests; independent selection; adjacent late member; EOF; cancellation", flush=True)
         finally:
             release.set()
             if p.poll() is None:
