@@ -73,8 +73,15 @@ impl Drop for Adapter {
         self.streams.lock().unwrap().clear();
     }
 }
+struct LazyJob {
+    worker: lazy_resolution::ResolutionWorker,
+    materialized: bool,
+}
 struct Player {
     engine: Playback,
+    lazy_mode: bool,
+    lazy_jobs: Vec<LazyJob>,
+    lazy_leases: Vec<Arc<TempLease>>,
     adapter: Option<Adapter>,
     status: String,
     pending: Vec<String>,
@@ -186,6 +193,12 @@ pub extern "C" fn my_new() -> *mut c_void {
                 out_presented_revision,
                 out_visible_renderer,
             ),
+            // Explicitly test-only until the first-entry preview path and
+            // full queue lifecycle pass native isolated regressions.
+            lazy_mode: std::env::var_os("MYVID_ISOLATED_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
+                && std::env::var_os("MYVID_TEST_LAZY_QUEUE").is_some(),
+            lazy_jobs: vec![],
+            lazy_leases: vec![],
             adapter: None,
             status: String::new(),
             pending: vec![],
@@ -290,6 +303,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 Err(mpsc::RecvTimeoutError::Timeout) => false,
             };
             poll_player(&mut p);
+            if p.lazy_mode { poll_lazy_resolution(&mut p); }
             let sought = if p.engine.has_media() || p.adapter.is_none() {
                 if let Some(request) = out_seeks.take(p.engine.source_epoch(),p.engine.serial) {
                     let _interrupt = out_seeks.enable_io();
@@ -308,6 +322,8 @@ pub extern "C" fn my_new() -> *mut c_void {
                     p.engine.playback_error(e);
                 }
             }
+            // EOF may have selected an unresolved next row inside pump.
+            if p.lazy_mode { poll_lazy_resolution(&mut p); }
             // An exact hidden seek/source transition may have just settled.
             // Re-enter video-only hold before a new clock tick or snapshot.
             p.engine.sync_visibility();
@@ -825,6 +841,8 @@ fn revoke_preview(p: &mut Player, url: &str, epoch: u64, follow: bool) -> bool {
 }
 
 fn retire_adapter(p: &mut Player) {
+    p.lazy_jobs.clear();
+    p.lazy_leases.clear();
     if let Some(adapter) = p.adapter.take() {
         drop(adapter);
     }
@@ -853,7 +871,8 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
 }
 
 fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
-    if !p.engine.has_media() && p.adapter.as_ref().is_none_or(Adapter::can_park) {
+    if !p.engine.has_media() && p.adapter.as_ref().is_none_or(Adapter::can_park)
+        && !(p.lazy_mode && p.adapter.is_some()) {
         // Idle or explicitly stopped: the first new URL starts playback.
         open_player(p, raw, forward);
     } else {
@@ -861,9 +880,148 @@ fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
     }
 }
 
+// Isolated integration path: queue placeholders synchronously in exact input
+// order. Do not launch network workers until the common selection/EOF gate
+// requests a particular stable row. The ordinary adapter is retained as an
+// owner for the already-existing cache/restart telemetry API.
+fn submit_lazy_urls(p: &mut Player, urls: Vec<String>, replace: bool) {
+    if p.adapter.is_none() {
+        let (_tx, rx) = mpsc::sync_channel(adapter_notices::BATCH);
+        let (requests, _incoming) = mpsc::channel();
+        let directory = cache_root().join(format!("lazy-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        p.adapter = Some(Adapter {
+            streams: Arc::new(Mutex::new(vec![])),
+            epoch: p.engine.source_epoch(),
+            rx,
+            requests,
+            outstanding: 0,
+            _temp: Arc::new(TempLease(directory)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+    }
+    for (index, source) in urls.into_iter().enumerate() {
+        p.engine.add_deferred(&source, !replace || index != 0);
+    }
+    poll_lazy_resolution(p);
+}
+
+fn poll_lazy_resolution(p: &mut Player) {
+    let Some(adapter) = p.adapter.as_ref() else { return; };
+    if adapter.epoch != p.engine.source_epoch() || !p.engine.source_current() {
+        retire_adapter(p);
+        return;
+    }
+    let current = p.engine.current_resolution().cloned();
+    // An unresolved, superseded selection is cancelled immediately. Once
+    // the first verified member is materialized its group may continue in
+    // the background; explicit selection of another row never waits on it.
+    p.lazy_jobs.retain(|job| job.materialized || current.as_ref() == Some(&job.worker.request));
+    if let Some(request) = current {
+        if !p.lazy_jobs.iter().any(|job| job.worker.request == request) {
+            // A selected job owns its own directory; retiring the normal
+            // adapter cannot unlink a file the cancelled worker is still
+            // closing. Published rows hold that individual lease.
+            let dir = cache_root().join(format!("lazy-resolution-{}-{}-{}-{}", std::process::id(),
+                request.epoch, request.selection,
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+            match lazy_resolution::ResolutionWorker::start(request.clone(), Arc::new(TempLease(dir))) {
+                Ok(worker) => p.lazy_jobs.push(LazyJob { worker, materialized: false }),
+                Err(error) => { p.engine.fail_resolution(&request, error); }
+            }
+        }
+    }
+    let mut index = 0;
+    let mut subtitles_changed = false;
+    while index < p.lazy_jobs.len() {
+        let request = p.lazy_jobs[index].worker.request.clone();
+        let mut terminal = false;
+        for _ in 0..adapter_notices::BATCH {
+            let line = match p.lazy_jobs[index].worker.notices.try_recv() {
+                Ok(line) => line,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Panic/early worker loss must release the EOF fence.
+                    if p.lazy_jobs[index].materialized {
+                        p.engine.finish_resolution_group(&request);
+                        p.status = "Archive resolution worker stopped".into();
+                    } else {
+                        p.engine.fail_resolution(&request, "Source resolution worker stopped".into());
+                    }
+                    terminal = true;
+                    break;
+                }
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue; };
+            if let Some(path) = v["url"].as_str() {
+                let name = v["name"].as_str().unwrap_or(path);
+                let root = bookmarks::canonical_source(&request.source);
+                let bookmark = v["identity"].as_str().and_then(bookmarks::unhex)
+                    .or_else(|| bookmarks::source_key(name));
+                let row = playback::ResolvedQueueRow {
+                    path: path.into(), name: name.into(), direct: v["direct"].as_bool().unwrap_or(false), bookmark,
+                };
+                let accepted = if p.lazy_jobs[index].materialized {
+                    p.engine.append_resolution_members(&request, vec![row])
+                } else {
+                    // The worker still owns its admitted stream during the
+                    // synchronous FFmpeg open. Transfer it only if the
+                    // selection passed the common generation check.
+                    p.engine.complete_resolution(&request, vec![row], true)
+                };
+                if !accepted {
+                    if !p.lazy_jobs[index].materialized {
+                        p.engine.fail_resolution(&request, "Source resolution was superseded or duplicated".into());
+                    } else {
+                        p.engine.finish_resolution_group(&request);
+                        p.status = "Archive returned a duplicate or stale member".into();
+                    }
+                    terminal = true;
+                    break;
+                }
+                if !p.lazy_jobs[index].materialized {
+                    p.lazy_jobs[index].materialized = true;
+                    p.lazy_leases.push(p.lazy_jobs[index].worker.lease());
+                    if let Some(stream) = p.lazy_jobs[index].worker.take_stream() {
+                        adapter.streams.lock().unwrap().push(stream);
+                    }
+                }
+                p.names.insert(path.into(), name.into());
+                p.row_roots.insert(path.into(), root);
+                p.pending.push(path.into());
+                p.status.clear();
+            } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {
+                p.subtitles.entry(media.into()).or_default().push(sub.into());
+                subtitles_changed = true;
+            } else if v["resolution-complete"].as_bool() == Some(true) {
+                if p.lazy_jobs[index].materialized {
+                    p.engine.finish_resolution_group(&request);
+                    if let Some(error) = v["error"].as_str() { p.status = error.into(); }
+                } else {
+                    p.engine.fail_resolution(&request, v["error"].as_str().unwrap_or("No playable media").into());
+                }
+                terminal = true;
+                break;
+            } else if let Some(error) = v["error"].as_str() {
+                p.status = error.into();
+            }
+        }
+        if terminal { p.lazy_jobs.remove(index); }
+        else { index += 1; }
+    }
+    // Selection may have changed while opening or completing a group.
+    // The next pump pass will start it independently.
+    if let Some(adapter) = &mut p.adapter { adapter.outstanding = p.lazy_jobs.len(); }
+    if subtitles_changed { attach_subs(p); }
+}
+
 fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
     let urls: Vec<_> = raw.lines().map(normalize).filter(|s| !s.is_empty()).filter(|s|p.queued_sources.insert(bookmarks::canonical_source(s))).collect();
     if urls.is_empty() { return; }
+    if p.lazy_mode {
+        submit_lazy_urls(p, urls, replace);
+        return;
+    }
     // Preserve arrival order through a single adapter producer, including
     // when a preceding ZIP is still being extracted. Its leases are retained
     // for old playlist rows rather than discarding the active RAM cache.
