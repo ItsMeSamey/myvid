@@ -1047,6 +1047,10 @@ public:
    const bool popupVisible=std::any_of(renderer.popupRegions.begin(),renderer.popupRegions.end(),[&](const QRect& r){return r.intersects(widgetRect);});
    const bool overlayVisible=popupVisible||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
    const bool softVisible=marginVisible||overlayVisible;
+   // The fused shader owns output quantization/dither. Match the reference
+   // shader fixtures: a second driver-dependent dither may alter the shared
+   // RGB threshold, including on an RGBA8 history fallback.
+   gl->glDisable(GL_DITHER);
    renderer.updateHistory(gl,*presentation,presentationVao,advanced,softVisible,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),hasStack()?stackHalo():0);
    const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    if(marginVisible&&!ambientAttempted){

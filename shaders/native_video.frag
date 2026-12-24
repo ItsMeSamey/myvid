@@ -1,4 +1,9 @@
 #version 330 core
+#ifdef GL_ES
+// ES defaults sampler2D precision to lowp, even with highp float.
+// Preserve 10-bit decoder samples and fractional half-float history/atlas.
+precision highp sampler2D;
+#endif
 // One destination pass: sample native YUV planes or RGB, apply adjustments,
 // then blend the small shared effect texture. No intermediate effect image.
 uniform sampler2D planeY;
