@@ -499,7 +499,9 @@ fn missing_external_caption_does_not_restore_failed_choice_on_revisit() {
     player.command("playlist-prev", "", "");
     let missing = player.wait("failed restore leaves captions off", |s| {
         prop(s, "path") == first.to_str().unwrap() && prop(s, "sid") == "no"
-            && s["status"].as_str().is_some_and(|status| status.contains("Subtitles unavailable"))
+            // Diagnostic JSON omits status; the native UI receives it
+            // from the same published snapshot's separate status field.
+            && super::frontend(player.0).unwrap().snapshot.lock().unwrap().status.contains("Subtitles unavailable")
     });
     assert!(missing["tracks"].as_array().unwrap().iter().any(|s| s["id"].as_u64() == sid.parse::<u64>().ok()));
     std::fs::write(&subs, data).unwrap();
