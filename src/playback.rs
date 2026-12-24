@@ -328,6 +328,7 @@ pub(crate) struct ResolvedQueueRow {
     pub(crate) path: String,
     pub(crate) name: String,
     pub(crate) direct: bool,
+    pub(crate) provisional: bool,
     pub(crate) bookmark: Option<crate::bookmarks::Key>,
 }
 
@@ -1682,7 +1683,7 @@ impl Playback {
         for (i, item) in rows.into_iter().enumerate() {
             let row_id = if i == 0 { request.row } else { self.next_queue_row_id() };
             entries.push(Entry {
-                row: PlaylistRow { path: item.path.into(), name: item.name.into(), provisional: false },
+                row: PlaylistRow { path: item.path.into(), name: item.name.into(), provisional: item.provisional },
                 row_id,
                 group: Some((request.row, request.selection)),
                 deferred: None,
@@ -1738,7 +1739,7 @@ impl Playback {
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             entries.push(Entry {
-                row: PlaylistRow { name: row.name.into(), path: row.path.into(), provisional: false },
+                row: PlaylistRow { name: row.name.into(), path: row.path.into(), provisional: row.provisional },
                 row_id: self.next_queue_row_id(),
                 group: Some(group),
                 deferred: None,
@@ -3968,8 +3969,48 @@ mod lazy_queue_tests {
             path: format!("/synthetic/{name}"),
             name: name.to_owned(),
             direct: false,
+            provisional: false,
             bookmark: Some([key; 32]),
         }
+    }
+
+    #[test]
+    fn selected_and_late_zip_previews_keep_stable_identity_and_crc_state() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/archive", false);
+        let request = p.current_resolution().unwrap().clone();
+        p.add_deferred("http://127.0.0.1:9/future", true);
+        let neighbor = p.list[1].row_id;
+        // A preview first replaces its stable placeholder, not the adjacent
+        // source. Promotion changes only verification state, not its route.
+        let mut first = item("preview-first", 10);
+        first.provisional = true;
+        let path = first.path.clone();
+        assert_eq!(p.splice_resolution(&request, vec![first]), Some(0));
+        let group = Playback::group_key(&request);
+        p.open_groups.insert(group);
+        assert!(p.list[0].row.provisional);
+        assert_eq!(p.list[0].row_id, request.row);
+        let serial = p.serial;
+        p.promote_archive_preview(&path);
+        assert!(!p.list[0].row.provisional);
+        assert_eq!(&*p.list[0].row.path, path);
+        assert_eq!(p.list[0].row_id, request.row);
+        assert_eq!(p.serial, serial);
+        // A late provisional member is adjacent even while another source is
+        // selected. Its bad CRC revokes that exact row, leaving the neighbor.
+        p.index = 1;
+        let mut late = item("preview-late", 11);
+        late.provisional = true;
+        let late_path = late.path.clone();
+        assert_eq!(p.insert_resolution_members(&request, vec![late]), Some(1));
+        assert!(p.list[1].row.provisional);
+        assert_eq!(p.list[p.index].row_id, neighbor);
+        p.revoke_archive_preview(&late_path, true);
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.list[p.index].row_id, neighbor);
+        assert_eq!(p.list[0].row_id, request.row);
+        assert!(p.finish_resolution_group(&request));
     }
 
     #[test]

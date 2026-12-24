@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
     host = f"http://127.0.0.1:{server.server_port}"
     with (tmp / "player.log").open("w") as log:
         p = subprocess.Popen([str(BINARY), str(clip)],
-            env={**os.environ, "MYVID_TEST_LAZY_QUEUE": "1", "MYVID_TEST_FIRST_PASTE": "1"},
+            env={**os.environ, "MYVID_TEST_FIRST_PASTE": "1"},
             stdout=log, stderr=log)
         service = f"org.mpris.MediaPlayer2.myvid.instance{p.pid}"
         base = ["gdbus", "call", "--session", "--timeout", "2", "--dest", service,

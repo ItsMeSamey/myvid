@@ -33,16 +33,17 @@ impl ResolutionWorker {
         let stopped = cancel.clone();
         let directory = lease.clone();
         let origin = request.source.clone();
+        let epoch = request.epoch;
         std::thread::Builder::new().name("myvid-resolve-selected".into()).spawn(move || {
             let send = |notice: Value| adapter_notices::send(&tx, &stopped, notice.to_string());
             let direct = |path: &str, direct: bool| {
                 send(serde_json::json!({"url":path,"name":&*origin,"origin":&*origin,"direct":direct}))
             };
-            let mut entries = ArchiveEntries {
+            let entries = std::cell::RefCell::new(ArchiveEntries {
                 origin: origin.to_string(),
                 root_key: bookmarks::source_key(&origin),
                 ..Default::default()
-            };
+            });
             let result = (|| -> Result<(), String> {
                 if stopped.load(Ordering::Acquire) {
                     return Err("Selected source was cancelled".into());
@@ -65,13 +66,36 @@ impl ResolutionWorker {
                             direct(&path, false)
                         }
                         transport::SniffedRemote::Archive(archive) => {
-                            // CRC-verified members are emitted as soon as
-                            // each entry completes; the whole archive is not
-                            // downloaded or accumulated before publication.
-                            archive.extract_streaming(&directory.0, &stopped, |name, path| {
-                                entries.publish(name, path, &tx, &stopped)
-                            })?;
-                            if entries.media_ordinal == 0 {
+                            // Preserve the production first-playable ZIP
+                            // preview, including its CRC fence and bounded
+                            // demand. Other members (especially RAR) publish
+                            // only after verified extraction.
+                            archive.extract_with_preview(&directory.0, &stopped, directory.clone(),
+                                |name, path| entries.borrow_mut().publish(name, path, &tx, &stopped),
+                                |event| {
+                                    use transport::ZipPreviewEvent::*;
+                                    match event {
+                                        Started { name, stream } => {
+                                            let path = stream.url.clone();
+                                            {
+                                                let mut slot = active.lock().unwrap();
+                                                if stopped.load(Ordering::Acquire) || slot.is_some() {
+                                                    return Err("Selected preview was cancelled or duplicated".into());
+                                                }
+                                                // Keep the exact endpoint alive before announcing the row;
+                                                // opening FFmpeg can synchronously consume its prefix.
+                                                *slot = Some(stream);
+                                            }
+                                            entries.borrow_mut().publish_identity(name, Path::new(&path),
+                                                &tx, &stopped, Some(epoch))
+                                        }
+                                        Verified { url, .. } =>
+                                            send(serde_json::json!({"zip-verified":url,"epoch":epoch})),
+                                        Revoked { url } =>
+                                            send(serde_json::json!({"zip-revoked":url,"epoch":epoch})),
+                                    }
+                                })?;
+                            if entries.borrow().media_ordinal == 0 {
                                 return Err("Archive contains no playable media".into());
                             }
                             Ok(())
@@ -80,9 +104,9 @@ impl ResolutionWorker {
                 } else if transport::local_archive(Path::new(&*origin)) {
                     transport::extract_local_streaming(Path::new(&*origin), &directory.0, 0,
                         &stopped, ARCHIVE_BYTES, |name, path| {
-                            entries.publish(name, path, &tx, &stopped)
+                            entries.borrow_mut().publish(name, path, &tx, &stopped)
                         })?;
-                    if entries.media_ordinal == 0 {
+                    if entries.borrow().media_ordinal == 0 {
                         return Err("Archive contains no playable media".into());
                     }
                     Ok(())
@@ -100,8 +124,13 @@ impl ResolutionWorker {
         Ok(Self { request, notices, cancel, stream, lease })
     }
 
-    pub(crate) fn take_stream(&self) -> Option<transport::Progressive> {
-        self.stream.lock().unwrap().take()
+    pub(crate) fn take_stream_for(&self, path: &str) -> Option<transport::Progressive> {
+        let mut slot = self.stream.lock().unwrap();
+        // A later ZIP preview may already be in this slot while the actor
+        // receives an earlier verified local member. Never transfer the
+        // wrong endpoint with that earlier row.
+        if slot.as_ref().is_some_and(|stream| stream.url == path) { slot.take() }
+        else { None }
     }
 
     pub(crate) fn lease(&self) -> Arc<TempLease> {
@@ -142,7 +171,7 @@ mod tests {
         let notice: Value = serde_json::from_str(&worker.notices.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
         assert_eq!(notice["url"], "/nonexistent-synthetic-selected-file.mkv");
         assert_eq!(notice["direct"], false);
-        assert!(worker.take_stream().is_none());
+        assert!(worker.take_stream_for("/nonexistent-synthetic-selected-file.mkv").is_none());
         assert!(Arc::ptr_eq(&worker.lease(), &lease));
         let done: Value = serde_json::from_str(&worker.notices.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
         assert_eq!(done["resolution-complete"], true);

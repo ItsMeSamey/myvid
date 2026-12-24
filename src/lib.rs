@@ -76,6 +76,9 @@ impl Drop for Adapter {
 struct LazyJob {
     worker: lazy_resolution::ResolutionWorker,
     materialized: bool,
+    preview: Option<String>,
+    preview_demand_released: bool,
+    preview_revoked: bool,
 }
 struct Player {
     engine: Playback,
@@ -193,10 +196,9 @@ pub extern "C" fn my_new() -> *mut c_void {
                 out_presented_revision,
                 out_visible_renderer,
             ),
-            // Explicitly test-only until the first-entry preview path and
-            // full queue lifecycle pass native isolated regressions.
-            lazy_mode: std::env::var_os("MYVID_ISOLATED_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
-                && std::env::var_os("MYVID_TEST_LAZY_QUEUE").is_some(),
+            // Production candidates use the common stable-row selection
+            // gate. No user/test environment setting is needed to admit it.
+            lazy_mode: true,
             lazy_jobs: vec![],
             lazy_leases: vec![],
             adapter: None,
@@ -880,7 +882,7 @@ fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
     }
 }
 
-// Isolated integration path: queue placeholders synchronously in exact input
+// Queue placeholders synchronously in exact input
 // order. Do not launch network workers until the common selection/EOF gate
 // requests a particular stable row. The ordinary adapter is retained as an
 // owner for the already-existing cache/restart telemetry API.
@@ -906,12 +908,31 @@ fn submit_lazy_urls(p: &mut Player, urls: Vec<String>, replace: bool) {
     poll_lazy_resolution(p);
 }
 
+// A cancelled/corrupt provisional row must never survive its worker.
+// Release its exact route and lease only when no verified sibling remains.
+fn revoke_lazy_preview(p: &mut Player, index: usize,
+    streams: &Arc<Mutex<Vec<transport::Progressive>>>) {
+    let Some(path) = p.lazy_jobs[index].preview.take() else { return; };
+    let request = p.lazy_jobs[index].worker.request.clone();
+    streams.lock().unwrap().retain(|stream| stream.url != path);
+    if revoke_preview(p, &path, request.epoch, true) {
+        p.lazy_jobs[index].preview_revoked = true;
+        let root = bookmarks::canonical_source(&request.source);
+        if !p.row_roots.values().any(|value| value == &root) {
+            p.queued_sources.remove(&root);
+            let lease = p.lazy_jobs[index].worker.lease();
+            p.lazy_leases.retain(|value| !Arc::ptr_eq(value, &lease));
+        }
+    }
+}
+
 fn poll_lazy_resolution(p: &mut Player) {
     let Some(adapter) = p.adapter.as_ref() else { return; };
     if adapter.epoch != p.engine.source_epoch() || !p.engine.source_current() {
         retire_adapter(p);
         return;
     }
+    let streams = adapter.streams.clone();
     let current = p.engine.current_resolution().cloned();
     // An unresolved, superseded selection is cancelled immediately. Once
     // the first verified member is materialized its group may continue in
@@ -927,7 +948,8 @@ fn poll_lazy_resolution(p: &mut Player) {
                 request.epoch, request.selection,
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
             match lazy_resolution::ResolutionWorker::start(request.clone(), Arc::new(TempLease(dir))) {
-                Ok(worker) => p.lazy_jobs.push(LazyJob { worker, materialized: false }),
+                Ok(worker) => p.lazy_jobs.push(LazyJob { worker, materialized: false,
+                    preview: None, preview_demand_released: false, preview_revoked: false }),
                 Err(error) => { p.engine.fail_resolution(&request, error); }
             }
         }
@@ -936,6 +958,22 @@ fn poll_lazy_resolution(p: &mut Player) {
     let mut subtitles_changed = false;
     while index < p.lazy_jobs.len() {
         let request = p.lazy_jobs[index].worker.request.clone();
+        // When the user selects a different stable row, no consumer remains
+        // to demand the rest of a provisionally playable ZIP member. Drain
+        // its extraction once, in its independent worker, without opening
+        // another origin or waiting for it on the newly selected row.
+        if !p.lazy_jobs[index].preview_demand_released {
+            if let Some(path) = p.lazy_jobs[index].preview.as_deref() {
+                if p.engine.current_entry_path() != Some(path) || !p.engine.has_media() {
+                    if let Ok(routes) = streams.try_lock() {
+                        if let Some(stream) = routes.iter().find(|stream| stream.url == path) {
+                            stream.finish_consumed_zip_preview();
+                            p.lazy_jobs[index].preview_demand_released = true;
+                        }
+                    }
+                }
+            }
+        }
         let mut terminal = false;
         for _ in 0..adapter_notices::BATCH {
             let line = match p.lazy_jobs[index].worker.notices.try_recv() {
@@ -944,6 +982,7 @@ fn poll_lazy_resolution(p: &mut Player) {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // Panic/early worker loss must release the EOF fence.
                     if p.lazy_jobs[index].materialized {
+                        revoke_lazy_preview(p, index, &streams);
                         p.engine.finish_resolution_group(&request);
                         p.status = "Archive resolution worker stopped".into();
                     } else {
@@ -959,21 +998,41 @@ fn poll_lazy_resolution(p: &mut Player) {
                 let root = bookmarks::canonical_source(&request.source);
                 let bookmark = v["identity"].as_str().and_then(bookmarks::unhex)
                     .or_else(|| bookmarks::source_key(name));
+                let preview_epoch = v["zip-preview"].as_u64();
+                let provisional = preview_epoch == Some(request.epoch);
+                // Hold only the endpoint matching this notice during the
+                // synchronous open. A stale/invalid preview cannot enter the
+                // queue as an apparently verified file.
+                let admitted = p.lazy_jobs[index].worker.take_stream_for(path);
+                if preview_epoch.is_some_and(|epoch| epoch != request.epoch)
+                    || (provisional && admitted.is_none()) {
+                    if p.lazy_jobs[index].materialized {
+                        revoke_lazy_preview(p, index, &streams);
+                        p.engine.finish_resolution_group(&request);
+                        p.status = "Invalid selected ZIP preview".into();
+                    } else {
+                        p.engine.fail_resolution(&request, "Invalid selected ZIP preview".into());
+                    }
+                    terminal = true;
+                    break;
+                }
                 let row = playback::ResolvedQueueRow {
-                    path: path.into(), name: name.into(), direct: v["direct"].as_bool().unwrap_or(false), bookmark,
+                    path: path.into(), name: name.into(), direct: v["direct"].as_bool().unwrap_or(false),
+                    provisional, bookmark,
                 };
                 let accepted = if p.lazy_jobs[index].materialized {
                     p.engine.append_resolution_members(&request, vec![row])
                 } else {
-                    // The worker still owns its admitted stream during the
-                    // synchronous FFmpeg open. Transfer it only if the
-                    // selection passed the common generation check.
+                    // The exact admitted endpoint remains alive during the
+                    // synchronous FFmpeg open; the generation check is in
+                    // complete_resolution before queue mutation.
                     p.engine.complete_resolution(&request, vec![row], true)
                 };
                 if !accepted {
                     if !p.lazy_jobs[index].materialized {
                         p.engine.fail_resolution(&request, "Source resolution was superseded or duplicated".into());
                     } else {
+                        revoke_lazy_preview(p, index, &streams);
                         p.engine.finish_resolution_group(&request);
                         p.status = "Archive returned a duplicate or stale member".into();
                     }
@@ -984,20 +1043,48 @@ fn poll_lazy_resolution(p: &mut Player) {
                     p.status.clear();
                     p.lazy_jobs[index].materialized = true;
                     p.lazy_leases.push(p.lazy_jobs[index].worker.lease());
-                    if let Some(stream) = p.lazy_jobs[index].worker.take_stream() {
-                        adapter.streams.lock().unwrap().push(stream);
-                    }
+                }
+                // The local admitted endpoint stayed alive through opening.
+                // Transfer it only with its accepted row; stale ones drop.
+                if let Some(stream) = admitted {
+                    streams.lock().unwrap().push(stream);
+                }
+                if provisional {
+                    p.provisional.insert(path.into(), request.epoch);
+                    p.lazy_jobs[index].preview = Some(path.into());
+                    p.lazy_jobs[index].preview_demand_released = false;
                 }
                 p.names.insert(path.into(), name.into());
                 p.row_roots.insert(path.into(), root);
                 p.pending.push(path.into());
+            } else if let Some(path) = v["zip-verified"].as_str() {
+                if v["epoch"].as_u64() == Some(request.epoch)
+                    && p.lazy_jobs[index].preview.as_deref() == Some(path)
+                    && p.provisional.get(path) == Some(&request.epoch) {
+                    p.lazy_jobs[index].preview = None;
+                    p.provisional.remove(path);
+                    p.engine.promote_archive_preview(path);
+                }
+            } else if let Some(path) = v["zip-revoked"].as_str() {
+                if v["epoch"].as_u64() == Some(request.epoch)
+                    && p.lazy_jobs[index].preview.as_deref() == Some(path) {
+                    revoke_lazy_preview(p, index, &streams);
+                    p.status = "ZIP member failed verification; preview stopped".into();
+                }
             } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {
                 p.subtitles.entry(media.into()).or_default().push(sub.into());
                 subtitles_changed = true;
             } else if v["resolution-complete"].as_bool() == Some(true) {
                 if p.lazy_jobs[index].materialized {
+                    // Completion without a corresponding CRC promotion is
+                    // not success, even if the worker's final error is empty.
+                    let unconfirmed = p.lazy_jobs[index].preview.is_some();
+                    if unconfirmed { revoke_lazy_preview(p, index, &streams); }
                     p.engine.finish_resolution_group(&request);
-                    if let Some(error) = v["error"].as_str() { p.status = error.into(); }
+                    if unconfirmed { p.status = "ZIP preview completed without CRC confirmation".into(); }
+                    else if !p.lazy_jobs[index].preview_revoked {
+                        if let Some(error) = v["error"].as_str() { p.status = error.into(); }
+                    }
                 } else {
                     p.engine.fail_resolution(&request, v["error"].as_str().unwrap_or("No playable media").into());
                 }
