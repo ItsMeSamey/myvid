@@ -697,6 +697,224 @@ mod tests {
         origin.join().unwrap();
     }
 
+
+    #[test]
+    fn zip_idle_clock_counts_real_inactivity_not_blocked_output() {
+        use std::time::{Duration, Instant};
+        let limit = Duration::from_secs(30);
+        let mut clock = ZipActivity::new(limit);
+        let start = Instant::now();
+        clock.received(start);
+        assert!(!clock.expired(start + limit - Duration::from_millis(1)));
+        assert!(clock.expired(start + limit));
+
+        // While the output callback waits for a free archive block, libcurl
+        // cannot call progress on that same easy handle. Its return publishes
+        // actual bytes and refreshes the clock after the intentional wait.
+        let resumed = start + Duration::from_secs(3600);
+        clock.received(resumed);
+        assert!(!clock.expired(resumed));
+        assert!(!clock.expired(resumed + limit - Duration::from_millis(1)));
+        assert!(clock.expired(resumed + limit));
+        // A trickle of actual origin bytes gets a fresh interval; an idle
+        // progress callback itself does not change the recorded instant.
+        let trickle = resumed + limit - Duration::from_secs(1);
+        clock.received(trickle);
+        assert!(!clock.expired(resumed + limit));
+        assert!(clock.expired(trickle + limit));
+    }
+
+    // Two stored ZIP entries with standards-compliant CRCs, central
+    // directory and exact lengths. No external fixture or compression
+    // tool is needed. The second entry is larger than the two-block pipe.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn u16le(v: &mut Vec<u8>, n: u16) {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        fn u32le(v: &mut Vec<u8>, n: u32) {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        let mut directory = Vec::new();
+        for &(name, data) in entries {
+            let mut crc = !0u32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            crc = !crc;
+            let offset = out.len() as u32;
+            u32le(&mut out, 0x04034b50);
+            for n in [20, 0, 0, 0, 0] { u16le(&mut out, n); }
+            for n in [crc, data.len() as u32, data.len() as u32] { u32le(&mut out, n); }
+            u16le(&mut out, name.len() as u16);
+            u16le(&mut out, 0);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            u32le(&mut directory, 0x02014b50);
+            for n in [20, 20, 0, 0, 0, 0] { u16le(&mut directory, n); }
+            for n in [crc, data.len() as u32, data.len() as u32] { u32le(&mut directory, n); }
+            for n in [name.len() as u16, 0, 0, 0, 0] { u16le(&mut directory, n); }
+            u32le(&mut directory, 0);
+            u32le(&mut directory, offset);
+            directory.extend_from_slice(name.as_bytes());
+        }
+        let directory_start = out.len() as u32;
+        out.extend_from_slice(&directory);
+        u32le(&mut out, 0x06054b50);
+        for n in [0, 0, entries.len() as u16, entries.len() as u16] { u16le(&mut out, n); }
+        u32le(&mut out, directory.len() as u32);
+        u32le(&mut out, directory_start);
+        u16le(&mut out, 0);
+        out
+    }
+
+    #[test]
+    fn remote_zip_resumes_after_extractor_pauses_past_idle_limit() {
+        use std::{io::Read, net::TcpListener, time::{Duration, Instant}};
+        let first = vec![17u8; IO_BLOCK];
+        let second = vec![91u8; IO_BLOCK * 32];
+        let bytes = stored_zip(&[("first.mkv", &first), ("second.mkv", &second)]);
+        for chunked in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/sample.zip", listener.local_addr().unwrap());
+            let body = &bytes;
+            let path = tmp_path(if chunked { "zip-idle-chunked" } else { "zip-idle-fixed" });
+            let _ = std::fs::remove_dir_all(&path);
+            std::thread::scope(|scope| {
+                let peer = scope.spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"
+
+") {
+                        let mut b = [0]; stream.read_exact(&mut b).unwrap(); request.push(b[0]);
+                    }
+                    if chunked {
+                        stream.write_all(b"HTTP/1.1 200 OK
+Transfer-Encoding: chunked
+Connection: close
+
+").unwrap();
+                        for block in body.chunks(IO_BLOCK) {
+                            write!(stream, "{:x}
+", block.len()).unwrap();
+                            stream.write_all(block).unwrap();
+                            stream.write_all(b"
+").unwrap();
+                        }
+                        stream.write_all(b"0
+
+").unwrap();
+                    } else {
+                        write!(stream, "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+", body.len()).unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                });
+                let mut entries = 0;
+                let blocked = Arc::new(AtomicBool::new(false));
+                let idle_limit = Duration::from_secs(1);
+                let mut activity = ZipActivity::new(idle_limit);
+                activity.blocked = Some(blocked.clone());
+                let result = extract_remote_inner(
+                    &url, &path, &AtomicBool::new(false), 1024 * 1024,
+                    |name, path| {
+                        entries += 1;
+                        if name == "first.mkv" {
+                            assert_eq!(std::fs::read(path).unwrap(), first);
+                            // Observe actual saturation of the block pool
+                            // rather than merely sleeping and assuming it.
+                            blocked.store(false, Ordering::Release);
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !blocked.load(Ordering::Acquire) {
+                                assert!(Instant::now() < deadline, "ZIP producer never blocked");
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            std::thread::sleep(idle_limit + Duration::from_millis(200));
+                        } else {
+                            assert_eq!(name, "second.mkv");
+                            assert_eq!(std::fs::read(path).unwrap(), second);
+                        }
+                        Ok(())
+                    },
+                    None, activity,
+                ).unwrap();
+                assert_eq!(entries, 2);
+                assert_eq!(result.len(), 2);
+                peer.join().unwrap();
+            });
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn remote_zip_true_origin_stall_and_explicit_cancel_are_bounded() {
+        use std::{io::Read, net::TcpListener, sync::mpsc, time::{Duration, Instant}};
+        let bytes = stored_zip(&[("first.mkv", &[17u8; IO_BLOCK])]);
+        for cancel in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/stalled.zip", listener.local_addr().unwrap());
+            let (ready, wrote) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let cancelled = AtomicBool::new(false);
+            let path = tmp_path(if cancel { "zip-idle-cancel" } else { "zip-idle-origin" });
+            let _ = std::fs::remove_dir_all(&path);
+            std::thread::scope(|scope| {
+                let first = &bytes[..64];
+                let size = bytes.len();
+                let peer = scope.spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"
+
+") {
+                        let mut b = [0]; stream.read_exact(&mut b).unwrap(); request.push(b[0]);
+                    }
+                    write!(stream, "HTTP/1.1 200 OK
+Content-Length: {size}
+Connection: close
+
+").unwrap();
+                    stream.write_all(first).unwrap();
+                    ready.send(()).unwrap();
+                    let _ = wait.recv_timeout(Duration::from_secs(6));
+                });
+                let flag = &cancelled;
+                let waiter = scope.spawn(move || {
+                    wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if cancel { flag.store(true, Ordering::Release); }
+                });
+                let started = Instant::now();
+                let result = extract_remote_inner(
+                    &url, &path, &cancelled, 1024 * 1024,
+                    |_, _| panic!("partial ZIP member was published"),
+                    None, ZipActivity::new(if cancel { ZIP_NETWORK_IDLE } else { Duration::from_millis(350) }),
+                );
+                let elapsed = started.elapsed();
+                release.send(()).unwrap();
+                waiter.join().unwrap();
+                peer.join().unwrap();
+                assert!(result.is_err(), "incomplete HTTP body was accepted");
+                assert!(elapsed < Duration::from_secs(5), "stalled origin was not interrupted: {elapsed:?}");
+                if !cancel { assert!(elapsed >= Duration::from_millis(350)); }
+            });
+            if path.exists() {
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+                std::fs::remove_dir_all(path).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn progressive_exact_suffix_and_malformed_range() {
         let (source, server) = loopback(
@@ -1653,6 +1871,37 @@ pub fn download_cancelled(
     .into())
 }
 
+const ZIP_NETWORK_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+// libcurl's low-speed clock cannot distinguish time blocked by the
+// application in a write callback from a slow origin. A ZIP with a full extraction/preview window must not
+// interpret that intentional pause as an origin failure. Refresh only when
+// an actual header or body callback completes, never on a progress poll.
+struct ZipActivity {
+    last: std::time::Instant,
+    limit: std::time::Duration,
+    #[cfg(test)]
+    blocked: Option<Arc<AtomicBool>>,
+}
+impl ZipActivity {
+    fn new(limit: std::time::Duration) -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            limit,
+            #[cfg(test)]
+            blocked: None,
+        }
+    }
+
+    fn received(&mut self, now: std::time::Instant) {
+        self.last = now;
+    }
+
+    fn expired(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.last) >= self.limit
+    }
+}
+
 /// Stream a remote ZIP directly into libarchive. Only completed entries are
 /// announced; the final result additionally requires successful HTTP EOF.
 pub fn extract_remote_streaming(
@@ -1662,7 +1911,15 @@ pub fn extract_remote_streaming(
     max_extracted_bytes: u64,
     on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    extract_remote_inner(url, dir, cancelled, max_extracted_bytes, on_entry, None)
+    extract_remote_inner(
+        url,
+        dir,
+        cancelled,
+        max_extracted_bytes,
+        on_entry,
+        None,
+        ZipActivity::new(ZIP_NETWORK_IDLE),
+    )
 }
 
 pub fn extract_remote_with_preview(
@@ -1685,6 +1942,7 @@ pub fn extract_remote_with_preview(
             notify: &mut notify,
             used: false,
         }),
+        ZipActivity::new(ZIP_NETWORK_IDLE),
     )
 }
 
@@ -1695,13 +1953,14 @@ fn extract_remote_inner(
     max_extracted_bytes: u64,
     mut on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
     mut preview: Option<ZipPreview<'_>>,
+    activity: ZipActivity,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
             mpsc::{self, Receiver, SyncSender},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
     type Block = Box<[u8; IO_BLOCK]>;
     struct Source<'a> {
@@ -1711,6 +1970,7 @@ fn extract_remote_inner(
         stop: &'a AtomicBool,
         status: u16,
         wire_left: u64,
+        activity: ZipActivity,
     }
     impl Source<'_> {
         fn stopped(&self) -> bool {
@@ -1733,6 +1993,9 @@ fn extract_remote_inner(
         let source = &mut *user.cast::<Source<'_>>();
         let count = size.saturating_mul(n);
         let line = std::slice::from_raw_parts(data, count);
+        if count != 0 {
+            source.activity.received(Instant::now());
+        }
         if line
             .get(..5)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"http/"))
@@ -1753,6 +2016,9 @@ fn extract_remote_inner(
         let source = &mut *user.cast::<Source<'_>>();
         let count = size.saturating_mul(n);
         if (300..400).contains(&source.status) {
+            if count != 0 {
+                source.activity.received(Instant::now());
+            }
             return count;
         }
         if source.status != 200 || count > 65_536 || count == 0 {
@@ -1769,7 +2035,13 @@ fn extract_remote_inner(
                 }
                 match source.free.recv_timeout(Duration::from_millis(100)) {
                     Ok(block) => break block,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        #[cfg(test)]
+                        if let Some(blocked) = &source.activity.blocked {
+                            blocked.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
                 }
             };
@@ -1778,11 +2050,14 @@ fn extract_remote_inner(
                 return 0;
             }
         }
+        // Returning from backpressure grants a new true-idle interval.
+        source.activity.received(Instant::now());
         count
     }
 
     unsafe extern "C" fn progress(user: *mut c_void, _: i64, _: i64, _: i64, _: i64) -> i32 {
-        (&*user.cast::<Source<'_>>()).stopped() as i32
+        let source = &*user.cast::<Source<'_>>();
+        (source.stopped() || source.activity.expired(Instant::now())) as i32
     }
     unsafe extern "C" fn input(
         _: *mut c_void,
@@ -1824,12 +2099,13 @@ fn extract_remote_inner(
             stop: &stop,
             status: 0,
             wire_left: max_extracted_bytes.saturating_add(ZIP_WIRE_OVERHEAD),
+            activity,
         };
         let worker = scope.spawn(move || {
             let h = Curl::new(url)?;
             h.long(43, 0);
-            h.long(19, 1);
-            h.long(20, 30);
+            h.long(19, 0);
+            h.long(20, 0);
             let user = (&mut source as *mut Source<'_>).cast::<c_void>();
             unsafe {
                 curl_easy_setopt(
@@ -1851,6 +2127,7 @@ fn extract_remote_inner(
                 );
                 curl_easy_setopt(h.0, 10057, user);
             }
+            source.activity.received(Instant::now());
             if h.perform() != 0 || source.status != 200 || source.stopped() {
                 return Err("Remote ZIP transfer did not complete".into());
             }
