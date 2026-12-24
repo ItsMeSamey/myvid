@@ -475,6 +475,48 @@ fn verify_manual_restart(audio_only:bool){
 
 #[test]
 #[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn missing_external_caption_does_not_restore_failed_choice_on_revisit() {
+    secure_test_audio();
+    let fixtures = Fixtures::new();
+    let first = fixtures.clip("first.mp4", "160x90");
+    let second = fixtures.0.join("next.mp4");
+    std::fs::copy(&first, &second).unwrap();
+    // Not a matching local sidecar: only the explicit user choice owns it.
+    let subs = fixtures.0.join("external.srt");
+    let data = "1\n00:00:00,000 --> 00:00:01,400\nexternal retry sentinel\n";
+    std::fs::write(&subs, data).unwrap();
+    let player = Player::new();
+    player.open(first.to_str().unwrap());
+    player.wait("first local media", |s| prop(s, "path") == first.to_str().unwrap());
+    player.command("sub-add", subs.to_str().unwrap(), "select");
+    let active = player.wait("external caption selected", |s| prop(s, "sub-text").contains("external retry sentinel"));
+    let sid = count(&active, "sid").to_string();
+    player.enqueue(second.to_str().unwrap());
+    player.wait("second row enqueued", |s| count(s, "playlist-count") == 2);
+    player.command("playlist-next", "", "");
+    player.wait("second media", |s| prop(s, "path") == second.to_str().unwrap());
+    std::fs::remove_file(&subs).unwrap();
+    player.command("playlist-prev", "", "");
+    let missing = player.wait("failed restore leaves captions off", |s| {
+        prop(s, "path") == first.to_str().unwrap() && prop(s, "sid") == "no"
+            && s["status"].as_str().is_some_and(|status| status.contains("Subtitles unavailable"))
+    });
+    assert!(missing["tracks"].as_array().unwrap().iter().any(|s| s["id"].as_u64() == sid.parse::<u64>().ok()));
+    std::fs::write(&subs, data).unwrap();
+    player.command("playlist-next", "", "");
+    player.wait("second media again", |s| prop(s, "path") == second.to_str().unwrap());
+    player.command("playlist-prev", "", "");
+    player.wait("failed caption is not silently restored when file reappears", |s| {
+        prop(s, "path") == first.to_str().unwrap() && prop(s, "sid") == "no"
+    });
+    player.command("set", "sid", &sid);
+    player.wait("manual retry restores recovered caption", |s| {
+        prop(s, "sid") == sid && prop(s, "sub-text").contains("external retry sentinel")
+    });
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
 fn external_audio_and_caption_are_selected_and_consumed() {
     secure_test_audio();
     let fixtures = Fixtures::new();

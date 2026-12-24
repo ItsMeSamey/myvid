@@ -323,6 +323,20 @@ struct Entry {
     resume_at: f64,
     bookmark: Option<crate::bookmarks::Key>,
 }
+impl Entry {
+    // A failed external caption remains listed and can still be selected by
+    // the user. Clear both sources of automatic restore for this ID only.
+    fn forget_failed_external_subtitle(&mut self, id: usize) -> bool {
+        let Some(track) = self.external.iter_mut()
+            .find(|track| track.id == id && track.kind == ffmpeg::media::Type::Subtitle)
+        else { return false; };
+        track.selected = false;
+        if self.track_choices[2].as_deref().and_then(|choice| choice.parse::<usize>().ok()) == Some(id) {
+            self.track_choices[2] = None;
+        }
+        true
+    }
+}
 
 const UNVERIFIED_COLD_SEEK:&str="Cannot seek beyond buffered media: the server does not verify byte ranges";
 
@@ -1755,20 +1769,31 @@ impl Playback {
                     .map(|e| (e.id, e.kind))
                     .collect::<Vec<_>>();
                 for (id, kind) in external {
-                    let _ = self.select(
+                    if let Err(error) = self.select(
                         if kind == ffmpeg::media::Type::Audio {
                             "aid"
                         } else {
                             "sid"
                         },
                         &id.to_string(),
-                    );
+                    ) {
+                        if kind == ffmpeg::media::Type::Subtitle {
+                            self.list[index].forget_failed_external_subtitle(id);
+                            self.subtitle_warning = format!("Subtitles unavailable: {error}");
+                        }
+                    }
                 }
                 let choices = self.list[index].track_choices.clone();
                 for (key, choice) in ["vid", "aid", "sid"].into_iter().zip(choices) {
                     if let Some(choice) = choice {
                         if self.controls.get(key) != Some(&choice) {
-                            let _ = self.select(key, &choice);
+                            if let Err(error) = self.select(key, &choice) {
+                                if key == "sid" && choice.parse::<usize>().ok()
+                                    .is_some_and(|id| self.list[index].forget_failed_external_subtitle(id))
+                                {
+                                    self.subtitle_warning = format!("Subtitles unavailable: {error}");
+                                }
+                            }
                         }
                     }
                 }
@@ -3018,10 +3043,8 @@ impl Playback {
                         file.external_subtitle = None;
                         // Keep the listed track retryable, but do not restore
                         // this failed selection when revisiting the playlist row.
-                        for track in &mut self.list[self.index].external {
-                            if track.kind == ffmpeg::media::Type::Subtitle {
-                                track.selected = false;
-                            }
+                        if let Some(id) = self.controls.get("sid").and_then(|id| id.parse::<usize>().ok()) {
+                            self.list[self.index].forget_failed_external_subtitle(id);
                         }
                         self.controls.insert("sid".into(), "no".into());
                         self.subtitle_warning = format!("Subtitles unavailable: {error}");
@@ -3682,6 +3705,35 @@ impl Playback {
 #[cfg(test)]
 mod presentation_preroll_tests {
     use super::*;
+
+    #[test]
+    fn failed_external_subtitle_only_retires_its_own_restore_choice() {
+        let external = |id, kind, selected| ExternalTrack {
+            id, path: format!("{id}.srt"), kind, selected, info: Value::Null,
+        };
+        let mut entry = Entry {
+            row: PlaylistRow { name: "fixture".into(), path: "fixture.mkv".into(), provisional: false },
+            direct: false,
+            external: vec![
+                external(1_000_000, ffmpeg::media::Type::Subtitle, true),
+                external(1_000_001, ffmpeg::media::Type::Subtitle, false),
+                external(1_000_002, ffmpeg::media::Type::Audio, true),
+            ],
+            track_choices: [Some("1".into()), Some("1000002".into()), Some("1000000".into())],
+            resume_at: 0.0, bookmark: None,
+        };
+        assert!(!entry.forget_failed_external_subtitle(1_000_002));
+        assert!(entry.forget_failed_external_subtitle(1_000_001));
+        assert_eq!(entry.track_choices[2].as_deref(), Some("1000000"));
+        assert!(entry.external[0].selected);
+        assert!(entry.forget_failed_external_subtitle(1_000_000));
+        assert_eq!(entry.track_choices[2], None);
+        assert!(!entry.external[0].selected);
+        assert_eq!(entry.external.len(), 3, "failed captions remain listed for manual retry");
+        assert!(entry.external[2].selected);
+        assert_eq!(entry.track_choices[0].as_deref(), Some("1"));
+        assert_eq!(entry.track_choices[1].as_deref(), Some("1000002"));
+    }
 
     #[test]
     fn rate_clock_keeps_old_pcm_slope_until_each_audible_boundary() {
