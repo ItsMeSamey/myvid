@@ -55,8 +55,16 @@ struct Adapter {
     epoch: u64,
     rx: Receiver<String>,
     requests: Sender<(Vec<String>, bool)>,
+    outstanding: usize,
     _temp: Arc<TempLease>,
     cancelled: Arc<AtomicBool>,
+}
+impl Adapter {
+    fn can_park(&self) -> bool {
+        // Local files, completed extracted archives and direct manifests
+        // have no asynchronous byte-cache telemetry to poll.
+        self.outstanding == 0 && self.streams.try_lock().is_ok_and(|streams| streams.is_empty())
+    }
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
@@ -201,7 +209,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         #[cfg(test)]
         let verify_properties = std::env::var_os("MYVID_TEST_PROPERTY_PARITY").is_some();
         while !out_shutdown.load(Ordering::Acquire) {
-            let dormant_before = p.adapter.is_none() && p.engine.can_park();
+            let dormant_before = p.adapter.as_ref().is_none_or(Adapter::can_park) && p.engine.can_park();
             let work = if !initialized || (dormant_before && !published_dormant) {
                 // Publish new dormancy before blocking, including after renderer drain.
                 rx.recv_timeout(Duration::ZERO)
@@ -327,7 +335,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 attach_subs(&mut p);
             }
             p.engine.bookmark_tick();
-            let dormant_after = p.adapter.is_none() && p.engine.can_park();
+            let dormant_after = p.adapter.as_ref().is_none_or(Adapter::can_park) && p.engine.can_park();
             if changed || sought || published_dormant != dormant_after
                 || last_snapshot.elapsed() >= Duration::from_millis(35)
             {
@@ -636,13 +644,6 @@ fn normalize(s: &str) -> String {
         s.to_owned()
     }
 }
-fn archive(s: &str) -> bool {
-    s.split(['?', '#'])
-        .next()
-        .unwrap_or(s)
-        .to_ascii_lowercase()
-        .ends_with(".zip")
-}
 #[no_mangle]
 pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
     if let Some(p) = frontend(p) {
@@ -851,7 +852,7 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
 }
 
 fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
-    if !p.engine.has_media() && p.adapter.is_none() {
+    if !p.engine.has_media() && p.adapter.as_ref().is_none_or(Adapter::can_park) {
         // Idle or explicitly stopped: the first new URL starts playback.
         open_player(p, raw, forward);
     } else {
@@ -865,29 +866,17 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
     // Preserve arrival order through a single adapter producer, including
     // when a preceding ZIP is still being extracted. Its leases are retained
     // for old playlist rows rather than discarding the active RAM cache.
-    if let Some(adapter) = &p.adapter {
+    if let Some(adapter) = &mut p.adapter {
         if let Err(error)=adapter.requests.send((urls, false)) {
             for url in error.0.0{p.queued_sources.remove(&bookmarks::canonical_source(&url));}
             p.status = "Could not queue media".into();
+        } else {
+            adapter.outstanding += 1;
         }
         return;
     }
-    if !urls.iter().any(|s| {
-        archive(s)
-            || ((s.starts_with("http://") || s.starts_with("https://"))
-                && !transport::is_adaptive_manifest(s))
-    }) {
-        for (i, s) in urls.iter().enumerate() {
-            p.engine.add(
-                s,
-                s,
-                !replace || i != 0,
-                s.starts_with("http://") || s.starts_with("https://"),
-            );
-            p.pending.push(s.clone());p.row_roots.insert(s.clone(),bookmarks::canonical_source(s));
-        }
-        return;
-    }
+    // Filesystem signature checks must not run on the UI/playback actor.
+    // The producer handles local and remote inputs in original queue order.
     let temp = cache_root().join(format!(
         "stream-{}-{}",
         std::process::id(),
@@ -918,10 +907,10 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                     }
                     let remote = url.starts_with("http://") || url.starts_with("https://");
                     use transport::RemoteKind::{Adaptive, Media, Zip};
-                    let kind = if archive(url) {
-                        Zip
-                    } else if remote {
+                    let kind = if remote {
                         transport::remote_kind(url)
+                    } else if transport::local_archive(std::path::Path::new(url)) {
+                        Zip
                     } else {
                         Media
                     };
@@ -1018,6 +1007,7 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                     }else if published.borrow().media_ordinal==0&&!cancel.load(Ordering::Acquire){let _=send(serde_json::json!({"error":"Archive contains no playable media","source-failed":url}));}
                 }
                 if cancel.load(Ordering::Acquire) { break; }
+                if send(serde_json::json!({"request-complete":true})).is_err() { break; }
             }
         });
         // The receiver is live until this adapter is retired. Subsequent
@@ -1027,6 +1017,7 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
             epoch,
             rx,
             requests,
+            outstanding: 1,
             _temp: temp,
             streams,
             cancelled,
@@ -1144,6 +1135,10 @@ fn poll_player(p: &mut Player) {
                 let key=bookmarks::canonical_source(failed);if !p.row_roots.values().any(|root|root==&key){p.queued_sources.remove(&key);}if let Some(e)=v["error"].as_str(){p.status=e.into();}
             } else if let Some(e) = v["error"].as_str() {
                 p.status = e.into();
+            } else if v["request-complete"].as_bool() == Some(true) {
+                if let Some(adapter) = &mut p.adapter {
+                    adapter.outstanding = adapter.outstanding.saturating_sub(1);
+                }
             } else if v["done"].as_bool() == Some(true) {
                 done = true;
             }
@@ -1201,7 +1196,6 @@ mod tests {
             "https://www.example.org/a%20b"
         );
         assert_eq!(normalize("https://a/b c"), "https://a/b%20c");
-        assert!(archive("https://a/B.ZIP?x=1"));
         assert_eq!(normalize("https:/example.org/a"), "https://example.org/a");
     }
 }

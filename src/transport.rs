@@ -1,7 +1,7 @@
-// Native ZIP extraction, with bounded streaming reads and no scripting runtime.
+// Native ZIP/RAR extraction, with bounded streaming reads and no scripting runtime.
 use std::{
     ffi::{c_char, c_void, CStr, CString},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 #[path = "transport/byte_cache.rs"]
@@ -13,6 +13,9 @@ pub(crate) use byte_cache::CacheStats;
 extern "C" {
     fn archive_read_new() -> *mut c_void;
     fn archive_read_support_format_zip(a: *mut c_void) -> i32;
+    fn archive_read_support_format_rar(a: *mut c_void) -> i32;
+    fn archive_read_support_format_rar5(a: *mut c_void) -> i32;
+    fn archive_format(a: *mut c_void) -> i32;
     fn archive_read_open(
         a: *mut c_void,
         client: *mut c_void,
@@ -43,6 +46,41 @@ impl Drop for Archive {
 // Application-owned transfer blocks; libcurl and libarchive own their internal buffers.
 const IO_BLOCK: usize = 16 * 1024;
 const ZIP_BLOCKS: usize = 2;
+const ARCHIVE_PROBE_BYTES: usize = 8;
+const ARCHIVE_FORMAT_ZIP: i32 = 0x50000;
+const ARCHIVE_FORMAT_BASE_MASK: i32 = 0xff0000;
+
+fn archive_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"Rar!\x1a\x07\x00")
+        || bytes.starts_with(b"Rar!\x1a\x07\x01\x00")
+}
+
+fn archive_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("rar")
+}
+
+// Call this on the adapter worker, never the UI or playback actor. Do not
+// open non-regular paths (e.g. a pipe supplied as a local media source).
+pub(crate) fn local_archive(path: &Path) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false; };
+    let mut bytes = [0; ARCHIVE_PROBE_BYTES];
+    let mut reader = file.take(ARCHIVE_PROBE_BYTES as u64);
+    let mut n = 0;
+    while n < bytes.len() {
+        match reader.read(&mut bytes[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    archive_signature(&bytes[..n])
+}
 
 pub fn extract(path: &Path, dir: &Path, depth: u8) -> Result<Vec<(String, PathBuf)>, String> {
     extract_cancelled(path, dir, depth, &std::sync::atomic::AtomicBool::new(false))
@@ -243,15 +281,15 @@ fn extract_file(
 ) -> Result<Vec<(String, PathBuf)>, String> {
     use std::sync::atomic::Ordering;
     if cancelled.load(Ordering::Acquire) {
-        return Err("ZIP extraction cancelled".into());
+        return Err("Archive extraction cancelled".into());
     }
     if depth > 8 {
-        return Err("ZIP nesting exceeds 8".into());
+        return Err("Archive nesting exceeds 8".into());
     }
     let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     let a = new_archive()?;
     if unsafe { archive_read_open_filename(a.0, name.as_ptr(), IO_BLOCK) } != 0 {
-        return Err("cannot open ZIP".into());
+        return Err("Cannot open ZIP/RAR archive".into());
     }
     extract_entries(&a, dir, depth, cancelled, budget, buffer, on_entry, preview)
 }
@@ -261,8 +299,13 @@ fn new_archive() -> Result<Archive, String> {
     if a.0.is_null() {
         return Err("archive allocation failed".into());
     }
-    if unsafe { archive_read_support_format_zip(a.0) } != 0 {
-        return Err("ZIP support unavailable".into());
+    // Register only the supported archive families. Libarchive bids on the
+    // actual bytes, independently of the path, server MIME and prefix probe.
+    if unsafe { archive_read_support_format_zip(a.0) } != 0
+        || unsafe { archive_read_support_format_rar(a.0) } != 0
+        || unsafe { archive_read_support_format_rar5(a.0) } != 0
+    {
+        return Err("ZIP/RAR archive support unavailable".into());
     }
     Ok(a)
 }
@@ -283,7 +326,7 @@ fn extract_entries(
     let mut index = 0;
     loop {
         if cancelled.load(Ordering::Acquire) {
-            return Err("ZIP extraction cancelled".into());
+            return Err("Archive extraction cancelled".into());
         }
         let mut entry = std::ptr::null_mut();
         let status = unsafe { archive_read_next_header(a.0, &mut entry) };
@@ -291,12 +334,12 @@ fn extract_entries(
             break;
         }
         if status != 0 {
-            return Err("invalid ZIP header".into());
+            return Err("Invalid archive header".into());
         }
         budget.entries = budget
             .entries
             .checked_sub(1)
-            .ok_or("ZIP entry count exceeds limit")?;
+            .ok_or("Archive entry count exceeds limit")?;
         if unsafe { archive_entry_filetype(entry) } != 0o100000 {
             continue;
         }
@@ -306,7 +349,7 @@ fn extract_entries(
         }
         let raw = unsafe { CStr::from_ptr(raw) };
         if raw.to_bytes().len() > ZIP_NAME_BYTES {
-            return Err("ZIP entry name exceeds limit".into());
+            return Err("Archive entry name exceeds limit".into());
         }
         let name = raw.to_string_lossy();
         let Some((_, ext)) = name.rsplit_once('.') else {
@@ -316,6 +359,7 @@ fn extract_entries(
         if !matches!(
             ext.as_str(),
             "zip"
+                | "rar"
                 | "mkv"
                 | "mp4"
                 | "webm"
@@ -347,7 +391,10 @@ fn extract_entries(
             .create_new(true)
             .open(&target)
             .map_err(|e| e.to_string())?;
+        // Keep the existing provisional ZIP CRC contract. RAR entries
+        // are published only after extraction and integrity checks finish.
         let known_len = if depth == 0
+            && unsafe { archive_format(a.0) } & ARCHIVE_FORMAT_BASE_MASK == ARCHIVE_FORMAT_ZIP
             && matches!(ext.as_str(), "mkv" | "webm" | "mp4" | "mov" | "m4v" | "ts")
             && unsafe { archive_entry_size_is_set(entry) } != 0
         {
@@ -369,7 +416,7 @@ fn extract_entries(
         };
         let written = (|| loop {
             if cancelled.load(Ordering::Acquire) {
-                return Err("ZIP extraction cancelled".into());
+                return Err("Archive extraction cancelled".into());
             }
             let n = unsafe { archive_read_data(a.0, buffer.as_mut_ptr().cast(), buffer.len()) };
             if n == 0 {
@@ -382,10 +429,10 @@ fn extract_entries(
                 return Ok(());
             }
             if n < 0 {
-                return Err("ZIP extraction failed".into());
+                return Err("Archive extraction failed".into());
             }
             if n as u64 > budget.bytes {
-                return Err("ZIP extraction disk budget exhausted".into());
+                return Err("Archive extraction disk budget exhausted".into());
             }
             budget.bytes -= n as u64;
             if let Some(writer) = &mut writer {
@@ -398,7 +445,7 @@ fn extract_entries(
         drop(file);
         let written = written.and_then(|()| {
             if cancelled.load(Ordering::Acquire) {
-                Err("ZIP extraction cancelled".into())
+                Err("Archive extraction cancelled".into())
             } else {
                 Ok(())
             }
@@ -424,7 +471,7 @@ fn extract_entries(
             result.push((name.into_owned(), target));
             continue;
         }
-        if ext == "zip" {
+        if archive_extension(&ext) || local_archive(&target) {
             if let Some(preview) = preview.as_deref_mut() {
                 preview.used = true;
             }
@@ -575,7 +622,7 @@ mod tests {
         let url = format!("http://{address}");
         assert!(remote_kind(&format!("{url}/file.MP4?key=1")) == RemoteKind::Media);
         assert!(remote_kind(&format!("{url}/file.m3u8?key=1")) == RemoteKind::Adaptive);
-        assert!(remote_kind(&format!("{url}/file.ZIP?key=1")) == RemoteKind::Zip);
+        assert!(archive_filename("/file.ZIP"));
         listener.set_nonblocking(true).unwrap();
         assert!(listener.accept().is_err());
         listener.set_nonblocking(false).unwrap();
@@ -770,6 +817,187 @@ mod tests {
         u32le(&mut out, directory_start);
         u16le(&mut out, 0);
         out
+    }
+
+    // Minimal original stored RAR4 archive, including header and payload CRCs.
+    fn stored_rar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            !crc
+        }
+        fn header(out: &mut Vec<u8>, kind: u8, flags: u16, body: &[u8]) {
+            let mut bytes = vec![kind];
+            bytes.extend_from_slice(&flags.to_le_bytes());
+            bytes.extend_from_slice(&((7 + body.len()) as u16).to_le_bytes());
+            bytes.extend_from_slice(body);
+            out.extend_from_slice(&(crc32(&bytes) as u16).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        let mut out = b"Rar!\x1a\x07\x00".to_vec();
+        header(&mut out, 0x73, 0, &[0; 6]);
+        for &(name, data) in entries {
+            let mut file = vec![];
+            file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            file.push(3); // Unix
+            file.extend_from_slice(&crc32(data).to_le_bytes());
+            file.extend_from_slice(&0u32.to_le_bytes());
+            file.extend_from_slice(&[20, 0x30]); // unpack version, stored method
+            file.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            file.extend_from_slice(&0o100644u32.to_le_bytes());
+            file.extend_from_slice(name.as_bytes());
+            header(&mut out, 0x74, 0x8000, &file);
+            out.extend_from_slice(data);
+        }
+        header(&mut out, 0x7b, 0, &[]);
+        out
+    }
+
+    #[test]
+    fn archive_signatures_and_filename_hints() {
+        for prefix in [b"PK\x03\x04".as_slice(), b"PK\x05\x06", b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00"] {
+            assert!(archive_signature(prefix));
+        }
+        for prefix in [b"PK".as_slice(), b"Rar!\x1a\x07\x01", b"\x1a\x45\xdf\xa3"] {
+            assert!(!archive_signature(prefix));
+        }
+        assert!(disposition_archive("attachment; filename=collection.zip"));
+        assert!(disposition_archive("attachment; filename=\"episode; group.RAR\""));
+        assert!(disposition_archive("attachment; filename*=UTF-8''collection%2Ezip"));
+        assert!(!disposition_archive("attachment; filename=\"collection.zip.mkv\""));
+        assert!(!disposition_archive("attachment; note=collection.zip"));
+    }
+
+    #[test]
+    fn local_archive_mislabel_and_nested_rar_preserve_entry_order() {
+        let root = tmp_path("archive-dispatch-local");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("archive.mkv");
+        let rar = stored_rar(&[("second.mp4", b"two"), ("third.mkv", b"three")]);
+        std::fs::write(&path, stored_zip(&[("first.mkv", b"one"), ("nested.rar", &rar)])).unwrap();
+        std::fs::write(root.join("plain.zip"), b"\x1a\x45\xdf\xa3plain").unwrap();
+        assert!(local_archive(&path));
+        assert!(!local_archive(&root.join("plain.zip")));
+        assert!(!local_archive(&root));
+        let mut names = vec![];
+        let result = extract_local_streaming(&path, &root.join("out"), 0,
+            &AtomicBool::new(false), 1024 * 1024, |name, path| {
+                names.push((name.to_owned(), std::fs::read(path).unwrap()));
+                Ok(())
+            }).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(names, vec![("first.mkv".to_owned(), b"one".to_vec()), ("second.mp4".to_owned(), b"two".to_vec()), ("third.mkv".to_owned(), b"three".to_vec())]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn opaque_remote_archive_signature_overrides_metadata_and_queues_entries() {
+        use std::{net::TcpListener, time::Duration};
+        for (label, mime, disposition, bytes, archive) in [
+            ("rar-zip", "application/x-rar-compressed", "attachment; filename=archive.zip", stored_rar(&[("first.mkv", b"one"), ("second.mp4", b"two")]), true),
+            ("zip-rar-mime", "application/x-rar-compressed", "attachment; filename=archive.zip", stored_zip(&[("first.mkv", b"one"), ("second.mp4", b"two")]), true),
+            ("zip-generic", "application/octet-stream", "attachment; filename=unknown", stored_zip(&[("first.mkv", b"one"), ("second.mp4", b"two")]), true),
+            ("media-zip", "application/zip", "attachment; filename*=UTF-8''archive.zip", b"\x1a\x45\xdf\xa3ordinary-media".to_vec(), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/opaque?download", listener.local_addr().unwrap());
+            let origin = std::thread::spawn(move || {
+                for i in 0..if archive {3} else {2} {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    if i == 0 {
+                        assert!(request.starts_with("head "));
+                        write!(stream, "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: {mime}\r\nContent-Disposition: {disposition}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                    } else if i == 1 {
+                        assert!(request.contains("\r\nrange: bytes=0-7\r\n"));
+                        if label == "zip-generic" {
+                            // A lying origin ignores Range; the callback still
+                            // only keeps a fixed eight-byte prefix.
+                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                            let _ = stream.write_all(&bytes);
+                        } else {
+                            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/{}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                            stream.write_all(&bytes[..8]).unwrap();
+                        }
+                    } else {
+                        assert!(request.starts_with("get "));
+                        assert!(!request.contains("\r\nrange:"));
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                        stream.write_all(&bytes).unwrap();
+                    }
+                }
+            });
+            assert!((remote_kind(&url) == RemoteKind::Zip) == archive, "{label}");
+            if archive {
+                let path = tmp_path(label);
+                let mut published = Vec::new();
+                let result = extract_remote_streaming(&url, &path, &AtomicBool::new(false), 1024 * 1024, |name, path| {
+                    published.push((name.to_owned(), std::fs::read(path).unwrap()));
+                    Ok(())
+                }).unwrap();
+                assert_eq!(result.len(), 2);
+                assert_eq!(published, vec![("first.mkv".to_owned(), b"one".to_vec()), ("second.mp4".to_owned(), b"two".to_vec())]);
+                std::fs::remove_dir_all(&path).unwrap();
+            }
+            origin.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn remote_archive_prefix_aborts_ignored_range_without_full_body() {
+        use std::{net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/archive.zip", listener.local_addr().unwrap());
+        let origin = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(String::from_utf8_lossy(&request).to_ascii_lowercase().contains("range: bytes=0-7"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2045832840\r\nConnection: close\r\n\r\nPK\x03\x04\x00\x00\x00\x00").unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "probe must close without waiting for the remaining body");
+        });
+        assert_eq!(remote_archive_signature(&url), Some(true));
+        origin.join().unwrap();
+    }
+
+    #[test]
+    fn nonrange_archive_classification_does_not_consume_a_live_body() {
+        use std::{net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/opaque", listener.local_addr().unwrap());
+        let origin = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"HEAD "));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-rar-compressed\r\nContent-Disposition: attachment; filename=archive.zip\r\nAccept-Ranges: none\r\nContent-Length: 500\r\nConnection: close\r\n\r\n").unwrap();
+            // A second GET would block classification, since this origin
+            // only allows the actual streaming request to consume the body.
+            listener.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(listener.accept().is_err());
+        });
+        assert!(remote_kind(&url) == RemoteKind::Zip);
+        origin.join().unwrap();
     }
 
     #[test]
@@ -1734,16 +1962,148 @@ pub(crate) enum RemoteKind {
     Adaptive,
 }
 
-/// Known media filenames need no extra origin HEAD. Unknown endpoints use
-/// the final response's media type to preserve archive/manifest dispatch.
+/// Decode URL/Content-Disposition filename suffixes, including RFC 5987
+/// filename*=UTF-8''... . This is a hint only, never an extraction decision
+/// made in place of libarchive's signature check.
+fn archive_filename(name: &str) -> bool {
+    let mut decoded = Vec::with_capacity(name.len());
+    let mut bytes = name.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = |v: u8| (v as char).to_digit(16).map(|n| n as u8);
+            let Some(high) = bytes.next().and_then(hex) else { return false; };
+            let Some(low) = bytes.next().and_then(hex) else { return false; };
+            decoded.push(high * 16 + low);
+        } else {
+            decoded.push(b);
+        }
+    }
+    decoded.rsplit(|b| *b == b'.').next().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case(b"zip") || ext.eq_ignore_ascii_case(b"rar")
+    }) && decoded.contains(&b'.')
+}
+
+fn disposition_archive(value: &str) -> bool {
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, ch) in value.char_indices().chain(std::iter::once((value.len(), ';'))) {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch == ';' && !quoted {
+            let part = &value[start..i];
+            start = i.saturating_add(1);
+            if let Some((key, val)) = part.trim().split_once('=') {
+                let key = key.trim();
+                if (key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("filename*"))
+                    && archive_filename(val.trim().trim_matches('"'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The sniff uses at most eight representation bytes; a server ignoring
+// Range is disconnected as soon as its first callback supplies them.
+// No bytes or validators from this request are reused by playback.
+fn remote_archive_signature(url: &str) -> Option<bool> {
+    struct Prefix {
+        status: u16,
+        range: Option<(u64, u64, u64)>,
+        encoded: bool,
+        bad_range: bool,
+        bytes: [u8; ARCHIVE_PROBE_BYTES],
+        len: usize,
+    }
+    unsafe extern "C" fn headers(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
+        let p = &mut *user.cast::<Prefix>();
+        let count = size.saturating_mul(n);
+        let line = String::from_utf8_lossy(std::slice::from_raw_parts(data, count));
+        if line.get(..5).is_some_and(|v| v.eq_ignore_ascii_case("http/")) {
+            p.status = line.split_ascii_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            p.range = None;
+            p.encoded = false;
+            p.bad_range = false;
+            p.len = 0;
+        } else if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-range") {
+                let range = response_range(value.trim());
+                p.bad_range |= range.is_none() || p.range.is_some();
+                p.range = range;
+            } else if key.eq_ignore_ascii_case("content-encoding") {
+                p.encoded |= !value.trim().eq_ignore_ascii_case("identity");
+            }
+        }
+        count
+    }
+    unsafe extern "C" fn body(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
+        let p = &mut *user.cast::<Prefix>();
+        let count = size.saturating_mul(n);
+        if (300..400).contains(&p.status) {
+            return count;
+        }
+        if p.encoded || p.bad_range || !matches!(p.status, 200 | 206)
+            || (p.status == 206 && !p.range.is_some_and(|(start, end, total)| {
+                start == 0 && end < total && end < ARCHIVE_PROBE_BYTES as u64
+            }))
+            || (p.status == 200 && p.range.is_some())
+        {
+            return 0;
+        }
+        let take = count.min(p.bytes.len() - p.len);
+        p.bytes[p.len..p.len + take].copy_from_slice(std::slice::from_raw_parts(data, take));
+        p.len += take;
+        if p.len == p.bytes.len() { 0 } else { count }
+    }
+    let h = Curl::new(url).ok()?;
+    h.long(155, 1500);
+    let mut p = Prefix { status: 0, range: None, encoded: false, bad_range: false, bytes: [0; ARCHIVE_PROBE_BYTES], len: 0 };
+    let user = (&mut p as *mut Prefix).cast::<c_void>();
+    unsafe {
+        if curl_easy_setopt(h.0, 10007, c"0-7".as_ptr()) != 0
+            || curl_easy_setopt(h.0, 20079, headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize) != 0
+            || curl_easy_setopt(h.0, 10029, user) != 0
+            || curl_easy_setopt(h.0, 20011, body as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize) != 0
+            || curl_easy_setopt(h.0, 10001, user) != 0 {
+            return None;
+        }
+    }
+    let rc = h.perform();
+    // CURLE_WRITE_ERROR is intentional only after a full accepted prefix.
+    let complete = p.len == ARCHIVE_PROBE_BYTES && rc == 23
+        || rc == 0 && p.len != 0 && (p.status == 200
+            || p.range.is_some_and(|(_, end, total)| end + 1 == total && total == p.len as u64));
+    if complete {
+        Some(archive_signature(&p.bytes[..p.len]))
+    } else {
+        None
+    }
+}
+
+/// Known media and manifest filenames preserve the existing one-request
+/// path. Opaque range-capable endpoints and explicit archive URLs are
+/// sniffed; non-range archive hints are checked by the streaming reader on
+/// the actual GET, without consuming a separate live response.
 pub(crate) fn remote_kind(url: &str) -> RemoteKind {
     if is_adaptive_manifest(url) {
         return RemoteKind::Adaptive;
     }
     let route = url.split(['?', '#']).next().unwrap_or(url);
+    if archive_filename(route) {
+        return match remote_archive_signature(url) {
+            Some(false) => RemoteKind::Media,
+            _ => RemoteKind::Zip,
+        };
+    }
     if let Some((_, ext)) = route.rsplit_once('.') {
         match ext.to_ascii_lowercase().as_str() {
-            "zip" => return RemoteKind::Zip,
             "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "mpg" | "mpeg" | "mp3"
             | "m4a" | "aac" | "flac" | "ogg" | "oga" | "ogv" | "opus" | "wav" | "wmv" | "vob" => {
                 return RemoteKind::Media
@@ -1751,7 +2111,13 @@ pub(crate) fn remote_kind(url: &str) -> RemoteKind {
             _ => {}
         }
     }
-    remote_headers(url).1
+    let (ranges, hint) = remote_headers(url);
+    if ranges && hint != RemoteKind::Adaptive {
+        if let Some(archive) = remote_archive_signature(url) {
+            return if archive { RemoteKind::Zip } else { RemoteKind::Media };
+        }
+    }
+    hint
 }
 
 pub fn remote_info(url: &str) -> (bool, bool) {
@@ -1795,27 +2161,27 @@ fn remote_headers(url: &str) -> (bool, RemoteKind) {
     {
         return (false, RemoteKind::Media);
     }
-    let (mut ranges, mut kind) = (false, RemoteKind::Media);
+    let (mut ranges, mut archive, mut adaptive) = (false, false, false);
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
         let value = value.trim();
         match name {
-            "accept-ranges" => ranges = value == "bytes",
+            "accept-ranges" => ranges = value.split(',').any(|v| v.trim() == "bytes"),
             "content-type" => match value.split(';').next().unwrap_or(value).trim() {
-                "application/zip" | "application/x-zip" | "application/x-zip-compressed" => {
-                    kind = RemoteKind::Zip
-                }
+                "application/zip" | "application/x-zip" | "application/x-zip-compressed"
+                | "application/rar" | "application/x-rar" | "application/x-rar-compressed"
+                | "application/vnd.rar" => archive = true,
                 "application/vnd.apple.mpegurl"
                 | "application/x-mpegurl"
                 | "audio/mpegurl"
                 | "audio/x-mpegurl"
-                | "application/dash+xml" => return (ranges, RemoteKind::Adaptive),
+                | "application/dash+xml" => adaptive = true,
                 _ => {}
             },
-            "content-disposition" if value.contains(".zip\"") => kind = RemoteKind::Zip,
+            "content-disposition" => archive |= disposition_archive(value),
             _ => {}
         }
     }
-    (ranges, kind)
+    (ranges, if archive { RemoteKind::Zip } else if adaptive { RemoteKind::Adaptive } else { RemoteKind::Media })
 }
 pub fn download(url: &str, path: &Path) -> Result<(), String> {
     download_cancelled(url, path, &std::sync::atomic::AtomicBool::new(false))
@@ -2141,7 +2507,7 @@ fn extract_remote_inner(
             }
             source.activity.received(Instant::now());
             if h.perform() != 0 || source.status != 200 || source.stopped() {
-                return Err("Remote ZIP transfer did not complete".into());
+                return Err("Remote archive transfer did not complete".into());
             }
             Ok::<(), String>(())
         });
@@ -2164,7 +2530,7 @@ fn extract_remote_inner(
                 )
             } != 0
             {
-                return Err("cannot open streamed ZIP".into());
+                return Err("Cannot open streamed ZIP/RAR archive".into());
             }
             extract_entries(
                 &archive,
@@ -2198,7 +2564,7 @@ fn extract_remote_inner(
         drop(sink);
         let transfer = worker
             .join()
-            .map_err(|_| "Remote ZIP transfer worker failed")?;
+            .map_err(|_| "Remote archive transfer worker failed")?;
         let entries = result?;
         transfer?;
         Ok(entries)

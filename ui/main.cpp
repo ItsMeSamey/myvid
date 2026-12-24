@@ -3851,7 +3851,38 @@ public:
    }
   });check->start(25);
  }
+ void archiveDispatchSelftest(const QString& source){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(96);return;}
+  changeVolume(0);
+  QMimeData mime;
+  if(source.startsWith("http://")){
+   mime.setText(source);
+   QScopedValueRollback<const QMimeData*> data(selftestClipboard,&mime);
+   QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+   QApplication::sendEvent(videoHost,&paste);
+  }else{
+   mime.setUrls({QUrl::fromLocalFile(source)});
+   QDragEnterEvent enter(QPoint(10,10),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+   QApplication::sendEvent(this,&enter);
+   QDropEvent drop(QPointF(10,10),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);
+   QApplication::sendEvent(this,&drop);
+   if(!enter.isAccepted()||!drop.isAccepted()){QCoreApplication::exit(96);return;}
+  }
+  auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
+  connect(check,&QTimer::timeout,this,[this,check,clock,first=quint64(0)]() mutable{
+   auto finish=[&](bool ok){fprintf(stderr,"ARCHIVE_DISPATCH %s list=%s pos=%s time=%s status=%s\n",ok?"PASS":"FAIL",qPrintable(get("playlist-count")),qPrintable(get("playlist-pos")),qPrintable(get("time-pos")),qPrintable(get("status")));check->stop();QCoreApplication::exit(ok?0:96);};
+   if(clock->elapsed()>10000){finish(false);return;}
+   if(playlistSnapshot.size()>2){finish(false);return;}
+   if(playlistSnapshot.size()!=2||get("playlist-count")!="2"||!video||get("video-params/w")!="64"||get("time-pos").toDouble()<.2||video->presentedFrames()<2)return;
+   if(playlistSnapshot[0].toObject()["title"]!="first.mkv"||playlistSnapshot[1].toObject()["title"]!="second.mkv"){finish(false);return;}
+   if(!first&&get("playlist-pos")=="0"){
+    first=loadedSerial();cmd("playlist-play-index","1");return;
+   }
+   if(first&&loadedSerial()!=first&&get("playlist-pos")=="1"){finish(true);return;}
+  });check->start(25);
+ }
  void selftest(const QString& file,qint64 processStartedNs){
+  if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
