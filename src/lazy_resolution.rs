@@ -121,3 +121,34 @@ impl Drop for ResolutionWorker {
         self.cancel();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::playback::Playback;
+    use std::time::Duration;
+
+    #[test]
+    fn selected_local_source_has_own_notice_channel_and_lease() {
+        let mut player = Playback::new(Default::default(), Default::default(), Default::default(),
+            Default::default(), Default::default(), Default::default(), Default::default());
+        // Nothing is opened by simply adding a placeholder.
+        player.add_deferred("/nonexistent-synthetic-selected-file.mkv", false);
+        let request = player.current_resolution().unwrap().clone();
+        let directory = std::env::temp_dir().join(format!("myvid-resolver-test-{}", std::process::id()));
+        let lease = Arc::new(TempLease(directory));
+        let worker = ResolutionWorker::start(request.clone(), lease.clone()).unwrap();
+        assert_eq!(worker.request, request);
+        let notice: Value = serde_json::from_str(&worker.notices.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+        assert_eq!(notice["url"], "/nonexistent-synthetic-selected-file.mkv");
+        assert_eq!(notice["direct"], false);
+        assert!(worker.take_stream().is_none());
+        assert!(Arc::ptr_eq(&worker.lease(), &lease));
+        let done: Value = serde_json::from_str(&worker.notices.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+        assert_eq!(done["resolution-complete"], true);
+        assert!(done["error"].is_null());
+        player.stop();
+        worker.cancel();
+        assert!(player.current_resolution().is_none());
+    }
+}

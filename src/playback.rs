@@ -313,7 +313,7 @@ struct ExternalTrack {
     info: Value,
     selected: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct QueueRowId(u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +334,7 @@ pub(crate) struct ResolvedQueueRow {
 struct Entry {
     row: PlaylistRow,
     row_id: QueueRowId,
+    group: Option<(QueueRowId, u64)>,
     deferred: Option<std::sync::Arc<str>>,
     direct: bool,
     external: Vec<ExternalTrack>,
@@ -1357,6 +1358,7 @@ pub struct Playback {
     next_row_id: u64,
     resolution_generation: u64,
     resolving: Option<ResolutionRequest>,
+    open_groups: std::collections::HashSet<(QueueRowId, u64)>,
     empty_tracks: List<Value>,
     index: usize,
     bookmarks: crate::bookmarks::Bookmarks,
@@ -1464,6 +1466,7 @@ impl Playback {
             next_row_id: 0,
             resolution_generation: 0,
             resolving: None,
+            open_groups: Default::default(),
             empty_tracks: List::default(),
             index: 0,
             bookmarks: crate::bookmarks::Bookmarks::new(),
@@ -1571,6 +1574,10 @@ impl Playback {
         }
     }
     pub fn set_epoch(&mut self, epoch: u64) {
+        if epoch != self.epoch {
+            self.resolving = None;
+            self.open_groups.clear();
+        }
         self.epoch = epoch;
     }
     pub fn add(&mut self, path: &str, name: &str, append: bool, direct: bool) {
@@ -1621,6 +1628,7 @@ impl Playback {
         self.list.push(Entry {
             row,
             row_id,
+            group: None,
             deferred,
             direct,
             external: vec![],
@@ -1629,7 +1637,7 @@ impl Playback {
         });
         if self.list.len() == 1 {
             self.load_index(0);
-        } else if append && self.ended && self.index + 1 == self.list.len() - 1 {
+        } else if append && self.ended && self.index + 1 == self.list.len() - 1 && !self.awaiting_group_members() {
             // The previous last item may have ended before a newly queued
             // network source finished probing. Continue once it is available.
             self.load_index(self.index + 1);
@@ -1668,6 +1676,7 @@ impl Playback {
             entries.push(Entry {
                 row: PlaylistRow { path: item.path.into(), name: item.name.into(), provisional: false },
                 row_id,
+                group: Some((request.row, request.selection)),
                 deferred: None,
                 direct: item.direct,
                 external: vec![],
@@ -1682,9 +1691,81 @@ impl Playback {
         Some(index)
     }
 
-    pub(crate) fn complete_resolution(&mut self, request: &ResolutionRequest, rows: Vec<ResolvedQueueRow>) -> bool {
+    pub(crate) fn complete_resolution(&mut self, request: &ResolutionRequest, rows: Vec<ResolvedQueueRow>,
+        more_members: bool) -> bool {
         let Some(index) = self.splice_resolution(request, rows) else { return false; };
+        if more_members { self.open_groups.insert((request.row, request.selection)); }
         self.load_index_fresh(index, true);
+        true
+    }
+
+    fn group_key(request: &ResolutionRequest) -> (QueueRowId, u64) {
+        (request.row, request.selection)
+    }
+
+    // A materialized archive may finish its remaining members while another
+    // row plays. Insert only adjacent to its stable group, never at the
+    // global queue tail, and adjust the current index without reopening it.
+    fn insert_resolution_members(&mut self, request: &ResolutionRequest, rows: Vec<ResolvedQueueRow>) -> Option<usize> {
+        let group = Self::group_key(request);
+        if !self.source_current() || request.epoch != self.epoch || !self.open_groups.contains(&group) || rows.is_empty() {
+            return None;
+        }
+        let at = self.list.iter().rposition(|entry| entry.group == Some(group))? + 1;
+        let mut seen = std::collections::HashSet::new();
+        for row in &rows {
+            if let Some(key) = row.bookmark {
+                if !seen.insert(key) || self.list.iter().any(|entry| entry.bookmark == Some(key)) {
+                    return None;
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            entries.push(Entry {
+                row: PlaylistRow { name: row.name.into(), path: row.path.into(), provisional: false },
+                row_id: self.next_queue_row_id(),
+                group: Some(group),
+                deferred: None,
+                direct: row.direct,
+                external: vec![],
+                track_choices: [None, None, None],
+                resume_at: self.bookmarks.get(row.bookmark),
+                bookmark: row.bookmark,
+            });
+        }
+        let count = entries.len();
+        self.playlist.insert_many(at, entries.iter().map(|entry| entry.row.clone()));
+        self.list.splice(at..at, entries);
+        if self.index >= at { self.index += count; }
+        Some(at)
+    }
+
+    pub(crate) fn append_resolution_members(&mut self, request: &ResolutionRequest,
+        rows: Vec<ResolvedQueueRow>) -> bool {
+        let Some(at) = self.insert_resolution_members(request, rows) else { return false; };
+        if self.ended && self.index + 1 == at &&
+            self.list[self.index].group == Some(Self::group_key(request)) {
+            self.load_index_fresh(at, true);
+        }
+        true
+    }
+
+    fn awaiting_group_members(&self) -> bool {
+        let Some(group) = self.list.get(self.index).and_then(|entry| entry.group) else { return false; };
+        self.open_groups.contains(&group)
+            && self.list.get(self.index + 1).is_none_or(|entry| entry.group != Some(group))
+    }
+
+    pub(crate) fn finish_resolution_group(&mut self, request: &ResolutionRequest) -> bool {
+        let group = Self::group_key(request);
+        if !self.source_current() || self.epoch != request.epoch || !self.open_groups.remove(&group) {
+            return false;
+        }
+        if self.ended && self.list.get(self.index).is_some_and(|entry| entry.group == Some(group))
+            && self.index + 1 < self.list.len() {
+            self.load_index_fresh(self.index + 1, true);
+        }
         true
     }
 
@@ -3427,7 +3508,7 @@ impl Playback {
                 let eof_position=if file.duration>0.0{file.duration}else{position};
                 // The file borrow ends before touching the bookmark store.
                 self.list[self.index].resume_at=0.0;self.bookmarks.record(self.list[self.index].bookmark,0.0);self.bookmarks.flush();
-                if self.index + 1 < self.list.len() {
+                if self.index + 1 < self.list.len() && !self.awaiting_group_members() {
                     self.load_index_fresh(self.index + 1,true);
                 } else {
                     self.anchor = (Instant::now(), eof_position);
@@ -3723,7 +3804,7 @@ impl Playback {
             p.put("invalidated-video-frames", frames.invalidated);
         }
         p.put("gpu-decoded-video-frames", self.gpu_frames);
-        p.put("playback-eof", if self.ended { "yes" } else { "no" });
+        p.put("playback-eof", if self.ended && !self.awaiting_group_members() { "yes" } else { "no" });
         p.put("decoded-audio-frames", self.decoded_audio_frames);
         p.put("path", self.subtitle_path());
         if self.file.is_some()
@@ -3869,6 +3950,32 @@ mod lazy_queue_tests {
     }
 
     #[test]
+    fn incremental_members_stay_adjacent_and_do_not_skip_other_selected_rows() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/archive", false);
+        p.add_deferred("http://127.0.0.1:9/next", true);
+        let request = p.current_resolution().unwrap().clone();
+        assert_eq!(p.splice_resolution(&request, vec![item("first.mkv", 1)]), Some(0));
+        p.open_groups.insert(Playback::group_key(&request));
+        assert!(p.awaiting_group_members());
+        assert!(p.append_resolution_members(&request, vec![item("second.mkv", 2)]));
+        assert!(!p.awaiting_group_members());
+        p.load_index(2); // skip ahead explicitly while archive still extracts
+        let next = p.current_resolution().unwrap().clone();
+        assert_eq!(p.index, 2);
+        assert!(p.append_resolution_members(&request, vec![item("third.mkv", 3)]));
+        assert_eq!(p.index, 3);
+        assert_eq!(p.resolution_index(&next), Some(3));
+        assert_eq!(&*p.list[2].row.path, "/synthetic/third.mkv");
+        assert!(!p.append_resolution_members(&request, vec![item("duplicate", 3)]));
+        assert!(p.finish_resolution_group(&request));
+        assert!(!p.append_resolution_members(&request, vec![item("late", 4)]));
+        assert_eq!(p.list.len(), 4);
+        let retained = p.current_resolution().unwrap().clone();
+        assert_eq!(retained, next);
+    }
+
+    #[test]
     fn selected_placeholder_splice_keeps_neighbors_and_stable_first_id() {
         let mut p = controller();
         p.add_deferred("http://127.0.0.1:9/before", false);
@@ -3910,6 +4017,7 @@ mod presentation_preroll_tests {
         let mut entry = Entry {
             row: PlaylistRow { name: "fixture".into(), path: "fixture.mkv".into(), provisional: false },
             row_id: QueueRowId(1),
+            group: None,
             deferred: None,
             direct: false,
             external: vec![

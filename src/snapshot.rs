@@ -57,6 +57,10 @@ impl<T: Clone> List<T> {
         Arc::make_mut(&mut self.entries).splice(index..index + 1, rows);
         self.revision = next_list_revision();
     }
+    pub(crate) fn insert_many(&mut self, index: usize, rows: impl IntoIterator<Item = T>) {
+        Arc::make_mut(&mut self.entries).splice(index..index, rows);
+        self.revision = next_list_revision();
+    }
     pub fn replace_with(&mut self, item: T) {
         self.entries = Arc::new(vec![item]);
         self.revision = next_list_revision();
