@@ -2893,7 +2893,7 @@ impl CachedArchive {
         dir: &Path,
         cancelled: &AtomicBool,
         on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
-        preview: Option<ZipPreview<'_>>,
+        mut preview: Option<ZipPreview<'_>>,
     ) -> Result<Vec<(String, PathBuf)>, String> {
         let mut reader = CachedArchiveReader {
             endpoint: &self.stream.endpoint,
@@ -2910,7 +2910,7 @@ impl CachedArchive {
                 return Err("Cannot open classified ZIP/RAR archive".into());
             }
             extract_entries(&archive, dir, 0, cancelled, &mut ZipBudget::new(self.max_extracted_bytes),
-                &mut [0; IO_BLOCK], on_entry, preview)?
+                &mut [0; IO_BLOCK], on_entry, preview.as_mut())?
         };
         // Libarchive can reach the central directory before the origin EOF.
         // Preserve the original stream-completion requirement and wire limit.
