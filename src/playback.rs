@@ -313,8 +313,28 @@ struct ExternalTrack {
     info: Value,
     selected: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueRowId(u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolutionRequest {
+    pub(crate) source: std::sync::Arc<str>,
+    pub(crate) row: QueueRowId,
+    pub(crate) epoch: u64,
+    pub(crate) selection: u64,
+}
+
+pub(crate) struct ResolvedQueueRow {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) direct: bool,
+    pub(crate) bookmark: Option<crate::bookmarks::Key>,
+}
+
 struct Entry {
     row: PlaylistRow,
+    row_id: QueueRowId,
+    deferred: Option<std::sync::Arc<str>>,
     direct: bool,
     external: Vec<ExternalTrack>,
     // Explicit selections belong to the playlist entry, not the next file's
@@ -1334,6 +1354,9 @@ pub struct Playback {
     file: Option<File>,
     list: Vec<Entry>,
     playlist: List<PlaylistRow>,
+    next_row_id: u64,
+    resolution_generation: u64,
+    resolving: Option<ResolutionRequest>,
     empty_tracks: List<Value>,
     index: usize,
     bookmarks: crate::bookmarks::Bookmarks,
@@ -1438,6 +1461,9 @@ impl Playback {
             file: None,
             list: vec![],
             playlist: List::default(),
+            next_row_id: 0,
+            resolution_generation: 0,
+            resolving: None,
             empty_tracks: List::default(),
             index: 0,
             bookmarks: crate::bookmarks::Bookmarks::new(),
@@ -1508,6 +1534,7 @@ impl Playback {
         }
     }
     pub fn stop(&mut self) {
+        self.resolving = None;
         self.active_seek = None;
         self.restart_scan=None;self.restart_failed=false;
         self.resume_ticket=None;self.resume_scan=false;
@@ -1556,7 +1583,27 @@ impl Playback {
         self.add_entry(path, name, append, false, true,key);
     }
 
+    fn next_queue_row_id(&mut self) -> QueueRowId {
+        self.next_row_id = self.next_row_id.checked_add(1).expect("playlist row identity exhausted");
+        QueueRowId(self.next_row_id)
+    }
+
+    // The stable identity is independent of the transport URL and survives
+    // materialization. A placeholder's path is only a UI click token.
+    pub(crate) fn add_deferred(&mut self, source: &str, append: bool) {
+        let row_id = self.next_queue_row_id();
+        let token = format!("myvid-pending:{}", row_id.0);
+        self.add_entry_inner(&token, source, append, false, false,
+            crate::bookmarks::source_key(source), row_id, Some(source.into()));
+    }
+
     fn add_entry(&mut self, path: &str, name: &str, append: bool, direct: bool, provisional: bool, key:Option<crate::bookmarks::Key>) {
+        let row_id = self.next_queue_row_id();
+        self.add_entry_inner(path, name, append, direct, provisional, key, row_id, None);
+    }
+
+    fn add_entry_inner(&mut self, path: &str, name: &str, append: bool, direct: bool, provisional: bool,
+        key:Option<crate::bookmarks::Key>, row_id: QueueRowId, deferred: Option<std::sync::Arc<str>>) {
         if append&&key.is_some()&&self.list.iter().any(|e|e.bookmark==key){return;}
         let row = PlaylistRow {
             name: name.into(),
@@ -1573,6 +1620,8 @@ impl Playback {
         }
         self.list.push(Entry {
             row,
+            row_id,
+            deferred,
             direct,
             external: vec![],
             track_choices: [None, None, None],
@@ -1586,6 +1635,68 @@ impl Playback {
             self.load_index(self.index + 1);
         }
     }
+    pub(crate) fn current_resolution(&self) -> Option<&ResolutionRequest> {
+        self.resolving.as_ref()
+    }
+
+    // Check both source epoch and the selected row's generation. A second
+    // click on the same placeholder, Stop, or new source invalidates all
+    // older completions without changing another playlist row.
+    fn resolution_index(&self, request: &ResolutionRequest) -> Option<usize> {
+        (self.source_current() && self.resolving.as_ref() == Some(request)
+            && self.list.get(self.index).is_some_and(|e| e.row_id == request.row && e.deferred.is_some()))
+            .then_some(self.index)
+    }
+
+    // Atomic splice before opening the first selected materialized member.
+    // The caller must supply all verified rows in source order; no empty
+    // archive or duplicate materialized bookmark can mutate the queue.
+    fn splice_resolution(&mut self, request: &ResolutionRequest, rows: Vec<ResolvedQueueRow>) -> Option<usize> {
+        let index = self.resolution_index(request)?;
+        if rows.is_empty() { return None; }
+        let mut seen = std::collections::HashSet::new();
+        for row in &rows {
+            if let Some(key) = row.bookmark {
+                if !seen.insert(key) || self.list.iter().enumerate().any(|(i, e)| i != index && e.bookmark == Some(key)) {
+                    return None;
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(rows.len());
+        for (i, item) in rows.into_iter().enumerate() {
+            let row_id = if i == 0 { request.row } else { self.next_queue_row_id() };
+            entries.push(Entry {
+                row: PlaylistRow { path: item.path.into(), name: item.name.into(), provisional: false },
+                row_id,
+                deferred: None,
+                direct: item.direct,
+                external: vec![],
+                track_choices: [None, None, None],
+                resume_at: self.bookmarks.get(item.bookmark),
+                bookmark: item.bookmark,
+            });
+        }
+        self.playlist.splice_at(index, entries.iter().map(|e| e.row.clone()));
+        self.list.splice(index..index+1, entries);
+        self.resolving = None;
+        Some(index)
+    }
+
+    pub(crate) fn complete_resolution(&mut self, request: &ResolutionRequest, rows: Vec<ResolvedQueueRow>) -> bool {
+        let Some(index) = self.splice_resolution(request, rows) else { return false; };
+        self.load_index_fresh(index, true);
+        true
+    }
+
+    // Leave an unresolved failed row retryable rather than silently
+    // skipping it or consuming a different source's selection.
+    pub(crate) fn fail_resolution(&mut self, request: &ResolutionRequest, error: String) -> bool {
+        if self.resolution_index(request).is_none() { return false; }
+        self.resolving = None;
+        self.status = error;
+        true
+    }
+
     pub(crate) fn source_current(&self) -> bool {
         self.revision.load(Ordering::Acquire) == self.epoch
     }
@@ -1692,6 +1803,18 @@ impl Playback {
         self.seek_control.begin_row(self.epoch,next_serial);
         self.stop();
         self.index = index;
+        if let Some(source) = self.list[index].deferred.clone() {
+            self.resolution_generation = self.resolution_generation.checked_add(1).expect("playlist selection generation exhausted");
+            self.resolving = Some(ResolutionRequest {
+                source,
+                row: self.list[index].row_id,
+                epoch: self.epoch,
+                selection: self.resolution_generation,
+            });
+            self.serial = next_serial;
+            self.status = "Opening queued source...".into();
+            return;
+        }
         let saved=if restore{self.list[index].resume_at}else{0.0};
         // Establish the restore ticket before opening; a newer seek from the
         // UI while open blocks supersedes this ticket, not the reverse.
@@ -2531,6 +2654,7 @@ impl Playback {
     // sleeps. Pending seeks, preroll, previews, and visible frame delivery
     // still require pump progress.
     pub(crate) fn can_park(&self) -> bool {
+        if self.resolving.is_some() { return false; }
         self.file.is_none() || ((self.paused || self.ended || self.hidden_hold)
             && self.active_seek.is_none() && self.preroll.is_none()
             && self.scrub_preview.is_none()
@@ -3512,7 +3636,7 @@ impl Playback {
             p.put(k, v);
         }
         p.put("playlist-count", self.list.len());
-        if active { p.put("playlist-pos", self.index); }
+        if active || self.resolving.is_some() { p.put("playlist-pos", self.index); }
         else { p.put("playlist-pos", "-1"); }
         p.put("present-preroll", self.preroll_result);
         p.put("present-preroll-wait-ms", self.preroll_wait_ms);
@@ -3703,6 +3827,78 @@ impl Playback {
 }
 
 #[cfg(test)]
+mod lazy_queue_tests {
+    use super::*;
+
+    fn controller() -> Playback {
+        Playback::new(Default::default(), Default::default(), Default::default(),
+            Default::default(), Default::default(), Default::default(), Default::default())
+    }
+
+    fn item(name: &str, key: u8) -> ResolvedQueueRow {
+        ResolvedQueueRow {
+            path: format!("/synthetic/{name}"),
+            name: name.to_owned(),
+            direct: false,
+            bookmark: Some([key; 32]),
+        }
+    }
+
+    #[test]
+    fn unresolved_rows_gate_selection_and_reject_stale_completions() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/one", false);
+        let first = p.current_resolution().unwrap().clone();
+        assert!(p.file.is_none());
+        assert!(!p.can_park());
+        p.add_deferred("http://127.0.0.1:9/two", true);
+        p.add_deferred("http://127.0.0.1:9/two", true);
+        assert_eq!(p.list.len(), 2);
+        assert_eq!(p.current_resolution(), Some(&first));
+        p.command("playlist-next", "", "").unwrap();
+        let second = p.current_resolution().unwrap().clone();
+        assert_ne!(first.row, second.row);
+        assert!(p.splice_resolution(&first, vec![item("stale", 1)]).is_none());
+        p.command("playlist-prev", "", "").unwrap();
+        let retry = p.current_resolution().unwrap().clone();
+        assert_eq!(retry.row, first.row);
+        assert_ne!(retry.selection, first.selection);
+        assert!(!p.fail_resolution(&first, "stale".into()));
+        p.stop();
+        assert!(p.splice_resolution(&retry, vec![item("cancelled", 1)]).is_none());
+    }
+
+    #[test]
+    fn selected_placeholder_splice_keeps_neighbors_and_stable_first_id() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/before", false);
+        p.add_deferred("http://127.0.0.1:9/archive", true);
+        p.add_deferred("http://127.0.0.1:9/after", true);
+        let before = p.list[0].row_id;
+        let after = p.list[2].row_id;
+        p.command("playlist-next", "", "").unwrap();
+        let request = p.current_resolution().unwrap().clone();
+        let snapshot = p.playlist.clone();
+        assert!(p.splice_resolution(&request, vec![item("dupe", 1), item("dupe-again", 1)]).is_none());
+        assert_eq!(p.list.len(), 3);
+        assert_eq!(p.splice_resolution(&request, vec![item("first.mkv", 1), item("second.mp4", 2)]), Some(1));
+        assert_eq!(p.list.len(), 4);
+        assert_eq!(p.list[0].row_id, before);
+        assert_eq!(p.list[1].row_id, request.row);
+        assert_ne!(p.list[2].row_id, request.row);
+        assert_eq!(p.list[3].row_id, after);
+        assert_eq!(p.index, 1);
+        assert_eq!(&*p.playlist[1].path, "/synthetic/first.mkv");
+        assert_eq!(&*p.playlist[2].path, "/synthetic/second.mp4");
+        assert_eq!(p.list[1].bookmark, Some([1; 32]));
+        assert_eq!(p.list[2].bookmark, Some([2; 32]));
+        assert_eq!(snapshot.len(), 3); // old immutable reader view survives splice
+        assert!(p.current_resolution().is_none());
+        assert!(p.splice_resolution(&request, vec![item("late", 3)]).is_none());
+    }
+}
+
+#[cfg(test)]
 mod presentation_preroll_tests {
     use super::*;
 
@@ -3713,6 +3909,8 @@ mod presentation_preroll_tests {
         };
         let mut entry = Entry {
             row: PlaylistRow { name: "fixture".into(), path: "fixture.mkv".into(), provisional: false },
+            row_id: QueueRowId(1),
+            deferred: None,
             direct: false,
             external: vec![
                 external(1_000_000, ffmpeg::media::Type::Subtitle, true),
