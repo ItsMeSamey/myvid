@@ -2,7 +2,7 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=60
+pkgrel=61
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -30,6 +30,7 @@ check() {
   python tests/native_decode.py
   python tests/streams.py
   tests/controller.sh
+  tests/sandbox.sh offscreen cargo test --locked --offline --lib playback::presentation_preroll_tests::disabling_video_retires_pending_presentation_and_resumes_audio -- --ignored --exact --test-threads=1
   tests/timeline.sh
   tests/scroll_style.sh
   tests/subtitle_outline.sh
