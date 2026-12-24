@@ -41,9 +41,16 @@ export MYVID_PRIVATE_PULSE_PID="$!"
 jobs="$! $jobs"
 wait_socket() {
   attempts=0
+  socket_attempts=${3:-100}
+  socket_owner=${4:-}
   until [ -S "$1" ]; do
     attempts=$((attempts+1))
-    if [ "$attempts" -gt 100 ]; then echo "Test socket failed: $1" >&2; cat "$2" >&2; return 1; fi
+    # Only inspect the PID of the private child this fixture spawned.
+    # A failed renderer should report its log now, not consume the wait.
+    if [ -n "$socket_owner" ] && ! kill -0 "$socket_owner" 2>/dev/null; then
+      echo "Test socket owner exited: $1" >&2; cat "$2" >&2; return 1
+    fi
+    if [ "$attempts" -gt "$socket_attempts" ]; then echo "Test socket failed: $1" >&2; cat "$2" >&2; return 1; fi
     sleep .05
   done
 }
@@ -103,8 +110,12 @@ if [ "$mode" = wayland ]; then
     echo 'Missing test-only Weston; use system Weston or a verified local .tmp/weston extraction' >&2
     exit 2
   fi
-  jobs="$! $jobs"
-  wait_socket "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$run/weston.log"
+  weston_pid=$!
+  jobs="$weston_pid $jobs"
+  # The isolated software EGL renderer may need more than 5 seconds
+  # on a contended single core. The extra startup allowance does not
+  # relax any playback timing assertion or private socket verification.
+  wait_socket "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$run/weston.log" 300 "$weston_pid"
 else
   export QT_QPA_PLATFORM=offscreen MYVID_HEADLESS_TEST=1
 fi
