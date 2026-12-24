@@ -2062,6 +2062,60 @@ impl Playback {
         self.begin_preroll();
         Ok(())
     }
+    // A seek that already moved the demuxer normally completes on the
+    // first video PTS at its floor. Disabling that video track removes the
+    // only producer of this receipt. Retire that presentation generation
+    // and use the ordinary audio-only seek semantics instead of keeping
+    // pump() in video preroll (which suppresses audio decoding).
+    fn retire_disabled_video(&mut self, position: f64) -> Result<(), ffmpeg::Error> {
+        self.release_preroll("video-disabled");
+        self.invalidate_presented();
+        self.retargetable_demux = false;
+        // A restart/restore scan has not yet reached its target. It can
+        // continue against real audio PTS; it must not be settled early.
+        if self.restart_scan.is_some() || self.resume_scan {
+            if self.file.as_ref().is_some_and(|f| f.audio.is_none() && f.external_audio.is_none()) {
+                self.playback_error(ffmpeg::Error::StreamNotFound);
+            }
+            return Ok(());
+        }
+        let request = self.active_seek.take();
+        let preview = self.scrub_preview.take();
+        let was_preview = preview.is_some() || request.is_some_and(|r| r.preview);
+        if request.is_some() || was_preview {
+            self.anchor = (Instant::now(), position);
+            // A backward keyframe preview may have left the floor at -inf.
+            // Audio must start at the current media position, not at that
+            // earlier decode cut. External tracks were deliberately not
+            // moved for previews, and require the same realignment used
+            // when the scrub preview expires.
+            if was_preview {
+                self.floor = position;
+                if !request.is_some_and(|r| self.seek_control.newer_than(r))
+                    && self.file.as_ref().is_some_and(|f| f.external_audio.is_some() || f.external_subtitle.is_some())
+                {
+                    if let Err(error) = self.seek(position) {
+                        if let Some(request) = request { self.seek_control.settle(request, Err(())); }
+                        self.playback_error(error);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if let Some(request) = request.filter(|r| !self.seek_control.newer_than(*r)) {
+            if self.resume_ticket == Some(request.ticket) {
+                self.resume_ticket = None;
+                self.record_position(position);
+                self.status.clear();
+            }
+            self.seek_control.settle(request, if request.preview { Err(()) } else {
+                Ok((None, self.present_epoch))
+            });
+        }
+        self.paused_target_ready = self.paused;
+        Ok(())
+    }
+
     fn select(&mut self, key: &str, id: &str) -> Result<(), ffmpeg::Error> {
         let position = self.position();
         let hw = self.hw();
@@ -2073,6 +2127,7 @@ impl Playback {
             "aid" => ffmpeg::media::Type::Audio,
             _ => ffmpeg::media::Type::Subtitle,
         };
+        let disabling_video = kind == ffmpeg::media::Type::Video && id == "no" && file.video.is_some();
         if kind==ffmpeg::media::Type::Video {
             file.deferred_video.clear();file.deferred_video_bytes=0;
         }
@@ -2080,9 +2135,6 @@ impl Playback {
             match kind {
                 ffmpeg::media::Type::Video => {
                     file.video = None;
-                    if let Ok(mut f) = self.frames.lock() {
-                        f.take();
-                    }
                 }
                 ffmpeg::media::Type::Audio => {
                     file.audio = None;
@@ -2177,8 +2229,23 @@ impl Playback {
             let rate = self.num("speed", 1.0);
             self.rate_clock.reset(rate);
         }
-        if position > 0.05 && id != "no" {
-            let _ = self.seek(position);
+        if disabling_video {
+            self.retire_disabled_video(position)?;
+        }
+        if kind == ffmpeg::media::Type::Video && id != "no" && self.ended {
+            // Keep the terminal playback state. Play/resume must still
+            // restart at zero, not resume after an implicit seek to EOF.
+            self.invalidate_presented();
+        } else if position > 0.05 && id != "no" {
+            // A successful seek already invalidates presentation. If the
+            // newly selected video cannot seek (e.g. a live input), still
+            // retire the old track's queued surfaces and renderer epoch.
+            if self.seek(position).is_err() && kind == ffmpeg::media::Type::Video {
+                self.invalidate_presented();
+            }
+        } else if kind == ffmpeg::media::Type::Video && id != "no" {
+            self.invalidate_presented();
+            self.begin_preroll();
         }
         Ok(())
     }
@@ -3650,6 +3717,138 @@ mod presentation_preroll_tests {
         for tag in ["", "und", "enochian", "french", "ben", "england"] {
             assert!(!english_tag(tag), "{tag}");
         }
+    }
+
+    // Drive the real actor methods between seek admission and its first
+    // pump. An asynchronous GUI command can legally arrive at precisely
+    // this boundary; a sleep-based frontend race cannot prove it.
+    #[test]
+    #[ignore = "requires private synthetic media fixture environment"]
+    fn disabling_video_retires_pending_presentation_and_resumes_audio() {
+        assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("MYVID_HEADLESS_TEST").as_deref(), Ok("1"));
+        ffmpeg::init().unwrap();
+        let directory = std::env::temp_dir().join(format!("myvid-disable-video-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("tracks.mp4");
+        assert!(std::process::Command::new("ffmpeg").args([
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+            "testsrc2=size=160x90:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "2.5", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+            "-c:a", "aac", path.to_str().unwrap(),
+        ]).status().unwrap().success());
+        let path = path.to_str().unwrap();
+        let player = || {
+            let mut p = Playback::new(Default::default(), Default::default(), Default::default(),
+                Arc::new(AtomicU64::new(1)), Default::default(), Default::default(), Arc::new(AtomicBool::new(true)));
+            p.silent = true; // Decode real PCM, never connect an audio sink.
+            p.set_epoch(1);
+            p.add_identity(path, path, false, false, None);
+            assert!(p.file.as_ref().is_some_and(|f| f.video.is_some() && f.audio.is_some()), "{}", p.status);
+            p.headless = false;
+            p.begin_preroll();
+            p
+        };
+        let request = |p: &mut Playback, mode| {
+            let target = 0.6;
+            let (request, _) = p.seek_control.offer(p.epoch, p.serial, target, mode,
+                p.position(), p.file.as_ref().unwrap().duration, || {}).unwrap();
+            assert_eq!(p.seek_control.take(p.epoch, p.serial).unwrap().ticket, request.ticket);
+            p.apply_seek(request);
+            assert_eq!(p.active_seek.unwrap().ticket, request.ticket);
+            assert!(p.preroll.is_some());
+            request
+        };
+        let receipt = |p: &Playback| {
+            let mut props = crate::snapshot::PropertyMap::default();
+            p.seek_control.project(p.epoch, p.serial, &mut props);
+            props
+        };
+        let mut initial = player();
+        let before = initial.present_epoch;
+        assert!(initial.preroll.is_some());
+        initial.command("set", "vid", "no").unwrap();
+        assert!(initial.preroll.is_none() && initial.present_epoch != before);
+        assert!(initial.clock_running());
+
+        for paused in [false, true] {
+            let mut p = player();
+            let video = p.controls["vid"].clone();
+            if paused { p.command("set", "pause", "yes").unwrap(); }
+            request(&mut p, "absolute+exact");
+            let before = p.present_epoch;
+            let target = p.position();
+            p.frames.lock().unwrap().submit(PresentedFrame {
+                epoch: before, pts: target, frame: ffmpeg::frame::Video::empty(),
+            });
+            p.command("set", "vid", "no").unwrap();
+            assert_eq!(p.paused, paused);
+            assert!(p.active_seek.is_none() && p.preroll.is_none() && p.present_epoch != before);
+            assert!(!p.frames.lock().unwrap().is_some());
+            assert!((p.position() - target).abs() < 0.05);
+            assert_eq!(receipt(&p).get("seek-pending").map(String::as_str), Some("no"));
+            assert_eq!(receipt(&p).get("seek-outcome").map(String::as_str), Some("presented"));
+            assert!(receipt(&p).get("seek-frame-pts").is_none(), "no fake video receipt");
+            if paused {
+                p.pump().unwrap();
+                assert_eq!(p.decoded_audio_frames, 0);
+                p.command("set", "pause", "no").unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while p.decoded_audio_frames == 0 && Instant::now() < deadline {
+                p.pump().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(p.decoded_audio_frames > 0, "audio kept waiting for a disabled video track");
+            p.command("set", "pause", "yes").unwrap();
+            let audio_epoch = p.present_epoch;
+            // Force software initialization for the re-enabled decoder;
+            // do not inherit hardware settings from the desktop.
+            p.headless = true;
+            p.command("set", "vid", &video).unwrap();
+            assert!(p.file.as_ref().unwrap().video.is_some() && p.present_epoch != audio_epoch);
+            assert!(p.paused && !p.frames.lock().unwrap().is_some() && p.active_seek.is_none());
+        }
+        let mut ended = player();
+        let video = ended.controls["vid"].clone();
+        ended.release_preroll("test-eof");
+        ended.ended = true;
+        ended.paused = true;
+        ended.anchor = (Instant::now(), ended.file.as_ref().unwrap().duration);
+        ended.command("set", "vid", "no").unwrap();
+        ended.headless = true;
+        ended.command("set", "vid", &video).unwrap();
+        assert!(ended.ended && ended.paused, "track selection must not consume restart-at-EOF state");
+        ended.command("set", "pause", "no").unwrap();
+        assert!(!ended.ended && !ended.paused && ended.position() < 0.05);
+
+        let mut preview = player();
+        preview.command("audio-add", path, "select").unwrap();
+        request(&mut preview, "absolute+preview");
+        let preview_position = preview.position();
+        let seeks = preview.seek_count;
+        preview.command("set", "vid", "no").unwrap();
+        assert!(preview.active_seek.is_none() && preview.scrub_preview.is_none());
+        assert_eq!(receipt(&preview).get("seek-outcome").map(String::as_str), Some("failed"));
+        assert_eq!(preview.seek_count, seeks + 1, "external preview audio must realign");
+        assert!((preview.floor - preview_position).abs() < 0.05);
+
+        let mut scanning = player();
+        scanning.headless = true;
+        scanning.restart_active_path(path, 0.6);
+        assert!(scanning.restart_scan.is_some() && scanning.active_seek.is_some());
+        scanning.command("set", "vid", "no").unwrap();
+        assert!(scanning.restart_scan.is_some() && scanning.active_seek.is_some(), "forward-only scan cannot be reported complete before real audio PTS");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while scanning.active_seek.is_some() && Instant::now() < deadline { scanning.pump().unwrap(); }
+        assert!(scanning.active_seek.is_none() && scanning.restart_scan.is_none());
+        assert!(!scanning.restart_failed && scanning.paused);
+        assert_eq!(receipt(&scanning).get("seek-outcome").map(String::as_str), Some("presented"));
     }
 
     #[test]

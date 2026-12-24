@@ -2452,7 +2452,10 @@ class Window:public QMainWindow{
   if(seekView().requestedTicket){
    const auto ticket=get("seek-ticket").toULongLong();
    const auto targetEpoch=get("seek-frame-epoch").toULongLong();
-   const bool needsSwap=video&&video->expectsSeekSwap()&&targetEpoch&&get("seek-outcome")=="presented";
+   // Audio-only demux seeks also have a presentation generation, but
+   // no frame PTS receipt. In particular, disabling video can settle a
+   // pending seek before this tick has retired the former GL renderer.
+   const bool needsSwap=video&&video->expectsSeekSwap()&&targetEpoch&&!get("seek-frame-pts").isEmpty()&&get("seek-outcome")=="presented";
    const auto result=my_ui_seek_settle(seekModel,ticket,get("seek-pending")!="no",needsSwap,video&&video->presentedEpoch()==targetEpoch,seekNow());
    if(result){lastSeekOutcome=result==1?get("seek-outcome"):result==2?"superseded":"unobserved-swap";if(video)video->endSeekFrame();}
   }
