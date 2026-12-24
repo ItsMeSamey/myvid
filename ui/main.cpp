@@ -297,7 +297,7 @@ public:
  // On the RTX 3050, 4K paired tests showed no speedup (slightly more
  // CPU/paint time), so retain the faster single-pass reference by default.
  const bool phaseEnabled=qgetenv("MYVID_EFFECT_PHASE")=="1";
- quint64 historyUpdates=0,phaseBuilds=0,phasePaints=0,historyUpload=0;
+ quint64 historyUpdates=0,phaseBuilds=0,phasePaints=0,historyUpload=0,historyEpoch=0;
  bool wasSoftVisible=false,historyFiltered=false,prefilterUnavailable=false,historyFull=false;
  std::array<QRect,11> historyRects{};QRegion historyCoverage;
  quint64 historyCells=0,prefilterCells=0;
@@ -453,7 +453,7 @@ public:
   if(renderer){my_video_renderer_drop(renderer);renderer=nullptr;}
  }
  void clearEffects(){
-  phaseGrid.reset();history.reset();prefilter.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;historyUpload=0;wasSoftVisible=false;historyFull=false;historyRects={};historyCoverage=QRegion();
+  phaseGrid.reset();history.reset();prefilter.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;historyUpload=0;historyEpoch=0;wasSoftVisible=false;historyFull=false;historyRects={};historyCoverage=QRegion();
  }
  void updateHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool advanced,bool visible,const QRectF& fitted,QSize viewport,int stackPad){
   if(visible){
@@ -514,7 +514,7 @@ public:
   QSize tiny(qBound(1,(w+47)/48,80),qBound(1,(h+47)/48,45));
   bool fresh=!history||history->size()!=tiny;
   if(fresh){phaseGrid.reset();phaseDirty=true;QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
-  if(!history->isValid())return;
+  if(!history->isValid()){historyFull=false;historyEpoch=0;return;}
   const QSize preSize(tiny.width()*6,tiny.height()*6);
   if(spatial&&!prefilterUnavailable&&(!prefilter||prefilter->size()!=preSize)){
    QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);
@@ -542,7 +542,14 @@ public:
   // Like the compositor, controls blur the current scene, not colors
   // accumulated from a previous cut. Only the free-standing ambience glows.
   if(!temporal)alpha=1.f;
-  if(fresh||reset||!temporal)gl->glDisable(GL_BLEND);else{gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);}
+  // On first use a partial history can have untouched cells. Initialize
+  // them once, then keep the same blend state for every history pass.
+  // Replacement draws have historyAlpha=1, so their RGB is unchanged;
+  // transitions from controls to temporal ambience no longer compile a
+  // different driver shader variant in the middle of actual playback.
+  if(fresh){gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);}
+  gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);
+  gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
   effect.bind();
   effect.setUniformValue("prefilterEnabled",filtered?1:0);
   if(filtered){gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());gl->glUniform2i(effect.uniformLocation("prefilterPixels"),preSize.width(),preSize.height());}
@@ -552,7 +559,7 @@ public:
   drawRegions(1);effect.release();gl->glDisable(GL_BLEND);historySampled=info.dma_buf!=0;
   quint64 cells=0;if(coverage.isEmpty())cells=quint64(tiny.width())*tiny.height();else for(auto r:coverage)cells+=quint64(r.width())*r.height();
   historyCells+=cells;if(filtered)prefilterCells+=cells*36;
-  ++historyUpdates;historyUpload=uploads;historyFiltered=filtered;historyFull=coverage.isEmpty();phaseDirty=true;
+  ++historyUpdates;historyUpload=uploads;historyFiltered=filtered;historyFull=cells==quint64(tiny.width())*tiny.height();historyEpoch=info.epoch;phaseDirty=true;
  }
  bool preparePhaseGrid(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool visible,bool ambientAtlas,const QVector4D& rect,QSize target){
   if(!visible||(!phaseEnabled&&!ambientAtlas)||phaseUnavailable||!history||!history->isValid())return false;
@@ -1106,16 +1113,14 @@ public:
       {"paint",paintCost.json()},{"swap_cadence",swapCadence.json()}};
  }
  QImage artworkImage(){
-  // The history owner already produced this tiny untouched-by-UI image.
-  // Never force a full-widget paint/readback to make background MPRIS art.
-  if(!context()||!renderer.haveFrame||!renderer.history||!renderer.history->isValid())return {};
+  // Reuse the normal, complete history sample from this media epoch.
+  // A new raw-video shader pass can stall playback on a cold driver;
+  // there is no reason to disturb the temporal history for window art.
+  // Partial/stale samples keep the application icon instead.
+  if(!context()||!renderer.haveFrame||!renderer.history||!renderer.history->isValid()||
+     !renderer.historyFull||renderer.resetHistory||renderer.historyEpoch!=renderer.info.epoch||
+     !my_video_surface_current(renderer.renderer,renderer.info.epoch))return {};
   makeCurrent();
-  // Refresh one tiny sample for artwork on demand when effects have been
-  // dormant, rather than filtering every hidden playback frame.
-  if(presentation&&(!renderer.historyFull||renderer.historyUpload!=renderer.uploads)&&my_video_surface_current(renderer.renderer,renderer.info.epoch)){
-   renderer.resetHistory=true;renderer.drawHistory(context()->extraFunctions(),*presentation,presentationVao,false);
-   if(renderer.historySampled)my_video_sampled(renderer.renderer);
-  }
   QImage image=renderer.history->toImage();
   doneCurrent();return image;
  }
