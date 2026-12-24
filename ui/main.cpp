@@ -2184,6 +2184,12 @@ class Window:public QMainWindow{
   // Keep all controls, subtitles and popups in the same GL-composited
   // child rather than creating a native surface per overlay.
   videoHost->setAttribute(Qt::WA_DontCreateNativeAncestors);
+  // The native child covers its parent. An opaque-region hint would let
+  // some Wayland compositors suppress the parent's frame callback; Qt
+  // then marks the parent and all subsurfaces unexposed and stalls
+  // playback. Request alpha before creating the child's native handle.
+  // The presentation shader still paints the entire child opaquely.
+  videoHost->setAttribute(Qt::WA_TranslucentBackground);
   videoHost->setAttribute(Qt::WA_NativeWindow);
   preparedVideo=new Video(p,videoHost);
   preparedVideo->setSurfaceExposed(false);

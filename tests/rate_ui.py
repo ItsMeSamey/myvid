@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory(prefix="rate-ui-",dir=R/".tmp") as d:
             def number(s,k):return float(s.get(k) or 0)
             def wait(fn,limit=10):
                 end=time.monotonic()+limit
+                value={}
                 while time.monotonic()<end:
                     assert proc.poll() is None
                     try:
@@ -40,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="rate-ui-",dir=R/".tmp") as d:
                         if fn(value):return value
                     except (subprocess.CalledProcessError,subprocess.TimeoutExpired):pass
                     time.sleep(.03)
-                raise AssertionError("private Qt player did not reach expected state")
+                raise AssertionError(f"private Qt player did not reach expected state: {value}")
             try:
                 # The ordinary app registers MPRIS after its Qt window is
                 # initialized. Do not issue a blocking auto-start call before

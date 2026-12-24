@@ -364,6 +364,16 @@ try:
         print("ACTIVE_MEMORY KiB", sample_resources(), "native children", children, flush=True)
         assert len(children) == int(args.native_host), children
         print("ACTIVE_COMMITTED_SHM", attached_buffer_shapes(active_trace, [initial_surface, *children]), flush=True)
+        if args.native_host:
+            # A fully covering opaque child can starve its parent's frame
+            # callback on Weston kiosk and therefore stall both via Qt's
+            # parent-exposure propagation. No opaque hint on the live child.
+            child = children[0]
+            created = list(re.finditer(rf"wl_compositor[@#]\d+\.create_surface\(new id wl_surface[@#]{child}\)", active_trace))
+            assert created, child
+            live_trace = active_trace[created[-1].start():]
+            opaque = re.findall(rf"wl_surface[@#]{child}\.set_opaque_region\(([^)]+)\)", live_trace)
+            assert all(region in ("nil", "null", "(nil)", "NULL") for region in opaque), opaque
         popup_capture(original["id"])
         endmark = len(log.read_text(errors="replace"))
         call("org.mpris.MediaPlayer2.Quit")
