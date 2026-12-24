@@ -790,33 +790,19 @@ mod tests {
                     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                     stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                     let mut request = Vec::new();
-                    while !request.ends_with(b"
-
-") {
+                    while !request.ends_with(b"\r\n\r\n") {
                         let mut b = [0]; stream.read_exact(&mut b).unwrap(); request.push(b[0]);
                     }
                     if chunked {
-                        stream.write_all(b"HTTP/1.1 200 OK
-Transfer-Encoding: chunked
-Connection: close
-
-").unwrap();
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
                         for block in body.chunks(IO_BLOCK) {
-                            write!(stream, "{:x}
-", block.len()).unwrap();
+                            write!(stream, "{:x}\r\n", block.len()).unwrap();
                             stream.write_all(block).unwrap();
-                            stream.write_all(b"
-").unwrap();
+                            stream.write_all(b"\r\n").unwrap();
                         }
-                        stream.write_all(b"0
-
-").unwrap();
+                        stream.write_all(b"0\r\n\r\n").unwrap();
                     } else {
-                        write!(stream, "HTTP/1.1 200 OK
-Content-Length: {}
-Connection: close
-
-", body.len()).unwrap();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                         stream.write_all(body).unwrap();
                     }
                 });
@@ -875,16 +861,10 @@ Connection: close
                     let (mut stream, _) = listener.accept().unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                     let mut request = Vec::new();
-                    while !request.ends_with(b"
-
-") {
+                    while !request.ends_with(b"\r\n\r\n") {
                         let mut b = [0]; stream.read_exact(&mut b).unwrap(); request.push(b[0]);
                     }
-                    write!(stream, "HTTP/1.1 200 OK
-Content-Length: {size}
-Connection: close
-
-").unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").unwrap();
                     stream.write_all(first).unwrap();
                     ready.send(()).unwrap();
                     let _ = wait.recv_timeout(Duration::from_secs(6));
