@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -277,16 +278,30 @@ pub fn configure(key: &str, user: &str, password: &str) -> Result<Value, String>
     Ok(message)
 }
 
+// Linux open flags; match the private configuration's secure-open policy
+// without adding a new dependency. Media may legitimately be a symlink to a
+// regular file, but a path replaced by a FIFO must not block a hash worker.
+const OPEN_NONBLOCK: i32 = 0x800;
+const OPEN_NOFOLLOW: i32 = 0x20000;
+fn unchanged_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+        && a.len() == b.len() && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec() && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
 pub fn movie_hash(path: &str) -> Option<String> {
-    if path.starts_with("http://")
-        || path.starts_with("https://")
-        || !std::fs::metadata(path).ok()?.is_file()
-    {
+    if path.starts_with("http://") || path.starts_with("https://") {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
+    let expected = std::fs::metadata(path).ok()?;
+    if !expected.is_file() || expected.len() < 131072 {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(OPEN_NONBLOCK).open(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() < 131072 {
+    if !unchanged_file(&expected, &metadata) {
         return None;
     }
     let size = metadata.len();
@@ -299,8 +314,11 @@ pub fn movie_hash(path: &str) -> Option<String> {
             sum = sum.wrapping_add(u64::from_le_bytes(bytes.try_into().ok()?));
         }
     }
-    let after=file.metadata().ok()?;
-    if after.len()!=size||after.modified().ok()!=metadata.modified().ok(){return None;}
+    if !unchanged_file(&metadata, &file.metadata().ok()?)
+        || !unchanged_file(&metadata, &std::fs::metadata(path).ok()?)
+    {
+        return None;
+    }
     Some(format!("{sum:016x}"))
 }
 fn decode_percent(s: &str) -> String {
@@ -506,18 +524,40 @@ fn valid_subtitle(ext: &str, data: &[u8]) -> bool {
         _ => false,
     }
 }
+fn valid_cached_subtitle(path: &Path, ext: &str) -> Option<()> {
+    // Open before trusting descriptor metadata. A same-user cache path can
+    // be replaced while we inspect it; never follow a symlink or block on a
+    // FIFO, and cap the actual read even if the file grows after fstat().
+    let expected = std::fs::symlink_metadata(path).ok()?;
+    if !expected.is_file() || expected.len() > FILE_LIMIT as u64 {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(OPEN_NOFOLLOW | OPEN_NONBLOCK).open(path).ok()?;
+    let before = file.metadata().ok()?;
+    if !unchanged_file(&expected, &before) {
+        return None;
+    }
+    if !read_cached_subtitle(&file, &before, ext)
+        || !unchanged_file(&before, &std::fs::symlink_metadata(path).ok()?)
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn read_cached_subtitle(file: &std::fs::File, before: &std::fs::Metadata, ext: &str) -> bool {
+    let mut data = Vec::new();
+    file.take(FILE_LIMIT as u64 + 1).read_to_end(&mut data).is_ok()
+        && valid_subtitle(ext, &data)
+        && file.metadata().is_ok_and(|after| unchanged_file(before, &after))
+}
+
 fn cached_subtitle(base: &Path, id: u64) -> Option<PathBuf> {
     for ext in ["srt", "ass", "ssa", "vtt", "sub"] {
         let p = base.join(format!("{id}.{ext}"));
-        if let Ok(meta) = std::fs::symlink_metadata(&p) {
-            if meta.is_file()
-                && meta.len() <= FILE_LIMIT as u64
-                && std::fs::read(&p)
-                    .ok()
-                    .is_some_and(|b| valid_subtitle(ext, &b))
-            {
-                return Some(p);
-            }
+        if valid_cached_subtitle(&p, ext).is_some() {
+            return Some(p);
         }
     }
     None
@@ -842,6 +882,42 @@ mod tests {
         };
         assert!(login(&auth_test(), "user", "pw", &mut bad).is_err());
     }
+    #[test]
+    fn cached_subtitle_and_hash_require_stable_regular_files() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        let root = test_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let valid = root.join("42.srt");
+        let data = b"1\n00:00:00,000 --> 00:00:01,000\nCaption\n";
+        std::fs::write(&valid, data).unwrap();
+        assert_eq!(cached_subtitle(&root, 42), Some(valid.clone()));
+        symlink(&valid, root.join("43.srt")).unwrap();
+        assert!(cached_subtitle(&root, 43).is_none());
+        let fifo = root.join("44.srt");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(cached_subtitle(&root, 44).is_none());
+        assert!(movie_hash(fifo.to_str().unwrap()).is_none());
+        // Simulate a file growing after the initial descriptor stat. The
+        // actual read remains capped even though the expected size was small.
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&valid).unwrap();
+        let before = file.metadata().unwrap();
+        file.set_len(FILE_LIMIT as u64 + 2).unwrap();
+        assert!(!read_cached_subtitle(&file, &before, "srt"));
+        assert!(cached_subtitle(&root, 42).is_none());
+        // A legitimate symlink to a regular local media file is hashable.
+        let media = root.join("media.mkv");
+        std::fs::write(&media, vec![0u8; 131072]).unwrap();
+        let link = root.join("link.mkv");
+        symlink(&media, &link).unwrap();
+        assert_eq!(movie_hash(media.to_str().unwrap()).as_deref(), Some("0000000000020000"));
+        assert_eq!(movie_hash(link.to_str().unwrap()), movie_hash(media.to_str().unwrap()));
+        let replacement = root.join("new.mkv");
+        std::fs::write(&replacement, vec![0u8; 131072]).unwrap();
+        assert!(!unchanged_file(&std::fs::metadata(&media).unwrap(), &std::fs::metadata(&replacement).unwrap()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn download_bound_and_cache_protect_credentials() {
         let root = test_root();
