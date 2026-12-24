@@ -907,7 +907,36 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                     }
                     let remote = url.starts_with("http://") || url.starts_with("https://");
                     use transport::RemoteKind::{Adaptive, Media, Zip};
-                    let kind = if remote {
+                    const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+                    let mut admitted_media = None;
+                    let mut admitted_archive = None;
+                    let kind = if remote && initial && i == 0 {
+                        // This source will start now. Classify the same first
+                        // GET which playback/extraction consumes, irrespective
+                        // of its extension or archive MIME/filename hints.
+                        if transport::remote_hint(url) == Adaptive {
+                            Adaptive
+                        } else {
+                            match transport::sniff_remote(url.clone(), &cancel, ARCHIVE_BYTES) {
+                                Ok(transport::SniffedRemote::Media(stream)) => {
+                                    admitted_media = Some(stream);
+                                    Media
+                                }
+                                Ok(transport::SniffedRemote::Archive(archive)) => {
+                                    admitted_archive = Some(archive);
+                                    Zip
+                                }
+                                Err(error) => {
+                                    if !cancel.load(Ordering::Acquire) {
+                                        let _ = send(serde_json::json!({"error":error,"source-failed":url}));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if remote {
+                        // Do not pre-open the bodies of ordinary future URLs:
+                        // an idle one-shot live origin could expire before use.
                         transport::remote_kind(url)
                     } else if transport::local_archive(std::path::Path::new(url)) {
                         Zip
@@ -919,7 +948,7 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                         continue;
                     }
                     if remote && kind != Zip {
-                        match transport::progressive_ram(url.clone()) {
+                        match admitted_media.map(Ok).unwrap_or_else(|| transport::progressive_ram(url.clone())) {
                             Ok(stream) => {
                                 let notice = serde_json::json!({"url":stream.url,"name":url,"origin":url});
                                 {
@@ -941,15 +970,13 @@ fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
                     let announce = |name: &str, path: &std::path::Path| {
                         published.borrow_mut().publish(name, path, &tx, &cancel)
                     };
-                    const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-                    let opened = if remote && initial && i == 0 {
-                        // Only the archive that can start immediately may throttle
-                        // extraction on active playback. Later queued URLs stay CRC-first.
-                        transport::extract_remote_with_preview(
-                            url,
+                    let opened = if let Some(archive) = admitted_archive {
+                        // The admitted archive can start immediately: throttle
+                        // its provisional ZIP preview on actual playback demand.
+                        // Later queued archives stay CRC-first.
+                        archive.extract_with_preview(
                             &extract_root,
                             &cancel,
-                            ARCHIVE_BYTES,
                             directory.clone(),
                             announce,
                             |event| {

@@ -34,6 +34,7 @@ struct Cursor {
     delivered: u64,
     sequential: u64,
     recoverable: bool,
+    archive_stream: bool,
     range_pin: Option<(u64, u64)>,
     sequential_waiting: Option<u64>,
 }
@@ -84,6 +85,9 @@ impl Pool {
             return 0;
         };
         let (lo, hi) = (page.key.1, page.key.1.saturating_add(PAGE as u64));
+        if cursor.archive_stream {
+            return if hi > cursor.sequential { 3 } else { 0 };
+        }
         if cursor
             .range_pin
             .is_some_and(|(_, at)| hi > at && lo < at.saturating_add(self.future()))
@@ -180,6 +184,13 @@ impl ByteCache {
             p.trim_reserve();
             pool().1.notify_all();
         }
+    }
+
+    // A classified archive has exactly one monotonically advancing reader.
+    // It cannot need old bytes, even if it has a strong HTTP validator.
+    pub(super) fn begin_archive(&self, generation: u64) {
+        self.begin_read(generation, 0);
+        pool().0.lock().unwrap().cursors.entry(self.id).or_default().archive_stream = true;
     }
 
     // One consumer publication per socket block. Advance the delivered
@@ -324,7 +335,21 @@ impl ByteCache {
             let i = if let Some(&i) = p.index.get(&key) {
                 i
             } else {
-                let i = if p.index.len() < p.limit {
+                // Archive read-ahead is smaller than one page. Recycle
+                // consumed pages from this stream first, before creating a
+                // new allocation, even if the process pool isn't full.
+                let archive_reuse = p.cursors.get(&self.id)
+                    .filter(|cursor| cursor.archive_stream)
+                    .and_then(|cursor| {
+                        [PAGE as u64, 2 * PAGE as u64].into_iter().find_map(|distance| {
+                            let older = base.checked_sub(distance)?;
+                            (older.saturating_add(PAGE as u64) <= cursor.sequential)
+                                .then(|| p.index.get(&(self.id, older)).copied()).flatten()
+                        })
+                    });
+                let i = if let Some(i) = archive_reuse {
+                    i
+                } else if p.index.len() < p.limit {
                     p.free_slot()
                 } else {
                     let old = base

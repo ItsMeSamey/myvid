@@ -622,6 +622,8 @@ mod tests {
         let url = format!("http://{address}");
         assert!(remote_kind(&format!("{url}/file.MP4?key=1")) == RemoteKind::Media);
         assert!(remote_kind(&format!("{url}/file.m3u8?key=1")) == RemoteKind::Adaptive);
+        assert!(remote_hint(&format!("{url}/file.m3u8?key=1")) == RemoteKind::Adaptive);
+        assert!(remote_hint(&format!("{url}/manifest.mpd?key=1")) == RemoteKind::Adaptive);
         assert!(archive_filename("/file.ZIP"));
         listener.set_nonblocking(true).unwrap();
         assert!(listener.accept().is_err());
@@ -998,6 +1000,159 @@ mod tests {
         });
         assert!(remote_kind(&url) == RemoteKind::Zip);
         origin.join().unwrap();
+    }
+
+    #[test]
+    fn admitted_archive_uses_one_nonrange_get_and_recycles_pages() {
+        use std::{net::TcpListener, time::Duration};
+        let large = vec![42u8; 512 * 1024];
+        for (label, bytes) in [
+            ("sniff-zip", stored_zip(&[("first.mkv", &large), ("second.mp4", b"two")])),
+            ("sniff-rar", stored_rar(&[("first.mkv", &large), ("second.mp4", b"two")])),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            // ZIP/RAR may masquerade as an ordinary media URL.
+            let url = format!("http://{}/movie.mkv", listener.local_addr().unwrap());
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET /movie.mkv "));
+                assert!(!String::from_utf8_lossy(&request).to_ascii_lowercase().contains("\r\nrange:"));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+                // Split the signature across separate body callbacks.
+                for block in bytes[..3].chunks(1).chain(bytes[3..].chunks(6000)) {
+                    write!(stream, "{:x}\r\n", block.len()).unwrap();
+                    stream.write_all(block).unwrap();
+                    stream.write_all(b"\r\n").unwrap();
+                    stream.flush().unwrap();
+                }
+                stream.write_all(b"0\r\n\r\n").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err(), "archive dispatch reopened origin");
+            });
+            assert!(remote_hint(&url) == RemoteKind::Media);
+            let cancel = AtomicBool::new(false);
+            let SniffedRemote::Archive(archive) = sniff_remote(url, &cancel, 2 * 1024 * 1024).unwrap() else {
+                panic!("actual archive signature was ignored");
+            };
+            let cache = archive.stream.endpoint.cache.clone();
+            let root = tmp_path(label);
+            let mut names = vec![];
+            archive.extract_streaming(&root, &cancel, |name, path| {
+                names.push((name.to_owned(), std::fs::read(path).unwrap()));
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                let stats = loop {
+                    if let Some((stats,_)) = cache.stats_with_probe(None) { break stats; }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                };
+                assert!(stats.source_allocated_bytes <= 2 * DISPATCH_PREFIX_WINDOW,
+                    "sequential archive retained unnecessary pages: {stats:?}");
+                Ok(())
+            }).unwrap();
+            assert_eq!(names, vec![("first.mkv".to_owned(), large.clone()), ("second.mp4".to_owned(), b"two".to_vec())]);
+            peer.join().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn admitted_nonarchive_keeps_exact_prefix_from_same_get() {
+        use std::{net::TcpListener, time::Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/opaque", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /opaque "));
+            assert!(!String::from_utf8_lossy(&request).to_ascii_lowercase().contains("\r\nrange:"));
+            let body = b"original media byte stream";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=wrong.zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            for byte in body {
+                stream.write_all(&[*byte]).unwrap();
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "media dispatch reopened origin");
+        });
+        let SniffedRemote::Media(media) = sniff_remote(url, &AtomicBool::new(false), 1024).unwrap() else {
+            panic!("wrong archive headers overruled media bytes");
+        };
+        let response = local_request(&media.url, "");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.ends_with("original media byte stream"), "{response}");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn admitted_archive_enforces_wire_limit_before_continuing_body() {
+        use std::{net::TcpListener, time::Duration};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/oversized",listener.local_addr().unwrap());
+        let peer=std::thread::spawn(move||{
+            let (mut stream,_)=listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n"){let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);}
+            assert!(request.starts_with(b"GET "));
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",ZIP_WIRE_OVERHEAD+2048).unwrap();
+            stream.write_all(b"PK\x03\x04\0\0\0\0").unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(),0,"oversized remote archive must stop the actual GET");
+        });
+        assert!(matches!(sniff_remote(url,&AtomicBool::new(false),1024),Err(error) if error.contains("wire budget")));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn admitted_prefix_cancel_interrupts_one_shot_origin() {
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/stall",listener.local_addr().unwrap());
+        let cancel=Arc::new(AtomicBool::new(false));
+        let other=cancel.clone();
+        let peer=std::thread::spawn(move||{
+            let (mut stream,_)=listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n"){let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);}
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+            other.store(true,Ordering::Release);
+            assert_eq!(stream.read(&mut [0]).unwrap(),0,"cancelled actual GET must close");
+        });
+        let start=Instant::now();
+        assert!(matches!(sniff_remote(url,&cancel,1024),Err(error) if error.contains("cancelled")));
+        assert!(start.elapsed()<Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn admitted_archive_truncated_origin_never_reports_success() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/truncated", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            let bytes = stored_zip(&[("first.mkv", b"one")]);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()+10).unwrap();
+            stream.write_all(&bytes).unwrap();
+        });
+        let cancel = AtomicBool::new(false);
+        let SniffedRemote::Archive(archive) = sniff_remote(url, &cancel, 1024).unwrap() else { panic!("archive expected"); };
+        let root = tmp_path("sniff-truncated");
+        assert!(archive.extract_streaming(&root, &cancel, |_,_| Ok(())).is_err());
+        peer.join().unwrap();
+        let _=std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2087,29 +2242,40 @@ fn remote_archive_signature(url: &str) -> Option<bool> {
     }
 }
 
-/// Known media and manifest filenames preserve the existing one-request
-/// path. Opaque range-capable endpoints and explicit archive URLs are
-/// sniffed; non-range archive hints are checked by the streaming reader on
-/// the actual GET, without consuming a separate live response.
-pub(crate) fn remote_kind(url: &str) -> RemoteKind {
+fn remote_suffix_kind(url: &str) -> Option<RemoteKind> {
     if is_adaptive_manifest(url) {
-        return RemoteKind::Adaptive;
+        return Some(RemoteKind::Adaptive);
     }
     let route = url.split(['?', '#']).next().unwrap_or(url);
     if archive_filename(route) {
-        return match remote_archive_signature(url) {
-            Some(false) => RemoteKind::Media,
-            _ => RemoteKind::Zip,
-        };
+        return Some(RemoteKind::Zip);
     }
     if let Some((_, ext)) = route.rsplit_once('.') {
         match ext.to_ascii_lowercase().as_str() {
             "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts" | "mpg" | "mpeg" | "mp3"
             | "m4a" | "aac" | "flac" | "ogg" | "oga" | "ogv" | "opus" | "wav" | "wmv" | "vob" => {
-                return RemoteKind::Media
+                return Some(RemoteKind::Media)
             }
             _ => {}
         }
+    }
+    None
+}
+
+/// Active source admission only needs to distinguish adaptive manifests:
+/// their relative segments must still resolve against the true origin.
+/// Do not issue a second body probe before the actual GET.
+pub(crate) fn remote_hint(url: &str) -> RemoteKind {
+    remote_suffix_kind(url).unwrap_or_else(|| remote_headers(url).1)
+}
+
+/// Keep the prior deferred/queued route resolution. Ordinary queued URLs
+/// must not start live bodies until selected by playback.
+pub(crate) fn remote_kind(url: &str) -> RemoteKind {
+    if let Some(kind) = remote_suffix_kind(url) {
+        return if kind == RemoteKind::Zip && remote_archive_signature(url) == Some(false) {
+            RemoteKind::Media
+        } else { kind };
     }
     let (ranges, hint) = remote_headers(url);
     if ranges && hint != RemoteKind::Adaptive {
@@ -2569,6 +2735,188 @@ fn extract_remote_inner(
         transfer?;
         Ok(entries)
     })
+}
+
+/// Classify only an admitted source. In particular, do not pre-open every
+/// ordinary queued URL: a paused one-shot origin may expire before playback.
+pub(crate) enum SniffedRemote {
+    Media(Progressive),
+    Archive(CachedArchive),
+}
+
+/// Start exactly the GET which the chosen decoder/extractor will consume.
+/// Every accepted prefix byte remains in the existing bounded byte cache.
+/// The original representation is never probed with a separate body GET.
+pub(crate) fn sniff_remote(
+    source: String,
+    cancelled: &AtomicBool,
+    max_extracted_bytes: u64,
+) -> Result<SniffedRemote, String> {
+    use std::time::Duration;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Remote source cancelled".into());
+    }
+    let stream = progressive_with_admission(source, Admission::Peek)?;
+    let endpoint = &stream.endpoint;
+    let mut state = endpoint.state.0.lock().unwrap();
+    // Permit the tiny prefix to use the existing bounded emergency reserve
+    // if another currently playing source has pinned the normal byte pool.
+    endpoint.cache.sequential_waiting(0, 0);
+    endpoint.admit(&mut state, false);
+    while state.frontier < ARCHIVE_PROBE_BYTES as u64 && !state.done {
+        if cancelled.load(Ordering::Acquire) || endpoint.stop.load(Ordering::Acquire) {
+            return Err("Remote source cancelled".into());
+        }
+        state = endpoint.state.1.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Remote source cancelled".into());
+    }
+    if state.failed && state.frontier < ARCHIVE_PROBE_BYTES as u64 {
+        return Err("Remote source failed before signature was available".into());
+    }
+    let mut prefix = [0; ARCHIVE_PROBE_BYTES];
+    let available = state.frontier.min(prefix.len() as u64) as usize;
+    if endpoint.cache.read(0, &mut prefix[..available]) != available {
+        return Err("Remote signature prefix unavailable".into());
+    }
+    if archive_signature(&prefix[..available]) {
+        let wire_limit = max_extracted_bytes.saturating_add(ZIP_WIRE_OVERHEAD);
+        if state.frontier > wire_limit || state.length.is_some_and(|total| total > wire_limit) {
+            return Err("Remote archive wire budget exceeded".into());
+        }
+        endpoint.cache.begin_archive(1);
+        state.admission = Admission::Archive { wire_limit };
+        endpoint.state.1.notify_all();
+        drop(state);
+        Ok(SniffedRemote::Archive(CachedArchive { stream, max_extracted_bytes }))
+    } else {
+        // Ordinary media is still capped at one prefix page while waiting
+        // for its first real decoder request; no second origin is created.
+        state.admission = Admission::PeekedMedia;
+        endpoint.state.1.notify_all();
+        drop(state);
+        Ok(SniffedRemote::Media(stream))
+    }
+}
+
+pub(crate) struct CachedArchive {
+    stream: Progressive,
+    max_extracted_bytes: u64,
+}
+
+struct CachedArchiveReader<'a> {
+    endpoint: &'a CacheEndpoint,
+    cancel: &'a AtomicBool,
+    pos: u64,
+    block: [u8; IO_BLOCK],
+}
+
+impl CachedArchiveReader<'_> {
+    fn read(&mut self) -> Result<usize, &'static str> {
+        use std::time::Duration;
+        let endpoint = self.endpoint;
+        let mut state = endpoint.state.0.lock().unwrap();
+        loop {
+            if self.cancel.load(Ordering::Acquire) || endpoint.stop.load(Ordering::Acquire) {
+                return Err("Remote archive cancelled");
+            }
+            let available = self.block.len().min(state.frontier.saturating_sub(self.pos) as usize);
+            if available != 0 {
+                let len = endpoint.cache.read(self.pos, &mut self.block[..available]);
+                if len == 0 {
+                    return Err("Unconsumed archive bytes unavailable");
+                }
+                self.pos += len as u64;
+                if !endpoint.cache.deliver_and_demand(1, self.pos, true) {
+                    return Err("Remote archive reader superseded");
+                }
+                state.demand = self.pos;
+                endpoint.state.1.notify_all();
+                return Ok(len);
+            }
+            if state.done {
+                return if state.failed {
+                    Err("Remote archive did not complete")
+                } else {
+                    Ok(0)
+                };
+            }
+            endpoint.cache.sequential_waiting(1, self.pos);
+            state = endpoint.state.1.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+        }
+    }
+}
+
+unsafe extern "C" fn cached_archive_input(
+    _: *mut c_void,
+    user: *mut c_void,
+    out: *mut *const c_void,
+) -> isize {
+    let reader = &mut *user.cast::<CachedArchiveReader<'_>>();
+    match reader.read() {
+        Ok(len) => {
+            *out = reader.block.as_ptr().cast();
+            len as isize
+        }
+        Err(_) => -1,
+    }
+}
+
+impl CachedArchive {
+    pub(crate) fn extract_streaming(
+        self,
+        dir: &Path,
+        cancelled: &AtomicBool,
+        mut on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        self.extract(dir, cancelled, &mut on_entry, None)
+    }
+
+    pub(crate) fn extract_with_preview(
+        self,
+        dir: &Path,
+        cancelled: &AtomicBool,
+        lease: Arc<dyn Send + Sync>,
+        mut on_entry: impl FnMut(&str, &Path) -> Result<(), String>,
+        mut notify: impl FnMut(ZipPreviewEvent<'_>) -> Result<(), String>,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        self.extract(dir, cancelled, &mut on_entry, Some(ZipPreview {
+            lease,
+            notify: &mut notify,
+            used: false,
+        }))
+    }
+
+    fn extract(
+        self,
+        dir: &Path,
+        cancelled: &AtomicBool,
+        on_entry: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
+        preview: Option<ZipPreview<'_>>,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut reader = CachedArchiveReader {
+            endpoint: &self.stream.endpoint,
+            cancel: cancelled,
+            pos: 0,
+            block: [0; IO_BLOCK],
+        };
+        let result = {
+            let archive = new_archive()?;
+            if unsafe {
+                archive_read_open(archive.0, (&mut reader as *mut CachedArchiveReader<'_>).cast(), None,
+                    Some(cached_archive_input), None)
+            } != 0 {
+                return Err("Cannot open classified ZIP/RAR archive".into());
+            }
+            extract_entries(&archive, dir, 0, cancelled, &mut ZipBudget::new(self.max_extracted_bytes),
+                &mut [0; IO_BLOCK], on_entry, preview)?
+        };
+        // Libarchive can reach the central directory before the origin EOF.
+        // Preserve the original stream-completion requirement and wire limit.
+        while reader.read().map_err(str::to_owned)? != 0 {}
+        Ok(result)
+    }
 }
 
 /// Process-bounded compressed byte cache. No media bytes are written to disk.
@@ -3286,8 +3634,23 @@ const DIRECT_GAP: u64 = 256 * 1024;
 
 #[derive(Default,Clone,Copy,PartialEq,Eq)]
 enum RangeHealth {#[default] Idle,Active,Retrying,Ready,Failed}
+// The first actual response stays in the same progressive endpoint. Until
+// its signature is classified only one page of unread bytes may accumulate.
+// Archive extraction thereafter uses a sequential reader, not HTTP loopback.
+const DISPATCH_PREFIX_WINDOW: u64 = 64 * 1024;
+const ARCHIVE_STREAM_AHEAD: u64 = 2 * IO_BLOCK as u64;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Admission {
+    #[default]
+    Playback,
+    Peek,
+    PeekedMedia,
+    Archive { wire_limit: u64 },
+}
+
 #[derive(Default)]
 struct Transfer {
+    admission: Admission,
     frontier: u64,
     length: Option<u64>,
     done: bool,
@@ -3323,10 +3686,14 @@ pub fn progressive(source: String, _legacy_spool_path: PathBuf) -> Result<Progre
 }
 
 pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
+    progressive_with_admission(source, Admission::Playback)
+}
+
+fn progressive_with_admission(source: String, admission: Admission) -> Result<Progressive, String> {
     use std::{sync::Condvar, time::Duration};
     let hub = cache_hub()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let state = Arc::new((Mutex::new(Transfer::default()), Condvar::new()));
+    let state = Arc::new((Mutex::new(Transfer { admission, ..Transfer::default() }), Condvar::new()));
     let seek_entity = Arc::new(OnceLock::<SeekEntity>::new());
     let cache = Arc::new(ByteCache::new());
     struct Writer {
@@ -3375,7 +3742,16 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
         }
         // Only a real sequential reader grants read-ahead, even when the
         // origin has no declared length. A validated direct range is independent.
-        while end > w.cache.sequential_limit(s.demand, w.read_ahead) {
+        loop {
+            let grant = match s.admission {
+                Admission::Peek | Admission::PeekedMedia => DISPATCH_PREFIX_WINDOW,
+                Admission::Archive { wire_limit } => {
+                    if end > wire_limit { return 0; }
+                    s.demand.saturating_add(ARCHIVE_STREAM_AHEAD)
+                }
+                Admission::Playback => w.cache.sequential_limit(s.demand, w.read_ahead),
+            };
+            if end <= grant { break; }
             if w.stop.load(Ordering::Acquire) {
                 s.writer_waiting=false;return 0;
             }
@@ -3475,7 +3851,9 @@ pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
                     state.identity_refused = true;
                     return 0;
                 }
-                w.cache.range_recovered();
+                if state.admission == Admission::Playback {
+                    w.cache.range_recovered();
+                }
             } else {
                 if w.status != 200 || w.started || w.content_range.is_some() {
                     return 0;
@@ -3692,6 +4070,18 @@ struct CacheEndpoint {
     begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl CacheEndpoint {
+    fn admit(&self, s: &mut Transfer, head: bool) {
+        if s.admitted { return; }
+        s.admitted = true;
+        s.header_prefetch = head;
+        if let Some(begin) = self.begin.lock().unwrap().take() {
+            if std::thread::Builder::new().name("myvid-origin".into()).spawn(begin).is_err() {
+                s.done = true;
+                s.failed = true;
+            }
+        }
+    }
+
     fn unavailable_unverified_cut(&self, pos:u64, frontier:u64, identity_refused:bool)->bool {
         self.file.is_none()
             && (self.seek_entity.get().is_none() || self.range_unsupported.load(Ordering::Acquire) || identity_refused)
@@ -3905,7 +4295,6 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         relay_slot,
         cache,
         file,
-        begin,
         ..
     } = endpoint.as_ref();
     if stop.load(Ordering::Acquire) {
@@ -3919,20 +4308,22 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     let range = raw_range.map(parse_range).transpose();
     drop(request_bytes);
     let mut s = state.0.lock().unwrap();
-    if !s.admitted {
-        s.admitted = true;
-        s.header_prefetch=head;
-        if let Some(begin) = begin.lock().unwrap().take() {
-            if std::thread::Builder::new()
-                .name("myvid-origin".into())
-                .spawn(begin)
-                .is_err()
-            {
-                s.done = true;
-                s.failed = true;
-            }
+    match s.admission {
+        Admission::Peek | Admission::Archive { .. } => {
+            // These sources have no public decoder consumer until the
+            // classifier decides. An archive must have only one reader.
+            drop(s);
+            let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
         }
+        Admission::PeekedMedia => {
+            s.admission = Admission::Playback;
+            s.header_prefetch = head;
+            state.1.notify_all();
+        }
+        Admission::Playback => {}
     }
+    endpoint.admit(&mut s, head);
     while s.length.is_none() && s.frontier == 0 && !s.done && !stop.load(Ordering::Acquire) {
         s = state
             .1

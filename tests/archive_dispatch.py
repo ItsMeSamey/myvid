@@ -55,7 +55,10 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as temp:
     rar_path.write_bytes(stored_rar([(b"first.mkv", data), (b"second.mkv", data)]))
     run(zip_path)
     run(rar_path)
-    archives = {"/zip": zip_path.read_bytes(), "/rar": rar_path.read_bytes()}
+    archives = {
+        "/zip": zip_path.read_bytes(), "/rar": rar_path.read_bytes(),
+        "/opaque": rar_path.read_bytes(), "/movie.mkv": zip_path.read_bytes(),
+    }
     requests = []
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_): pass
@@ -63,9 +66,13 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as temp:
             payload = archives[self.path]
             requests.append(("HEAD", self.path, None))
             self.send_response(200)
-            self.send_header("Content-Disposition", "attachment; filename=collection.zip")
-            self.send_header("Content-Type", "application/x-rar-compressed")
-            self.send_header("Accept-Ranges", "bytes")
+            if self.path == "/opaque":
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Accept-Ranges", "none")
+            else:
+                self.send_header("Content-Disposition", "attachment; filename=collection.zip")
+                self.send_header("Content-Type", "application/x-rar-compressed")
+                self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
         def do_GET(self):
@@ -89,8 +96,9 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as temp:
     try:
         for name in archives:
             run(f"http://127.0.0.1:{server.server_port}{name}")
-            assert [r for r in requests if r[1] == name] == [
-                ("HEAD", name, None), ("GET", name, "bytes=0-7"), ("GET", name, None)]
+            expected = [] if name.endswith(".mkv") else [("HEAD", name, None)]
+            expected += [("GET", name, None)]
+            assert [r for r in requests if r[1] == name] == expected
     finally:
         server.shutdown()
         server.server_close()
