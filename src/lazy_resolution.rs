@@ -1,0 +1,123 @@
+//! A selected unresolved source has its own bounded notice producer.
+//! It must never wait in the original adapter's archive/preview work queue.
+use super::{adapter_notices, bookmarks, transport, ArchiveEntries, TempLease};
+use crate::playback::ResolutionRequest;
+use serde_json::Value;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc, Mutex,
+    },
+};
+
+const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+pub(crate) struct ResolutionWorker {
+    pub(crate) request: ResolutionRequest,
+    pub(crate) notices: Receiver<String>,
+    cancel: Arc<AtomicBool>,
+    // The actor takes the actual admitted stream only after validating the
+    // request generation. Dropping a stale worker closes its one-shot GET.
+    stream: Arc<Mutex<Option<transport::Progressive>>>,
+    lease: Arc<TempLease>,
+}
+
+impl ResolutionWorker {
+    pub(crate) fn start(request: ResolutionRequest, lease: Arc<TempLease>) -> Result<Self, String> {
+        let (tx, notices) = mpsc::sync_channel(adapter_notices::BATCH);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream = Arc::new(Mutex::new(None));
+        let active = stream.clone();
+        let stopped = cancel.clone();
+        let directory = lease.clone();
+        let origin = request.source.clone();
+        std::thread::Builder::new().name("myvid-resolve-selected".into()).spawn(move || {
+            let send = |notice: Value| adapter_notices::send(&tx, &stopped, notice.to_string());
+            let direct = |path: &str, direct: bool| {
+                send(serde_json::json!({"url":path,"name":&*origin,"origin":&*origin,"direct":direct}))
+            };
+            let mut entries = ArchiveEntries {
+                origin: origin.to_string(),
+                root_key: bookmarks::source_key(&origin),
+                ..Default::default()
+            };
+            let result = (|| -> Result<(), String> {
+                if stopped.load(Ordering::Acquire) {
+                    return Err("Selected source was cancelled".into());
+                }
+                let remote = origin.starts_with("http://") || origin.starts_with("https://");
+                if remote {
+                    if transport::remote_hint(&origin) == transport::RemoteKind::Adaptive {
+                        return direct(&origin, true);
+                    }
+                    match transport::sniff_remote(origin.to_string(), &stopped, ARCHIVE_BYTES)? {
+                        transport::SniffedRemote::Media(stream) => {
+                            let path = stream.url.clone();
+                            {
+                                let mut slot = active.lock().unwrap();
+                                if stopped.load(Ordering::Acquire) {
+                                    return Err("Selected source was cancelled".into());
+                                }
+                                *slot = Some(stream);
+                            }
+                            direct(&path, false)
+                        }
+                        transport::SniffedRemote::Archive(archive) => {
+                            // CRC-verified members are emitted as soon as
+                            // each entry completes; the whole archive is not
+                            // downloaded or accumulated before publication.
+                            archive.extract_streaming(&directory.0, &stopped, |name, path| {
+                                entries.publish(name, path, &tx, &stopped)
+                            })?;
+                            if entries.media_ordinal == 0 {
+                                return Err("Archive contains no playable media".into());
+                            }
+                            Ok(())
+                        }
+                    }
+                } else if transport::local_archive(Path::new(&*origin)) {
+                    transport::extract_local_streaming(Path::new(&*origin), &directory.0, 0,
+                        &stopped, ARCHIVE_BYTES, |name, path| {
+                            entries.publish(name, path, &tx, &stopped)
+                        })?;
+                    if entries.media_ordinal == 0 {
+                        return Err("Archive contains no playable media".into());
+                    }
+                    Ok(())
+                } else {
+                    direct(&origin, false)
+                }
+            })();
+            if !stopped.load(Ordering::Acquire) {
+                // A partial failure still has a terminal notice after all
+                // already verified members. The actor owns their lifetime.
+                let error = result.err();
+                let _ = send(serde_json::json!({"resolution-complete":true,"error":error}));
+            }
+        }).map_err(|error| error.to_string())?;
+        Ok(Self { request, notices, cancel, stream, lease })
+    }
+
+    pub(crate) fn take_stream(&self) -> Option<transport::Progressive> {
+        self.stream.lock().unwrap().take()
+    }
+
+    pub(crate) fn lease(&self) -> Arc<TempLease> {
+        self.lease.clone()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ResolutionWorker {
+    fn drop(&mut self) {
+        // The cancellation-aware bounded sender cannot strand a worker
+        // when its receiver or selection is retired. Untransferred streams
+        // are dropped when the final worker/actor slot owner exits.
+        self.cancel();
+    }
+}

@@ -6,6 +6,7 @@ mod ui_presentation;
 mod ui_model;
 mod ui_controls;
 mod adapter_notices;
+mod lazy_resolution;
 mod cache_view;
 mod cache_time;
 mod bookmarks;
