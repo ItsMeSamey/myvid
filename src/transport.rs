@@ -916,6 +916,38 @@ Connection: close
     }
 
     #[test]
+    fn warm_reader_retires_old_range_health_without_reviving_stale_relay() {
+        use std::time::Duration;
+        let (source, server) = loopback(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789",
+        );
+        let cache = progressive_ram(source).unwrap();
+        let endpoint = &cache.endpoint;
+        assert!(local_request(&cache.url, "").ends_with("0123456789"));
+        server.join().unwrap();
+        {
+            let s = endpoint.state.0.lock().unwrap();
+            let (mut s, _) = endpoint.state.1.wait_timeout_while(s, Duration::from_secs(3), |s| !s.done).unwrap();
+            assert!(s.done && !s.failed);
+            s.range_health = RangeHealth::Failed;
+        }
+        let old = endpoint.seek_generation.load(Ordering::Acquire);
+        assert_eq!(cache.transfer_health(), Some("restart-required"));
+        assert!(local_request(&cache.url, "Range: bytes=11-12\r\n").starts_with("HTTP/1.1 416"));
+        assert_eq!(endpoint.seek_generation.load(Ordering::Acquire), old);
+        assert_eq!(cache.transfer_health(), Some("restart-required"));
+
+        // A wholly cached seek must not require a second origin request.
+        assert!(local_request(&cache.url, "Range: bytes=0-3\r\n").ends_with("0123"));
+        assert_ne!(endpoint.seek_generation.load(Ordering::Acquire), old);
+        assert_eq!(cache.transfer_health(), Some("complete"));
+        update_range_health(&endpoint.state,
+            || endpoint.seek_generation.load(Ordering::Acquire) == old,
+            |s| s.range_health = RangeHealth::Failed);
+        assert_eq!(cache.transfer_health(), Some("complete"));
+    }
+
+    #[test]
     fn progressive_exact_suffix_and_malformed_range() {
         let (source, server) = loopback(
             b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
@@ -2584,7 +2616,10 @@ fn relay_random_range(
             let first=relay.pipe.0.lock().unwrap().admission==Admission::Pending;
             if first&&!relay.cache.range_verified(relay.generation,relay.client_start){return 0;}
             relay.committed=true;
-            if relay.current(){let mut s=relay.transfer.0.lock().unwrap();s.range_health=RangeHealth::Active;if s.writer_waiting{relay.transfer.1.notify_all();}}
+            update_range_health(relay.transfer, || relay.current(), |s| {
+                s.range_health=RangeHealth::Active;
+                if s.writer_waiting { relay.transfer.1.notify_all(); }
+            });
             relay.pipe.0.lock().unwrap().admission=Admission::Accepted;
             relay.pipe.1.notify_all();
         } else if !relay.committed {
@@ -2771,7 +2806,7 @@ fn relay_random_range(
             .name("myvid-range-origin".into())
             .spawn_scoped(scope, || {
                 let mut admission=Admission::Pending;
-                if current(){transfer.0.lock().unwrap().range_health=RangeHealth::Active;}
+                update_range_health(transfer, current, |s| s.range_health=RangeHealth::Active);
                 for attempt in 0..3 {
                     if !current()||cancelled.load(Ordering::Acquire){break;}
                     let next=pipe.0.lock().unwrap().frontier;
@@ -2779,16 +2814,16 @@ fn relay_random_range(
                     let (outcome,retry)=run(next);admission=outcome;
                     if outcome==Admission::Refused&&current(){known_unsupported.store(true,Ordering::Release);}
                     if !retry||attempt==2{break;}
-                    if current(){transfer.0.lock().unwrap().range_health=RangeHealth::Retrying;}
+                    update_range_health(transfer, current, |s| s.range_health=RangeHealth::Retrying);
                     let until=std::time::Instant::now()+Duration::from_millis(150u64<<attempt);
                     while current()&&!cancelled.load(Ordering::Acquire)&&std::time::Instant::now()<until{
                         let p=pipe.0.lock().unwrap();drop(pipe.1.wait_timeout(p,Duration::from_millis(25)).unwrap());
                     }
                 }
                 let mut p=pipe.0.lock().unwrap();
-                if current()&&!cancelled.load(Ordering::Acquire){
-                    transfer.0.lock().unwrap().range_health=if p.frontier>origin_end {RangeHealth::Ready}else if admission==Admission::Refused {RangeHealth::Idle}else{RangeHealth::Failed};
-                }
+                update_range_health(transfer, || current()&&!cancelled.load(Ordering::Acquire), |s| {
+                    s.range_health=if p.frontier>origin_end {RangeHealth::Ready}else if admission==Admission::Refused {RangeHealth::Idle}else{RangeHealth::Failed};
+                });
                 // A previously admitted client can never be switched back to
                 // an unrelated full response after sending bytes.
                 if p.admission!=Admission::Accepted{p.admission=admission;}
@@ -2892,9 +2927,9 @@ fn relay_random_range(
         pipe.1.notify_all();
         result
     });
-    if current()&&cancelled.load(Ordering::Acquire){
-        let mut s=transfer.0.lock().unwrap();if matches!(s.range_health,RangeHealth::Active|RangeHealth::Retrying){s.range_health=RangeHealth::Idle;}
-    }
+    update_range_health(transfer, || current()&&cancelled.load(Ordering::Acquire), |s| {
+        if matches!(s.range_health,RangeHealth::Active|RangeHealth::Retrying){s.range_health=RangeHealth::Idle;}
+    });
     cache.range_finished(generation);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     result
@@ -2922,6 +2957,20 @@ struct Transfer {
     backpressure_wakes:u64,
 }
 type CacheState = (std::sync::Mutex<Transfer>, std::sync::Condvar);
+
+// Reader generation changes and asynchronous range-health publications
+// share the transfer mutex. Checking ownership before acquiring that
+// mutex lets a superseded origin overwrite a newer reader's health.
+fn update_range_health(
+    state: &CacheState,
+    current: impl FnOnce() -> bool,
+    change: impl FnOnce(&mut Transfer),
+) {
+    let mut s = state.0.lock().unwrap();
+    if current() {
+        change(&mut s);
+    }
+}
 
 pub fn progressive(source: String, _legacy_spool_path: PathBuf) -> Result<Progressive, String> {
     progressive_ram(source)
@@ -3621,26 +3670,28 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     response.push_str("\r\n");
     let generation = if head {
         seek_generation.load(Ordering::Acquire)
-    } else if unavailable {
-        // Exactly one first reader may use the header-prefetch exception.
-        // A concurrent GET that already acquired the generation wins.
-        if seek_generation.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){
-            endpoint.cold_refused.store(true,Ordering::Release);
-            let _=stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            return;
-        }
-        1
     } else {
-        seek_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1)
-    };
-    if !head {
+        let mut s = state.0.lock().unwrap();
+        let generation = if unavailable {
+            // Exactly one first reader may use the header-prefetch exception.
+            if seek_generation.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){
+                drop(s);
+                endpoint.cold_refused.store(true,Ordering::Release);
+                let _=stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            1
+        } else {
+            seek_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+        };
+        // Range health describes this reader, not a stale failed or
+        // cancelled relay. The original sequential failure and identity
+        // refusal remain separately sticky until genuinely recovered.
+        s.range_health = RangeHealth::Idle;
         if file.is_none(){cache.begin_read(generation,start);}
-        // Both original prefetch and old waiting clients must observe a
-        // new reader even if its demanded offset did not increase.
-        let _state=state.0.lock().unwrap();state.1.notify_all();
-    }
+        state.1.notify_all();
+        generation
+    };
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
     let relay = |pos, end, stream: &mut std::net::TcpStream, header: &str| {
