@@ -1359,6 +1359,7 @@ pub struct Playback {
     resolution_generation: u64,
     resolving: Option<ResolutionRequest>,
     open_groups: std::collections::HashSet<(QueueRowId, u64)>,
+    archive_wait: Option<bool>, // Some(user explicitly paused at the group fence)
     empty_tracks: List<Value>,
     index: usize,
     bookmarks: crate::bookmarks::Bookmarks,
@@ -1467,6 +1468,7 @@ impl Playback {
             resolution_generation: 0,
             resolving: None,
             open_groups: Default::default(),
+            archive_wait: None,
             empty_tracks: List::default(),
             index: 0,
             bookmarks: crate::bookmarks::Bookmarks::new(),
@@ -1538,6 +1540,7 @@ impl Playback {
     }
     pub fn stop(&mut self) {
         self.resolving = None;
+        self.archive_wait = None;
         self.active_seek = None;
         self.restart_scan=None;self.restart_failed=false;
         self.resume_ticket=None;self.resume_scan=false;
@@ -1577,6 +1580,7 @@ impl Playback {
         if epoch != self.epoch {
             self.resolving = None;
             self.open_groups.clear();
+            self.archive_wait = None;
         }
         self.epoch = epoch;
     }
@@ -1637,7 +1641,7 @@ impl Playback {
         });
         if self.list.len() == 1 {
             self.load_index(0);
-        } else if append && self.ended && self.index + 1 == self.list.len() - 1 && !self.awaiting_group_members() {
+        } else if append && self.ended && self.index + 1 == self.list.len() - 1 && !self.awaiting_group_members() && self.archive_wait.is_none() {
             // The previous last item may have ended before a newly queued
             // network source finished probing. Continue once it is available.
             self.load_index(self.index + 1);
@@ -1746,7 +1750,7 @@ impl Playback {
         let Some(at) = self.insert_resolution_members(request, rows) else { return false; };
         if self.ended && self.index + 1 == at &&
             self.list[self.index].group == Some(Self::group_key(request)) {
-            self.load_index_fresh(at, true);
+            self.advance_archive_wait_if_ready();
         }
         true
     }
@@ -1757,14 +1761,25 @@ impl Playback {
             && self.list.get(self.index + 1).is_none_or(|entry| entry.group != Some(group))
     }
 
+    fn advance_archive_wait_if_ready(&mut self) {
+        let Some(held) = self.archive_wait else { return; };
+        if self.awaiting_group_members() { return; }
+        if self.index + 1 >= self.list.len() {
+            // The final member really ended and there is no later row.
+            self.archive_wait = None;
+            self.status.clear();
+        } else if !held {
+            self.load_index_fresh(self.index + 1, true);
+        }
+    }
+
     pub(crate) fn finish_resolution_group(&mut self, request: &ResolutionRequest) -> bool {
         let group = Self::group_key(request);
         if !self.source_current() || self.epoch != request.epoch || !self.open_groups.remove(&group) {
             return false;
         }
-        if self.ended && self.list.get(self.index).is_some_and(|entry| entry.group == Some(group))
-            && self.index + 1 < self.list.len() {
-            self.load_index_fresh(self.index + 1, true);
+        if self.ended && self.list.get(self.index).is_some_and(|entry| entry.group == Some(group)) {
+            self.advance_archive_wait_if_ready();
         }
         true
     }
@@ -2283,6 +2298,7 @@ impl Playback {
         file.deferred_video.clear();
         file.deferred_video_bytes=0;
         file.eof = false;
+        self.archive_wait = None;
         self.ended = false;
         self.anchor = (Instant::now(), at);
         let rate = self.num("speed", 1.0);
@@ -2609,6 +2625,13 @@ impl Playback {
             "set" => match b {
                 "pause" => {
                     let pause = c == "yes";
+                    if let Some(held) = self.archive_wait.as_mut() {
+                        // Play during an unfinished archive means resume
+                        // waiting/advance, not replay the drained member.
+                        *held = pause;
+                        if !pause { self.advance_archive_wait_if_ready(); }
+                        return Ok(());
+                    }
                     if (self.restart_scan.is_some()||self.resume_scan)&&!pause{return Ok(());}
                     if !pause&&self.resume_ticket.is_some()&&self.active_seek.is_none(){self.resume_ticket=None;}
                     if pause != self.paused || (!pause && self.pause_read_cut.is_some()) {
@@ -3508,12 +3531,17 @@ impl Playback {
                 let eof_position=if file.duration>0.0{file.duration}else{position};
                 // The file borrow ends before touching the bookmark store.
                 self.list[self.index].resume_at=0.0;self.bookmarks.record(self.list[self.index].bookmark,0.0);self.bookmarks.flush();
-                if self.index + 1 < self.list.len() && !self.awaiting_group_members() {
+                let waiting = self.awaiting_group_members();
+                if self.index + 1 < self.list.len() && !waiting {
                     self.load_index_fresh(self.index + 1,true);
                 } else {
                     self.anchor = (Instant::now(), eof_position);
                     self.ended = true;
                     self.paused = true;
+                    if waiting {
+                        self.archive_wait = Some(false);
+                        self.status = "Waiting for the next archive member...".into();
+                    }
                 }
             }
         }
@@ -3804,7 +3832,7 @@ impl Playback {
             p.put("invalidated-video-frames", frames.invalidated);
         }
         p.put("gpu-decoded-video-frames", self.gpu_frames);
-        p.put("playback-eof", if self.ended && !self.awaiting_group_members() { "yes" } else { "no" });
+        p.put("playback-eof", if self.ended && self.archive_wait.is_none() && !self.awaiting_group_members() { "yes" } else { "no" });
         p.put("decoded-audio-frames", self.decoded_audio_frames);
         p.put("path", self.subtitle_path());
         if self.file.is_some()
@@ -3973,6 +4001,55 @@ mod lazy_queue_tests {
         assert_eq!(p.list.len(), 4);
         let retained = p.current_resolution().unwrap().clone();
         assert_eq!(retained, next);
+    }
+
+    #[test]
+    fn waiting_group_play_does_not_replay_and_explicit_pause_holds_late_member() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/archive", false);
+        let request = p.current_resolution().unwrap().clone();
+        assert_eq!(p.splice_resolution(&request, vec![item("first.mkv", 1)]), Some(0));
+        p.open_groups.insert(Playback::group_key(&request));
+        p.ended = true;
+        p.paused = true;
+        p.archive_wait = Some(false);
+        // There is deliberately no decoder. Play must not seek to zero.
+        p.command("set", "pause", "no").unwrap();
+        assert_eq!(p.archive_wait, Some(false));
+        assert!(p.ended && p.paused);
+        p.command("set", "pause", "yes").unwrap();
+        assert_eq!(p.archive_wait, Some(true));
+        assert!(p.append_resolution_members(&request, vec![item("second.mkv", 2)]));
+        assert_eq!(p.index, 0);
+        assert!(p.ended && p.paused);
+        assert_eq!(p.archive_wait, Some(true));
+        assert!(p.finish_resolution_group(&request));
+        assert_eq!(p.index, 0);
+        assert_eq!(p.archive_wait, Some(true));
+        let mut props = std::collections::HashMap::new();
+        p.write_properties(&mut props);
+        assert_eq!(props.get("playback-eof").map(String::as_str), Some("no"));
+        p.stop();
+        assert!(p.archive_wait.is_none());
+    }
+
+    #[test]
+    fn terminal_partial_archive_without_more_rows_releases_eof_fence() {
+        let mut p = controller();
+        p.add_deferred("http://127.0.0.1:9/archive", false);
+        let request = p.current_resolution().unwrap().clone();
+        assert_eq!(p.splice_resolution(&request, vec![item("first.mkv", 1)]), Some(0));
+        p.open_groups.insert(Playback::group_key(&request));
+        p.ended = true;
+        p.paused = true;
+        p.archive_wait = Some(true);
+        assert!(p.finish_resolution_group(&request));
+        assert!(p.archive_wait.is_none());
+        assert_eq!(p.list.len(), 1);
+        assert_eq!(p.list[0].bookmark, Some([1; 32]));
+        let mut props = std::collections::HashMap::new();
+        p.write_properties(&mut props);
+        assert_eq!(props.get("playback-eof").map(String::as_str), Some("yes"));
     }
 
     #[test]

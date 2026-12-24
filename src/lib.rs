@@ -919,6 +919,7 @@ fn poll_lazy_resolution(p: &mut Player) {
     p.lazy_jobs.retain(|job| job.materialized || current.as_ref() == Some(&job.worker.request));
     if let Some(request) = current {
         if !p.lazy_jobs.iter().any(|job| job.worker.request == request) {
+            p.status.clear();
             // A selected job owns its own directory; retiring the normal
             // adapter cannot unlink a file the cancelled worker is still
             // closing. Published rows hold that individual lease.
@@ -980,6 +981,7 @@ fn poll_lazy_resolution(p: &mut Player) {
                     break;
                 }
                 if !p.lazy_jobs[index].materialized {
+                    p.status.clear();
                     p.lazy_jobs[index].materialized = true;
                     p.lazy_leases.push(p.lazy_jobs[index].worker.lease());
                     if let Some(stream) = p.lazy_jobs[index].worker.take_stream() {
@@ -989,7 +991,6 @@ fn poll_lazy_resolution(p: &mut Player) {
                 p.names.insert(path.into(), name.into());
                 p.row_roots.insert(path.into(), root);
                 p.pending.push(path.into());
-                p.status.clear();
             } else if let (Some(media), Some(sub)) = (v["media"].as_str(), v["sub"].as_str()) {
                 p.subtitles.entry(media.into()).or_default().push(sub.into());
                 subtitles_changed = true;
