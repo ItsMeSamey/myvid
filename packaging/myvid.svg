@@ -1,6 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <title>MyVid</title>
   <rect width="64" height="64" rx="14" fill="#0E0E0E"/>
-  <path fill="#E6E0E9" fill-rule="evenodd" d="M17 15H47Q54 15 54 22V42Q54 49 47 49H17Q10 49 10 42V22Q10 15 17 15Z M18 21H46Q48 21 48 23V41Q48 43 46 43H18Q16 43 16 41V23Q16 21 18 21Z"/>
-  <path fill="#D0BCFF" d="M27 24L40 32L27 40Z"/>
+  <path fill="#FFFFFF" d="M24 14Q22 13 22 16V42Q22 45 25 43L47 31Q50 29 47 27L25 14Z"/>
+  <path fill="none" stroke="#E6E0E9" stroke-width="5" stroke-linecap="round" d="M15 51H49"/>
+  <circle cx="26" cy="51" r="4.5" fill="#FFFFFF"/>
 </svg>
