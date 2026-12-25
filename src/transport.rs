@@ -1578,6 +1578,64 @@ mod tests {
     }
 
     #[test]
+    fn progressive_zero_body_resume_requires_exact_entity_and_bounded_progress(){
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        // Exercise the primary producer directly; no independent downstream
+        // far-range relay may rescue it and hide a terminal first GET.
+        for case in 0..4 {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/zero",listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let origin=std::thread::spawn(move||{
+                let (mut initial,request)=reconnect_fixture_request(&listener);
+                assert!(!request.contains("\r\nrange:"));
+                let validator=if case==2{""}else{"ETag: \"fixed\"\r\n"};
+                write!(initial,"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n{validator}Connection: close\r\n\r\n").unwrap();
+                drop(initial); // header admitted, zero body bytes
+                let attempts=match case{2=>0,3=>2,_=>1};
+                for _ in 0..attempts {
+                    let (mut media,request)=reconnect_fixture_request(&listener);
+                    assert!(request.starts_with("get /zero "));
+                    assert!(request.contains("\r\nrange: bytes=0-\r\n"),"{request:?}");
+                    assert!(request.contains("\r\nif-range: \"fixed\"\r\n"),"{request:?}");
+                    let entity=if case==1{"changed"}else{"fixed"};
+                    let body=if case==3{""}else{"012345"};
+                    write!(media,"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 0-5/6\r\nETag: \"{entity}\"\r\nConnection: close\r\n\r\n{body}").unwrap();
+                }
+                // No blind retry for unvalidated data, no replay after a
+                // contradictory entity, and the initial zero-progress GET
+                // itself counts toward the three-attempt no-progress cap.
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until{
+                    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected extra origin GET case={case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let cache=progressive_ram(url).unwrap();
+            {
+                let mut s=cache.endpoint.state.0.lock().unwrap();
+                cache.endpoint.admit(&mut s,true);
+            }
+            origin.join().unwrap();
+            let s=cache.endpoint.state.0.lock().unwrap();
+            let(s,timeout)=cache.endpoint.state.1.wait_timeout_while(s,Duration::from_secs(2),|s|!s.done).unwrap();
+            assert!(!timeout.timed_out()&&s.done&&!s.retrying,"case={case}");
+            let mut bytes=[0;6];
+            if case==0{
+                assert!(!s.failed&&!s.identity_refused);
+                assert_eq!(s.frontier,6);
+                assert_eq!(cache.endpoint.cache.read(0,&mut bytes),6);
+                assert_eq!(&bytes,b"012345");
+            }else{
+                assert!(s.failed);
+                assert_eq!(s.identity_refused,case==1);
+                assert_eq!(s.frontier,0);
+                assert_eq!(cache.endpoint.cache.read(0,&mut bytes),0);
+            }
+        }
+    }
+
+    #[test]
     fn finite_range_reconnect_keeps_worker_cookie_and_progress_budget(){
         use std::{net::TcpListener,sync::mpsc,time::Duration};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4377,7 +4435,9 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     || state.identity_refused
                     || writer.cache.reclaimed()
                     || writer.original_validator.is_none()
-                    || offset==0||offset>=total
+                    // A complete, strongly identified 200 header can authorize an
+                    // exact Range from zero when the network failed before body bytes.
+                    || offset>=total
                 {
                     break;
                 }
