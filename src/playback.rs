@@ -3,6 +3,7 @@ use crate::cache_time::{self,Bytes,IndexPoint,Observation,Observations,Projectio
 use crate::native::{
     decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
+use crate::native::ass::{AssChange, AssFontSink, AssRenderer, MAX_EVENTS_BYTES, MAX_EVENT_COUNT};
 use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
 mod dash_io;
@@ -54,19 +55,25 @@ impl FrameQueue {
         }
         if let Some(frame)=latest{self.due.push_back(frame);}
     }
-    fn clear(&mut self) {
+    // The queue is mechanically capped at two due frames. Transfer the
+    // owned surfaces to the caller so driver-backed unref runs after the
+    // mutex unlock, not while the display is contending for that lock.
+    fn clear(&mut self) -> [Option<PresentedFrame>;2] {
         self.invalidated = self.invalidated.saturating_add(self.due.len() as u64);
-        self.due.clear();
+        let retired=[self.due.pop_front(),self.due.pop_front()];
+        debug_assert!(self.due.is_empty());
+        retired
     }
+    pub(crate) fn memory_counts(&self) -> (usize, usize) { (self.due.len(), self.limit()) }
     fn limit(&self) -> usize {
         if self.one_frame_probe { 1 } else { 2 }
     }
     fn full(&self) -> bool {
         self.due.len() >= self.limit()
     }
-    fn submit(&mut self, frame: PresentedFrame) -> Option<f64> {
+    fn submit(&mut self, frame: PresentedFrame) -> Option<PresentedFrame> {
         let dropped = if self.full() {
-            self.due.pop_front().map(|frame| frame.pts)
+            self.due.pop_front()
         } else {
             None
         };
@@ -110,6 +117,7 @@ struct Video {
     nonref_prefix_open: bool,
     nonref_decoder_active: bool,
     hw_memory: Option<HwMemoryProfile>,
+    frame_memory: crate::video_memory::FrameMemory,
     corruption: VideoCorruption,
     next: Option<(ffmpeg::frame::Video, f64)>,
     receive_scratch: Option<ffmpeg::frame::Video>,
@@ -176,6 +184,8 @@ struct Cue {
     until: f64,
     text: String,
     bitmap: Option<Arc<BitmapCue>>,
+    ass_events: Vec<String>,
+    ass_animated: bool,
 }
 struct Subtitle {
     stream: usize,
@@ -183,6 +193,14 @@ struct Subtitle {
     cues: VecDeque<Cue>,
     bitmap_bytes: usize,
     consecutive_bad_captions: u8,
+    ass_header: Option<Vec<u8>>,
+    ass_renderer: Option<AssRenderer>,
+    ass_bytes: usize,
+    ass_count: usize,
+    ass_revision: u64,
+    ass_active: u128,
+    ass_bitmap: Option<Arc<BitmapCue>>,
+    ass_failed: bool,
 }
 struct External<T> {
     path: String,
@@ -470,6 +488,7 @@ impl Video {
             nonref_prefix_open: false,
             nonref_decoder_active: false,
             hw_memory: HwMemoryProfile::from_env(),
+            frame_memory: Default::default(),
             corruption: VideoCorruption::default(),
             next: None,
             receive_scratch: None,
@@ -524,6 +543,7 @@ impl Video {
         match self.decoder.receive_frame(&mut frame) {
             Ok(()) => {
                 self.corruption.consecutive = 0;
+                self.frame_memory.observe(&self.decoder, &frame);
                 if let Some(profile) = &mut self.hw_memory {
                     profile.observe(&self.decoder, &frame);
                 }
@@ -969,14 +989,44 @@ fn combine_bitmaps(mut bitmaps: Vec<SubtitleBitmap>, viewport: (u32, u32)) -> Op
     })
 }
 
+fn ass_event_animated(event: &str) -> bool {
+    let mut fields=event.splitn(9,',');
+    let effect=fields.nth(7).unwrap_or_default();
+    let text=fields.next().unwrap_or_default();
+    !effect.trim().is_empty() || text.split("{\\").skip(1).any(|block|
+        block.split('}').next().unwrap_or_default().split('\\').any(|tag|
+            ["t(","move(","fad(","fade(","k","K"].iter().any(|&prefix|tag.starts_with(prefix))))
+}
+
+fn add_ass_fonts(input:&ffmpeg::format::context::Input,sink:&mut AssFontSink) {
+    for stream in input.streams() {
+        let parameters=stream.parameters();
+        if parameters.medium()!=ffmpeg::media::Type::Attachment
+            || !matches!(parameters.id(),ffmpeg::codec::Id::TTF|ffmpeg::codec::Id::OTF) {continue;}
+        unsafe {
+            let p=&*parameters.as_ptr();
+            let Some(size)=usize::try_from(p.extradata_size).ok().filter(|n| *n>=12 && *n<=8*1024*1024) else {continue};
+            if p.extradata.is_null(){continue;}
+            let metadata=stream.metadata();
+            sink.add(metadata.get("filename").unwrap_or(""),std::slice::from_raw_parts(p.extradata,size));
+        }
+    }
+}
+
+fn subtitle_viewport(file: &File) -> (u32,u32,f64) {
+    file.video.as_ref().map_or((0,0,1.0), |v| (v.decoder.width(),v.decoder.height(),
+        f64::from(v.decoder.aspect_ratio())))
+}
+
 impl Subtitle {
     fn new(stream: ffmpeg::Stream) -> Result<Self, ffmpeg::Error> {
+        let mut decoder = SubtitleDecoder::new(stream.parameters(), stream.time_base())?;
+        let ass_header = decoder.take_ass_header();
         Ok(Self {
-            stream: stream.index(),
-            decoder: SubtitleDecoder::new(stream.parameters(), stream.time_base())?,
-            cues: VecDeque::new(),
-            bitmap_bytes: 0,
-            consecutive_bad_captions: 0,
+            stream: stream.index(), decoder,
+            cues: VecDeque::new(), bitmap_bytes: 0, consecutive_bad_captions: 0,
+            ass_header, ass_renderer: None, ass_bytes: 0, ass_count: 0, ass_revision: 0,
+            ass_active: 0, ass_bitmap: None, ass_failed: false,
         })
     }
     fn reset(&mut self) {
@@ -984,10 +1034,19 @@ impl Subtitle {
         self.cues.clear();
         self.bitmap_bytes = 0;
         self.consecutive_bad_captions = 0;
+        self.ass_bytes = 0; self.ass_count = 0;
+        self.ass_revision = self.ass_revision.wrapping_add(1);
+        self.ass_active = 0; self.ass_bitmap = None; self.ass_failed = false;
+        if let Some(renderer) = self.ass_renderer.as_mut() { renderer.reset(); }
     }
     fn drop_front(&mut self) {
         if let Some(cue) = self.cues.pop_front() {
             self.bitmap_bytes -= cue.bitmap.as_ref().map_or(0, |b| b.rgba.len());
+            if !cue.ass_events.is_empty() {
+                self.ass_bytes -= cue.ass_events.iter().map(String::len).sum::<usize>();
+                self.ass_count -= cue.ass_events.len();
+                self.ass_revision = self.ass_revision.wrapping_add(1);
+            }
         }
     }
     fn feed(
@@ -1015,16 +1074,20 @@ impl Subtitle {
         let Some(decoded) = decoded else { return Ok(false) };
         let bitmap = combine_bitmaps(decoded.bitmaps, viewport).map(Arc::new);
         let bytes = bitmap.as_ref().map_or(0, |b| b.rgba.len());
-        while self.cues.len() >= 128 || self.bitmap_bytes + bytes > BITMAP_BUDGET {
+        let ass_bytes = decoded.ass_events.iter().map(String::len).sum::<usize>();
+        let ass_count = decoded.ass_events.len();
+        while self.cues.len() >= 128 || self.bitmap_bytes + bytes > BITMAP_BUDGET
+            || self.ass_bytes + ass_bytes > MAX_EVENTS_BYTES || self.ass_count + ass_count > MAX_EVENT_COUNT {
             self.drop_front();
         }
-        if bitmap.is_some() || !decoded.text.is_empty() {
+        if bitmap.is_some() || !decoded.text.is_empty() || ass_count != 0 {
             self.bitmap_bytes += bytes;
+            self.ass_bytes += ass_bytes; self.ass_count += ass_count;
+            if ass_count != 0 { self.ass_revision = self.ass_revision.wrapping_add(1); }
+            let ass_animated = decoded.ass_events.iter().any(|event| ass_event_animated(event));
             self.cues.push_back(Cue {
-                at: decoded.start - origin,
-                until: decoded.end - origin,
-                text: decoded.text,
-                bitmap,
+                at: decoded.start - origin, until: decoded.end - origin,
+                text: decoded.text, bitmap, ass_events: decoded.ass_events, ass_animated,
             });
         }
         Ok(false)
@@ -1035,19 +1098,71 @@ impl Subtitle {
         let cutoff=position.min(projected)-30.0;
         while self.cues.front().is_some_and(|cue|cue.until<cutoff){self.drop_front();}
     }
-    fn projected(&self, time: f64) -> (String, Option<Arc<BitmapCue>>) {
+    fn has_ass(&self) -> bool { self.ass_header.is_some() || self.ass_renderer.is_some() }
+    fn clear_ass_picture(&mut self) { self.ass_active=0; self.ass_bitmap=None; self.ass_failed=false; }
+
+    fn projected(&mut self, time: f64, viewport: (u32,u32,f64), scale: f64,
+        override_style: bool, visible: bool, force: bool,
+        input:&ffmpeg::format::context::Input) -> (String, Option<Arc<BitmapCue>>) {
         let current = |cue: &&Cue| cue.at <= time && time < cue.until;
+        let native = self.has_ass() && !override_style;
+        let mut mask = 0u128;
+        let mut animated = false;
+        if native {
+            for (index,cue) in self.cues.iter().enumerate() {
+                if current(&cue) && !cue.ass_events.is_empty() {
+                    mask |= 1u128 << index;
+                    animated |= cue.ass_animated;
+                }
+            }
+        }
+        if native && !visible {
+            // The actor's existing visibility event reprojects on show,
+            // including a paused frame. Keep authored events, not a raster.
+            self.clear_ass_picture();
+            return (String::new(),None);
+        }
+        if native && mask!=0 {
+            if self.ass_renderer.is_none() {
+                self.ass_renderer=self.ass_header.take().and_then(|header| AssRenderer::new(&header,|sink|add_ass_fonts(input,sink)));
+            }
+            if let Some(renderer)=self.ass_renderer.as_mut() {
+                renderer.sync_events(self.ass_revision,self.cues.iter().flat_map(|cue|
+                    cue.ass_events.iter().map(move |event|(cue.at,cue.until,event.as_str()))));
+                let active_changed=self.ass_active!=mask;
+                self.ass_active=mask;
+                match renderer.render(time,viewport,scale,true,force||active_changed,animated) {
+                    AssChange::Unchanged => {},
+                    AssChange::Empty => { self.ass_bitmap=None; self.ass_failed=false; },
+                    AssChange::Failed => { self.ass_bitmap=None; self.ass_failed=true; },
+                    AssChange::Raster(raster) => {
+                        self.ass_failed=false;
+                        self.ass_bitmap=Some(Arc::new(BitmapCue{
+                            id:BITMAP_ID.fetch_add(1,Ordering::Relaxed).wrapping_add(1),
+                            width:raster.width,height:raster.height,rect:raster.rect,rgba:raster.rgba,
+                        }));
+                    }
+                }
+                if !self.ass_failed {
+                    // Do not render a duplicate Qt label for styled events.
+                    // Malformed/unadmitted events still get the existing
+                    // plain-text fallback rather than silently vanishing.
+                    let mut text=String::new();
+                    for cue in self.cues.iter().filter(current).filter(|c|c.ass_events.is_empty()&&!c.text.is_empty()) {
+                        if !text.is_empty(){text.push('\n');} text.push_str(&cue.text);
+                    }
+                    return (text,self.ass_bitmap.clone());
+                }
+            }
+        } else {
+            self.clear_ass_picture();
+        }
         let mut text=String::new();
         for cue in self.cues.iter().filter(current).filter(|c|!c.text.is_empty()){
             if !text.is_empty(){text.push('\n');}
             text.push_str(&cue.text);
         }
-        let bitmap = self
-            .cues
-            .iter()
-            .rev()
-            .filter(current)
-            .find_map(|c| c.bitmap.clone());
+        let bitmap = self.cues.iter().rev().filter(current).find_map(|c| c.bitmap.clone());
         (text, bitmap)
     }
 }
@@ -1413,6 +1528,7 @@ pub struct Playback {
     paused: bool,
     hidden_hold:bool,
     visibility_seen:bool,
+    ass_visible:bool,
     ended: bool,
     anchor: (Instant, f64),
     rate_clock: RateClock,
@@ -1526,6 +1642,7 @@ impl Playback {
             paused: true,
             hidden_hold:false,
             visibility_seen:false,
+            ass_visible:true,
             ended: false,
             anchor: (Instant::now(), 0.0),
             rate_clock: RateClock::default(),
@@ -2751,18 +2868,21 @@ impl Playback {
                     // PCM and admits the new rate at its first audible
                     // media boundary. No seek, flush, epoch or preroll.
                 }
-                "sub-delay" | "sub-visibility" => {
+                "sub-delay" | "sub-visibility" | "sub-scale" | "sub-ass-override" => {
                     if b=="sub-delay" && !c.parse::<f64>().is_ok_and(|v|v.is_finite()) {
                         return Err(ffmpeg::Error::InvalidData);
                     }
-                    self.controls.insert(b.into(),c.into());
-                    let at=self.position()-self.num("sub-delay",0.0);
-                    let visible=self.controls.get("sub-visibility").is_none_or(|v|v!="no");
-                    let (text,bitmap)=self.file.as_ref().filter(|_|visible).map_or((String::new(),None),|f|{
-                        f.external_subtitle.as_ref().map(|s|&s.track).or(f.subtitle.as_ref())
-                            .map_or((String::new(),None),|s|s.projected(at))
-                    });
-                    self.subtitle=text;self.publish_bitmap(bitmap);
+                    if b=="sub-scale" {
+                        let value=c.parse::<f64>().ok().filter(|v|v.is_finite())
+                            .ok_or(ffmpeg::Error::InvalidData)?.clamp(0.25,4.0);
+                        self.controls.insert(b.into(),value.to_string());
+                    } else {
+                        if b=="sub-ass-override" && !matches!(c,"scale"|"force") {
+                            return Err(ffmpeg::Error::InvalidData);
+                        }
+                        self.controls.insert(b.into(),c.into());
+                    }
+                    self.refresh_subtitle_projection(true);
                 }
                 _ => {
                     self.controls.insert(b.into(), c.into());
@@ -2819,6 +2939,33 @@ impl Playback {
             self.hidden_hold=hold;
             self.anchor=(Instant::now(),at);
         }
+        // The existing event-driven visibility transition also retires or
+        // refreshes authored ASS pixels, even when the pump is paused.
+        let visible=!self.visibility_seen||self.visible_renderer.load(Ordering::Acquire);
+        if visible!=self.ass_visible {
+            self.ass_visible=visible;
+            if self.file.as_ref().and_then(|f| f.external_subtitle.as_ref().map(|s|&s.track).or(f.subtitle.as_ref()))
+                .is_some_and(Subtitle::has_ass) {
+                self.refresh_subtitle_projection(true);
+            }
+        }
+    }
+    fn refresh_subtitle_projection(&mut self, force:bool) {
+        let at=self.position()-self.num("sub-delay",0.0);
+        let scale=self.num("sub-scale",1.0);
+        let override_style=self.controls.get("sub-ass-override").is_some_and(|v|v=="force");
+        let visible=self.controls.get("sub-visibility").is_none_or(|v|v!="no");
+        let render_visible=self.ass_visible;
+        let (text,bitmap)=self.file.as_mut().map_or((String::new(),None),|f|{
+            let viewport=subtitle_viewport(f);
+            let track=if let Some(s)=f.external_subtitle.as_mut(){Some((&mut s.track,&s.input))}
+                else {f.subtitle.as_mut().map(|s|(s,&f.input))};
+            track.map_or((String::new(),None),|(s,input)|{
+                if visible {s.projected(at,viewport,scale,override_style,render_visible,force,input)}
+                else {s.clear_ass_picture();(String::new(),None)}
+            })
+        });
+        self.subtitle=text;self.publish_bitmap(bitmap);
     }
     pub fn source_epoch(&self) -> u64 {
         self.epoch
@@ -2990,6 +3137,9 @@ impl Playback {
         };
         let audio_delay = self.num("audio-delay", 0.0);
         let sub_position = position - self.num("sub-delay", 0.0);
+        let sub_scale=self.num("sub-scale",1.0);
+        let sub_override=self.controls.get("sub-ass-override").is_some_and(|v|v=="force");
+        let sub_render_visible=self.ass_visible;
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -3062,7 +3212,9 @@ impl Playback {
                                 v.last_due_pts=Some(pts);
                                 let candidate=PresentedFrame{epoch:self.present_epoch,pts,frame};
                                 if !self.visibility_seen||self.visible_renderer.load(Ordering::Acquire){
-                                    if let Some(evicted)=out.submit(candidate){self.overwritten_frames.at(evicted);}
+                                    let evicted=out.submit(candidate);
+                                    drop(out);
+                                    if let Some(evicted)=evicted{self.overwritten_frames.at(evicted.pts);}
                                 }else{out.park_latest(Some(candidate),self.present_epoch);}
                                 if let Some(preroll) = self.preroll.as_mut() {
                                     preroll.submitted = true;
@@ -3112,6 +3264,7 @@ impl Playback {
                                 out.park_latest(Some(PresentedFrame{epoch:self.present_epoch,pts,frame}),self.present_epoch);
                                 activity=true;
                             }else if position-pts>=0.160{
+                                drop(out);
                                 v.next.take();
                                 self.late_frames.at(pts);
                                 activity=true;
@@ -3123,12 +3276,14 @@ impl Playback {
                             if !out.full() || late {
                                 let (frame, pts) = v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                if let Some(evicted) = out.submit(PresentedFrame {
+                                let evicted=out.submit(PresentedFrame {
                                     epoch: self.present_epoch,
                                     pts,
                                     frame,
-                                }) {
-                                    self.overwritten_frames.at(evicted);
+                                });
+                                drop(out);
+                                if let Some(evicted)=evicted {
+                                    self.overwritten_frames.at(evicted.pts);
                                 }
                                 activity = true;
                             }
@@ -3521,6 +3676,7 @@ impl Playback {
         if let Some(track)=file.external_subtitle.as_mut().map(|s|&mut s.track).or(file.subtitle.as_mut()){
             if !self.paused {track.prune(position,sub_position);}
         }
+        let authored_viewport=subtitle_viewport(file);
         let (text, bitmap) = if self
             .controls
             .get("sub-visibility")
@@ -3528,9 +3684,9 @@ impl Playback {
         {
             (String::new(), None)
         } else if let Some(s) = file.external_subtitle.as_mut() {
-            s.track.projected(sub_position)
+            s.track.projected(sub_position,authored_viewport,sub_scale,sub_override,sub_render_visible,false,&s.input)
         } else if let Some(s) = file.subtitle.as_mut() {
-            s.projected(sub_position)
+            s.projected(sub_position,authored_viewport,sub_scale,sub_override,sub_render_visible,false,&file.input)
         } else {
             (String::new(), None)
         };
@@ -3698,7 +3854,9 @@ impl Playback {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         if let Ok(mut frames) = self.frames.lock() {
-            frames.clear();
+            let retired=frames.clear();
+            drop(frames);
+            drop(retired);
         }
     }
     pub fn pump_interval(&self) -> u64 {
@@ -3782,6 +3940,7 @@ impl Playback {
             ("pause", if self.paused { "yes" } else { "no" }),
             ("idle-active", if active { "no" } else { "yes" }),
             ("sub-text", self.subtitle.as_str()),
+            ("sub-bitmap-active", if self.shown_bitmap != 0 {"yes"} else {"no"}),
         ] {
             p.put(k, v);
         }
@@ -3960,6 +4119,16 @@ impl Playback {
         let changed = snapshot.serial != self.serial || snapshot.revision != self.epoch;
         snapshot.serial = self.serial;
         snapshot.revision = self.epoch;
+        snapshot.video_memory = self.file.as_ref().and_then(|file| file.video.as_ref().map(|v| (file,v)))
+            .map_or_else(|| crate::video_memory::CoreMemory {
+                actor_snapshot_known: 1, ..Default::default()
+            }, |(file,v)| {
+                let mut m = crate::video_memory::CoreMemory::decoder(&v.decoder,v.frame_memory);
+                m.actor_next_count = u64::from(v.next.is_some());
+                m.actor_compressed_count = file.deferred_video.len() as u64;
+                m.actor_compressed_bytes = file.deferred_video_bytes as u64;
+                m
+            });
         replace_text(&mut snapshot.source, source, changed);
         replace_text(&mut snapshot.status, if !status.is_empty() {
             status
@@ -4551,4 +4720,69 @@ fn hidden_frame_slot_keeps_latest_epoch_without_visible_drop_receipts(){
     assert_eq!(queue.invalidated,0);
     assert_eq!(queue.dequeued,0);
     assert_eq!(queue.take().unwrap().pts,0.0);
+}
+
+#[cfg(test)]
+mod authored_ass_projection_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64,Ordering};
+
+    #[test]
+    fn real_ffmpeg_ass_records_keep_style_and_paused_projection_switches() {
+        ffmpeg::init().unwrap();
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        let dir=std::env::temp_dir().join(format!("myvid-ass-fixture-{}-{}",
+            std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        std::fs::create_dir(&dir).unwrap();
+        struct Owned(std::path::PathBuf);
+        impl Drop for Owned {fn drop(&mut self){let _=std::fs::remove_file(self.0.join("authored.ass"));let _=std::fs::remove_dir(&self.0);}}
+        let owned=Owned(dir);
+        let path=owned.0.join("authored.ass");
+        let script=format!("{}Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{{\\an5\\pos(320,180)}}Sample\nDialogue: 0,0:00:02.00,0:00:04.00,Larger,,0,0,0,,{{\\an5\\pos(320,180)}}Sample\n",
+            crate::native::ass::tests::HEADER);
+        std::fs::write(&path,script).unwrap();
+        let mut input=ffmpeg::format::input(&path).unwrap();
+        let mut track=Subtitle::new(input.streams().best(ffmpeg::media::Type::Subtitle).unwrap()).unwrap();
+        for (_,packet) in input.packets(){track.feed(&packet,0.,(640,360)).unwrap();}
+        assert!(track.has_ass(),"native FFmpeg ASS header required");
+        assert_eq!(track.ass_count,2);
+        let viewport=(640,360,1.);
+        let (plain,bitmap)=track.projected(1.,viewport,1.,false,true,true,&input);
+        assert!(plain.is_empty());let default=bitmap.expect("authored default");
+        let (plain,bitmap)=track.projected(1.,viewport,1.5,false,true,true,&input);
+        assert!(plain.is_empty());let scaled=bitmap.expect("paused scale");
+        assert!(scaled.width>default.width*13/10);assert_ne!(scaled.id,default.id);
+        let (plain,bitmap)=track.projected(3.,viewport,1.5,false,true,true,&input);
+        assert!(plain.is_empty());assert!(bitmap.unwrap().width>scaled.width*14/10);
+        let (plain,bitmap)=track.projected(1.,viewport,1.5,true,true,true,&input);
+        assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"explicit player style is plain text");
+        let (plain,bitmap)=track.projected(1.,viewport,1.5,false,false,true,&input);
+        assert!(plain.is_empty()&&bitmap.is_none(),"no hidden native raster");
+        let (plain,bitmap)=track.projected(1.,viewport,1.5,false,true,true,&input);
+        assert!(plain.is_empty()&&bitmap.is_some(),"paused visibility restores authored style");
+        track.reset();
+        assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
+        assert!(track.projected(1.,viewport,1.5,false,true,true,&input).1.is_none());
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn queue_eviction_and_invalidation_transfer_exact_surfaces() {
+    let frame=|epoch,pts|PresentedFrame{epoch,pts,frame:ffmpeg::frame::Video::empty()};
+    let mut queue=FrameQueue::default();
+    assert!(queue.submit(frame(1,1.0)).is_none());
+    assert!(queue.submit(frame(1,2.0)).is_none());
+    let old=queue.submit(frame(1,3.0)).unwrap();
+    assert_eq!((old.epoch,old.pts),(1,1.0));
+    assert_eq!(queue.memory_counts(),(2,2));
+    let [first,second]=queue.clear();
+    assert_eq!(first.unwrap().pts,2.0);
+    assert_eq!(second.unwrap().pts,3.0);
+    assert_eq!(queue.memory_counts(),(0,2));
+    assert_eq!(queue.invalidated,2);
+    assert_eq!(queue.dequeued,0);
+    assert!(queue.submit(frame(2,4.0)).is_none());
+    assert_eq!(queue.take().unwrap().pts,4.0);
 }

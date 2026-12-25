@@ -2,12 +2,12 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=67
+pkgrel=68
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
 license=('MIT' 'WTFPL')
-depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base' 'libglvnd' 'libpulse' 'libarchive' 'ffmpeg' 'curl' 'hicolor-icon-theme')
+depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base' 'libglvnd' 'libpulse' 'libarchive' 'ffmpeg' 'libass' 'curl' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'clang' 'binutils')
 checkdepends=('python' 'pipewire' 'pipewire-pulse' 'wireplumber' 'dbus')
 optdepends=('mesa: OpenGL acceleration' 'nvidia-utils: NVIDIA hardware decoding')
@@ -40,7 +40,7 @@ check() {
   tests/wheel_peer.sh
   tests/wheel_ui.sh build/myvid
   LIBGL_ALWAYS_SOFTWARE=1 MYVID_HWDEC=software CUDA_VISIBLE_DEVICES=-1 LP_NUM_THREADS=1 MYVID_TEST_WESTON_SIZE=640x480 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json tests/sandbox.sh wayland python tests/rate_ui.py --binary build/myvid --fps 24
-  tests/backdrop.sh
+  tests/compact_effects.sh
   tests/ambient_shader.sh
   tests/area_yuv.sh software
   MYVID_TEST_BIN="$startdir/build/myvid" tests/sandbox.sh offscreen python tests/playback.py

@@ -13,6 +13,7 @@ mod bookmarks;
 mod cuda_gl;
 mod native;
 mod native_bridge;
+mod video_memory;
 mod playback;
 mod seek_control;
 mod snapshot;
@@ -452,6 +453,18 @@ pub extern "C" fn my_video_presented(p: *mut c_void, epoch: u64) -> bool {
         return false;
     }
     front.presented_revision.store(epoch, Ordering::Release);
+    true
+}
+
+// No waiting, actor wake or user/media strings. The actor fields are
+// from the latest existing publication; the due queue is sampled now.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_memory_stats(p: *mut c_void, out: *mut video_memory::CoreMemory, size: usize) -> bool {
+    if out.is_null() || size != std::mem::size_of::<video_memory::CoreMemory>() { return false; }
+    let mut stats = video_memory::CoreMemory::default();
+    let Some(front) = frontend(p) else { out.write(stats); return false; };
+    stats = video_memory::CoreMemory::read(&front.snapshot,&front.frames,&front.revision);
+    out.write(stats);
     true
 }
 

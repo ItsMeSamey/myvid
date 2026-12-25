@@ -1482,6 +1482,130 @@ mod tests {
         }
     }
 
+    // Real private loopback peers deliberately close short bodies. They
+    // preserve the entity validator and require a cookie issued only once.
+    fn reconnect_fixture_request(listener:&std::net::TcpListener)->(std::net::TcpStream,String){
+        use std::io::Read;
+        use std::time::{Duration,Instant};
+        let deadline=Instant::now()+Duration::from_secs(3);
+        let mut stream=loop {
+            match listener.accept(){
+                Ok((stream,_))=>break stream,
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(5)),
+                Err(e)=>panic!("expected reconnect GET: {e}"),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request=Vec::new();
+        while !request.ends_with(b"\r\n\r\n")&&request.len()<16384{
+            let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+        }
+        assert!(request.ends_with(b"\r\n\r\n"));
+        (stream,String::from_utf8(request).unwrap().to_ascii_lowercase())
+    }
+
+    #[test]
+    fn progressive_reconnect_keeps_private_cookie_and_progress_budget(){
+        use std::net::TcpListener;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/start",listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let origin=std::thread::spawn(move||{
+            for offset in 0..6 {
+                let (mut redirect,request)=reconnect_fixture_request(&listener);
+                assert!(request.starts_with("get /start "));
+                if offset==0{
+                    assert!(!request.contains("cookie:"));
+                    write!(redirect,"HTTP/1.1 302 Found\r\nLocation: /media\r\nSet-Cookie: fixture=once; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }else{
+                    assert!(request.contains("\r\ncookie: fixture=once\r\n"));
+                    write!(redirect,"HTTP/1.1 302 Found\r\nLocation: /media\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+                drop(redirect);
+                let (mut media,request)=reconnect_fixture_request(&listener);
+                assert!(request.starts_with("get /media "));
+                assert!(request.contains("\r\ncookie: fixture=once\r\n"));
+                if offset==0{
+                    write!(media,"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n0").unwrap();
+                }else{
+                    assert!(request.contains(&format!("range: bytes={offset}-\r\n")));
+                    assert!(request.contains("if-range: \"fixed\"\r\n"));
+                    write!(media,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {offset}-5/6\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n{offset}",6-offset).unwrap();
+                }
+            }
+        });
+        let cache=progressive_ram(url).unwrap();
+        assert!(local_request(&cache.url,"").ends_with("\r\n\r\n012345"));
+        origin.join().unwrap();
+    }
+
+    #[test]
+    fn progressive_reconnect_stops_after_consecutive_empty_attempts(){
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/media",listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let origin=std::thread::spawn(move||{
+            let (mut initial,_)=reconnect_fixture_request(&listener);
+            write!(initial,"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n0").unwrap();
+            drop(initial);
+            for _ in 0..3 {
+                let (mut media,request)=reconnect_fixture_request(&listener);
+                assert!(request.contains("range: bytes=1-\r\n"));
+                assert!(request.contains("if-range: \"fixed\"\r\n"));
+                write!(media,"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 1-5/6\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            let until=Instant::now()+Duration::from_millis(650);
+            while Instant::now()<until{
+                assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected fourth empty retry");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let cache=progressive_ram(url).unwrap();
+        // Exercise only the primary producer. A downstream range reader is
+        // independently allowed its own bounded exact-entity relay.
+        {
+            let mut state=cache.endpoint.state.0.lock().unwrap();
+            cache.endpoint.admit(&mut state,true);
+        }
+        origin.join().unwrap();
+        let state=cache.endpoint.state.0.lock().unwrap();
+        let (state,timeout)=cache.endpoint.state.1.wait_timeout_while(state,Duration::from_secs(2),|s|!s.done).unwrap();
+        assert!(!timeout.timed_out()&&state.done&&state.failed&&!state.retrying);
+        assert_eq!(state.frontier,1);
+        let mut byte=[0];assert_eq!(cache.endpoint.cache.read(0,&mut byte),1);
+        assert_eq!(&byte,b"0");
+    }
+
+    #[test]
+    fn finite_range_reconnect_keeps_worker_cookie_and_progress_budget(){
+        use std::{net::TcpListener,sync::mpsc,time::Duration};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/media",listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (release,wait)=mpsc::channel();
+        let origin=std::thread::spawn(move||{
+            let (mut initial,request)=reconnect_fixture_request(&listener);
+            assert!(!request.contains("range:"));
+            write!(initial,"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nETag: \"fixed\"\r\n\r\n0").unwrap();
+            for offset in 0..6{
+                let (mut media,request)=reconnect_fixture_request(&listener);
+                let start=524288+offset;
+                assert!(request.contains(&format!("range: bytes={start}-1048575\r\n")));
+                assert!(request.contains("if-range: \"fixed\"\r\n"));
+                if offset==0 {assert!(!request.contains("cookie:"));}else{assert!(request.contains("\r\ncookie: fixture=range\r\n"));}
+                let cookie=if offset==0{"Set-Cookie: fixture=range; Path=/\r\n"}else{""};
+                write!(media,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-1048575/1048576\r\nETag: \"fixed\"\r\n{cookie}Connection: close\r\n\r\n{offset}",1048576-start).unwrap();
+            }
+            let _=wait.recv_timeout(Duration::from_secs(5));
+        });
+        let cache=progressive_ram(url).unwrap();
+        assert!(local_request(&cache.url,"Range: bytes=524288-524293\r\n").ends_with("\r\n\r\n012345"));
+        drop(cache);
+        release.send(()).unwrap();
+        origin.join().unwrap();
+    }
+
     #[test]
     fn progressive_full_response_with_ambiguous_tag_still_plays() {
         let (source, server) = loopback(
@@ -3619,39 +3743,35 @@ fn relay_random_range(
     );
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
-    let run = |next:u64| -> (Admission,bool) {
+    let make_relay = |next:u64| Relay {
+        entity,
+        cache,
+        stop,
+        seek_generation,
+        cancelled: &cancelled,
+        pipe: &pipe,
+        transfer,
+        read_ahead: cache.read_ahead(),
+        generation,
+        client_start:start,
+        expected: (next, origin_end, entity.length),
+        remaining: origin_end - next + 1,
+        status: 0,
+        length: None,
+        range: None,
+        validators: ResponseValidators::default(),
+        invalid: false,
+        committed: false,
+        refused_range: false,
+        activity: std::time::Instant::now(),
+    };
+    let run = |next:u64, curl:&Curl, headers_list:&CurlHeaders, relay:&mut Relay<'_>| -> (Admission,bool) {
         let Ok(range)=CString::new(format!("{next}-{origin_end}")) else{return (Admission::Failed,false)};
-        let headers_list =
-            CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
-        let Ok(curl) = Curl::new_media(url) else {
-            return (Admission::Failed,false);
-        };
         if headers_list.0.is_null() {
             return (Admission::Failed,false);
         }
-        let mut relay = Relay {
-            entity,
-            cache,
-            stop,
-            seek_generation,
-            cancelled: &cancelled,
-            pipe: &pipe,
-            transfer,
-            read_ahead: cache.read_ahead(),
-            generation,
-            client_start:start,
-            expected: (next, origin_end, entity.length),
-            remaining: origin_end - next + 1,
-            status: 0,
-            length: None,
-            range: None,
-            validators: ResponseValidators::default(),
-            invalid: false,
-            committed: false,
-            refused_range: false,
-            activity: std::time::Instant::now(),
-        };
-        let ptr = (&mut relay as *mut Relay<'_>).cast::<c_void>();
+        let ptr = (relay as *mut Relay<'_>).cast::<c_void>();
+
         curl.long(52, 0); // The exact effective URL was already proven by the original GET.
         curl.long(43, 0);
         // Open/idle availability remains bounded, but a paused reader does
@@ -3724,15 +3844,30 @@ fn relay_random_range(
             .spawn_scoped(scope, || {
                 let mut admission=Admission::Pending;
                 update_range_health(transfer, current, |s| s.range_health=RangeHealth::Active);
-                for attempt in 0..3 {
+                // One private handle remembers only this range worker's
+                // session cookies. No jar crosses a worker/selection boundary.
+                // Callback storage and headers outlive the easy handle.
+                let mut relay=make_relay(origin_start);
+                let headers_list=CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
+                let curl=Curl::new_media(url);
+                let mut consecutive_no_progress=0u32;
+                if curl.is_err(){admission=Admission::Failed;}
+                while let Ok(curl)=&curl {
                     if !current()||cancelled.load(Ordering::Acquire){break;}
                     let next=pipe.0.lock().unwrap().frontier;
                     if next>origin_end{admission=Admission::Accepted;break;}
-                    let (outcome,retry)=run(next);admission=outcome;
+                    relay=make_relay(next);
+                    let (outcome,retry)=run(next,curl,&headers_list,&mut relay);admission=outcome;
                     if outcome==Admission::Refused&&current(){known_unsupported.store(true,Ordering::Release);}
-                    if !retry||attempt==2{break;}
+                    if !retry{break;}
+                    if pipe.0.lock().unwrap().frontier>next{
+                        consecutive_no_progress=0;
+                    }else{
+                        consecutive_no_progress+=1;
+                        if consecutive_no_progress>=3{break;}
+                    }
                     update_range_health(transfer, current, |s| s.range_health=RangeHealth::Retrying);
-                    let until=std::time::Instant::now()+Duration::from_millis(150u64<<attempt);
+                    let until=std::time::Instant::now()+Duration::from_millis(150u64<<consecutive_no_progress);
                     while current()&&!cancelled.load(Ordering::Acquire)&&std::time::Instant::now()<until{
                         let p=pipe.0.lock().unwrap();drop(pipe.1.wait_timeout(p,Duration::from_millis(25)).unwrap());
                     }
@@ -4164,46 +4299,44 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
     };
     let begin = Box::new(move || {
         let result: Result<(), String> = (|| {
-            for _ in 0..3 {
+            // A reconnect belongs to the same admitted transfer, including
+            // its private cookie engine. Do not share that jar with separate
+            // range workers or other playlist items.
+            let mut headers = CurlHeaders(std::ptr::null_mut());
+            let h = Curl::new_media(&source)?;
+            unsafe {
+                curl_easy_setopt(
+                    h.0,
+                    20011,
+                    write as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                );
+                curl_easy_setopt(h.0, 10001, (&mut writer as *mut Writer).cast::<c_void>());
+                curl_easy_setopt(
+                    h.0,
+                    20079,
+                    receive_headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+                );
+                curl_easy_setopt(h.0, 10029, (&mut writer as *mut Writer).cast::<c_void>());
+                curl_easy_setopt(
+                    h.0,
+                    20219,
+                    progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
+                );
+                curl_easy_setopt(h.0, 10057, (&mut writer as *mut Writer).cast::<c_void>());
+            }
+            h.long(43, 0);
+            let mut consecutive_no_progress = 0u32;
+            loop {
                 if writer.stop.load(Ordering::Acquire) {
                     break;
                 }
-                let mut headers = CurlHeaders(std::ptr::null_mut());
-                let h = Curl::new_media(&source)?;
-                unsafe {
-                    curl_easy_setopt(
-                        h.0,
-                        20011,
-                        write
-                            as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
-                    );
-                    curl_easy_setopt(h.0, 10001, (&mut writer as *mut Writer).cast::<c_void>());
-                    curl_easy_setopt(
-                        h.0,
-                        20079,
-                        receive_headers
-                            as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
-                    );
-                    curl_easy_setopt(h.0, 10029, (&mut writer as *mut Writer).cast::<c_void>());
-                }
-                unsafe {
-                    curl_easy_setopt(
-                        h.0,
-                        20219,
-                        progress as unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> i32,
-                    );
-                    curl_easy_setopt(h.0, 10057, (&mut writer as *mut Writer).cast::<c_void>());
-                }
-                h.long(43, 0);
-
+                let attempt_frontier = writer.state.0.lock().unwrap().frontier;
                 if let Some(offset) = writer.resume_from {
-                    let etag = writer
-                        .original_validator
-                        .as_ref()
-                        .ok_or("Missing strong validator")?;
-                    let entry = CString::new(format!("If-Range: {}", etag.value()))
-                        .map_err(|e| e.to_string())?;
-                    headers.0 = unsafe { curl_slist_append(std::ptr::null_mut(), entry.as_ptr()) };
+                    if headers.0.is_null() {
+                        let etag = writer.original_validator.as_ref().ok_or("Missing strong validator")?;
+                        let entry = CString::new(format!("If-Range: {}", etag.value())).map_err(|e| e.to_string())?;
+                        headers.0 = unsafe { curl_slist_append(std::ptr::null_mut(), entry.as_ptr()) };
+                    }
                     let range = CString::new(format!("{offset}-")).map_err(|e| e.to_string())?;
                     if headers.0.is_null()
                         || unsafe {
@@ -4215,6 +4348,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     }
                 }
                 writer.ready = false;
+                writer.status = 0;
                 writer.handle = h.0 as usize;
                 writer.last_activity = std::time::Instant::now();
                 writer.stalled = false;
@@ -4242,11 +4376,26 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 {
                     break;
                 }
+                // Bound consecutive unsuccessful attempts, not the total
+                // number of network interruptions in an hours-long stream.
+                // Only bytes committed under the admitted entity advance the
+                // frontier; empty/503 attempts never renew the budget.
+                if offset > attempt_frontier {
+                    consecutive_no_progress = 0;
+                } else {
+                    consecutive_no_progress += 1;
+                    if consecutive_no_progress >= 3 {
+                        break;
+                    }
+                }
                 drop(state);
                 writer.state.0.lock().unwrap().retrying=true;
                 writer.resume_from = Some(offset);
-                // Reconnect is bounded and never replays an unvalidated prefix.
-                std::thread::sleep(std::time::Duration::from_millis(120));
+                let delay = Duration::from_millis(120u64 << consecutive_no_progress);
+                let guard = writer.state.0.lock().unwrap();
+                drop(writer.state.1.wait_timeout_while(guard, delay, |_| {
+                    !writer.stop.load(Ordering::Acquire)
+                }).unwrap());
             }
             Err("download failed".into())
         })();

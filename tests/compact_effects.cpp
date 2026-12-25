@@ -1,0 +1,337 @@
+// Focused exact compact shader + geometry fixture, synthetic pixels only.
+#include "../ui/compact_effects.hpp"
+#include <QGuiApplication>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
+#include <QOpenGLExtraFunctions>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLVertexArrayObject>
+#include <QFile>
+#include <QImage>
+#include <QVector2D>
+#include <QVector3D>
+#include <QVector4D>
+#include <QMatrix3x3>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <array>
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+int main(int argc,char** argv){
+ QGuiApplication app(argc,argv);
+ using namespace compact_effects;
+ if(grid({3840,2160},{3840,2160})!=QSize(80,45)||grid({2160,3840},{2160,3840})!=QSize(45,80)||
+    nominalBytes({80,45})!=72000||nominalBytes(grid({1920,1080},{3840,2160}))!=18400||
+    nominalBytes(grid({7680,4320},{7680,4320}))>72000||grid({1,1},{1,1})!=QSize(1,1))return 1;
+ const QRectF fit(0,0,3840,2160);
+ const QSize g(80,45);QRegion r(covered(QRectF(80,80,100,100),fit,g,6));r+=covered(QRectF(3540,1800,100,100),fit,g,6);
+ quint64 touched=0;for(auto q:r)touched+=quint64(q.width())*q.height();
+ if(r.isEmpty()||touched>=quint64(r.boundingRect().width())*r.boundingRect().height()||nominalBytes(r.boundingRect().size())>72000)return 2;
+ const auto bottom=covered(QRectF(0,2040,3840,120),fit,g,6);
+ if(bottom.width()!=80||bottom.height()>=45||nominalBytes(bottom.size())>=72000)return 3;
+ fprintf(stderr,"COMPACT_GEOMETRY budget4K=72000 bottom=%llu disjointCells=%llu exact\n",static_cast<unsigned long long>(nominalBytes(bottom.size())),static_cast<unsigned long long>(touched));
+ QSurfaceFormat fmt;const bool gles=qEnvironmentVariableIsSet("MYVID_SHADER_GLES");
+ if(gles){fmt.setRenderableType(QSurfaceFormat::OpenGLES);fmt.setVersion(3,0);}else{fmt.setRenderableType(QSurfaceFormat::OpenGL);fmt.setProfile(QSurfaceFormat::CoreProfile);fmt.setVersion(3,3);}
+ QOpenGLContext ctx;ctx.setFormat(fmt);if(!ctx.create()||ctx.isOpenGLES()!=gles||ctx.format().majorVersion()<3||(!gles&&ctx.format().majorVersion()==3&&ctx.format().minorVersion()<3))return 4;
+ QOffscreenSurface surface;surface.setFormat(ctx.format());surface.create();if(!surface.isValid()||!ctx.makeCurrent(&surface))return 5;
+ auto* gl=ctx.extraFunctions();const char* renderer=(const char*)gl->glGetString(GL_RENDERER);if(!renderer||!std::strstr(renderer,"llvmpipe"))return 6;
+ fprintf(stderr,"COMPACT_CONTEXT_API %s %d.%d\n",gles?"GLES":"GL",ctx.format().majorVersion(),ctx.format().minorVersion());
+ auto read=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx.isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
+ QOpenGLShaderProgram p;auto frag=read(":/native_video.frag");frag.insert(frag.indexOf('\n')+1,"#define MYVID_PRESENTATION_ONLY 1\n#define MYVID_NEUTRAL_COLOR 1\n");
+ if(!p.addShaderFromSourceCode(QOpenGLShader::Vertex,read(":/native_video.vert"))||!p.addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!p.link()||!p.bind()){fprintf(stderr,"%s\n",qPrintable(p.log()));return 7;}
+ p.setUniformValue("rgbFrame",0);p.setUniformValue("planeY",0);p.setUniformValue("planeUV",1);p.setUniformValue("planeV",2);p.setUniformValue("backdrop",3);p.setUniformValue("bitmapSubtitle",4);p.setUniformValue("ambientGrid",7);p.setUniformValue("compactScene",7);p.setUniformValue("ambientScratch",8);p.setUniformValue("embeddedState",9);
+ p.setUniformValue("flipVideo",1);p.setUniformValue("sourceRect",QVector4D(0,0,1,1));p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.setUniformValue("historyAlpha",1.f);p.setUniformValue("outputQuantization",1.f/255.f);p.release();
+ QOpenGLVertexArrayObject vao;if(!vao.create())return 8;
+ constexpr int W=384,H=288;int GX=20,GY=15,sourceW=W,sourceH=H,edgeOffset=0;bool radialSide=false;
+ GLuint tex[2];gl->glGenTextures(2,tex);
+ auto bind=[&](int n,GLuint t){gl->glActiveTexture(GL_TEXTURE0+n);gl->glBindSampler(n,0);gl->glBindTexture(GL_TEXTURE_2D,t);};
+ auto filter=[&](int n,GLuint t){bind(n,t);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);};
+ gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+ auto source=[&](int format,int kind){
+  const bool flat=kind==1,ramp=kind==2,edge=kind==3,radial=kind>=4;
+  auto radialBright=[&](int x,int y){return kind==5&&(radialSide?(y>=sourceH/2-1&&y<sourceH/2+1&&x<2):(x>=sourceW/2-1&&x<sourceW/2+1&&y<2));};
+  const int cw=(sourceW+1)/2,ch=(sourceH+1)/2;
+  if(!p.bind())return false;
+  p.setUniformValue("pixelLayout",format?1:0);p.setUniformValue("sourceTenBit",format==2?1:0);
+  constexpr float kr=.2126f,kb=.0722f,kg=1-kr-kb;
+  const float matrix[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
+  p.setUniformValue("yuvMatrix",QMatrix3x3(matrix));
+  float storage=format==2?65535.f:255.f,unit=format==2?256.f:1.f;
+  p.setUniformValue("yuvOffset",QVector3D(16*unit/storage,128*unit/storage,128*unit/storage));p.setUniformValue("yuvScale",QVector3D(storage/(219*unit),storage/(224*unit),storage/(224*unit)));p.release();
+  filter(0,tex[0]);
+  if(!format){
+   std::vector<unsigned char> data(sourceW*sourceH*4);
+   for(int y=0;y<sourceH;++y)for(int x=0;x<sourceW;++x){auto i=(y*sourceW+x)*4;unsigned char c=radial?(kind==6?12:radialBright(x,y)?250:32):flat?128:ramp?32+192*x/(sourceW-1):edge?(x<sourceW/2+edgeOffset?26:230):((x+y)&1?230:26);
+    data[i]=kind==7?120:c;data[i+1]=kind==7?60:radial||flat||ramp||edge?c:unsigned((int(c)+x%31)/2+50);data[i+2]=kind==7?24:radial||flat||ramp||edge?c:255-c;data[i+3]=255;}
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,sourceW,sourceH,0,GL_RGBA,GL_UNSIGNED_BYTE,data.data());
+  }else if(format==1){
+   std::vector<unsigned char> data(sourceW*sourceH);for(int y=0;y<sourceH;++y)for(int x=0;x<sourceW;++x)data[y*sourceW+x]=radial?(radialBright(x,y)?232:44):flat?126:ramp?36+180*x/(sourceW-1):edge?(x<sourceW/2+edgeOffset?36:216):((x+y)&1?216:36);
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R8,sourceW,sourceH,0,GL_RED,GL_UNSIGNED_BYTE,data.data());filter(1,tex[1]);std::vector<unsigned char> uv(cw*ch*2,128);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG8,cw,ch,0,GL_RG,GL_UNSIGNED_BYTE,uv.data());
+  }else{
+   std::vector<unsigned short> data(sourceW*sourceH);for(int y=0;y<sourceH;++y)for(int x=0;x<sourceW;++x)data[y*sourceW+x]=kind==8?unsigned((x<sourceW/2?401:402)*64):(radial?(radialBright(x,y)?232:44):flat?126:ramp?36+180*x/(sourceW-1):edge?(x<sourceW/2+edgeOffset?36:216):((x+y)&1?216:36))*256u;
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R16,sourceW,sourceH,0,GL_RED,GL_UNSIGNED_SHORT,data.data());filter(1,tex[1]);std::vector<unsigned short> uv(cw*ch*2,128u*256u);
+   if(kind==8)for(int y=0;y<ch;++y)for(int x=0;x<cw;++x){uv[(y*cw+x)*2]=uv[(y*cw+x)*2+1]=unsigned((x<cw/2?513:514)*64);}
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG16,cw,ch,0,GL_RG,GL_UNSIGNED_SHORT,uv.data());
+  }
+  return gl->glGetError()==GL_NO_ERROR;
+ };
+ auto configure=[&](QOpenGLFramebufferObject& f,bool packed){
+  if(!f.isValid()||!f.bind())return false;GLint bits=0;
+  gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,&bits);
+  filter(7,f.texture());return bits==(packed?10:8)&&gl->glGetError()==GL_NO_ERROR;
+ };
+ auto draw=[&](QOpenGLFramebufferObject& f,int pass,QRect crop,bool packed,bool blur){
+  if(!f.bind()||!p.bind())return false;
+  gl->glViewport(0,0,f.width(),f.height());
+  p.setUniformValue("historyPass",pass);p.setUniformValue("compactMode",1);p.setUniformValue("compactPacked",packed?1:0);p.setUniformValue("compactOverlay",blur?1:0);
+  gl->glUniform2i(p.uniformLocation("compactGrid"),GX,GY);gl->glUniform2i(p.uniformLocation("compactOrigin"),crop.x(),crop.y());gl->glUniform2i(p.uniformLocation("compactSize"),crop.width(),crop.height());
+  gl->glUniform2i(p.uniformLocation("framePixels"),sourceW,sourceH);gl->glUniform2i(p.uniformLocation("prefilterPixels"),GX*2,GY*2);
+  p.setUniformValue("backdropTexel",QVector2D(1.f/GX,1.f/GY));p.setUniformValue("targetPixels",QVector2D(f.width(),f.height()));
+  vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();return gl->glGetError()==GL_NO_ERROR;
+ };
+ auto sample=[&](int format,QRect crop,bool packed,bool blur,int presentation=0){
+  QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(packed?GL_RGB10_A2:GL_RGBA8);
+  QOpenGLFramebufferObject scene(crop.size()*2,fmt),result(crop.size(),fmt);
+  if(!configure(scene,packed)||!configure(result,packed))return QImage();
+  bind(7,0);bind(3,0);bind(0,tex[0]);if(format)bind(1,tex[1]);
+  if(!draw(scene,3,crop,packed,blur))return QImage();
+  bind(7,scene.texture());if(!draw(result,1,crop,packed,blur))return QImage();
+  if(!presentation)return result.toImage();
+  QOpenGLFramebufferObject out(QSize(160,120));if(!out.isValid()||!p.bind())return QImage();
+  bind(3,result.texture());bind(7,scene.texture());
+  p.setUniformValue("ambientHistoryMissing",0);p.setUniformValue("ambientGridEnabled",0);p.setUniformValue("backdropPhase",0);
+  p.setUniformValue("compactAmbientScene",0);p.setUniformValue("overlayRadiusPx",0.f);
+  p.setUniformValue("overlayStrength",presentation==1?1.f:0.f);
+  p.setUniformValue("stripRect",presentation==1?QVector4D(0,0,1,1):QVector4D());
+  p.setUniformValue("ambientStrength",presentation==2?.8f:0.f);
+  p.setUniformValue("videoRect",presentation==2?QVector4D(0,.2f,1,.6f):QVector4D(0,0,1,1));p.release();
+  if(!draw(out,0,crop,packed,blur))return QImage();auto image=out.toImage();
+  if(!p.bind())return QImage();p.setUniformValue("overlayStrength",0.f);p.setUniformValue("ambientStrength",0.f);p.setUniformValue("stripRect",QVector4D());p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.release();return image;
+ };
+ if(qEnvironmentVariableIsSet("MYVID_RADIAL_AMBIENT_ONLY")){
+
+  const auto withDetector=nominalBytes(grid({3840,2160},{3840,2160},embeddedBytes));
+  if(!fitsBudget(withDetector,embeddedBytes)||!fitsBudget(withDetector,embeddedBytes,budgetBytes-withDetector-embeddedBytes)||
+     fitsBudget(withDetector,embeddedBytes,budgetBytes-withDetector-embeddedBytes+1)||
+     fitsBudget(budgetBytes,embeddedBytes)||!fitsBudget(0,0,4u*3600u))return 40;
+  auto radialPaint=[&](int format,bool enabled,bool overlay=false,bool checkRaw=false,float scale=1.f,bool checkTemporal=false){
+   const QRect crop(0,0,GX,GY);
+   QOpenGLFramebufferObjectFormat f;f.setInternalTextureFormat(GL_RGB10_A2);
+   QOpenGLFramebufferObjectFormat rf;rf.setInternalTextureFormat(GL_RGB10_A2);
+   QOpenGLFramebufferObject edge(82,4,rf);
+   if(!edge.isValid()||!edge.bind()||!p.bind())return QImage();
+   GLint r=0,g=0,b=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,&r);
+   gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,&g);
+   gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,&b);
+   if(r!=10||g!=10||b!=10)return QImage();
+   bind(0,tex[0]);if(format)bind(1,tex[1]);bind(9,0);
+   p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",radialSide?2:1);
+   p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("embeddedEnabled",0);
+   p.setUniformValue("edgeHistoryAlpha",1.f);
+   const QSize physical(qRound((sourceW+(radialSide?192:0))*scale),qRound((sourceH+(radialSide?0:192))*scale));
+   const QVector4D fit=radialSide?QVector4D(96.f/(sourceW+192),0,float(sourceW)/(sourceW+192),1):QVector4D(0,96.f/(sourceH+192),1,float(sourceH)/(sourceH+192));
+   p.setUniformValue("videoRect",fit);p.setUniformValue("targetPixels",QVector2D(physical.width(),physical.height()));
+   gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
+   if(gl->glGetError()!=GL_NO_ERROR)return QImage();
+   if(checkTemporal){
+    // Exact old packed strip and new code-12 source. Half mix and
+    // epoch/geometry reset use the same production prepass uniforms.
+    QOpenGLFramebufferObject old(82,4,rf);
+    if(!old.isValid()||!old.bind())return QImage();
+    gl->glViewport(0,0,82,4);gl->glClearColor(.4f,.4f,.4f,1.f);gl->glClear(GL_COLOR_BUFFER_BIT);
+    if(!edge.bind()||!p.bind())return QImage();filter(9,old.texture());
+    p.setUniformValue("embeddedPreviousValid",1);p.setUniformValue("edgeHistoryAlpha",.5f);
+    vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
+    GLuint blended=0;gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&blended);
+    const int target=qRound((qRound(.4*1023.)+12.*1023./255.)*.5);
+    if(std::abs(int(blended&1023u)-target)>1)return QImage();
+    if(!p.bind())return QImage();bind(9,0);
+    p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("edgeHistoryAlpha",1.f);
+    vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
+    GLuint reset=0;gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&reset);
+    if((reset&1023u)!=unsigned(qRound(12.*1023./255.))||gl->glGetError()!=GL_NO_ERROR)return QImage();
+    puts("VID_RADIAL_TEMPORAL_MIX_RESET_PASS");
+   }
+   if(checkRaw){
+    GLuint a=0,b=0;gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&a);gl->glReadPixels(20,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&b);
+    auto exact=[](GLuint x,unsigned y,unsigned uv){return (x&1023u)==y&&((x>>10)&1023u)==uv&&((x>>20)&1023u)==uv;};
+    if(gl->glGetError()!=GL_NO_ERROR||!exact(a,401,513)||!exact(b,402,514))return QImage();
+    puts("VID_RADIAL_P010_RAW10_401_402_513_514_PASS");
+   }
+   // Optional ordinary popup blur keeps using the independent compact
+   // attachments; edge strip sampled at presentation is identical.
+   std::unique_ptr<QOpenGLFramebufferObject> scene,result;
+   if(overlay){
+    scene=std::make_unique<QOpenGLFramebufferObject>(crop.size()*2,f);
+    result=std::make_unique<QOpenGLFramebufferObject>(crop.size(),f);
+    if(!configure(*scene,true)||!configure(*result,true))return QImage();
+    bind(7,0);bind(3,0);if(!draw(*scene,3,crop,true,true))return QImage();
+    bind(7,scene->texture());if(!draw(*result,1,crop,true,true))return QImage();
+    bind(3,result->texture());bind(7,scene->texture());
+   }else{bind(3,0);bind(7,0);}
+   QOpenGLFramebufferObject out(physical);if(!out.isValid()||!p.bind())return QImage();
+   filter(9,edge.texture());p.setUniformValue("ambientHistoryMissing",overlay?0:1);
+   p.setUniformValue("compactAmbientScene",0);p.setUniformValue("embeddedEnabled",0);
+   p.setUniformValue("externalEdgeReady",enabled?1:0);
+   p.setUniformValue("overlayStrength",overlay?1.f:0.f);p.setUniformValue("ambientStrength",enabled?.8f:0.f);
+   p.setUniformValue("overlayRect",overlay?QVector4D(.38f,.38f,.24f,.24f):QVector4D());
+   p.setUniformValue("videoRect",radialSide?QVector4D(96.f/(sourceW+192),0,float(sourceW)/(sourceW+192),1):QVector4D(0,96.f/(sourceH+192),1,float(sourceH)/(sourceH+192)));p.release();
+   if(!draw(out,0,crop,true,overlay))return QImage();return out.toImage();
+  };
+  std::array<double,3> referenceRGB{};
+  for(int format:{0,1,2}){
+   std::array<double,3> horizontal{};
+   for(bool side:{false,true}){
+   radialSide=side;sourceW=side?H:W;sourceH=side?W:H;GX=side?6:8;GY=side?8:6;
+   if(!source(format,4))return 41;const auto base=radialPaint(format,true);
+   if(!source(format,5))return 42;const auto off=radialPaint(format,false),on=radialPaint(format,true),withPopup=radialPaint(format,true,true);
+   if(base.isNull()||off.isNull()||on.isNull()||withPopup.isNull())return 43;
+   for(int y=0;y<on.height();++y)for(int x=0;x<on.width();++x){
+    const bool margin=side?(x<96||x>=96+sourceW):(y<96||y>=96+sourceH);
+    if(margin&&on.pixelColor(x,y)!=withPopup.pixelColor(x,y))return 50;
+   }
+   // Entire actual raster, including first and last rows, is exactly the
+   // same with ambience enabled. No edge-shaving seam workaround.
+   for(int y=side?0:96;y<(side?sourceH:96+sourceH);++y)for(int x=side?96:0;x<(side?96+sourceW:sourceW);++x)if(off.pixelColor(x,y)!=on.pixelColor(x,y))return 44;
+   double prior=-1.;int index=0;
+   for(int d:{2,24,78}){
+    std::array<int,W> excess{};int peak=0,previous=0,strongRuns=0;double sum=0.,moment=0.;
+    for(int x=0;x<W;++x){const QPoint q=side?QPoint(96-d,x):QPoint(x,96-d);int delta=std::max(0,on.pixelColor(q).red()-base.pixelColor(q).red());excess[x]=delta;
+     const double dx=x+.5-W*.5;sum+=delta;moment+=delta*dx*dx;peak=std::max(peak,delta);}
+    if(sum<=0||peak<=0)return 45;
+    for(int x=2;x<W-2;++x){
+     // Three-neighbor mean keeps stationary single-code dither holes from
+     // being misread as individual disconnected bright lobes.
+     int local=excess[x-1]+excess[x]+excess[x+1];
+     int strong=local>=std::max(3,(peak*3+3)/4);strongRuns+=strong&&!previous;previous=strong;
+    }
+    // Adaptive edge-strip boundaries occur at 384/24 physical pixels. A stationary one-code
+    // threshold can differ, but no visible phase step is permitted.
+    int phaseStep=0;
+    if(d>=24)for(int k=1;k<24;++k){int x=int(std::ceil(double(k)*W/24.));phaseStep=std::max(phaseStep,std::abs(excess[x]-excess[x-1]));}
+    if(phaseStep>std::max(2,peak/10))return 49;
+    double radius=std::sqrt(moment/sum);
+    fprintf(stderr,"OUTER_RADIAL_PROFILE format=%d side=%d distance=%d radius=%.3f mass=%.0f peak=%d runs=%d phaseStep=%d\n",format,int(side),d,radius,sum,peak,strongRuns,phaseStep);
+    if(radius<=0.||radius+1.<prior||strongRuns>2)return 46;prior=radius;
+    if(!side){horizontal[index]=radius;if(format==0)referenceRGB[index]=radius;}else if(std::abs(radius-horizontal[index])>std::max(3.,horizontal[index]*.25))return 48;++index;
+   }
+   if(prior<20.)return 47;
+   }
+  }
+  radialSide=false;sourceW=W;sourceH=H;GX=8;GY=6;
+  if(!source(2,8)||radialPaint(2,true,false,true).isNull())return 51;
+  auto expectedCode=[](double code,double gain){
+   const double c=code/255.;
+   double l=c<=.04045?c/12.92:std::pow((c+.055)/1.055,2.4);l*=gain*gain*gain;
+   return 255.*(l<=.0031308?12.92*l:1.055*std::pow(l,1./2.4)-.055);
+  };
+  for(int kind:{6,7}){
+   if(!source(0,kind))return 52;const auto image=radialPaint(0,true,false,false,1.f,kind==6),again=radialPaint(0,true);
+   if(image.isNull()||image!=again)return 53;
+   const std::array<int,3> codes=kind==6?std::array<int,3>{12,12,12}:std::array<int,3>{120,60,24};
+   double maxBias=0.;
+   for(int y=0;y<96;++y){
+    double t=(96-y-.5)/96.,gain=1.+(.8*.35-1.)*t*t*(3.-2.*t);
+    std::array<double,3> sums{};std::array<int,3> lo{255,255,255},hi{};
+    for(int x=20;x<W-20;++x){auto c=image.pixelColor(x,y);std::array<int,3> actual{c.red(),c.green(),c.blue()};
+     if(kind==6&&(actual[0]!=actual[1]||actual[0]!=actual[2]))return 54;
+     for(int k=0;k<3;++k){const double pc=std::round(codes[k]*1023./255.)*255./1023.;
+      const double tNear=std::clamp((96-y-.5)/4.,0.,1.);
+      const double input=codes[k]+(pc-codes[k])*tNear*tNear*(3.-2.*tNear);
+      const double expected=expectedCode(input,gain);
+      if(actual[k]<std::floor(expected+1e-5)||actual[k]>std::ceil(expected-1e-5))return 55;
+      sums[k]+=actual[k];lo[k]=std::min(lo[k],actual[k]);hi[k]=std::max(hi[k],actual[k]);}
+    }
+    for(int k=0;k<3;++k){double pc=std::round(codes[k]*1023./255.)*255./1023.;
+     double tNear=std::clamp((96-y-.5)/4.,0.,1.),input=codes[k]+(pc-codes[k])*tNear*tNear*(3.-2.*tNear);
+     double expected=expectedCode(input,gain);maxBias=std::max(maxBias,std::abs(sums[k]/(W-40)-expected));
+     if(std::abs(expected-std::round(expected))>.20&&lo[k]==hi[k])return 56;}
+   }
+   if(maxBias>.12)return 57;
+   fprintf(stderr,"VID_RADIAL_PERCEPTUAL kind=%d maxBias=%.5f stable neutral/chromatic adjacent codes PASS\n",kind,maxBias);
+  }
+  // Same source/fit at fractional physical scaling: compare normalized
+  // impulse width to the already qualified physical profile.
+  if(!source(0,4))return 58;const auto dprBase=radialPaint(0,true,false,false,1.25f);
+  if(!source(0,5))return 59;const auto dprOn=radialPaint(0,true,false,false,1.25f),dprOff=radialPaint(0,false,false,false,1.25f);
+  if(dprBase.isNull()||dprOn.isNull()||dprOff.isNull())return 60;
+  for(int y=120;y<120+360;++y)for(int x=0;x<480;++x)if(dprOn.pixelColor(x,y)!=dprOff.pixelColor(x,y))return 61;
+  double last=-1.;int refIndex=0;for(int d:{3,30,98}){double sum=0.,moment=0.;for(int x=0;x<480;++x){int v=std::max(0,dprOn.pixelColor(x,120-d).red()-dprBase.pixelColor(x,120-d).red());double dx=x+.5-240.;sum+=v;moment+=v*dx*dx;}
+   if(sum<=0)return 62;double radius=std::sqrt(moment/sum)/1.25;
+   if(radius+1.<last||std::abs(radius-referenceRGB[refIndex])>std::max(4.,referenceRGB[refIndex]*.25))return 63;++refIndex;last=radius;fprintf(stderr,"VID_RADIAL_DPR125 distance=%d normalizedRadius=%.3f PASS\n",d,radius);}
+  puts("VID_RADIAL_OUTER_ACTIVE_EDGE_PASS");gl->glDeleteTextures(2,tex);return 0;
+ }
+ for(bool packed:{true,false})for(int format:{0,1,2}){
+  if(!source(format,false))return 9;
+  QRect full(0,0,GX,GY),crop(3,2,14,12);
+  for(bool blur:{false,true}){
+   auto a=sample(format,full,packed,blur),b=sample(format,crop,packed,blur);
+   if(a.isNull()||b.isNull())return 10;
+   if(qAbs(a.pixelColor(GX/2,GY/2).red()-128)>3)return 21; // alternating source pixels retain area mean
+   // Only visible interior is required equal; padding corresponds to
+   // six result cells, enough for the exact 10-tap scene kernel.
+   for(int y=5;y<=6;++y)for(int x=5;x<=8;++x){
+    auto ca=a.pixelColor(crop.x()+x,GY-crop.y()-crop.height()+y),cb=b.pixelColor(x,y);
+    if(qAbs(ca.red()-cb.red())>1||qAbs(ca.green()-cb.green())>1||qAbs(ca.blue()-cb.blue())>1)return 11;
+   }
+  }
+  if(!source(format,true))return 12;
+  auto flat=sample(format,full,packed,true);if(flat.isNull())return 13;
+  for(int y=0;y<flat.height();++y)for(int x=0;x<flat.width();++x){
+   const auto c=flat.pixelColor(x,y);
+   if(qAbs(c.red()-128)>3||qAbs(c.green()-128)>3||qAbs(c.blue()-128)>3)return 14;
+  }
+  const auto overlay=sample(format,full,packed,true,1),ambient=sample(format,full,packed,false,2);
+  if(overlay.isNull()||ambient.isNull()||qAbs(overlay.pixelColor(80,60).red()-128)>3||
+     qAbs(ambient.pixelColor(80,60).red()-128)>3||ambient.pixelColor(80,6).red()<20)return 22;
+  // Effect allocation/encoding cannot alter direct video pixels when
+  // overlay and margin contribution are disabled.
+  QOpenGLFramebufferObject out(QSize(160,90));if(!out.isValid()||!out.bind()||!p.bind())return 15;
+  bind(0,tex[0]);if(format)bind(1,tex[1]);p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.setUniformValue("overlayStrength",0.f);p.setUniformValue("ambientStrength",0.f);p.setUniformValue("embeddedEnabled",0);p.setUniformValue("historyPass",0);
+  gl->glViewport(0,0,160,90);p.setUniformValue("compactMode",0);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();auto original=out.toImage();
+  if(!draw(out,0,full,packed,false)||original!=out.toImage())return 16;
+  if(!source(format,2))return 23;
+  const auto gradient=sample(format,full,packed,false,2);
+  if(gradient.isNull()||gradient!=sample(format,full,packed,false,2))return 24;
+  int previous=-1,lo=255,hi=0;
+  for(int x=10;x<150;++x){auto c=gradient.pixelColor(x,6);
+   if(qMax(qAbs(c.red()-c.green()),qAbs(c.red()-c.blue()))>1||
+      (previous>=0&&(c.red()<previous-3||c.red()>previous+10)))return 25;
+   previous=c.red();lo=qMin(lo,previous);hi=qMax(hi,previous);}
+  if(hi-lo<15)return 26;
+  // Large footprint uses nine bounded spatial taps. One-pixel source
+  // edge translation must not produce a large resultant brightness jump.
+  edgeOffset=0;if(!source(format,3))return 27;
+  const auto edgeA=sample(format,full,packed,true);
+  edgeOffset=1;if(!source(format,3))return 28;
+  const auto edgeB=sample(format,full,packed,true);
+  if(edgeA.isNull()||edgeB.isNull())return 29;
+  int edgeDelta=0;
+  for(int y=0;y<GY;++y)for(int x=0;x<GX;++x)
+   edgeDelta=qMax(edgeDelta,qAbs(edgeA.pixelColor(x,y).red()-edgeB.pixelColor(x,y).red()));
+  if(edgeDelta>12){fprintf(stderr,"large-bin edge shift max=%d\n",edgeDelta);return 30;}
+  // Exact small odd-size bins: independent integer source area mean,
+  // including unequal adjacent scene partitions and vertical video flip.
+  sourceW=95;sourceH=67;
+  if(!source(format,0))return 31;
+  const auto small=sample(format,full,packed,false);if(small.isNull())return 32;
+  int smallMax=0;
+  for(int y=0;y<GY;++y)for(int x=0;x<GX;++x){
+   const int cx=x,cy=GY-1-y;
+   const int x0=cx*sourceW/GX,x1=(cx+1)*sourceW/GX;
+   const int y0=sourceH-(cy+1)*sourceH/GY,y1=sourceH-cy*sourceH/GY;
+   int sum=0,count=0;
+   for(int sy=y0;sy<y1;++sy)for(int sx=x0;sx<x1;++sx){sum+=format?((sx+sy)&1?216:36):((sx+sy)&1?230:26);++count;}
+   if(!count)return 33;
+   smallMax=qMax(smallMax,qAbs(int(qRound(double(sum)/count))-small.pixelColor(x,y).red()));
+  }
+  if(smallMax>3){fprintf(stderr,"small exact-bin max=%d\n",smallMax);return 34;}
+  sourceW=W;sourceH=H;
+  fprintf(stderr,"COMPACT_EFFECTS format=%d packed=%d large 9-tap/checker edge=%d small exact=%d, padded crop seam, stationary neutral gradient, original video unchanged PASS\n",format,int(packed),edgeDelta,smallMax);
+ }
+ gl->glDeleteTextures(2,tex);return 0;
+}

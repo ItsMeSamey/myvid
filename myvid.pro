@@ -6,7 +6,7 @@ TARGET = myvid
 isEmpty(MYVID_BUILD_VERSION): MYVID_BUILD_VERSION = dev
 DEFINES += MYVID_BUILD_VERSION=\\\"$$MYVID_BUILD_VERSION\\\"
 SOURCES += ui/main.cpp
-LIBS += -L$$PWD/target/release -lmyvid -larchive -lcurl -lavformat -lavcodec -lavutil -lswresample -lswscale -lavfilter -lpulse -lGL -ldl -lpthread -lm
+LIBS += -L$$PWD/target/release -lmyvid -larchive -lcurl -lavformat -lavcodec -lavutil -lswresample -lswscale -lavfilter -lass -lpulse -lGL -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyvid.a
 QMAKE_CXXFLAGS_RELEASE -= -O2
 QMAKE_CXXFLAGS_RELEASE += -O3 -flto

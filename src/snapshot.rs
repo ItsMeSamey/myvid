@@ -190,6 +190,7 @@ pub struct Snapshot {
     pub playlist: List<PlaylistRow>,
     pub serial: u64,
     pub revision: u64,
+    pub(crate) video_memory: crate::video_memory::CoreMemory,
 }
 
 /// Keep the retired generation only while the actor is active. On an

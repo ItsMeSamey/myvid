@@ -1,3 +1,6 @@
+#[path = "native/ass.rs"]
+pub(crate) mod ass;
+
 #[path = "native/pulse_realtime.rs"]
 mod pulse_realtime;
 pub(crate) use pulse_realtime::RealtimeAudioSink;
@@ -908,6 +911,7 @@ pub struct SubtitleCue {
     pub end: f64,
     pub text: String,
     pub bitmaps: Vec<SubtitleBitmap>,
+    pub(crate) ass_events: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -924,6 +928,8 @@ pub struct SubtitleBitmap {
 pub struct SubtitleDecoder {
     decoder: ffmpeg::decoder::Subtitle,
     time_base: ffmpeg::Rational,
+    native_ass: bool,
+    ass_header: Option<Vec<u8>>,
 }
 
 struct OwnedSubtitle(ffmpeg::Subtitle);
@@ -940,15 +946,35 @@ impl SubtitleDecoder {
         parameters: ffmpeg::codec::Parameters,
         time_base: ffmpeg::Rational,
     ) -> Result<Self, ffmpeg::Error> {
+        let native_ass = parameters.id() == ffmpeg::codec::Id::ASS;
         let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
         unsafe {
             (*context.as_mut_ptr()).pkt_timebase = time_base.into();
         }
-        Ok(Self {
-            decoder: context.decoder().subtitle()?,
-            time_base,
-        })
+        let decoder = context.decoder().subtitle()?;
+        // FFmpeg provides the actual script header (not the generated ASS
+        // header from SRT/text decoders). Keep only bounded owned bytes.
+        let ass_header = if native_ass {
+            unsafe {
+                let ctx = &*decoder.as_ptr();
+                let copy=|data:*const u8,size:i32|->Option<Vec<u8>>{
+                    let size=usize::try_from(size).ok().filter(|n| *n>0 && *n<=256*1024)?;
+                    if data.is_null(){return None;}
+                    let data=std::slice::from_raw_parts(data,size);
+                    let end=data.iter().rposition(|&b|b!=0).map_or(0,|i|i+1);
+                    let data=&data[..end];
+                    if data.is_empty()||data.contains(&0){return None;}
+                    let mut owned=Vec::new();owned.try_reserve_exact(data.len()).ok()?;
+                    owned.extend_from_slice(data);Some(owned)
+                };
+                copy(ctx.subtitle_header,ctx.subtitle_header_size)
+                    .or_else(||copy(ctx.extradata,ctx.extradata_size))
+            }
+        } else { None };
+        Ok(Self { decoder, time_base, native_ass: ass_header.is_some(), ass_header })
     }
+
+    pub(crate) fn take_ass_header(&mut self) -> Option<Vec<u8>> { self.ass_header.take() }
 
     pub fn flush(&mut self) {
         self.decoder.flush();
@@ -992,45 +1018,73 @@ impl SubtitleDecoder {
             let context = &*self.decoder.as_ptr();
             (context.width.max(0) as u32, context.height.max(0) as u32)
         };
-        let mut cue = SubtitleCue {
-            start,
-            end,
-            text: String::new(),
-            bitmaps: Vec::new(),
-        };
-        let mut bitmap_budget = MAX_SUBTITLE_BITMAP_BYTES;
-        for rect in decoded.0.rects().take(64) {
-            let raw = unsafe { &*rect.as_ptr() };
-            match rect {
-                ffmpeg::codec::subtitle::Rect::Text(_) if !raw.text.is_null() => {
-                    append_caption(
-                        &mut cue.text,
-                        &unsafe { std::ffi::CStr::from_ptr(raw.text) }.to_string_lossy(),
-                    );
-                }
-                ffmpeg::codec::subtitle::Rect::Ass(_) if !raw.ass.is_null() => {
-                    let ass = unsafe { std::ffi::CStr::from_ptr(raw.ass) }.to_string_lossy();
-                    if let Some(text) = ass_text(&ass) {
-                        append_caption(&mut cue.text, &text);
-                    }
-                }
-                ffmpeg::codec::subtitle::Rect::Bitmap(_) => {
-                    if let Some(bitmap) =
-                        unsafe { cropped_subtitle_bitmap(raw, width, height, bitmap_budget) }
-                    {
-                        bitmap_budget -= bitmap.rgba.len();
-                        cue.bitmaps.push(bitmap);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if cue.text.trim().is_empty() && cue.bitmaps.is_empty() {
+        let cue=decode_subtitle_rects(&decoded.0,start,end,width,height,self.native_ass);
+        if cue.text.trim().is_empty() && cue.bitmaps.is_empty() && cue.ass_events.is_empty() {
             Ok(None)
         } else {
             Ok(Some(cue))
         }
     }
+}
+
+fn decode_subtitle_rects(decoded:&ffmpeg::Subtitle,start:f64,end:f64,width:u32,height:u32,native_ass:bool)->SubtitleCue {
+    let mut cue = SubtitleCue {
+        start,
+        end,
+        text: String::new(),
+        bitmaps: Vec::new(),
+        ass_events: Vec::new(),
+    };
+    let mut ass_budget = MAX_CAPTION_BYTES;
+    let rects=decoded.rects();
+    let truncated=rects.len()>64;
+    let mut ass_complete = native_ass && !truncated;
+    let mut bitmap_budget = MAX_SUBTITLE_BITMAP_BYTES;
+    for rect in rects.take(64) {
+        let raw = unsafe { &*rect.as_ptr() };
+        match rect {
+            ffmpeg::codec::subtitle::Rect::Text(_) if !raw.text.is_null() => {
+                ass_complete=false;
+                append_caption(
+                    &mut cue.text,
+                    &unsafe { std::ffi::CStr::from_ptr(raw.text) }.to_string_lossy(),
+                );
+            }
+            ffmpeg::codec::subtitle::Rect::Ass(_) if !raw.ass.is_null() => {
+                let raw_ass = unsafe { std::ffi::CStr::from_ptr(raw.ass) };
+                let ass = raw_ass.to_string_lossy();
+                if let Some(text) = ass_text(&ass) {
+                    append_caption(&mut cue.text, &text);
+                }
+                // Native FFmpeg ASS rectangles use Matroska chunk
+                // records with ReadOrder, Layer and Style. Retain exact
+                // valid UTF-8 only, never rewrite authored style bytes.
+                if ass_complete {
+                    let event=raw_ass.to_str().ok().filter(|event|event.len()<=ass_budget
+                        && ass::valid_chunk(event));
+                    let mut owned=String::new();
+                    if let Some(event)=event.filter(|event|owned.try_reserve_exact(event.len()).is_ok()) {
+                        owned.push_str(event);ass_budget-=event.len();cue.ass_events.push(owned);
+                    }else{ass_complete=false;}
+                }
+            }
+            ffmpeg::codec::subtitle::Rect::Bitmap(_) => {
+                ass_complete=false;
+                if let Some(bitmap) =
+                    unsafe { cropped_subtitle_bitmap(raw, width, height, bitmap_budget) }
+                {
+                    bitmap_budget -= bitmap.rgba.len();
+                    cue.bitmaps.push(bitmap);
+                }
+            }
+            _ => {ass_complete=false;}
+        }
+    }
+    // Never render only part of a mixed or over-budget native cue.
+    // The already decoded text is its truthful fallback.
+    if !ass_complete {cue.ass_events.clear();}
+    if native_ass&&truncated {append_caption(&mut cue.text,"…");}
+    cue
 }
 
 const MAX_CAPTION_BYTES: usize = 64 * 1024;
@@ -1381,5 +1435,42 @@ mod software_worker_tests {
         ] {
             assert_eq!(software_worker_budget(codec, w, h, fps, cores, available, layout), 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod authored_ass_rect_admission_tests {
+    use super::*;
+    use ffmpeg::codec::subtitle::{RectMut,Type};
+
+    fn rects(events:impl IntoIterator<Item=String>)->OwnedSubtitle {
+        let mut decoded=OwnedSubtitle(ffmpeg::Subtitle::new());
+        for event in events {
+            let RectMut::Ass(mut rect)=decoded.0.add_rect(Type::Ass) else {panic!("ASS rectangle")};
+            rect.set(&event);
+        }
+        decoded
+    }
+
+    #[test]
+    fn malformed_and_overlimit_native_rects_keep_only_truthful_plain_fallback() {
+        let mixed=rects(["0,0,Default,,0,0,0,,Valid".into(),
+            "1,not-a-layer,Larger,,0,0,0,,Malformed fallback".into()]);
+        let cue=decode_subtitle_rects(&mixed.0,0.,2.,640,360,true);
+        assert_eq!(cue.text,"Valid\nMalformed fallback");
+        assert!(cue.ass_events.is_empty(),"never claim partial authored receipt");
+        let make=|n|rects((0..n).map(|i|format!("{i},0,Default,,0,0,0,,Line {i}")));
+        let exactly=make(64);
+        let cue=decode_subtitle_rects(&exactly.0,0.,2.,640,360,true);
+        assert_eq!(cue.ass_events.len(),64);
+        assert!(cue.text.ends_with("Line 63"));
+        let over=make(65);
+        let cue=decode_subtitle_rects(&over.0,0.,2.,640,360,true);
+        assert!(cue.ass_events.is_empty(),"65th native rectangle must not be silently lost");
+        assert!(cue.text.starts_with("Line 0\n"));assert!(cue.text.ends_with("Line 63\n…"));
+        let drawing=rects([r"0,0,Default,,0,0,0,,{\p1}m 0 0 l 10 10".into()]);
+        let cue=decode_subtitle_rects(&drawing.0,0.,2.,640,360,true);
+        assert!(cue.text.is_empty());assert_eq!(cue.ass_events.len(),1,
+            "valid authored drawing is not falsely classified as malformed");
     }
 }

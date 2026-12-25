@@ -1,10 +1,57 @@
 #pragma once
 #include <cstdint>
 #include <limits>
+#include <cstddef>
+#include <type_traits>
 
 // Renderer-requested nominal storage only. Opaque driver padding,
 // decoder surfaces, registered backing and swapchains are not inferable.
 namespace video_memory {
+// Exact sibling of Rust repr(C) video_memory::{Pool,FrameMemory,CoreMemory}.
+// Only fixed-width numeric values, no pointers, media metadata or identity.
+struct Pool {
+    uint64_t shape_known, width, height, initial_count_known, initial_count;
+};
+struct FrameMemory {
+    uint64_t known, width, height, backend, format_known, format, component_depth;
+    uint64_t pitch0, pitch1, pitch2, pitch3;
+    Pool output_pool;
+    uint64_t pool_relation;
+};
+struct CoreMemory {
+    uint64_t actor_snapshot_known, decoder_present, coded_known, coded_width, coded_height;
+    Pool codec_pool;
+    FrameMemory last_frame;
+    uint64_t actor_next_count, actor_compressed_count, actor_compressed_bytes;
+    uint64_t presentation_queue_known, presentation_queue_count, presentation_queue_limit;
+};
+static_assert(std::is_standard_layout_v<Pool> && std::is_trivially_copyable_v<Pool>);
+static_assert(std::is_standard_layout_v<FrameMemory> && std::is_trivially_copyable_v<FrameMemory>);
+static_assert(std::is_standard_layout_v<CoreMemory> && std::is_trivially_copyable_v<CoreMemory>);
+static_assert(sizeof(Pool)==5*sizeof(uint64_t) && alignof(Pool)==alignof(uint64_t));
+static_assert(sizeof(FrameMemory)==17*sizeof(uint64_t) && alignof(FrameMemory)==alignof(uint64_t));
+static_assert(offsetof(FrameMemory,output_pool)==11*sizeof(uint64_t));
+static_assert(offsetof(FrameMemory,pool_relation)==16*sizeof(uint64_t));
+static_assert(sizeof(CoreMemory)==33*sizeof(uint64_t) && sizeof(CoreMemory)==264);
+static_assert(alignof(CoreMemory)==alignof(uint64_t));
+static_assert(offsetof(CoreMemory,codec_pool)==5*sizeof(uint64_t));
+static_assert(offsetof(CoreMemory,last_frame)==10*sizeof(uint64_t));
+static_assert(offsetof(CoreMemory,actor_next_count)==27*sizeof(uint64_t));
+static_assert(offsetof(CoreMemory,presentation_queue_known)==30*sizeof(uint64_t));
+static_assert(offsetof(CoreMemory,presentation_queue_limit)==32*sizeof(uint64_t));
+constexpr bool dataLayoutKnown(const FrameMemory& frame){
+    // An FFmpeg hardware-format code alone does not describe surface
+    // samples. A component depth is available only for an actual layout.
+    return frame.format_known && frame.component_depth;
+}
+constexpr bool pitchKnown(const FrameMemory& frame){
+    return frame.pitch0 || frame.pitch1 || frame.pitch2 || frame.pitch3;
+}
+static_assert(!dataLayoutKnown(FrameMemory{}));
+static_assert(!dataLayoutKnown(FrameMemory{1,1920,1080,2,1,117,0,0,0,0,0,{},0}));
+static_assert(dataLayoutKnown(FrameMemory{1,1920,1080,2,1,159,10,0,0,0,0,{},0}));
+static_assert(!pitchKnown(FrameMemory{}));
+
 constexpr uint64_t mul(uint64_t a,uint64_t b){
     return b&&a>std::numeric_limits<uint64_t>::max()/b
         ?std::numeric_limits<uint64_t>::max():a*b;

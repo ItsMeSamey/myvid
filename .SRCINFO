@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myvid
 	pkgdesc = Lightweight Qt media player with streaming archive support
 	pkgver = 0.1.0
-	pkgrel = 67
+	pkgrel = 68
 	url = https://github.com/ItsMeSamey/myvid
 	arch = x86_64
 	license = MIT
@@ -25,6 +25,7 @@ pkgbase = itsmesamey.myvid
 	depends = libpulse
 	depends = libarchive
 	depends = ffmpeg
+	depends = libass
 	depends = curl
 	depends = hicolor-icon-theme
 	optdepends = mesa: OpenGL acceleration

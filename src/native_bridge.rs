@@ -288,6 +288,44 @@ pub unsafe extern "C" fn my_video_sampled(renderer: *mut PlaybackRenderer) {
     }
 }
 
+// A CPU conversion may be needed again after failed native interop.
+// Successful native upload, CPU-YUV, hide and idle all end that ownership.
+// No allocation, no driver queries and no ref-count change on the normal
+// zero-scratch hardware path.
+fn retire_rgba_cache(
+    rgba: &mut ffmpeg::frame::Video,
+    scale: &mut Option<ffmpeg::software::scaling::Context>,
+    scale_color: &mut Option<(i32,i32)>,
+) {
+    let had_scale = scale.take().is_some();
+    if had_scale || !unsafe { rgba.is_empty() } {
+        unsafe { ffmpeg::ffi::av_frame_unref(rgba.as_mut_ptr()); }
+    }
+    *scale_color = None;
+}
+fn settle_native_rgba_cache(
+    success: bool,
+    rgba: &mut ffmpeg::frame::Video,
+    scale: &mut Option<ffmpeg::software::scaling::Context>,
+    scale_color: &mut Option<(i32,i32)>,
+) {
+    if success { retire_rgba_cache(rgba,scale,scale_color); }
+}
+fn rgba_scratch_pitched_bytes(rgba: &ffmpeg::frame::Video) -> u64 {
+    // Actual positive row magnitude × visible rows, not allocator/driver
+    // padding or the opaque swscale context's own storage.
+    unsafe {
+        let frame = &*rgba.as_ptr();
+        if frame.data[0].is_null() || frame.height <= 0 || frame.linesize[0] == 0 { return 0; }
+        u64::from(frame.linesize[0].unsigned_abs()) * frame.height as u64
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn my_video_cpu_rgba_scratch_pitched_bytes(renderer: *const PlaybackRenderer) -> u64 {
+    renderer.as_ref().map_or(0, |r| rgba_scratch_pitched_bytes(&r.rgba))
+}
+
 impl PlaybackRenderer {
     fn clear_transfer(&mut self) {
         unsafe { ffmpeg::ffi::av_frame_unref(self.transferred.as_mut_ptr()) }
@@ -326,12 +364,7 @@ impl PlaybackRenderer {
         let (upload, kr, kb) = if let Some(((kr, kb, _), upload)) = yuv {
             // Common software/transfer formats never own a second CPU frame.
             // Release cached RGB fallback backing when switching away from it.
-            if self.scale.take().is_some() {
-                unsafe {
-                    ffmpeg::ffi::av_frame_unref(self.rgba.as_mut_ptr());
-                }
-            }
-            self.scale_color = None;
+            retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
             (upload, kr, kb)
         } else {
             Self::prepare_rgba(
@@ -465,6 +498,20 @@ pub unsafe extern "C" fn my_video_pending(renderer: *const PlaybackRenderer) -> 
         })
 }
 
+// The producer can wake the display while still owning its queue and
+// may be releasing driver-backed references. Never wait in paintGL.
+// -2 is the existing transient retry (PartialUpdate preserves the still,
+// Qt schedules the bounded one-shot retry); poison is terminal, not busy.
+fn try_render_queue(frames:&crate::playback::Frames)
+    -> Result<std::sync::MutexGuard<'_,crate::playback::FrameQueue>,i32> {
+    use std::sync::TryLockError;
+    match frames.try_lock() {
+        Ok(queue)=>Ok(queue),
+        Err(TryLockError::WouldBlock)=>Err(-2),
+        Err(TryLockError::Poisoned(_))=>Err(-1),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn my_video_next(
     renderer: *mut PlaybackRenderer,
@@ -476,8 +523,12 @@ pub unsafe extern "C" fn my_video_next(
     if let Some(importer) = renderer.vaapi.as_ref() {
         let readiness = importer.readiness();
         if readiness != vaapi_dma::Readiness::Ready {
-            let pending =
-                renderer.retry_transfer || renderer.frames.lock().is_ok_and(|f| f.is_some());
+            let pending = if renderer.retry_transfer { true } else {
+                match try_render_queue(&renderer.frames) {
+                    Ok(queue)=>queue.is_some(),
+                    Err(status)=>return status,
+                }
+            };
             if !pending {
                 renderer.import_busy_at = None;
                 return 0;
@@ -506,11 +557,10 @@ pub unsafe extern "C" fn my_video_next(
     let frame = if transfer_retry {
         renderer.current.take()
     } else {
-        renderer
-            .frames
-            .lock()
-            .ok()
-            .and_then(|mut frames| frames.take())
+        match try_render_queue(&renderer.frames) {
+            Ok(mut frames)=>frames.take(),
+            Err(status)=>return status,
+        }
     };
     let Some(frame) = frame else { return 0 };
     renderer.cpu_upload = None;
@@ -744,6 +794,7 @@ pub unsafe extern "C" fn my_video_upload(
         let current = epoch
             == r.present_revision
                 .load(std::sync::atomic::Ordering::Acquire);
+        settle_native_rgba_cache(okay,&mut r.rgba,&mut r.scale,&mut r.scale_color);
         if !okay {
             eprintln!("MYVID_DMABUF rejected=vaapi_import; software copy fallback");
             r.vaapi_rejected = Some((frame.frame.width(), frame.frame.height(), ten));
@@ -772,6 +823,7 @@ pub unsafe extern "C" fn my_video_upload(
     let current = epoch
         == r.present_revision
             .load(std::sync::atomic::Ordering::Acquire);
+    settle_native_rgba_cache(result.is_ok(),&mut r.rgba,&mut r.scale,&mut r.scale_color);
     if let Err(error) = result {
         r.registered = None;
         r.rgba_fallback
@@ -822,9 +874,7 @@ pub unsafe extern "C" fn my_video_suspend(renderer:*mut PlaybackRenderer)->bool{
     r.import_busy_at=None;
     r.bitmap.take();
     r.clear_transfer();
-    r.scale.take();
-    r.scale_color=None;
-    ffmpeg::ffi::av_frame_unref(r.rgba.as_mut_ptr());
+    retire_rgba_cache(&mut r.rgba,&mut r.scale,&mut r.scale_color);
     parked||r.current.as_ref().is_some_and(|f|f.epoch==epoch)
 }
 /// Only a real native frame (not a changed subtitle bitmap) permits
@@ -870,9 +920,7 @@ pub unsafe extern "C" fn my_video_reclaim_idle(renderer: *mut PlaybackRenderer) 
         renderer.import_busy_at = None;
         renderer.bitmap.take();
         renderer.clear_transfer();
-        renderer.scale.take();
-        renderer.scale_color = None;
-        ffmpeg::ffi::av_frame_unref(renderer.rgba.as_mut_ptr());
+        retire_rgba_cache(&mut renderer.rgba,&mut renderer.scale,&mut renderer.scale_color);
     }
 }
 
@@ -932,4 +980,89 @@ pub unsafe extern "C" fn my_video_subtitle(
         rgba: cue.rgba.as_ptr(),
     };
     1
+}
+
+
+#[cfg(test)]
+mod rgba_retirement_tests {
+    use super::*;
+    use ffmpeg::{format::Pixel, software::scaling::{Context,Flags}};
+
+    #[test]
+    fn successful_native_upload_retires_cpu_conversion_without_preempting_retry() {
+        fn allocated(w:u32,h:u32) -> (ffmpeg::frame::Video, Option<Context>, Option<(i32,i32)>) {
+            (ffmpeg::frame::Video::new(Pixel::RGBA,w,h),
+             Some(Context::get(Pixel::YUV444P,w,h,Pixel::RGBA,w,h,Flags::BILINEAR).unwrap()),
+             Some((ffmpeg::ffi::SWS_CS_ITU709 as i32,0)))
+        }
+        let (mut rgba,mut scale,mut color)=allocated(65,33);
+        let before=rgba_scratch_pitched_bytes(&rgba);
+        assert_eq!(before,rgba.stride(0) as u64*33);
+        assert!(before>=65*33*4);
+        let ptr=unsafe{(*rgba.as_ptr()).data[0]};
+        // Unsuccessful native interop retains reusable same-frame fallback.
+        settle_native_rgba_cache(false,&mut rgba,&mut scale,&mut color);
+        assert_eq!(unsafe{(*rgba.as_ptr()).data[0]},ptr);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),before);
+        assert!(scale.is_some()&&color.is_some());
+        settle_native_rgba_cache(true,&mut rgba,&mut scale,&mut color);
+        assert!(unsafe{rgba.is_empty()} && scale.is_none() && color.is_none());
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);
+        // Further native frames do no allocation or frame unref.
+        settle_native_rgba_cache(true,&mut rgba,&mut scale,&mut color);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);
+        // A later software source may allocate fresh, differently sized
+        // backing. The common CPU-YUV/hide/idle retirement is identical.
+        (rgba,scale,color)=allocated(17,15);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),rgba.stride(0) as u64*15);
+        retire_rgba_cache(&mut rgba,&mut scale,&mut color);
+        assert!(unsafe{rgba.is_empty()} && scale.is_none() && color.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod render_queue_tests {
+    use super::*;
+    #[test]
+    fn render_busy_queue_preserves_frame_and_retries_without_waiting() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}};
+        let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
+        let mut renderer=PlaybackRenderer {
+            frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+            current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let mut info=PlaybackFrameInfo {
+            width:0,height:0,ten_bit:0,pts:0.0,context:std::ptr::null_mut(),
+            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
+        };
+        let mut held=frames.lock().unwrap();
+        held.park_latest(Some(crate::playback::PresentedFrame{
+            epoch:9,pts:2.5,frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
+        }),9);
+        // Same-thread ownership deterministically exercises WouldBlock;
+        // an accidental blocking lock would deadlock this bounded test.
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},-2);
+        assert!(held.has_epoch(9)&&renderer.current.is_none()&&!renderer.retry_transfer);
+        drop(held);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        let got=&info;
+        assert_eq!((got.epoch,got.pts,got.width,got.height),(9,2.5,16,16));
+        assert!(!frames.lock().unwrap().is_some());
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
+        // No duplicate dequeue. The exact current frame stays owned until
+        // upload/retirement, and poisoning cannot produce an endless retry.
+        assert_eq!(renderer.current.as_ref().unwrap().pts,2.5);
+        let poisoned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let _held=frames.lock().unwrap();
+            panic!("synthetic queue poison");
+        }));
+        assert!(poisoned.is_err());
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},-1);
+        assert_eq!(renderer.current.as_ref().unwrap().pts,2.5);
+    }
 }

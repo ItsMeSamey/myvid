@@ -23,18 +23,6 @@ uniform sampler2D backdrop;
 uniform sampler2D ambientGrid,ambientScratch;
 uniform int ambientGridEnabled,ambientAxis;
 uniform sampler2D bitmapSubtitle;
-// Small per-layer transparent UI crops, not a full-window texture.
-#ifdef GL_ES
-precision highp sampler2DArray;
-#endif
-uniform sampler2DArray stackUi;
-uniform sampler2D stackResult;
-uniform int stackEnabled,stackTarget;
-uniform vec4 stackBounds[9],stackCrops[8],stackTiles[8],stackResults[9],stackAtlasTiles[9];
-uniform vec4 stackFilterTile;
-uniform vec2 stackFilterStep,stackKernel[13];
-uniform int stackKernelCount;
-uniform vec4 stackTargetRect;
 uniform int subtitleVisible;
 uniform vec4 subtitleRect; // top-left in fitted video coordinates
 uniform int flipVideo;
@@ -69,8 +57,34 @@ uniform float gammaValue;
 uniform float hue;
 uniform float ambientStrength;
 uniform int ambientHistoryMissing; // default 0; direct margin fallback only
+// Two RGBA8 texels carry symmetric edge depth (16-bit) and confidence
+// for vertical/horizontal candidates. Never read back on the CPU.
+uniform sampler2D embeddedState;
+uniform int embeddedEnabled,embeddedPreviousValid,externalEdgeAxis,externalEdgeReady;
+uniform float edgeHistoryAlpha;
 uniform float overlayStrength;
+// Compact production effects. Legacy area/ambient tests leave mode 0.
+uniform int compactMode,compactPacked,compactOverlay,compactAmbientScene;
+uniform ivec2 compactGrid,compactOrigin,compactSize;
+uniform sampler2D compactScene;
+// Native normalized Y/UV (or RGB) storage preserves component
+// headroom and all 10-bit codes in four bytes, without clipping an
+// affine RGB conversion before averaging/filtering/temporal mixing.
+vec3 compactEncode(vec3 c){return clamp(c,0.,1.);}
+vec3 compactDecode(vec3 c){return pixelLayout!=0?yuvMatrix*((c-yuvOffset)*yuvScale):c;}
+vec2 compactCoord(vec2 p,float factor){
+    vec2 extent=vec2(compactSize)*factor;
+    vec2 cell=p*vec2(compactGrid)*factor-vec2(compactOrigin)*factor;
+    return clamp(cell,vec2(.5),extent-.5)/extent;
+}
+vec3 compactRaw(sampler2D image,vec2 p,float factor){
+    return texture(image,compactCoord(p,factor)).rgb;
+}
+vec3 compactSample(sampler2D image,vec2 p,float factor){
+    return compactDecode(compactRaw(image,p,factor));
+}
 in vec2 uv;
+flat in ivec2 embeddedBar;
 out vec4 color;
 
 vec3 adjusted(vec3 c) {
@@ -86,13 +100,227 @@ vec3 adjusted(vec3 c) {
     return pow(clamp(c,0.0,1.0), vec3(1.0/max(gammaValue,0.01)));
 #endif
 }
-vec3 sourceVideo(vec2 p) {
+vec3 sourceComponents(vec2 p) {
     if(flipVideo!=0)p.y=1.0-p.y;
     if(pixelLayout==0) return texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb;
     vec2 chroma = pixelLayout==1 ? texture(planeUV,p).rg : vec2(texture(planeUV,p).r,texture(planeV,p).r);
-    return yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale);
+    return vec3(texture(planeY,p).r,chroma);
+}
+vec3 sourceVideo(vec2 p) {
+    vec3 c=sourceComponents(p);
+    return pixelLayout==0?c:yuvMatrix*((c-yuvOffset)*yuvScale);
 }
 vec3 video(vec2 p) { return adjusted(sourceVideo(p)); }
+// The renderer writes display-coded SDR RGB after its native YUV affine
+// and user adjustments. A uniform linear-RGB scalar preserves display
+// chromaticity. Scaling linear RGB by gain^3 scales homogeneous OKLab
+// lightness/chroma by gain; apply the display transfer only to ambience,
+// never the decoded active picture or raw YUV samples.
+vec3 perceptualAmbientGain(vec3 rgb,float gain){
+    rgb=clamp(rgb,0.,1.);
+    vec3 linear=mix(rgb/12.92,pow((rgb+.055)/1.055,vec3(2.4)),step(vec3(.04045),rgb));
+    linear*=gain*gain*gain;
+    return mix(linear*12.92,1.055*pow(max(linear,0.),vec3(1./2.4))-.055,step(vec3(.0031308),linear));
+}
+
+// Smooth compact biweight cross-section of a radial distance kernel. Physical outward
+// distance contributes to sigma and margin gain; paired adjacent tangent
+// cells are integrated rather than repeated sparse source impulses.
+float radialSigma(float d,float cellPx){
+    return clamp(max(d,1.5)/max(cellPx,.0001),.5,6.);
+}
+float radialWeight(float cell,float center,float sigma){
+    // C1 compact support: no nonzero discarded endpoint when
+    // floor(center) changes, hence no repeating phase jump. The
+    // continuous second moment is support/sqrt(7) ~= .945*sigma.
+    float support=min(12.5,2.5*sigma);
+    float t=(cell-center)/support;
+    float w=max(0.,1.-t*t);
+    return w*w;
+}
+vec2 radialPair(float i,float center,float sigma){
+    float a=radialWeight(i,center,sigma),b=radialWeight(i+1.,center,sigma);
+    float w=a+b;
+    return vec2(i+.5+(w>0.?b/w:0.),w);
+}
+vec2 tangentAt(bool vertical,float tangent,float normal){
+    return vertical?vec2(tangent,normal):vec2(normal,tangent);
+}
+vec3 radialSourceLine(bool vertical,float along,float normal,float d,vec2 fitted){
+    vec2 samples=max(vec2(textureSize(planeY,0)),vec2(1.));
+    float n=vertical?samples.x:samples.y;
+    float normalN=vertical?samples.y:samples.x;
+    float sigma=radialSigma(d,(vertical?fitted.x:fitted.y)/n);
+    float z=along*n-.5;
+    normal=clamp(normal,.5/normalN,1.-.5/normalN);
+    vec3 sum=vec3(0.);float total=0.;
+    for(int k=-12;k<=12;k+=2){
+        vec2 pair=radialPair(floor(z)+float(k),z,sigma);
+        sum+=sourceComponents(tangentAt(vertical,clamp(pair.x,.5,n-.5)/n,normal))*pair.y;
+        total+=pair.y;
+    }
+    return compactDecode(sum/max(total,.00001));
+}
+// Exact line bins at a decoder row/column center; a one-pixel impulse
+// cannot vanish between sparse spatial downsample taps. Adjacent luma/RGB
+// sites use a bilinear pair; native YUV affine conversion is deferred.
+vec3 edgeBin(bool vertical,int lo,int hi,int n,float normal){
+    vec3 sum=vec3(0.);
+    for(int i=lo;i<hi;i+=2){
+        float count=float(min(2,hi-i));
+        sum+=sourceComponents(tangentAt(vertical,(float(i)+.5*count)/float(n),normal))*count;
+    }
+    return sum/max(1.,float(hi-lo));
+}
+float externalMarginPx(bool vertical){
+    vec2 margin=max(videoRect.xy,1.-videoRect.xy-videoRect.zw)*targetPixels;
+    return vertical?margin.y:margin.x;
+}
+int stripCells(bool vertical,vec2 fitted,float extent){
+    int tangentN=vertical?textureSize(planeY,0).x:textureSize(planeY,0).y;
+    float tangentPx=vertical?fitted.x:fitted.y;
+    // Capped contiguous support still spans the physical margin at the
+    // broadest distance; small displays do not cap sigma prematurely.
+    int adaptive=int(clamp(floor(6.*tangentPx/max(extent,1.)+.0001),1.,80.));
+    return max(1,min(tangentN,adaptive));
+}
+vec3 radialEdgeStrip(bool vertical,int row,float along,float normal,float d,vec2 fitted,float extent){
+    int n=stripCells(vertical,fitted,extent);
+    float z=along*float(n)-.5;
+    float sigma=radialSigma(d,(vertical?fitted.x:fitted.y)/float(n));
+    vec3 sum=vec3(0.);float total=0.;
+    for(int k=-12;k<=12;k+=2){
+        vec2 pair=radialPair(floor(z)+float(k),z,sigma);
+        float at=clamp(pair.x,.5,float(n)-.5);
+        vec2 q=vec2((at+2.)/82.,(float(row)+.5)/4.);
+        sum+=texture(embeddedState,q).rgb*pair.y;total+=pair.y;
+    }
+    vec3 diffuse=compactDecode(sum/max(total,.00001));
+    float nearBand=min(8.,(vertical?fitted.x:fitted.y)/float(n)*.25);
+    if(d<nearBand)
+        diffuse=mix(radialSourceLine(vertical,along,normal,d,fitted),diffuse,smoothstep(0.,nearBand,d));
+    return diffuse;
+}
+
+
+#ifndef MYVID_AMBIENT_ATLAS_PROGRAM
+// Only exact decoded digital black is eligible for replacement, before
+// brightness/gamma/hue. A slightly nonblack subtitle or detail is original.
+float ambientContinued(float requested,float cap);
+float sourceMagnitude(vec3 c){return max(max(abs(c.r),abs(c.g)),abs(c.b));}
+bool exactBlack(vec2 p){return sourceMagnitude(sourceVideo(p))<=.0002;}
+vec2 barCoord(int axis,float along,float depth){
+    return axis==0?vec2(along,depth):vec2(depth,along);
+}
+int barAxisSize(int axis){ivec2 dim=textureSize(planeY,0);return axis==0?dim.y:dim.x;}
+bool blackBorderRow(int axis,int depth,int dimension){
+    float at=(float(depth)+.5)/float(dimension);
+    for(int i=0;i<17;++i){
+        float along=(float(i)+.5)/17.;
+        if(!exactBlack(barCoord(axis,along,at))||!exactBlack(barCoord(axis,along,1.-at)))return false;
+    }
+    return true;
+}
+bool contrastedBorderRow(int axis,int depth,int dimension){
+    float at=(float(depth)+.5)/float(dimension);
+    int a=0,b=0;
+    for(int i=0;i<17;++i){
+        float along=(float(i)+.5)/17.;
+        if(sourceMagnitude(sourceVideo(barCoord(axis,along,at)))>.08)++a;
+        if(sourceMagnitude(sourceVideo(barCoord(axis,along,1.-at)))>.08)++b;
+    }
+    return a>=12&&b>=12;
+}
+int embeddedDepth(int axis){
+    int dimension=barAxisSize(axis);
+    if(dimension<128||dimension>16384)return 0;
+    int cap=dimension/4,step=max(1,(cap+31)/32);
+    if(!blackBorderRow(axis,0,dimension))return 0;
+    int lo=0,hi=0;
+    // Coarse edge search (at most 33 probes), then exact row-center
+    // narrowing. Any nonblack sample on either opposite edge stops it.
+    for(int i=1;i<=33;++i){
+        int row=min(cap,i*step);
+        if(!blackBorderRow(axis,row,dimension)){hi=row;break;}
+        lo=row;if(row==cap)return 0;
+    }
+    if(hi==0)return 0;
+    for(int i=0;i<12&&hi-lo>1;++i){
+        int mid=(hi+lo)/2;
+        if(blackBorderRow(axis,mid,dimension))lo=mid;else hi=mid;
+    }
+    if(hi<max(8,dimension/100)||!contrastedBorderRow(axis,min(hi+2,cap),dimension))return 0;
+    // Reject narrow black stripe crossing a dark center or mismatched
+    // opposite edges: require contrasting row immediately inside BOTH.
+    if(!contrastedBorderRow(axis,dimension/2,dimension))return 0;
+    return hi;
+}
+ivec2 unpackEmbedded(vec4 v){
+    ivec4 bytes=ivec4(floor(v*255.+.5));
+    return ivec2(bytes.r+256*bytes.g,bytes.b);
+}
+vec4 nextEmbedded(int axis){
+    int depth=embeddedDepth(axis);
+    if(depth==0)return vec4(0);
+    ivec2 old=embeddedPreviousValid!=0?unpackEmbedded(texelFetch(embeddedState,ivec2(axis,0),0)):ivec2(0);
+    int confidence=old.x==depth?min(old.y+1,24):1;
+    return vec4(float(depth%256),float(depth/256),float(confidence),255.)/255.;
+}
+vec4 embeddedStrip(ivec2 cell){
+    bool isExternal=externalEdgeAxis!=0;
+    if(cell.x<2)return !isExternal&&cell.y==0?nextEmbedded(cell.x):vec4(0.);
+    int axis=cell.y/2;
+    if(isExternal&&externalEdgeAxis!=axis+1)return vec4(0.);
+    int depth=0;
+    if(!isExternal){
+        if(embeddedPreviousValid==0)return vec4(0.);
+        ivec2 old=unpackEmbedded(texelFetch(embeddedState,ivec2(axis,0),0));
+        if(old.y<23||old.x<=0)return vec4(0.);
+        depth=old.x;
+    }
+    bool vertical=axis==0;
+    int normalN=barAxisSize(axis),tangentN=barAxisSize(1-axis);
+    vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.));
+    float extent=isExternal?externalMarginPx(vertical):float(depth)/float(normalN)*(vertical?fitted.y:fitted.x);
+    int n=stripCells(vertical,fitted,extent),i=cell.x-2;
+    if(i>=n||normalN<2*depth+1)return vec4(0.);
+    float normal=(float(depth)+.5)/float(normalN);
+    if((cell.y&1)!=0)normal=1.-normal;
+    int lo=i*tangentN/n,hi=(i+1)*tangentN/n;
+    vec3 v=clamp(edgeBin(vertical,lo,hi,tangentN,normal),0.,1.);
+    // Stable geometry and decoder epoch allow the same temporal mixture
+    // whether or not a popup is visible. Embedded classification retains
+    // its immediate rejection and does not blend from a mismatched depth.
+    if(isExternal&&embeddedPreviousValid!=0&&edgeHistoryAlpha<1.)
+        v=mix(texelFetch(embeddedState,cell,0).rgb,v,edgeHistoryAlpha);
+    // Renderable RGB10_A2 keeps normalized 10-bit component codes.
+    // RGBA8 fallback rounds at the attachment; intentional dither is
+    // applied only to the final display-encoded ambient output.
+    return vec4(v,1.);
+}
+
+// For the first, narrow embedded-bar mode, only fill when the full
+// original video raster already fits the destination (no outer margin).
+// Original picture mapping and external subtitles are never changed.
+bool embeddedColor(vec2 p,out vec3 c){
+    if(embeddedBar.x==0)return false; // neither or conflicting two-axis result
+    vec2 depth=embeddedBar.x==1?vec2(0.,float(embeddedBar.y)/float(barAxisSize(0))):vec2(float(embeddedBar.y)/float(barAxisSize(1)),0.);
+    vec2 edge=clamp(p,depth,1.-depth);
+    if(all(equal(edge,p))||!exactBlack(p))return false;
+    bool vertical=embeddedBar.x==1;
+    vec2 scale=max(videoRect.zw*targetPixels,vec2(1.));
+    float d=length((p-edge)*scale),extent=max(depth.x*scale.x,depth.y*scale.y);
+    int row=vertical?(p.y<.5?0:1):(p.x<.5?2:3);
+    float along=vertical?p.x:p.y,normal=vertical?edge.y:edge.x;
+    float hp=.5/float(barAxisSize(vertical?0:1));
+    normal+=normal<.5?hp:-hp;
+    float floorGain=mix(.90,.35,smoothstep(12.,96.,extent));
+    float gain=mix(1.,.8*floorGain,smoothstep(0.,1.,clamp(d/max(extent,.0001),0.,1.)));
+    c=perceptualAmbientGain(adjusted(radialEdgeStrip(vertical,row,along,normal,d,scale,extent)),gain);
+    return true;
+}
+#endif
+
 #ifndef MYVID_AMBIENT_ATLAS_PROGRAM
 // Integral of one normalized, centered, CLAMP_TO_EDGE chroma tent
 // over the luma centers [lo, hi). A 2x2 luma midpoint alone is not
@@ -181,7 +409,7 @@ vec2 areaChroma8(ivec2 p,ivec2 extent,float c,float d,float a,float b){
 // or exact texel centers avoid quantized midpoint bias. No extra buffer
 // or full-frame pass.
 
-vec3 exactYuvArea(ivec2 lo,ivec2 hi){
+vec3 exactYuvComponents(ivec2 lo,ivec2 hi){
     ivec2 span=hi-lo;
     if(any(lessThanEqual(span,ivec2(0))))return vec3(0.);
     float ySum=0.;
@@ -218,8 +446,42 @@ vec3 exactYuvArea(ivec2 lo,ivec2 hi){
             }
         }
     }
-    float count=float(span.x*span.y);
-    return yuvMatrix*((vec3(ySum,uvSum)-yuvOffset*count)*yuvScale);
+    return vec3(ySum,uvSum);
+}
+vec3 exactYuvArea(ivec2 lo,ivec2 hi){
+    ivec2 span=hi-lo;float count=float(span.x*span.y);
+    return yuvMatrix*((exactYuvComponents(lo,hi)-yuvOffset*count)*yuvScale);
+}
+// Large compact bins use a bounded nine spatial bilinear samples, not
+// an unbounded scan of every decoded pixel. Antithetic R2 pairs eliminate
+// first-order gradient bias; a static globally indexed phase breaks
+// regular grid alignment and remains unchanged across time/crop moves.
+// Align each large-axis tap to an interior texel boundary: the native
+// bilinear pair covers alternating one-pixel lines rather than picking
+// one stripe. No source readback, mipmap or intermediate full image.
+vec2 compactTap(ivec2 lo,ivec2 hi,vec2 u){
+    vec2 lower=vec2(lo),upper=vec2(hi),span=upper-lower;
+    vec2 site=lower+u*span;
+    for(int axis=0;axis<2;++axis){
+        if(span[axis]<=1.)site[axis]=lower[axis]+.5;
+        else site[axis]=clamp(floor(site[axis]+.5),lower[axis]+1.,upper[axis]-1.);
+    }
+    return site/vec2(framePixels);
+}
+vec3 compactAreaApprox(ivec2 lo,ivec2 hi,ivec2 cell){
+    vec2 lattice=vec2(cell);
+    vec2 phase=fract(vec2(dot(lattice,vec2(.754877666,.569840296)),
+                          dot(lattice,vec2(.438579,.321979))));
+    vec3 sum=sourceComponents(compactTap(lo,hi,vec2(.5)));
+    const vec2 r2[4]=vec2[4](vec2(.754877666,.569840296),
+        vec2(.509755332,.139680592),vec2(.264632998,.709520888),
+        vec2(.019510664,.279361184));
+    for(int i=0;i<4;++i){
+        vec2 u=fract(r2[i]+phase);
+        sum+=sourceComponents(compactTap(lo,hi,u));
+        sum+=sourceComponents(compactTap(lo,hi,1.-u));
+    }
+    return sum/9.;
 }
 #endif
 vec3 softRaw(vec2 p) {
@@ -234,6 +496,7 @@ vec3 softRaw(vec2 p) {
     return c;
 }
 vec3 softLinear(vec2 p) {
+    if(compactMode!=0)return compactSample(backdrop,p,1.);
     // The reference convolution is bilinear between successive half-texel
     // boundaries. A 2x grid with a one-texel halo on each side represents
     // it exactly (up to texture precision), reducing 9 visible-pixel
@@ -346,24 +609,37 @@ vec3 diffuseAtlas(vec2 p,vec2 edge){
 vec3 diffuseAmbient(vec2 p,vec2 edge){
     if(ambientHistoryMissing==0&&ambientGridEnabled!=0)
         return adjusted(texture(ambientGrid,videoRect.xy+p*videoRect.zw).rgb);
-    // Renderable/filterable half-float is optional on some ES drivers.
-    // Keep an allocation-free, bounded direct kernel as a fallback.
-    vec2 center,radius;ambientFootprint(p,edge,center,radius);
-    // Normal presentation never selects the overlay-phase texture when
-    // an ambient margin exists. Sample raw history with the same 9-fetch
-    // budget as the old reference blur, rather than nesting convolutions.
-    radius=sqrt(radius*radius*1.4*1.4+backdropTexel*backdropTexel*2.25);
-    vec3 c=vec3(0);vec2 halfTexel=backdropTexel*.5;
-    if(ambientHistoryMissing!=0){
-        for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
-            vec2 q=clamp(center+vec2(x,y)*radius,halfTexel,1.0-halfTexel);
-            c+=sourceVideo(q)*float((2-abs(x))*(2-abs(y)))/16.;
-        }
-    }else for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
-        vec2 q=clamp(center+vec2(x,y)*radius,halfTexel,1.0-halfTexel);
-        c+=texture(backdrop,q).rgb*float((2-abs(x))*(2-abs(y)))/16.;
+    bool vertical=abs(p.y-edge.y)>abs(p.x-edge.x);
+    vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.));
+    float d=length((p-edge)*fitted);
+    float along=vertical?edge.x:edge.y,normal=vertical?edge.y:edge.x;
+    if(externalEdgeReady!=0){
+        int row=vertical?(p.y<.5?0:1):(p.x<.5?2:3);
+        return adjusted(radialEdgeStrip(vertical,row,along,normal,d,fitted,externalMarginPx(vertical)));
     }
-    return adjusted(c);
+    bool reduced=ambientHistoryMissing==0;
+    if(!reduced||compactMode!=0)return adjusted(radialSourceLine(vertical,along,normal,d,fitted));
+    float factor=compactAmbientScene!=0?2.:1.;
+    vec2 samples=reduced?(compactMode!=0?vec2(compactGrid)*factor:1./backdropTexel):vec2(textureSize(planeY,0));
+    samples=max(samples,vec2(1.));
+    float n=vertical?samples.x:samples.y;
+    float normalN=vertical?samples.y:samples.x;
+    float sigma=radialSigma(d,(vertical?fitted.x:fitted.y)/n);
+    float z=along*n-.5;
+    normal=clamp(normal,.5/normalN,1.-.5/normalN);
+    vec3 sum=vec3(0.);float total=0.;
+    for(int k=-12;k<=12;k+=2){
+        vec2 pair=radialPair(floor(z)+float(k),z,sigma);
+        vec2 q=tangentAt(vertical,clamp(pair.x,.5,n-.5)/n,normal);
+        vec3 sampleColor;
+        if(compactMode!=0)sampleColor=compactAmbientScene!=0?compactSample(compactScene,q,2.):compactSample(backdrop,q,1.);
+        else sampleColor=texture(backdrop,q).rgb;
+        sum+=sampleColor*pair.y;total+=pair.y;
+    }
+    vec3 diffuse=sum/max(total,.00001);
+    float nearBand=min(8.,(vertical?fitted.x:fitted.y)/n*.25);
+    if(d<nearBand)diffuse=mix(radialSourceLine(vertical,along,vertical?edge.y:edge.x,d,fitted),diffuse,smoothstep(0.,nearBand,d));
+    return adjusted(diffuse);
 }
 // The Qt panel has an 8 logical-pixel radius. Match it in physical
 // framebuffer pixels, including fractional DPR and subpixel edge coverage.
@@ -393,50 +669,7 @@ vec3 ambientColor(vec2 p,vec2 edge) {
     float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
     float floorGain=mix(.90,.35,smoothstep(12.0,96.0,extent));
     float gain=mix(1.0,ambientStrength*floorGain,smoothstep(0.0,1.0,t));
-    vec3 c=diffuseAmbient(p,edge)*gain;
-    float d=length(dp);
-    float feather=clamp(extent*.5,2.5,24.0);
-    if(d<feather)c=mix(video(edge),c,smoothstep(0.0,feather,d));
-    return c;
-}
-// Compose lower layers at the same registered screen coordinate. Each UI
-// crop is premultiplied in the same encoded color space as Qt's painter;
-// blur this composite, never blend independently blurred UI and video.
-vec3 stackSample(vec2 at){
-    vec2 p=(at-videoRect.xy)/videoRect.zw;
-    vec2 edge=clamp(p,0.0,1.0);
-    vec2 halfTexel=backdropTexel*0.5;
-    vec3 c=adjusted(texture(backdrop,clamp(edge,halfTexel,1.0-halfTexel)).rgb);
-    if(any(notEqual(p,edge)))c=ambientColor(p,edge);
-    if(subtitleVisible!=0&&all(equal(p,edge))){
-        vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
-        if(all(greaterThanEqual(cue,vec2(0)))&&all(lessThanEqual(cue,vec2(1)))){vec4 sub=texture(bitmapSubtitle,cue);c=mix(c,sub.rgb,sub.a);}
-    }
-    for(int i=0;i<8;i++){
-        if(i>=stackTarget)break;
-        vec4 r=stackCrops[i],tile=stackTiles[i];
-        if(r.z<=0.0||r.w<=0.0)continue;
-        vec2 q=(vec2(at.x,1.0-at.y)-r.xy)/r.zw;
-        if(any(lessThan(q,vec2(0)))||any(greaterThan(q,vec2(1))))continue;
-        vec2 dim=vec2(textureSize(stackUi,0).xy);
-        vec2 coord=clamp(q*tile.xy,vec2(.5),tile.xy-vec2(.5))/dim;
-        vec4 u=texture(stackUi,vec3(coord,tile.z));
-        c=u.rgb+c*(1.0-u.a);
-    }
-    return c;
-}
-vec3 stackFiltered(){
-    vec2 texel=1.0/vec2(textureSize(stackResult,0));
-    vec2 lo=stackFilterTile.xy+.5*texel,hi=stackFilterTile.xy+stackFilterTile.zw-.5*texel;
-    vec2 at=gl_FragCoord.xy*texel;
-    vec3 sum=texture(stackResult,clamp(at,lo,hi)).rgb*stackKernel[0].y;
-    for(int i=1;i<13;++i){
-        if(i>=stackKernelCount)break;
-        vec2 d=stackFilterStep*stackKernel[i].x;
-        sum+=(texture(stackResult,clamp(at-d,lo,hi)).rgb+
-              texture(stackResult,clamp(at+d,lo,hi)).rgb)*stackKernel[i].y;
-    }
-    return sum;
+    return perceptualAmbientGain(diffuseAmbient(p,edge),gain);
 }
 float interleavedNoise(vec2 pixel) {
     return fract(52.9829189*fract(dot(pixel,vec2(0.06711056,0.00583715))));
@@ -447,8 +680,7 @@ void main() {
     if(historyPass==6){vec2 p=(uv-videoRect.xy)/videoRect.zw;vec2 edge=clamp(p,0.,1.);color=vec4(diffuseAtlas(p,edge),1.);return;}
 #endif
 #ifndef MYVID_AMBIENT_ATLAS_PROGRAM
-    if(historyPass==4){color=vec4(stackSample(stackTargetRect.xy+uv*stackTargetRect.zw),1);return;}
-    if(historyPass==5){color=vec4(stackFiltered(),1);return;}
+    if(historyPass==8){color=embeddedStrip(ivec2(gl_FragCoord.xy));return;}
     if(historyPass==2){
         // Pixel centers correspond to raw-history coordinates -1,-.5,...,
         // width+1. Include the clamped halo so interpolation stays exact.
@@ -456,24 +688,68 @@ void main() {
         color=vec4(softRaw(p),1.0);return;
     }
     if(historyPass==3){
-        // Exact rectangular area integration. Partition integer source
+        // Rectangular source bins. Exact small/reference bins, bounded spatial
+        // approximation for large compact bins. Partition integer source
         // pixels, including odd dimensions. RGB and luma can use 2x2
         // pairs; subsampled YUV needs its separate chroma tent integral.
-        ivec2 cell=ivec2(gl_FragCoord.xy);
+        ivec2 cell=ivec2(gl_FragCoord.xy)+(compactMode!=0?compactOrigin*2:ivec2(0));
         ivec2 lo=cell*framePixels/prefilterPixels;
         ivec2 hi=(cell+ivec2(1))*framePixels/prefilterPixels;
         ivec2 span=hi-lo;
+        if(compactMode!=0&&any(lessThanEqual(span,ivec2(0)))){
+            color=vec4(compactEncode(sourceComponents((vec2(cell)+.5)/vec2(prefilterPixels))),1.);return;
+        }
         vec3 acc=vec3(0);
-        if(pixelLayout!=0)acc=exactYuvArea(lo,hi);
+        // Exact compact bins cover at most 8x8 source samples. Larger
+        // footprints use a fixed nine bilinear taps (native Y/UV or RGB).
+        // Historical noncompact area reference remains exact.
+        if(compactMode!=0&&any(greaterThan(span,ivec2(8))))
+            acc=compactAreaApprox(lo,hi,cell)*float(span.x*span.y);
+        else if(pixelLayout!=0)acc=compactMode!=0?exactYuvComponents(lo,hi):exactYuvArea(lo,hi);
         else for(int y=0;y<span.y;y+=2)for(int x=0;x<span.x;x+=2){
             ivec2 pairSize=min(ivec2(2),span-ivec2(x,y));
             vec2 at=(vec2(lo+ivec2(x,y))+.5*vec2(pairSize))/vec2(framePixels);
             acc+=sourceVideo(at)*float(pairSize.x*pairSize.y);
         }
+        if(compactMode!=0){
+            vec3 v=compactEncode(acc/max(1.,float(span.x*span.y)));
+            // Stationary achromatic rounding, only RGBA8 fallback.
+            if(compactPacked==0){float n=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy)+vec2(compactOrigin*2),vec2(.06711056,.00583715))));v=floor(v*255.+n)/255.;}
+            color=vec4(v,1.);return;
+        }
         ivec2 maxBin=(framePixels+prefilterPixels-ivec2(1))/prefilterPixels;
         float norm=float(maxBin.x*maxBin.y);
         // Preserve area weights through the second bilinear stage.
         color=vec4(acc/norm,float(span.x*span.y)/norm);return;
+    }
+    if(historyPass==1&&compactMode!=0){
+        ivec2 local=ivec2(gl_FragCoord.xy),cell=local+compactOrigin;
+        vec3 sum=vec3(0);float total=0.;
+        if(compactOverlay!=0){
+            // MyWM 10 symmetric taps, 88 non-corner pairs, one 2-D
+            // output draw, no intermediate global render target.
+            const float weights[5]=float[5](.1955888843,.1523247763,.0923896470,.0436417791,.0160549133);
+            vec2 sourceCenter=2.*vec2(cell)+1.;
+            for(int y=-5;y<5;++y)for(int x=-5;x<5;++x){
+                int ax=abs(2*x+1),ay=abs(2*y+1);
+                if(ax+ay>=16)continue;
+                float w=weights[(ax-1)/2]*weights[(ay-1)/2];
+                // Scene samples are centered, clamped to full-source
+                // half texels before cropping; padding protects visible regions.
+                vec2 p=(sourceCenter+vec2(2*x+1,2*y+1))/vec2(compactGrid*2);
+                sum+=compactRaw(compactScene,p,2.)*w;total+=w;
+            }
+        }else{
+            // Exact weighted reduction of 2x2 integer source bins.
+            for(int y=0;y<2;++y)for(int x=0;x<2;++x){
+                ivec2 c=cell*2+ivec2(x,y),lo=c*framePixels/prefilterPixels,hi=(c+ivec2(1))*framePixels/prefilterPixels;
+                float w=float((hi.x-lo.x)*(hi.y-lo.y));
+                sum+=compactRaw(compactScene,(vec2(c)+.5)/vec2(prefilterPixels),2.)*w;total+=w;
+            }
+        }
+        vec3 v=compactEncode(sum/max(total,.00001));
+        if(compactPacked==0){float n=fract(52.9829189*fract(dot(vec2(cell),vec2(.06711056,.00583715))));v=floor(v*255.+n)/255.;}
+        color=vec4(v,historyAlpha);return;
     }
     if(historyPass==1){
         vec3 result=vec3(0);
@@ -499,6 +775,7 @@ void main() {
     vec2 p=(uv-videoRect.xy)/videoRect.zw;
     vec2 edge=clamp(p,0.0,1.0);
     bool inside=all(equal(p,edge));
+    bool embeddedFilled=false;
     float coverage=0.0;
     if(overlayStrength>0.0) {
         coverage=max(max(rectangularCoverage(overlayRect,overlayRadiusPx),
@@ -509,33 +786,21 @@ void main() {
         if(popupCount>3)coverage=max(coverage,rectangularCoverage(nestedOverlay3,overlayRadiusPx));
         coverage*=overlayStrength;
     }
-    int top=-1;float topCoverage=0.0;
-    if(stackEnabled!=0&&coverage>0.0){
-        for(int i=8;i>=2;i--){float hit=rectangularCoverage(stackBounds[i],i==2?0.0:overlayRadiusPx);if(hit<=0.0)continue;
-            if(stackResults[i].z>0.0){top=i;topCoverage=hit;}break;}
-    }
-    bool composed=top>=0;
-    vec3 c,compositeColor=vec3(0.0);
-    if(composed){
-        vec4 tile=stackResults[top],pad=stackAtlasTiles[top];
-        vec2 at=(uv-stackBounds[top].xy)/stackBounds[top].zw;
-        vec2 texel=.5/vec2(textureSize(stackResult,0));
-        compositeColor=texture(stackResult,clamp(tile.xy+at*tile.zw,pad.xy+texel,pad.xy+pad.zw-texel)).rgb;
-    }
-    if(topCoverage>=1.0)c=compositeColor;
+    vec3 c;
+    vec3 soft=vec3(0.);
+    if(coverage>0.)soft=softSample(edge);
+    if(coverage>=1.)c=soft;
     else {
-        vec3 soft=vec3(0.0);
-        if(coverage>0.0)soft=softSample(edge);
-        if(!composed&&coverage>=1.0)c=soft;
-        else {
             if(inside){
                 c=video(p);
+                vec3 ec; embeddedFilled=embeddedColor(p,ec);if(embeddedFilled)c=ec;
                 // Bitmap subtitles are part of the scene beneath the panel,
                 // including its AA fringe. Never paint them sharply over blur.
                 if(subtitleVisible!=0){
                     vec2 cue=(vec2(p.x,1.0-p.y)-subtitleRect.xy)/subtitleRect.zw;
                     if(all(greaterThanEqual(cue,vec2(0)))&&all(lessThanEqual(cue,vec2(1)))){
                         vec4 sub=texture(bitmapSubtitle,cue);
+                        if(sub.a>0.)embeddedFilled=false;
                         c=mix(c,sub.rgb,sub.a);
                     }
                 }
@@ -543,9 +808,7 @@ void main() {
                 c=ambientColor(p,edge);
                 if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
             }
-            if(composed){float lower=0.0;for(int j=2;j<top;j++)lower=max(lower,rectangularCoverage(stackBounds[j],j==2?0.0:overlayRadiusPx));c=mix(mix(c,soft,lower),compositeColor,topCoverage);}
-            else if(coverage>0.0)c=mix(c,soft,coverage);
-        }
+        if(coverage>0.)c=mix(c,soft,coverage);
     }
     // Stationary achromatic screen-space dither. Dark gradients and tinted overlays need more than the
     // half-LSB used for ordinary video: subsequent Qt tint compositing
@@ -562,7 +825,7 @@ void main() {
     // <1 LSB in dark gradients, leaving long perfectly flat code bands.
     // Exact black remains exact, and each RGB channel shares one threshold.
     // Keep the movie and Qt-composited overlays on their existing path.
-    if(!inside&&coverage<=0.0&&ambientStrength>0.0){
+    if(((!inside&&ambientStrength>0.0)||embeddedFilled)&&coverage<=0.0){
         color=vec4(clamp(floor(clamp(c,0.0,1.0)/q+random)*q,0.0,1.0),1.0);
         return;
     }

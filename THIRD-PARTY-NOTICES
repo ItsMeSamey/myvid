@@ -2,7 +2,7 @@ Third-party notices for the Rust libraries linked into MyVid.
 MIT is selected where the crate offers MIT as an alternative.
 The ffmpeg-sys-next crate declares WTFPL in its package metadata; the
 ffmpeg-next WTFPL text is included below. Runtime system libraries (including
-FFmpeg and Qt) retain the licenses of the independently installed packages.
+FFmpeg, libass and Qt) retain the licenses of the independently installed packages.
 
 ===== bitflags 2.13.2 =====
 Copyright (c) 2014 The Rust Project Developers

@@ -9,7 +9,7 @@ case "$libs" in
     printf 'Unexpected playback/script runtime linkage in %s:\n%s\n' "$binary" "$libs" >&2
     exit 1 ;;
 esac
-for expected in libavformat.so libavcodec.so libavutil.so libswresample.so libswscale.so libavfilter.so libpulse.so libarchive.so libcurl.so; do
+for expected in libavformat.so libavcodec.so libavutil.so libswresample.so libswscale.so libavfilter.so libass.so libpulse.so libarchive.so libcurl.so; do
   if ! printf '%s\n' "$libs" | grep -Fq "$expected"; then
     printf 'Native playback/transport dependency %s missing from %s\n' "$expected" "$binary" >&2
     exit 1
