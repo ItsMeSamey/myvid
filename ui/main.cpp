@@ -292,6 +292,18 @@ struct MeasureStage {
       std::chrono::steady_clock::now()-started).count());
  }
 };
+// An explicitly blank presentation has no authoritative still. A stale
+// ordinary upload's GL allocation can be released only after the pending
+// importer path has returned, never while its epoch is still current.
+constexpr bool retireBlankPlanes(bool haveFrame,bool importBusy,bool dmaBuf,bool currentEpoch,bool allocated){
+ return !haveFrame&&!importBusy&&!dmaBuf&&!currentEpoch&&allocated;
+}
+static_assert(retireBlankPlanes(false,false,false,false,true));
+static_assert(!retireBlankPlanes(true,false,false,false,true));
+static_assert(!retireBlankPlanes(false,true,false,false,true));
+static_assert(!retireBlankPlanes(false,false,true,false,true));
+static_assert(!retireBlankPlanes(false,false,false,true,true));
+static_assert(!retireBlankPlanes(false,false,false,false,false));
 class NativeSurface {
 public:
  void* renderer=nullptr;
@@ -508,7 +520,9 @@ public:
   }
   NativeSubtitleInfo nextSubtitle{};
   if(renderer&&!clearing)my_video_subtitle(renderer,&nextSubtitle);
-  if(nextSubtitle.id!=subtitleId)uploadSubtitle(gl,nextSubtitle);
+  // Keep the normal native bitmap receipt/ownership, but a blank video
+  // does not draw a subtitle and must not allocate/upload its GL texture.
+  if(haveFrame&&nextSubtitle.id!=subtitleId)uploadSubtitle(gl,nextSubtitle);
   return advanced;
  }
  bool suspendVisual(QOpenGLExtraFunctions* gl){
@@ -524,6 +538,17 @@ public:
   }
   clearSubtitle(gl,true);clearEffects();resetHistory=true;
   return keep;
+ }
+ void reclaimBlank(QOpenGLExtraFunctions* gl){
+  if(haveFrame||importBusy)return;
+  clearSubtitle(gl,true);clearEffects();
+  if(renderer&&retireBlankPlanes(haveFrame,importBusy,info.dma_buf,
+       my_video_surface_current(renderer,info.epoch),planes[0]!=0)){
+   // Do not drop a pending decoder frame/CPU fallback or a live DMA-BUF
+   // import. Release only the obsolete texture registration and GL planes.
+   my_video_release_textures(renderer);
+   gl->glDeleteTextures(3,planes);planes[0]=planes[1]=planes[2]=0;
+  }
  }
  void reclaimIdle(QOpenGLExtraFunctions* gl){
   if(renderer){my_video_release_textures(renderer);my_video_reclaim_idle(renderer);}
@@ -665,6 +690,8 @@ class Video:public QOpenGLWidget{
  QMetaObject::Connection aboutToDestroy;
  uint64_t uniquePaints=0,uniqueSwaps=0,zeroCopyPaints=0,pendingSwapEpoch=0; qint64 firstPaintNs=0,uniqueSwapGapNs=0,lastUniqueSwapNs=0;
  const bool profile=qEnvironmentVariableIsSet("MYVID_PERF_TEST");
+ const bool testBlankStorage=qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1&&qEnvironmentVariableIntValue("MYVID_ISOLATED_TEST")==1;
+ quint64 testBlankPaintCount=0;
  MeasuredStage paintCost,swapCadence;
  std::chrono::steady_clock::time_point lastSwap{}; quint64 swaps=0;
  bool canDemand()const{return !retired&&surfaceExposed&&isVisible()&&window()&&!window()->isMinimized();}
@@ -894,19 +921,20 @@ public:
   double margin=0;
  };
  quint64 testEdgeUploads()const{return renderer.uploads;}
- TestEdgeProbe testEdgeProbe(bool external){
+ quint64 testBlankPaints()const{return testBlankPaintCount;}
+ TestEdgeProbe testEdgeProbe(bool external,bool blank=false){
   TestEdgeProbe out;
   // Synthetic private test only. Never force paintGL/grabFramebuffer: that
   // can consume real queued frames without a corresponding native swap.
-  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||!renderer.haveFrame||!context()||!context()->isValid()||width()<1||height()<1)return out;
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||(blank?(!testBlankStorage||renderer.haveFrame):!renderer.haveFrame)||!context()||!context()->isValid()||width()<1||height()<1)return out;
   const double ar=aspect>0?aspect:double(renderer.info.width)/renderer.info.height;
   const double fit=qMin(double(height()),width()/ar),margin=(height()-fit)/2.;
-  out.margin=margin;out.geometry=external?margin>=4.:margin*devicePixelRatioF()<=.5;
+  out.margin=margin;out.geometry=blank?true:(external?margin>=4.:margin*devicePixelRatioF()<=.5);
   const auto target=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
   out.width=target.width();out.height=target.height();
   const auto fbo=defaultFramebufferObject();
   if(!fbo||fbo!=lastReportedFbo||target!=lastReportedTarget||target.isEmpty()||lastReportedTargetSamples)return out;
-  const double sampleY=external?margin*.5:margin+fit*.08;
+  const double sampleY=blank?height()*.5:(external?margin*.5:margin+fit*.08);
   out.x=target.width()/2;out.y=target.height()-1-qBound(0,qRound(sampleY*target.height()/height()),target.height()-1);
   auto* previous=QOpenGLContext::currentContext();auto* previousSurface=previous?previous->surface():nullptr;
   auto restoreContext=[&](){
@@ -990,7 +1018,7 @@ public:
    if(renderer.info.epoch==lastSwapEpoch&&renderer.info.pts==lastSwapPts)advanced=false;
   }
   if(nativePending())requestPaint();
-  if(!renderer.haveFrame||!presentation){gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);return;}
+  if(!renderer.haveFrame||!presentation){gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    double ar=aspect>0?aspect:double(w)/h;
@@ -4052,7 +4080,53 @@ public:
    if(step==13&&switched&&glow())finish(true);
   });check->start(15);
  }
+ void blankStorageSelftest(const QString& first){
+  const auto second=qEnvironmentVariable("MYVID_BLANK_STORAGE_SECOND");const QUrl url(second);
+  const QString dir=QStringLiteral("/dev/shm/myvid-blank-fixtures");
+  const QString release=dir+QStringLiteral("/release"),requested=dir+QStringLiteral("/requested");
+  if(qEnvironmentVariableIntValue("MYVID_ISOLATED_TEST")!=1||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
+     first!=dir+QStringLiteral("/encoded-red.mkv")||QFileInfo(first).canonicalFilePath()!=first||
+     url.scheme()!=QStringLiteral("http")||url.host()!=QStringLiteral("127.0.0.1")||url.port()<1||url.port()>65535||
+     url.path()!=QStringLiteral("/encoded-lime.mkv")||url.hasQuery()||url.hasFragment()||!url.userInfo().isEmpty()||
+     QFileInfo::exists(release)||QFileInfo(release).isSymLink()||QFileInfo::exists(requested)||QFileInfo(requested).isSymLink()){QCoreApplication::exit(98);return;}
+  ambient=true;resize(640,360);open(first);
+  auto clock=std::make_shared<QElapsedTimer>();clock->start();auto* check=new QTimer(this);
+  connect(check,&QTimer::timeout,this,[this,check,clock,second,release,requested,step=0,started=qint64(0),
+    lastProbe=qint64(-250),oldTexture=GLuint(0),oldEpoch=quint64(0),oldSerial=quint64(0),oldSwaps=quint64(0),
+    blankPaints=quint64(0),planeBytes=quint64(0),seekCount=quint64(0),ticket=quint64(0),surface=QPointer<Video>()]()mutable{
+   const auto now=clock->elapsed();
+   auto done=[&](bool ok){fprintf(stderr,"VID_BLANK_STORAGE %s step=%d ms=%lld\n",ok?"PASS":"FAIL",step,static_cast<long long>(now));check->stop();QCoreApplication::exit(ok?0:98);};
+   auto advance=[&](int n){step=n;started=now;};
+   if(now>80000||now-started>18000){done(false);return;}
+   if(!video)return;if(surface&&surface!=video){done(false);return;}
+   const auto m=video->memoryMetrics();auto value=[&](const char* key){return m.value(QString::fromLatin1(key)).toULongLong();};
+   const auto planes=value("video_plane_nominal_bytes"),effects=value("total_effect_nominal_bytes"),subtitle=value("subtitle_nominal_bytes");
+   auto probe=[&](bool blank){if(now-lastProbe<250)return Video::TestEdgeProbe{};lastProbe=now;return video->testEdgeProbe(false,blank);};
+   if(step==0){if(!loadedSerial()||video->actualSwaps()<2||!planes||!effects||!video->testEdgeReady()||!value("current_frame_valid")||value("frame_imported_dmabuf")||!value("frame_ten_bit")||!value("frame_layout"))return;
+    const auto color=probe(false);if(!color.read||!color.glow||color.red<=color.green+12)return;
+    surface=video;planeBytes=planes;oldTexture=video->videoPlaneName();oldEpoch=video->presentedEpoch();oldSerial=loadedSerial();cmd("set","pause","yes");advance(1);return;}
+   if(step==1){if(get("pause")!="yes"||now-started<600)return;
+    if(!value("current_frame_valid")||planes!=planeBytes||video->videoPlaneName()!=oldTexture||video->presentedEpoch()!=oldEpoch){done(false);return;}
+    std::puts("VID_BLANK_PAUSED_STILL_RETAINED");seekCount=get("seek-count").toULongLong();ticket=cmd("seek","2.000","absolute+exact");if(!ticket){done(false);return;}advance(2);return;}
+   if(step==2){if(planes!=planeBytes||video->videoPlaneName()!=oldTexture){done(false);return;}
+    if(get("seek-ticket").toULongLong()!=ticket||get("seek-outcome")!="presented"||video->presentedEpoch()==oldEpoch||video->seekingFrame())return;
+    if(!value("current_frame_valid")||get("pause")!="yes"||get("seek-count").toULongLong()!=seekCount+1||qAbs(video->presentedPts()-2.)>.13){done(false);return;}
+    std::puts("VID_BLANK_PAUSED_SEEK_RETAINED");oldEpoch=video->presentedEpoch();oldSwaps=video->actualSwaps();blankPaints=video->testBlankPaints();
+    open(second);advance(3);return;}
+   if(step==3){if(video->testBlankPaints()<=blankPaints||value("current_frame_valid")||planes||effects||subtitle||video->videoPlaneName()||video->actualSwaps()!=oldSwaps)return;
+    const auto pixel=probe(true);if(!pixel.read)return;if(pixel.red||pixel.green||pixel.blue){done(false);return;}
+    std::puts("VID_BLANK_STALE_PLANES_RETIRED");blankPaints=video->testBlankPaints();video->update();advance(4);return;}
+   if(step==4){if(value("current_frame_valid")||planes||effects||subtitle||video->videoPlaneName()||video->actualSwaps()!=oldSwaps){done(false);return;}
+    if(now-started<650||video->testBlankPaints()<=blankPaints||!QFileInfo(requested).isFile()||QFileInfo(requested).isSymLink())return;
+    const auto pixel=probe(true);if(!pixel.read)return;if(pixel.red||pixel.green||pixel.blue){done(false);return;}
+    std::puts("VID_BLANK_STABLE_NO_REALLOCATION");QFile gate(release);if(!gate.open(QIODevice::WriteOnly|QIODevice::NewOnly)||gate.write("release\n")!=8){done(false);return;}gate.close();cmd("set","pause","no");advance(5);return;}
+   if(step==5){if(loadedSerial()==oldSerial||!loadedSerial()||video->presentedEpoch()==oldEpoch||video->actualSwaps()<=oldSwaps||!value("current_frame_valid")||planes!=planeBytes||!effects||!video->testEdgeReady())return;
+    const auto color=probe(false);if(!color.read||!color.glow||color.green<=color.red+12)return;
+    std::puts("VID_BLANK_REPLACEMENT_FRAME_AND_AMBIENCE_PASS");done(true);}
+  });check->start(25);
+ }
  void selftest(const QString& file,qint64 processStartedNs){
+  if(qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1){blankStorageSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_AMBIENT_QUEUE_TEST")=="1"){ambientQueueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
