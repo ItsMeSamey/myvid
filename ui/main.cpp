@@ -1662,7 +1662,7 @@ class Window:public QMainWindow{
   setting("subtitleOutlineWidth",subtitleOutlineWidth);setting("subtitleOutlineColor",subtitleOutlineColor.name());
   setting("subtitleBold",subtitleBold);setting("subtitleItalic",subtitleItalic);
  }
- void subtitleStyleChanged(){applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);updateSample();refreshPopupBlur();if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))subtitlePrefsTimer.start(250);}
+ void subtitleStyleChanged(){applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);updateSample(false);refreshPopupBlur();if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))subtitlePrefsTimer.start(250);}
  void subtitleSettings(){
   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("subtitleSettings",true);
   auto outer=new QVBoxLayout(pop);outer->setContentsMargins(8,8,8,8);outer->setSpacing(0);
@@ -1723,7 +1723,7 @@ class Window:public QMainWindow{
   placePopup(pop,controlAnchor(subButton));
   if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{auto preview=sampleSubtitle->isVisible()?sampleSubtitle:liveSubtitle;if(!preview->isVisible()){QCoreApplication::exit(9);return;}pos->setValue(100);int before=preview->y();size->setValue(150);pos->setValue(65);if(preview->y()>=before){QCoreApplication::exit(9);return;}preview->grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));style->setChecked(true);closeInline();showMenuPanel(subtitleMenu(),controlAnchor(subButton));if(!subtitleDelayControl){QCoreApplication::exit(9);return;}subtitleDelayControl->setValue(.2);closeInline();});
  }
- void positionBar(){if(!bar||!visualExposed)return;updateTitle();bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(hints)hints->raiseTip();if(video)video->blurStrip(bar->isVisible()?bar->height():0);const int subPos=presentationModel.effectivePos(bar->isVisible(),bar->height(),videoHost->height());if(subPos>=0)cmd("set","sub-pos",QString::number(subPos));updateSample();placeOsd();refreshPopupBlur();}
+ void positionBar(){if(!bar||!visualExposed)return;updateTitle();bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(hints)hints->raiseTip();if(video)video->blurStrip(bar->isVisible()?bar->height():0);const int subPos=presentationModel.effectivePos(bar->isVisible(),bar->height(),videoHost->height());if(subPos>=0)cmd("set","sub-pos",QString::number(subPos));updateSample(false);placeOsd();refreshPopupBlur();}
  void resizeEvent(QResizeEvent* e)override{if(inlinePopup)closeInline();QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
  void fullscreen(){bool enter=!isFullScreen();if(enter){setWindowState((windowState()&~Qt::WindowMinimized)|Qt::WindowFullScreen);showFullScreen();}else{setWindowState(windowState()&~Qt::WindowFullScreen);showNormal();}if(fullButton)fullButton->icon(enter?"restore":"full");reveal();positionBar();}
  void watchExposureWindow(){
@@ -1852,12 +1852,20 @@ class Window:public QMainWindow{
  void addSub(){addTracks(false);}
  void setAudioDelay(int ms){presentationModel.setAudioDelay(ms);cmd("set","audio-delay",QString::number(presentationModel.audioDelay()/1000.0,'f',3));}
  void audioSettings(){auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);auto delay=new QDoubleSpinBox;delay->setRange(-3600,3600);delay->setDecimals(3);delay->setSingleStep(0.1);delay->setSuffix(" s");delay->setValue(presentationModel.audioDelay()/1000.0);form->addRow("Audio delay (positive = later)",delay);auto timing=new QLabel;auto explain=[=]{timing->setText(delay->value()==0?"In sync":QString("%1 ms %2 than video").arg(qAbs(qRound(delay->value()*1000))).arg(delay->value()<0?"earlier":"later"));};explain();form->addRow("",timing);auto reset=new QPushButton("Reset");form->addRow(reset);connect(delay,&QDoubleSpinBox::valueChanged,pop,[=,this](double n){setAudioDelay(qRound(n*1000));explain();});connect(reset,&QPushButton::clicked,delay,[delay]{delay->setValue(0);});placePopup(pop,QCursor::pos());}
- void updateLiveSubtitle(){
+ std::array<QRect,2> visibleSubtitleFootprint()const{
+  return {liveSubtitle&&liveSubtitle->isVisible()?liveSubtitle->geometry():QRect{},
+          sampleSubtitle&&sampleSubtitle->isVisible()?sampleSubtitle->geometry():QRect{}};
+ }
+ void refreshSubtitleFootprint(const std::array<QRect,2>& before){
+  if(before!=visibleSubtitleFootprint())refreshPopupBlur();
+ }
+ void updateLiveSubtitle(bool refreshOverlap=true){
   if(!liveSubtitle)return;
+  const auto before=visibleSubtitleFootprint();
   const auto text=get("sub-text");
   const bool empty=text.isEmpty()&&get("sub-bitmap-active")!="yes";
   if(previewActive&&sampleSubtitle->isHidden()==empty)sampleSubtitle->setVisible(empty);
-  if(text.isEmpty()){if(liveSubtitle->isVisible()){liveSubtitle->hide();refreshPopupBlur();}return;}
+  if(text.isEmpty()){if(liveSubtitle->isVisible())liveSubtitle->hide();if(refreshOverlap)refreshSubtitleFootprint(before);return;}
   const auto oldFont=liveSubtitle->font();updateSubtitleFont(liveSubtitle);
   const int maxWidth=qMax(1,videoHost->width()-32);
   bool changed=false;
@@ -1868,20 +1876,23 @@ class Window:public QMainWindow{
   if(changed||!liveSubtitle->isVisible())liveSubtitle->adjustSize();
   int bottom=videoHost->height()-(bar->isVisible()?bar->height():0)-8;
   const QPoint pos(qMax(0,(videoHost->width()-liveSubtitle->width())/2),qMax(0,qRound((bottom-liveSubtitle->height())*presentationModel.pos()/100.0)));
-  if(liveSubtitle->pos()!=pos){liveSubtitle->move(pos);refreshPopupBlur();}
+  if(liveSubtitle->pos()!=pos)liveSubtitle->move(pos);
   if(!liveSubtitle->isVisible()){
-   liveSubtitle->show();liveSubtitle->raise();if(bar->isVisible())bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(osdHost&&osdHost->isVisible())osdHost->raise();if(hints)hints->raiseTip();refreshPopupBlur();
+   liveSubtitle->show();liveSubtitle->raise();if(bar->isVisible())bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(osdHost&&osdHost->isVisible())osdHost->raise();if(hints)hints->raiseTip();
   }
+  if(refreshOverlap)refreshSubtitleFootprint(before);
  }
- void updateSample(){
+ void updateSample(bool refreshOverlap=true){
   if(!sampleSubtitle)return;
+  const auto before=visibleSubtitleFootprint();
   bool active=std::any_of(popupStack.begin(),popupStack.end(),[](const auto& popup){return popup&&popup->property("subtitleSettings").toBool();});
-  previewActive=active;updateLiveSubtitle();const bool sample=active&&get("sub-text").isEmpty()&&get("sub-bitmap-active")!="yes";sampleSubtitle->setVisible(sample);if(!active)return;
+  previewActive=active;updateLiveSubtitle(false);const bool sample=active&&get("sub-text").isEmpty()&&get("sub-bitmap-active")!="yes";sampleSubtitle->setVisible(sample);if(!active){if(refreshOverlap)refreshSubtitleFootprint(before);return;}
   updateSubtitleFont(sampleSubtitle);
   sampleSubtitle->setWordWrap(true);sampleSubtitle->setMaximumWidth(qMax(1,videoHost->width()-32));sampleSubtitle->setMaximumHeight(qMax(1,videoHost->height()-8));
   sampleSubtitle->adjustSize();int bottom=videoHost->height()-(bar->isVisible()?bar->height():0)-8;
   int y=qMax(0,qRound((bottom-sampleSubtitle->height())*presentationModel.pos()/100.0));
   int center=videoHost->width()/2;if(inlinePopup&&inlinePopup->geometry().intersects(QRect(center-sampleSubtitle->width()/2,y,sampleSubtitle->width(),sampleSubtitle->height())))center=inlinePopup->x()/2;sampleSubtitle->move(qMax(0,center-sampleSubtitle->width()/2),y);sampleSubtitle->raise();if(bar->isVisible())bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(osdHost&&osdHost->isVisible())osdHost->raise();if(hints)hints->raiseTip();
+  if(refreshOverlap)refreshSubtitleFootprint(before);
  }
  void setKeyboardMenuRow(QPushButton* next){if(keyboardMenuRow==next)return;if(keyboardMenuRow){keyboardMenuRow->setProperty("myvidKeyboardCurrent",false);keyboardMenuRow->update();}keyboardMenuRow=next;if(next){next->setProperty("myvidKeyboardCurrent",true);next->update();}}
  void clearCascade(){
@@ -1899,12 +1910,12 @@ class Window:public QMainWindow{
   }
   inlinePopup=popupStack.isEmpty()?QPointer<QWidget>{}:popupStack.last();
   if(inlinePopup){inlinePopup->raise();if(source)source->setFocus(Qt::PopupFocusReason);else if(auto* first=inlinePopup->findChild<QPushButton*>())first->setFocus(Qt::PopupFocusReason);}
-  refreshPopupBlur();updateSample();armControlsTimeout();
+  updateSample(false);refreshPopupBlur();armControlsTimeout();
  }
  void closeInline(){
   clearCascade();subtitleDelayControl=nullptr;setKeyboardMenuRow(nullptr);if(hints)hints->hideTip();inlinePopup=nullptr;
   while(!popupStack.isEmpty()){auto popup=popupStack.takeLast();if(popup)popup->close();}
-  refreshPopupBlur();updateSample();armControlsTimeout();
+  updateSample(false);refreshPopupBlur();armControlsTimeout();
  }
  void preparePopup(QWidget* pop){
   if(pop->property("myvidPopupPolished").toBool())return;
@@ -1986,7 +1997,7 @@ class Window:public QMainWindow{
   }else{
    pop->move(qBound(0,a.x()-pop->width()/2,qMax(0,hostW-pop->width())),qBound(0,qMin(a.y(),hostH)-pop->height()-8,qMax(0,videoHost->height()-pop->height())));
   }
-  popupStack.append(pop);inlinePopup=pop;pop->show();pop->raise();refreshPopupBlur();updateSample();armControlsTimeout();
+  popupStack.append(pop);inlinePopup=pop;pop->show();pop->raise();updateSample(false);refreshPopupBlur();armControlsTimeout();
  }
 
  static QString trackLanguage(const QString& lang){
@@ -3800,6 +3811,31 @@ public:
     const double actual=get("time-pos").toDouble();finish(restartButton->isHidden()&&get("pause")=="yes"&&actual>=target-.001&&actual-target<.15);}
   });check->start(25);
  }
+ // Private no-media geometry fixture: the lower popup must tint only
+ // the actual subtitle rectangle, including a size change at the same origin.
+ void subtitleFootprintSelftest(){
+  auto finish=[](bool ok){fprintf(stderr,"SUBTITLE_TINT_FOOTPRINT %s\n",ok?"PASS":"FAIL");QCoreApplication::exit(ok?0:94);};
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="offscreen"||
+     !qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")||!get("path").isEmpty()||
+     !visualExposed||!videoHost||!videoHost->isVisible()||videoHost->width()<320||videoHost->height()<180){finish(false);return;}
+  closeInline();bar->hide();presentationModel.setPos(0);presentationModel.setScale(.75);
+  auto panel=[&](bool preview){auto* widget=new QWidget(videoHost);widget->setAttribute(Qt::WA_DeleteOnClose);
+   widget->resize(videoHost->size());if(preview)widget->setProperty("subtitleSettings",true);return widget;};
+  auto* lower=panel(false);placePopup(lower,controlAnchor(nullptr));
+  auto overlap=[&]{return lower->property("myvidTintOverlap").value<QRegion>();};
+  if(!lower->isVisible()||!overlap().isEmpty()){finish(false);return;}
+  auto* upper=panel(true);placePopup(upper,controlAnchor(nullptr),true);
+  auto exact=[&]{return (QRegion(sampleSubtitle->geometry())&QRegion(lower->geometry())).translated(-lower->geometry().topLeft());};
+  if(!sampleSubtitle->isVisible()||exact().isEmpty()||overlap()!=exact()){finish(false);return;}
+  const auto first=sampleSubtitle->geometry();
+  presentationModel.setScale(1.6);updateSample();const auto second=sampleSubtitle->geometry();
+  if(first.topLeft()!=second.topLeft()||first.size()==second.size()||overlap()!=exact()){finish(false);return;}
+  const auto checked=overlap();updateSample();
+  if(overlap()!=checked){finish(false);return;}
+  closeTopPopup();
+  const bool ok=popupStack.size()==1&&popupStack.first()==lower&&!sampleSubtitle->isVisible()&&overlap().isEmpty();
+  closeInline();finish(ok);
+ }
  void blurSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(92);return;}
   changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
@@ -4130,6 +4166,7 @@ public:
   if(qEnvironmentVariable("MYVID_AMBIENT_QUEUE_TEST")=="1"){ambientQueueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
+  if(qEnvironmentVariable("MYVID_SUBTITLE_TINT_TEST")=="1"){subtitleFootprintSelftest();return;}
   if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_PRESSURE_NEXT")){cachePressureSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
