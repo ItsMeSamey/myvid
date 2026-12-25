@@ -35,6 +35,8 @@
 #include "backdrop.hpp"
 #include "stack_filter.hpp"
 #include "ambient_footprint.hpp"
+#include "video_memory.hpp"
+#include "idle_reclaim.hpp"
 #include "theme.hpp"
 #include "wheel_peer.hpp"
 #include "scroll_style.hpp"
@@ -293,13 +295,13 @@ public:
  void* renderer=nullptr;
  std::unique_ptr<QOpenGLFramebufferObject> history,phaseGrid,prefilter; QElapsedTimer ambientClock;
  bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, historySampled=false;
- bool phaseDirty=true,phaseUnavailable=false,phaseAmbient=false;QVector4D phaseRect;QSize phaseTarget;
+ bool phaseDirty=true,phaseUnavailable=false,phaseAmbient=false,phaseValidated=false;QVector4D phaseRect;QSize phaseTarget;quint64 phaseEpoch=0;int phaseAxis=-1;
  // Exact phase-grid convolution remains available for A/B profiling.
  // On the RTX 3050, 4K paired tests showed no speedup (slightly more
  // CPU/paint time), so retain the faster single-pass reference by default.
  const bool phaseEnabled=qgetenv("MYVID_EFFECT_PHASE")=="1";
  quint64 historyUpdates=0,phaseBuilds=0,phasePaints=0,historyUpload=0,historyEpoch=0;
- bool wasSoftVisible=false,historyFiltered=false,prefilterUnavailable=false,historyFull=false;
+ bool wasSoftVisible=false,historyFiltered=false,prefilterUnavailable=false,historyFull=false,historyReady=false,historyFailureReported=false;
  std::array<QRect,11> historyRects{};QRegion historyCoverage;
  quint64 historyCells=0,prefilterCells=0;
  std::array<QRect,4> popupRegions{};QRect tooltipRegion,osdRegion; int strip=0; bool ambient=true;
@@ -454,8 +456,9 @@ public:
   reclaimIdle(gl);phaseUnavailable=false;
   if(renderer){my_video_renderer_drop(renderer);renderer=nullptr;}
  }
+ bool usableHistory()const{return historyReady&&history&&history->isValid()&&historyEpoch==info.epoch&&!resetHistory;}
  void clearEffects(){
-  phaseGrid.reset();history.reset();prefilter.reset();ambientClock.invalidate();phaseDirty=true;resetHistory=false;historyUpload=0;historyEpoch=0;wasSoftVisible=false;historyFull=false;historyRects={};historyCoverage=QRegion();
+  phaseGrid.reset();history.reset();prefilter.reset();ambientClock.invalidate();phaseDirty=true;phaseValidated=false;phaseEpoch=0;phaseAxis=-1;resetHistory=false;historyUpload=0;historyEpoch=0;wasSoftVisible=false;historyFull=false;historyReady=false;historyRects={};historyCoverage=QRegion();
  }
  void updateHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool advanced,bool visible,const QRectF& fitted,QSize viewport,int stackPad){
   if(visible){
@@ -493,7 +496,7 @@ public:
    if(requested!=historyRects){historyRects=requested;historyCoverage=QRegion();for(auto r:requested)if(!r.isEmpty())historyCoverage+=r;resetHistory=true;}
    if((!wasSoftVisible&&historyUpload!=uploads)||(!historyFiltered&&!prefilterUnavailable))resetHistory=true;
    const bool overlay=strip>0||!tooltipRegion.isEmpty()||!osdRegion.isEmpty()||std::any_of(popupRegions.begin(),popupRegions.end(),[](const QRect& r){return !r.isEmpty();});
-   if(advanced||resetHistory||!history)drawHistory(gl,effect,vao,true,historyCoverage,!overlay);
+   if(advanced||resetHistory||!usableHistory())drawHistory(gl,effect,vao,true,historyCoverage,!overlay);
   }else{
    // Keep one artwork-sized sample for the current source. Do not run
    // the temporal filter on every frame when no output pixel needs it.
@@ -509,14 +512,20 @@ public:
     vao.release();
   };
   const bool reset=std::exchange(resetHistory,false);
-  if(reset)ambientClock.invalidate();
+  const bool wasReady=historyReady&&historyEpoch==info.epoch;
+  historyReady=false;historyFull=false;historyEpoch=0;
   int w=info.width,h=info.height;
   // Keep the raw temporal history for MPRIS artwork and the reference blur.
   // Geometry changes do not feed another sample into this temporal filter.
   QSize tiny(qBound(1,(w+47)/48,80),qBound(1,(h+47)/48,45));
   bool fresh=!history||history->size()!=tiny;
+  const bool validate=reset||!wasReady||fresh;
+  if(validate)ambientClock.invalidate();
   if(fresh){phaseGrid.reset();phaseDirty=true;QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);history=std::make_unique<QOpenGLFramebufferObject>(tiny,fmt);if(!history->isValid())history=std::make_unique<QOpenGLFramebufferObject>(tiny);}
-  if(!history->isValid()){historyFull=false;historyEpoch=0;return;}
+  auto unavailable=[&](const char* reason){
+   if(!historyFailureReported){qWarning()<<"MyVid: ambient history unavailable; direct edge fallback:"<<reason;historyFailureReported=true;}
+  };
+  if(!history->isValid()||!vao.isCreated()){unavailable("framebuffer or vertex array");return;}
   const QSize preSize(tiny.width()*6,tiny.height()*6);
   if(spatial&&!prefilterUnavailable&&(!prefilter||prefilter->size()!=preSize)){
    QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA16F);
@@ -524,21 +533,32 @@ public:
    if(!prefilter->isValid()){prefilter.reset();prefilterUnavailable=true;}
    else{gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);}
   }
-  const bool filtered=spatial&&prefilter&&prefilter->isValid();
+  bool filtered=spatial&&!prefilterUnavailable&&prefilter&&prefilter->isValid();
   if(fresh){
    gl->glBindTexture(GL_TEXTURE_2D,history->texture());
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
   }
   if(fresh&&qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused history %dx%d, <= %d bytes; video %dx%d\n",tiny.width(),tiny.height(),tiny.width()*tiny.height()*8,w,h);
+  if(filtered&&(!prefilter->bind()||!effect.bind())){
+   filtered=false;prefilterUnavailable=true;prefilter.reset();
+   qWarning()<<"MyVid: history prefilter bind failed; bounded history fallback";
+  }
   if(filtered){
-   gl->glBindFramebuffer(GL_FRAMEBUFFER,prefilter->handle());gl->glViewport(0,0,preSize.width(),preSize.height());
+   gl->glViewport(0,0,preSize.width(),preSize.height());
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-   effect.bind();bindVideo(effect,gl);effect.setUniformValue("historyPass",3);
+   bindVideo(effect,gl);effect.setUniformValue("historyPass",3);
    gl->glUniform2i(effect.uniformLocation("framePixels"),w,h);gl->glUniform2i(effect.uniformLocation("prefilterPixels"),preSize.width(),preSize.height());
    drawRegions(6);effect.release();
+   // Check first/new-epoch draws, not every frame or via readback. A
+   // failed exact prefilter may still use the existing bounded history path.
+   if(validate){const auto err=gl->glGetError();if(err!=GL_NO_ERROR){
+    filtered=false;prefilterUnavailable=true;prefilter.reset();
+    qWarning()<<"MyVid: history prefilter draw failed; bounded history fallback"<<err;
+   }}
   }
-  gl->glBindFramebuffer(GL_FRAMEBUFFER,history->handle());gl->glViewport(0,0,tiny.width(),tiny.height());
+  if(!history->bind()||!effect.bind()){unavailable("framebuffer or shader bind");return;}
+  gl->glViewport(0,0,tiny.width(),tiny.height());
   gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
   float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(0.001,ambientClock.restart()/1000.0,1.0)/0.20)):1.f;if(!ambientClock.isValid())ambientClock.start();
   // Like the compositor, controls blur the current scene, not colors
@@ -552,43 +572,47 @@ public:
   if(fresh){gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);}
   gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);
   gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-  effect.bind();
   effect.setUniformValue("prefilterEnabled",filtered?1:0);
   if(filtered){gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());gl->glUniform2i(effect.uniformLocation("prefilterPixels"),preSize.width(),preSize.height());}
   else bindVideo(effect,gl);
-  effect.setUniformValue("historyPass",1);effect.setUniformValue("historyAlpha",fresh||reset?1.f:alpha);
+  effect.setUniformValue("historyPass",1);effect.setUniformValue("historyAlpha",fresh||validate?1.f:alpha);
   effect.setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
   drawRegions(1);effect.release();gl->glDisable(GL_BLEND);historySampled=info.dma_buf!=0;
+  if(validate&&gl->glGetError()!=GL_NO_ERROR){unavailable("history draw");return;}
+  historyReady=true;historyFailureReported=false;
   quint64 cells=0;if(coverage.isEmpty())cells=quint64(tiny.width())*tiny.height();else for(auto r:coverage)cells+=quint64(r.width())*r.height();
   historyCells+=cells;if(filtered)prefilterCells+=cells*36;
   ++historyUpdates;historyUpload=uploads;historyFiltered=filtered;historyFull=cells==quint64(tiny.width())*tiny.height();historyEpoch=info.epoch;phaseDirty=true;
  }
  bool preparePhaseGrid(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool visible,bool ambientAtlas,const QVector4D& rect,QSize target){
-  if(!visible||(!phaseEnabled&&!ambientAtlas)||phaseUnavailable||!history||!history->isValid())return false;
+  if(!visible||(!phaseEnabled&&!ambientAtlas)||phaseUnavailable||!usableHistory())return false;
   const QSize grid(history->width()*2+5,history->height()*2+5);
-  if(phaseAmbient!=ambientAtlas||(ambientAtlas&&(phaseRect!=rect||phaseTarget!=target))){
+  auto unavailable=[&](const char* reason){
+   phaseGrid.reset();phaseUnavailable=true;phaseValidated=false;phaseDirty=true;phaseEpoch=0;phaseAxis=-1;
+   qWarning()<<"MyVid: ambient/phase atlas unavailable; reference history diffusion:"<<reason;
+   return false;
+  };
+  const bool reconfigured=phaseAmbient!=ambientAtlas||(ambientAtlas&&(phaseRect!=rect||phaseTarget!=target));
+  bool validate=!phaseValidated||phaseEpoch!=info.epoch||reconfigured;
+  if(reconfigured){
    phaseDirty=true;phaseAmbient=ambientAtlas;phaseRect=rect;phaseTarget=target;
   }
   if(!phaseGrid||phaseGrid->size()!=grid){
+   validate=true;
    // GL 3+/ES 3+ guarantee linear half-float texture sampling; an ES
    // device may still lack a half-float color-renderable attachment.
-   if(QOpenGLContext::currentContext()->format().majorVersion()<3){phaseUnavailable=true;return false;}
+   if(QOpenGLContext::currentContext()->format().majorVersion()<3)return unavailable("unsupported context");
    gl->glActiveTexture(GL_TEXTURE3);
    QOpenGLFramebufferObjectFormat format;format.setInternalTextureFormat(GL_RGBA16F);
    phaseGrid=std::make_unique<QOpenGLFramebufferObject>(grid,format);
    GLint type=0,r=0,g=0,b=0;
-   if(phaseGrid->isValid()){
-    gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());
+   if(phaseGrid->isValid()&&phaseGrid->bind()){
     gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE,&type);
     gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,&r);
     gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,&g);
     gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,&b);
    }
-   if(!phaseGrid->isValid()||type!=GL_FLOAT||r!=16||g!=16||b!=16){
-    phaseGrid.reset();phaseUnavailable=true;
-    if(qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused phase grid unavailable; reference convolution\n");
-    return false;
-   }
+   if(!phaseGrid->isValid()||type!=GL_FLOAT||r!=16||g!=16||b!=16)return unavailable("half-float framebuffer");
    gl->glBindTexture(GL_TEXTURE_2D,phaseGrid->texture());
    gl->glBindSampler(3,0);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
@@ -596,14 +620,20 @@ public:
    phaseDirty=true;
    if(qEnvironmentVariableIsSet("MYVID_EFFECT_PROFILE"))fprintf(stderr,"Fused phase grid %dx%d, %d bytes\n",grid.width(),grid.height(),grid.width()*grid.height()*8);
   }
-  if(phaseDirty){
+  if(phaseDirty||validate){
    gl->glActiveTexture(GL_TEXTURE7);gl->glBindTexture(GL_TEXTURE_2D,0);
-   gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
+   if(!phaseGrid->bind()||!vao.isCreated())return unavailable("atlas framebuffer or vertex array");
+   gl->glViewport(0,0,grid.width(),grid.height());
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
    gl->glActiveTexture(GL_TEXTURE3);gl->glBindSampler(3,0);gl->glBindTexture(GL_TEXTURE_2D,history->texture());
-   effect.bind();
+   if(!effect.bind())return unavailable("atlas shader bind");
    effect.setUniformValue("backdropTexel",QVector2D(1.f/history->width(),1.f/history->height()));
    vao.bind();
+   auto failDraw=[&](const char* reason){
+    gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);
+    vao.release();effect.release();
+    return unavailable(reason);
+   };
    if(ambientAtlas){
     effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));
     // Standard aspect fit has one margin axis. Reuse the existing area
@@ -612,19 +642,24 @@ public:
     int axis=rect.y()>0&&qAbs(rect.x())<.000001f?1:rect.x()>0&&qAbs(rect.y())<.000001f?2:0;
     const QSize scratch=axis==1?QSize(history->width(),grid.height()):QSize(grid.width(),history->height());
     if(!prefilter||!prefilter->isValid()||scratch.width()>prefilter->width()||scratch.height()>prefilter->height())axis=0;
+    validate|=phaseAxis!=axis;phaseAxis=axis;
     effect.setUniformValue("ambientAxis",axis);
     if(axis){
      gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);gl->glBindSampler(8,0);
-     gl->glBindFramebuffer(GL_FRAMEBUFFER,prefilter->handle());gl->glViewport(0,0,scratch.width(),scratch.height());
+     if(!prefilter->bind())return failDraw("atlas scratch framebuffer bind");
+     gl->glViewport(0,0,scratch.width(),scratch.height());
      effect.setUniformValue("historyPass",7);gl->glDrawArrays(GL_TRIANGLES,0,3);
-     gl->glBindFramebuffer(GL_FRAMEBUFFER,phaseGrid->handle());gl->glViewport(0,0,grid.width(),grid.height());
+     if(validate&&gl->glGetError()!=GL_NO_ERROR)return failDraw("atlas scratch draw");
+     if(!phaseGrid->bind())return failDraw("atlas framebuffer rebind");
+     gl->glViewport(0,0,grid.width(),grid.height());
      gl->glBindTexture(GL_TEXTURE_2D,prefilter->texture());
     }
     effect.setUniformValue("historyPass",6);gl->glDrawArrays(GL_TRIANGLES,0,3);
     if(axis){gl->glActiveTexture(GL_TEXTURE8);gl->glBindTexture(GL_TEXTURE_2D,0);}
-   }else{effect.setUniformValue("historyPass",2);gl->glDrawArrays(GL_TRIANGLES,0,3);}
+   }else{phaseAxis=-1;effect.setUniformValue("historyPass",2);gl->glDrawArrays(GL_TRIANGLES,0,3);}
    vao.release();effect.release();
-   phaseDirty=false;++phaseBuilds;
+   if(validate&&gl->glGetError()!=GL_NO_ERROR)return unavailable("atlas draw");
+   phaseDirty=false;phaseValidated=true;phaseEpoch=info.epoch;++phaseBuilds;
   }
   ++phasePaints;
   return true;
@@ -767,13 +802,14 @@ class Video:public QOpenGLWidget{
  bool surfaceExposed=true,demandVisible=false,hiddenReleasePending=false,hiddenStillRetained=false,restoringHidden=false;
  uint64_t lostStillEpoch=0;double lostStillPts=0;
  unsigned hiddenReclaims=0;
- int idleAttempts=0; unsigned idleReclaims=0;
+ idle_reclaim::Gate idleGate; unsigned idleReclaims=0;
  double pendingSwapPts=0,lastSwapPts=0;
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
  unsigned pendingSwapDma=0,lastSwapDma=0;
  uint64_t vaapiDmaSwaps=0;
  qint64 lastSwapSteadyNs=0;
  GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
+ int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;
  std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation,ambientPresentation;
  bool presentationNeutral=false,adjustedAttempted=false,ambientAttempted=false,adjustmentsDirty=true;
  int activeAdjustments=0;
@@ -811,12 +847,14 @@ class Video:public QOpenGLWidget{
    if(i<3&&value>0)colorBits=colorBits?qMin(colorBits,value):value;
   }
   outputQuantization=1.f/float((1u<<qBound(8,colorBits,10))-1u);
-  if(!renderer.profileMemory)return;
   gl->glGetIntegerv(GL_SAMPLES,&samples);
+  lastReportedTargetBits=qMax(0,bits);lastReportedTargetSamples=qMax(0,samples);
+  lastReportedTargetBytes=video_memory::image(target.width(),target.height(),(lastReportedTargetBits+7)/8,qMax(1,lastReportedTargetSamples));
+  if(!renderer.profileMemory)return;
   // Only this observed attachment. Qt/Wayland swapchain, resolves, padding
   // and compositor and driver allocations are not inferred from this number.
   if(bits>0)fprintf(stderr,"MYVID_MEMORY qt_color_target_nominal=%llu width=%d height=%d color_bits=%d samples=%d\n",
-      static_cast<unsigned long long>(uint64_t(target.width())*target.height()*qMax(1,samples)*((bits+7)/8)),
+      static_cast<unsigned long long>(lastReportedTargetBytes),
       target.width(),target.height(),bits,samples);
  }
  void releaseHiddenVisual(){
@@ -827,11 +865,22 @@ class Video:public QOpenGLWidget{
   stackFailed=false;hiddenReleasePending=false;restoringHidden=true;++hiddenReclaims;
   doneCurrent();
  }
+ void readmitIdleReclaim(){
+  // Only existing snapshot, exposure and display readiness/swap events
+  // can re-admit a deferred obligation. If none arrives later there is no
+  // time-bounded guarantee; never revive the idle polling timer. No new
+  // native queries or GL work during playing/paused/EOF.
+  if(!idleGate.deferred||!noVideo||retired||!canDemand()||!context()||
+     idleReclaim.isActive()||!hasVisualPlanes())return;
+  if(idleGate.admit(noVideo,true,true,nativePending(),my_video_idle_current(player)))
+   idleReclaim.start(0);
+ }
  void applyAvailability(bool visible){
   if(demandVisible==visible)return;
   demandVisible=visible;
   if(!visible){
    my_video_expect(player,false);pendingSwapEpoch=0;videoTick.stop();importRetry.stop();idleReclaim.stop();
+   if(noVideo)idleGate.defer();
    if(displayEvents)displayEvents->setEnabled(false);
    releaseHiddenVisual();
   }else{
@@ -839,11 +888,12 @@ class Video:public QOpenGLWidget{
    hiddenStillRetained=false;
    my_video_expect(player,true);
    if(displayEvents){my_display_drain(player);displayEvents->setEnabled(true);}
-   requestPaint();refreshWatchdog();
+   requestPaint();refreshWatchdog();readmitIdleReclaim();
   }
  }
  void releaseGl(){
   videoTick.stop();importRetry.stop();
+  lastReportedFbo=0;lastReportedTarget={};lastReportedTargetBits=0;lastReportedTargetSamples=0;lastReportedTargetBytes=0;
   if(!context()||(!renderer.renderer&&!presentation))return;
   // A genuinely lost GL context is different from choosing to reclaim a
   // live texture. If no replacement exists, remember the media point for
@@ -879,29 +929,38 @@ public:
     lastSwap=now;
    }
    if(!importRetry.isActive()&&nativePending())requestPaint();
+   // A completed swap can be the last event after a stale pending upload
+   // drains. The gate cheaply rejects normal playback and coalesces with
+   // snapshot or notifier admission before its one-shot timer runs.
+   readmitIdleReclaim();
   });
   const int fd=my_display_fd(player);
   if(fd>=0){
    displayEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
    displayEvents->setEnabled(false);
    connect(displayEvents,&QSocketNotifier::activated,this,[this]{
-    my_display_drain(player);requestPaint();
+    my_display_drain(player);requestPaint();readmitIdleReclaim();
    });
   }
   importRetry.setSingleShot(true);importRetry.setTimerType(Qt::PreciseTimer);
   connect(&importRetry,&QTimer::timeout,this,[this]{requestPaint();});
   idleReclaim.setSingleShot(true);
   connect(&idleReclaim,&QTimer::timeout,this,[this]{
-   if(!noVideo||retired||!context())return;
+   if(!noVideo||retired){idleGate.cancel();return;}
+   if(!canDemand()||!context()){idleGate.defer();return;}
    if(nativePending()||!my_video_idle_current(player)){
-    if(++idleAttempts<3)idleReclaim.start(100);
+    if(idleGate.retryBusy())idleReclaim.start(100);
     return;
    }
+   // The exact idle receipt was rechecked above. A failed GL acquisition
+   // is not native busy; do not spin it from every snapshot. A later real
+   // exposure or new stop can admit a fresh bounded attempt.
+   idleGate.cancel();
    makeCurrent();
    if(QOpenGLContext::currentContext()==context()){
     renderer.reclaimIdle(context()->extraFunctions());++idleReclaims;
+    doneCurrent();requestPaint();
    }
-   doneCurrent();requestPaint();
   });
   videoTick.setTimerType(Qt::PreciseTimer);
   connect(&videoTick,&QTimer::timeout,this,[this]{
@@ -945,10 +1004,10 @@ public:
   pts=lostStillPts;lostStillEpoch=0;return std::isfinite(pts)&&pts>=0;
  }
  void setNoVideo(bool value){
-  if(value==noVideo)return;
-  noVideo=value;idleAttempts=0;
+  if(value==noVideo){if(value)readmitIdleReclaim();return;}
+  noVideo=value;idleGate.cancel();
   if(!value){idleReclaim.stop();return;}
-  if(!canDemand()){clearVideo();return;}
+  if(!canDemand()){idleGate.defer();clearVideo();return;}
   clearVideo();
   // Confirmed idle/video-off retains no still. A rapid new open can
   // cancel this idle retirement before allocations are destroyed.
@@ -1065,7 +1124,7 @@ public:
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
-   auto history=renderer.history.get();if(softVisible)bind(3,phase&&!ambientAtlas?renderer.phaseGrid->texture():history?history->texture():0);
+   auto history=renderer.usableHistory()?renderer.history.get():nullptr;if(softVisible)bind(3,phase&&!ambientAtlas?renderer.phaseGrid->texture():history?history->texture():0);
    if(ambientAtlas)bind(7,renderer.phaseGrid->texture());
    if(activeAdjustments&&presentationNeutral&&!adjustedAttempted){
     adjustedAttempted=true;
@@ -1087,7 +1146,9 @@ public:
    drawProgram->setUniformValue("targetPixels",QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
    drawProgram->setUniformValue("overlayRadiusPx",float(8.0*devicePixelRatioF()));
    drawProgram->setUniformValue("outputQuantization",outputQuantization);
-   drawProgram->setUniformValue("backdropTexel",QVector2D(history?1.f/history->width():1.f/w,history?1.f/history->height():1.f/h));
+   const int historyW=history?history->width():qBound(1,(w+47)/48,80),historyH=history?history->height():qBound(1,(h+47)/48,45);
+   drawProgram->setUniformValue("backdropTexel",QVector2D(1.f/historyW,1.f/historyH));
+   drawProgram->setUniformValue("ambientHistoryMissing",history?0:1);
    if(drawsAdjustments&&adjustmentsDirty){
     drawProgram->setUniformValue("brightness",adjustments.value("brightness")/100.f);
     drawProgram->setUniformValue("contrast",1.f+adjustments.value("contrast")/100.f);
@@ -1096,8 +1157,9 @@ public:
     drawProgram->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));
     adjustmentsDirty=false;
    }
-   drawProgram->setUniformValue("ambientStrength",marginVisible&&history?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
-   drawStack(gl,*drawProgram,rect);gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+   drawProgram->setUniformValue("ambientStrength",marginVisible?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
+   if(history)drawStack(gl,*drawProgram,rect);else{drawProgram->setUniformValue("stackEnabled",0);dropStackGl(gl);}
+   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
    if(advanced){
@@ -1108,6 +1170,41 @@ public:
         std::chrono::steady_clock::now().time_since_epoch()).count();
    }
   }
+ }
+ // The diagnostics describe only already admitted renderer objects and the
+ // last observed Qt color attachment. No GL context acquisition, GPU query,
+ // decoder inspection, media identity or playback control on this path.
+ QVariantMap memoryMetrics()const{
+  QVariantMap out;
+  auto put=[&](const char* key,uint64_t value){out.insert(QString::fromLatin1(key),QVariant::fromValue(qulonglong(value)));};
+  auto storage=[](const std::unique_ptr<QOpenGLFramebufferObject>& f)->uint64_t{
+   if(!f||!f->isValid())return 0;
+   const auto fmt=f->format();
+   const auto internal=fmt.internalTextureFormat();
+   const unsigned bytes=internal==GL_RGBA16F?8:internal==GL_RGBA8||internal==GL_RGBA?4:0;
+   return video_memory::image(f->width(),f->height(),bytes,qMax(1,fmt.samples()));
+  };
+  const bool allocated=renderer.planes[0]!=0;
+  const bool current=renderer.haveFrame&&renderer.renderer&&my_video_surface_current(renderer.renderer,renderer.info.epoch);
+  put("video_widget_created",1);put("surface_demand_visible",demandVisible);
+  put("hidden_still_retained",hiddenStillRetained);put("hidden_release_pending",hiddenReleasePending);
+  put("current_frame_valid",current);put("video_planes_present",allocated);
+  // These are the last allocated visible raster/texture dimensions, not
+  // coded decoder dimensions or the driver's padded plane stride.
+  put("frame_raster_width",allocated?renderer.info.width:0);put("frame_raster_height",allocated?renderer.info.height:0);
+  put("frame_ten_bit",allocated&&renderer.info.ten_bit);put("frame_layout",allocated?renderer.info.layout:0);
+  put("frame_bit_shift",allocated?renderer.info.shift:0);put("frame_cpu_upload",allocated&&renderer.info.software);
+  put("frame_imported_dmabuf",allocated&&renderer.info.dma_buf);
+  put("video_plane_nominal_bytes",allocated?video_memory::planes(renderer.info.width,renderer.info.height,renderer.info.layout,renderer.info.ten_bit,renderer.info.dma_buf):0);
+  put("history_nominal_bytes",storage(renderer.history));put("prefilter_nominal_bytes",storage(renderer.prefilter));
+  put("phase_grid_nominal_bytes",storage(renderer.phaseGrid));
+  put("stack_input_nominal_bytes",stackTexture?video_memory::image(stackTextureSize.width(),stackTextureSize.height(),4,stackTextureLayers):0);
+  put("stack_output_nominal_bytes",storage(stackOutput));put("stack_scratch_nominal_bytes",storage(stackScratch));
+  put("subtitle_nominal_bytes",renderer.subtitleTexture?video_memory::image(renderer.subtitleWidth,renderer.subtitleHeight,4):0);
+  put("qt_target_observed",lastReportedFbo!=0);put("qt_target_observed_width",qMax(0,lastReportedTarget.width()));
+  put("qt_target_observed_height",qMax(0,lastReportedTarget.height()));put("qt_target_observed_bits",lastReportedTargetBits);
+  put("qt_target_observed_samples",lastReportedTargetSamples);put("qt_target_observed_nominal_bytes",lastReportedTargetBytes);
+  return out;
  }
  QJsonObject graphicsMetrics()const{
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
@@ -1124,7 +1221,7 @@ public:
   // there is no reason to disturb the temporal history for window art.
   // Partial/stale samples keep the application icon instead.
   if(!context()||!renderer.haveFrame||!renderer.history||!renderer.history->isValid()||
-     !renderer.historyFull||renderer.resetHistory||renderer.historyEpoch!=renderer.info.epoch||
+     !renderer.historyFull||!renderer.usableHistory()||
      !my_video_surface_current(renderer.renderer,renderer.info.epoch))return {};
   makeCurrent();
   QImage image=renderer.history->toImage();
@@ -2635,6 +2732,18 @@ public:
     }
     for(auto k:{"cache-health","cache-cursor-bytes","cache-window-start-bytes","cache-window-end-bytes","restart-state","time-pos","speed","pause","hwdec-current","video-fps","decoded-video-frames","gpu-decoded-video-frames","dequeued-video-frames","dropped-video-frames","late-video-frames","fifo-overwrite-video-frames","video-read-max-us","video-read-total-us","played-audio-frames","cache-retained-ahead-bytes","rebuffer-events","rebuffer-wall-ms","playback-eof","seek-count","seek-ticket","seek-pending","seek-target","seek-outcome","cache-retained-backward-bytes","cache-strong-validator","cache-range-verified","cache-source-length-bytes"})out.insert(QString::fromLatin1(k),get(k));
     out.insert("last-seek-ms",seekView().lastMs);out.insert("last-seek-outcome",lastSeekOutcome);out.insert("serial",qulonglong(loadedSerial()));out.insert("unique-paints",qulonglong(video?video->presentedFrames():0));out.insert("unique-swaps",qulonglong(video?video->actualSwaps():0));out.insert("last-frame-pts",video?video->presentedPts():0.0);out.insert("max-unique-swap-gap-ms",video?video->maximumUniqueSwapGapMs():0.0);return out;
+   };
+   mediaBus->memoryDiagnostics=[this]{
+    QVariantMap out=video?video->memoryMetrics():preparedVideo?preparedVideo->memoryMetrics():QVariantMap{};
+    auto put=[&](const char* key,qulonglong value){out.insert(QString::fromLatin1(key),QVariant::fromValue(value));};
+    if(!video&&!preparedVideo)put("video_widget_created",0);
+    const auto backend=get("hwdec-current");
+    // Explicit stable numeric enum; unknown, software, CUDA, VAAPI.
+    put("backend_reported",backend=="software"?1:backend=="cuda"?2:backend=="vaapi"?3:0);
+    // Qt has no native ABI for these opaque decoder/driver values yet.
+    put("coded_raster_known",0);put("decoder_pool_known",0);put("decoder_pitch_known",0);
+    put("decoder_queue_count_known",0);put("driver_total_bytes_known",0);
+    return out;
    };});
  }
  ~Window()override{if(subtitlePrefsTimer.isActive())persistSubtitlePrefs();if(exposureWindow)exposureWindow->removeEventFilter(this);persistControlPrefs();timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(preparedVideo)preparedVideo->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}

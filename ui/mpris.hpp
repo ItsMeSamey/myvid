@@ -7,7 +7,7 @@ public:
  using Read=std::function<QString(const char*)>;
  using Command=std::function<void(const char*,QString,QString)>;
  Read read; Command command; std::function<void()> raise,quit;
- std::function<QVariantMap()> diagnostics;
+ std::function<QVariantMap()> diagnostics,memoryDiagnostics;
  QDBusConnection bus=QDBusConnection::sessionBus();
  QString service="org.mpris.MediaPlayer2.myvid.instance"+QString::number(QCoreApplication::applicationPid());
  bool ownsQueue=false;
@@ -32,7 +32,7 @@ public:
  <property name="CanControl" type="b" access="read"/><property name="CanPlay" type="b" access="read"/><property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/><property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/>
  </interface>
  <interface name="org.myvid.Queue"><method name="Enqueue"><arg name="urls" type="as" direction="in"/></method></interface>
- <interface name="org.myvid.Diagnostics"><method name="GetPlaybackStats"><arg name="stats" type="a{sv}" direction="out"/></method></interface>)");}
+ <interface name="org.myvid.Diagnostics"><method name="GetPlaybackStats"><arg name="stats" type="a{sv}" direction="out"/></method><method name="GetVideoMemoryStats"><arg name="stats" type="a{sv}" direction="out"/></method></interface>)");}
  QVariantMap values(QString iface)const{
   if(iface=="org.mpris.MediaPlayer2")return {{"Identity","MyVid"},{"DesktopEntry","myvid"},{"CanRaise",true},{"CanQuit",true},{"HasTrackList",false},{"SupportedUriSchemes",QStringList{"file","http","https"}},{"SupportedMimeTypes",QStringList{"video/mp4","video/x-matroska","audio/mpeg"}}};
   if(iface!="org.mpris.MediaPlayer2.Player")return {};
@@ -53,6 +53,7 @@ public:
   auto a=m.arguments();auto method=m.member();auto iface=m.interface();
   if(iface=="org.myvid.Queue"&&method=="Enqueue"&&a.size()==1&&enqueue){enqueue(qdbus_cast<QStringList>(a[0]));c.send(m.createReply());return true;}
   if(iface=="org.myvid.Diagnostics"&&method=="GetPlaybackStats"&&a.isEmpty()&&diagnostics){c.send(m.createReply(QVariant::fromValue(diagnostics())));return true;}
+  if(iface=="org.myvid.Diagnostics"&&method=="GetVideoMemoryStats"&&a.isEmpty()&&memoryDiagnostics){c.send(m.createReply(QVariant::fromValue(memoryDiagnostics())));return true;}
   if(iface=="org.freedesktop.DBus.Properties"){
    if(method=="GetAll"&&a.size()==1){c.send(m.createReply(QVariant::fromValue(values(a[0].toString()))));return true;}
    if(method=="Get"&&a.size()==2){auto v=values(a[0].toString());if(v.contains(a[1].toString())){c.send(m.createReply(QVariant::fromValue(QDBusVariant(v.value(a[1].toString())))));return true;}}
