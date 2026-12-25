@@ -48,12 +48,22 @@ impl FrameQueue {
     /// Withdrawn surfaces retain only the latest due native frame, with
     /// no visible drop/overwrite receipt and no display-fd wake. A still
     /// returned by the renderer competes by epoch/PTS with the queue.
-    pub(crate) fn park_latest(&mut self,frame:Option<PresentedFrame>,epoch:u64){
-        let mut latest=frame.filter(|f|f.epoch==epoch);
-        while let Some(old)=self.due.pop_front(){
-            if old.epoch==epoch&&latest.as_ref().is_none_or(|f|old.pts>=f.pts){latest=Some(old);}
+    #[must_use = "retired decoder surfaces must be dropped after unlocking the queue"]
+    pub(crate) fn park_latest(&mut self,frame:Option<PresentedFrame>,epoch:u64)->[Option<PresentedFrame>;3]{
+        // At most two queued frames plus one renderer/pump candidate. Move
+        // every superseded surface out without unref under this mutex.
+        debug_assert!(self.due.len()<=2);
+        let mut retired=[None,None,None];
+        let mut used=0;
+        let mut latest:Option<PresentedFrame>=None;
+        let mut retire=|frame:PresentedFrame|{retired[used]=Some(frame);used+=1;};
+        for current in frame.into_iter().chain(self.due.drain(..)){
+            if current.epoch==epoch&&latest.as_ref().is_none_or(|f|current.pts>=f.pts){
+                if let Some(old)=latest.replace(current){retire(old);}
+            }else{retire(current);}
         }
         if let Some(frame)=latest{self.due.push_back(frame);}
+        retired
     }
     // The queue is mechanically capped at two due frames. Transfer the
     // owned surfaces to the caller so driver-backed unref runs after the
@@ -3225,7 +3235,7 @@ impl Playback {
                                     let evicted=out.submit(candidate);
                                     drop(out);
                                     if let Some(evicted)=evicted{self.overwritten_frames.at(evicted.pts);}
-                                }else{out.park_latest(Some(candidate),self.present_epoch);}
+                                }else{let retired=out.park_latest(Some(candidate),self.present_epoch);drop(out);drop(retired);}
                                 if let Some(preroll) = self.preroll.as_mut() {
                                     preroll.submitted = true;
                                 }
@@ -3271,7 +3281,8 @@ impl Playback {
                             if self.visibility_seen&&!self.visible_renderer.load(Ordering::Acquire){
                                 let (frame,pts)=v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                out.park_latest(Some(PresentedFrame{epoch:self.present_epoch,pts,frame}),self.present_epoch);
+                                let retired=out.park_latest(Some(PresentedFrame{epoch:self.present_epoch,pts,frame}),self.present_epoch);
+                                drop(out);drop(retired);
                                 activity=true;
                             }else if position-pts>=0.160{
                                 drop(out);
@@ -4717,19 +4728,49 @@ fn hidden_frame_slot_keeps_latest_epoch_without_visible_drop_receipts(){
     let mut queue=FrameQueue::default();
     assert!(queue.submit(frame(1,1.0)).is_none());
     assert!(queue.submit(frame(1,2.0)).is_none());
-    queue.park_latest(Some(frame(1,0.5)),1);
+    let retired=queue.park_latest(Some(frame(1,0.5)),1);
+    assert_eq!(retired.iter().flatten().map(|f|f.pts).collect::<Vec<_>>(),[0.5,1.0]);drop(retired);
     assert_eq!(queue.due.len(),1);
     assert_eq!(queue.due[0].pts,2.0);
-    queue.park_latest(Some(frame(2,20.0)),1); // stale renderer epoch cannot win
+    let retired=queue.park_latest(Some(frame(2,20.0)),1); // stale renderer epoch cannot win
+    assert_eq!(retired.iter().flatten().map(|f|f.pts).collect::<Vec<_>>(),[20.0]);drop(retired);
     assert_eq!(queue.due[0].pts,2.0);
-    queue.park_latest(Some(frame(1,3.0)),1);
+    let retired=queue.park_latest(Some(frame(1,3.0)),1);
+    assert_eq!(retired.iter().flatten().map(|f|f.pts).collect::<Vec<_>>(),[2.0]);drop(retired);
     assert_eq!(queue.due[0].pts,3.0);
-    queue.park_latest(Some(frame(2,0.0)),2); // source seek replaces old epoch
+    let retired=queue.park_latest(Some(frame(2,0.0)),2); // source seek replaces old epoch
+    assert_eq!(retired.iter().flatten().map(|f|f.pts).collect::<Vec<_>>(),[3.0]);drop(retired);
     assert_eq!(queue.due.len(),1);
     assert_eq!(queue.due[0].epoch,2);
     assert_eq!(queue.invalidated,0);
     assert_eq!(queue.dequeued,0);
     assert_eq!(queue.take().unwrap().pts,0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_parking_returns_all_stale_surfaces_to_unlocked_owner(){
+    let frame=|epoch,pts|PresentedFrame{epoch,pts,frame:ffmpeg::frame::Video::empty()};
+    let frames=Mutex::new(FrameQueue::default());
+    let mut q=frames.lock().unwrap();
+    assert!(q.submit(frame(1,1.0)).is_none());assert!(q.submit(frame(1,2.0)).is_none());
+    let retired=q.park_latest(Some(frame(2,3.0)),3);
+    assert!(!q.is_some());assert_eq!(q.dequeued,0);assert_eq!(q.invalidated,0);
+    // All three owners remain live in the fixed return value. The mutex is
+    // available before those AVFrames are released by the caller.
+    drop(q);assert!(frames.try_lock().is_ok());
+    assert_eq!(retired.iter().flatten().map(|f|(f.epoch,f.pts)).collect::<Vec<_>>(),[(2,3.0),(1,1.0),(1,2.0)]);
+    drop(retired);
+    // Equal PTS preserves the latest queued entry, not the renderer input.
+    let marked=|marker|{let mut f=ffmpeg::frame::Video::empty();f.set_pts(Some(marker));PresentedFrame{epoch:4,pts:8.0,frame:f}};
+    let mut q=frames.lock().unwrap();
+    assert!(q.submit(marked(1)).is_none());assert!(q.submit(marked(2)).is_none());
+    let retired=q.park_latest(Some(marked(3)),4);
+    assert_eq!(q.due.len(),1);assert_eq!(q.due[0].frame.pts(),Some(2));
+    assert_eq!(q.dequeued,0);assert_eq!(q.invalidated,0);
+    drop(q);
+    assert_eq!(retired.iter().flatten().map(|f|f.frame.pts().unwrap()).collect::<Vec<_>>(),[3,1]);
+    drop(retired);
 }
 
 #[cfg(test)]

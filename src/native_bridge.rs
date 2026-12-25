@@ -867,8 +867,9 @@ pub unsafe extern "C" fn my_video_suspend(renderer:*mut PlaybackRenderer)->bool{
     r.cpu_upload.take();
     let epoch=r.present_revision.load(std::sync::atomic::Ordering::Acquire);
     let parked=if let Ok(mut frames)=r.frames.lock(){
-        frames.park_latest(r.current.take(),epoch);
-        frames.has_epoch(epoch)
+        let retired=frames.park_latest(r.current.take(),epoch);
+        let parked=frames.has_epoch(epoch);
+        drop(frames);drop(retired);parked
     }else{false};
     r.retry_transfer=r.current.is_some(); // poison fallback: keep exact owned frame
     r.import_busy_at=None;
@@ -1041,14 +1042,15 @@ mod render_queue_tests {
             software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
         };
         let mut held=frames.lock().unwrap();
-        held.park_latest(Some(crate::playback::PresentedFrame{
+        let retired=held.park_latest(Some(crate::playback::PresentedFrame{
             epoch:9,pts:2.5,frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
         }),9);
+        assert!(retired.iter().all(Option::is_none));
         // Same-thread ownership deterministically exercises WouldBlock;
         // an accidental blocking lock would deadlock this bounded test.
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},-2);
         assert!(held.has_epoch(9)&&renderer.current.is_none()&&!renderer.retry_transfer);
-        drop(held);
+        drop(held);drop(retired);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
         let got=&info;
         assert_eq!((got.epoch,got.pts,got.width,got.height),(9,2.5,16,16));

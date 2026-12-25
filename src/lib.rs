@@ -432,7 +432,8 @@ pub extern "C" fn my_video_expect(p: *mut c_void, visible: bool) {
         front.visible_renderer.store(visible,Ordering::Release);
         if !visible{
             if let Ok(mut frames)=front.frames.lock(){
-                frames.park_latest(None,front.present_revision.load(Ordering::Acquire));
+                let retired=frames.park_latest(None,front.present_revision.load(Ordering::Acquire));
+                drop(frames);drop(retired);
             }
         }
         // Only actual UI transitions/open/hide call this, not paint or tick.
