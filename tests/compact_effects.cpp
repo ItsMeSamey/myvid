@@ -114,11 +114,14 @@ int main(int argc,char** argv){
  };
  if(qEnvironmentVariableIsSet("MYVID_RADIAL_AMBIENT_ONLY")){
 
+  const bool remaining=qEnvironmentVariableIsSet("MYVID_RADIAL_GL_REMAINING");
+  if(remaining&&gles)return 39;
   const auto withDetector=nominalBytes(grid({3840,2160},{3840,2160},embeddedBytes));
   if(!fitsBudget(withDetector,embeddedBytes)||!fitsBudget(withDetector,embeddedBytes,budgetBytes-withDetector-embeddedBytes)||
      fitsBudget(withDetector,embeddedBytes,budgetBytes-withDetector-embeddedBytes+1)||
      fitsBudget(budgetBytes,embeddedBytes)||!fitsBudget(0,0,4u*3600u))return 40;
-  auto radialPaint=[&](int format,bool enabled,bool overlay=false,bool checkRaw=false,float scale=1.f,bool checkTemporal=false){
+  std::unique_ptr<QOpenGLShaderProgram> prequant;
+  auto radialPaint=[&](int format,bool enabled,bool overlay=false,bool checkRaw=false,float scale=1.f,bool checkTemporal=false,std::array<unsigned,3>* measured=nullptr,std::vector<float>* precision=nullptr){
    const QRect crop(0,0,GX,GY);
    QOpenGLFramebufferObjectFormat f;f.setInternalTextureFormat(GL_RGB10_A2);
    QOpenGLFramebufferObjectFormat rf;rf.setInternalTextureFormat(GL_RGB10_A2);
@@ -137,6 +140,18 @@ int main(int argc,char** argv){
    p.setUniformValue("videoRect",fit);p.setUniformValue("targetPixels",QVector2D(physical.width(),physical.height()));
    gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
    if(gl->glGetError()!=GL_NO_ERROR)return QImage();
+   if(measured){
+    // A uniform strip must be one of the two adjacent representable
+    // RGB10 codes. Actual llvmpipe 60/255 -> 240/1023 (not nearest
+    // 241) demonstrates attachment rounding need not be nearest.
+    // The perceptual oracle uses measured stored codes,
+    // not a hypothetical unquantized source or guessed driver precision.
+    GLuint a=0,b=0;
+    gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&a);
+    gl->glReadPixels(20,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&b);
+    if(gl->glGetError()!=GL_NO_ERROR)return QImage();
+    for(int k=0;k<3;++k){(*measured)[k]=(a>>(10*k))&1023u;if((*measured)[k]!=((b>>(10*k))&1023u))return QImage();}
+   }
    if(checkTemporal){
     // Exact old packed strip and new code-12 source. Half mix and
     // epoch/geometry reset use the same production prepass uniforms.
@@ -173,17 +188,62 @@ int main(int argc,char** argv){
     bind(7,scene->texture());if(!draw(*result,1,crop,true,true))return QImage();
     bind(3,result->texture());bind(7,scene->texture());
    }else{bind(3,0);bind(7,0);}
-   QOpenGLFramebufferObject out(physical);if(!out.isValid()||!p.bind())return QImage();
+   QOpenGLFramebufferObject out(physical);if(!out.isValid()||!out.bind()||!p.bind())return QImage();
+   GLint outputBits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,&outputBits);
+   if(outputBits!=8||gl->glGetError()!=GL_NO_ERROR)return QImage();
    filter(9,edge.texture());p.setUniformValue("ambientHistoryMissing",overlay?0:1);
    p.setUniformValue("compactAmbientScene",0);p.setUniformValue("embeddedEnabled",0);
    p.setUniformValue("externalEdgeReady",enabled?1:0);
    p.setUniformValue("overlayStrength",overlay?1.f:0.f);p.setUniformValue("ambientStrength",enabled?.8f:0.f);
    p.setUniformValue("overlayRect",overlay?QVector4D(.38f,.38f,.24f,.24f):QVector4D());
    p.setUniformValue("videoRect",radialSide?QVector4D(96.f/(sourceW+192),0,float(sourceW)/(sourceW+192),1):QVector4D(0,96.f/(sourceH+192),1,float(sourceH)/(sourceH+192)));p.release();
-   if(!draw(out,0,crop,true,overlay))return QImage();return out.toImage();
+   if(!draw(out,0,crop,true,overlay))return QImage();
+   const auto actual=out.toImage();
+   if(precision){
+    // Synthetic diagnostic only: exact QRC program except one final
+    // ambient stochastic-quantization expression. The shader still runs
+    // every source/strip/radial/transfer computation identically.
+    if(format||overlay||!enabled)return QImage();
+    if(!prequant){
+     QByteArray rawFrag=frag;
+     const QByteArray quant="color=vec4(clamp(floor(clamp(c,0.0,1.0)/q+random)*q,0.0,1.0),1.0);";
+     if(rawFrag.count(quant)!=1)return QImage();
+     rawFrag.replace(quant,"color=vec4(clamp(c,0.0,1.0),1.0);");
+     prequant=std::make_unique<QOpenGLShaderProgram>();
+     if(!prequant->addShaderFromSourceCode(QOpenGLShader::Vertex,read(":/native_video.vert"))||
+        !prequant->addShaderFromSourceCode(QOpenGLShader::Fragment,rawFrag)||!prequant->link()){
+      fprintf(stderr,"RADIAL_PREQUANT_SHADER_FAILED %s\n",qPrintable(prequant->log()));return QImage();}
+    }
+    QOpenGLFramebufferObjectFormat ff;ff.setInternalTextureFormat(GL_RGBA32F);
+    QOpenGLFramebufferObject raw(physical,ff);
+    if(!raw.isValid()||!raw.bind()||!prequant->bind()){fprintf(stderr,"RADIAL_PREQUANT_RGBA32F_UNAVAILABLE\n");return QImage();}
+    for(GLenum channel:{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE}){
+     GLint bits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,channel,&bits);
+     if(bits!=32){fprintf(stderr,"RADIAL_PREQUANT_RGBA32F_BITS=%d\n",bits);return QImage();}
+    }
+    bind(0,tex[0]);filter(9,edge.texture());
+    auto& q=*prequant;
+    q.setUniformValue("rgbFrame",0);q.setUniformValue("planeY",0);q.setUniformValue("embeddedState",9);
+    q.setUniformValue("pixelLayout",0);q.setUniformValue("sourceTenBit",0);q.setUniformValue("flipVideo",1);
+    q.setUniformValue("sourceRect",QVector4D(0,0,1,1));q.setUniformValue("videoRect",fit);
+    q.setUniformValue("targetPixels",QVector2D(physical.width(),physical.height()));
+    q.setUniformValue("historyPass",0);q.setUniformValue("embeddedEnabled",0);q.setUniformValue("externalEdgeReady",1);
+    q.setUniformValue("compactMode",1);q.setUniformValue("ambientHistoryMissing",1);
+    q.setUniformValue("ambientStrength",.8f);q.setUniformValue("overlayStrength",0.f);
+    q.setUniformValue("outputQuantization",1.f/255.f);q.setUniformValue("subtitleVisible",0);q.setUniformValue("preserveMargins",0);
+    gl->glViewport(0,0,physical.width(),physical.height());gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);
+    vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();q.release();
+    precision->resize(size_t(physical.width())*physical.height()*4);
+    gl->glReadPixels(0,0,physical.width(),physical.height(),GL_RGBA,GL_FLOAT,precision->data());
+    if(gl->glGetError()!=GL_NO_ERROR){fprintf(stderr,"RADIAL_PREQUANT_READBACK_FAILED\n");return QImage();}
+    puts("VID_RADIAL_PREQUANT_RGBA32F_PASS");
+   }
+   return actual;
   };
-  std::array<double,3> referenceRGB{};
-  for(int format:{0,1,2}){
+  // Immutable prior GL status55 actual RGB horizontal radii; wrapper
+  // verifies exact prior body SHA before this remaining-only selector.
+  std::array<double,3> referenceRGB=remaining?std::array<double,3>{6.267,23.839,76.431}:std::array<double,3>{};
+  if(!remaining)for(int format:{0,1,2}){
    std::array<double,3> horizontal{};
    for(bool side:{false,true}){
    radialSide=side;sourceW=side?H:W;sourceH=side?W:H;GX=side?6:8;GY=side?8:6;
@@ -223,36 +283,68 @@ int main(int argc,char** argv){
    }
   }
   radialSide=false;sourceW=W;sourceH=H;GX=8;GY=6;
-  if(!source(2,8)||radialPaint(2,true,false,true).isNull())return 51;
+  if(!remaining&&(!source(2,8)||radialPaint(2,true,false,true).isNull()))return 51;
   auto expectedCode=[](double code,double gain){
    const double c=code/255.;
    double l=c<=.04045?c/12.92:std::pow((c+.055)/1.055,2.4);l*=gain*gain*gain;
    return 255.*(l<=.0031308?12.92*l:1.055*std::pow(l,1./2.4)-.055);
   };
   for(int kind:{6,7}){
-   if(!source(0,kind))return 52;const auto image=radialPaint(0,true,false,false,1.f,kind==6),again=radialPaint(0,true);
+   if(remaining&&kind==6)continue;
+   if(!source(0,kind))return 52;
+   std::array<unsigned,3> packedCodes{};
+   const auto image=radialPaint(0,true,false,false,1.f,kind==6,&packedCodes),again=radialPaint(0,true);
    if(image.isNull()||image!=again)return 53;
    const std::array<int,3> codes=kind==6?std::array<int,3>{12,12,12}:std::array<int,3>{120,60,24};
-   double maxBias=0.;
+   for(int k=0;k<3;++k){
+    // Integer arithmetic defines exact neighboring normalized codes;
+    // no floating tolerance or arbitrary +/-1 allowance.
+    const unsigned numerator=unsigned(codes[k])*1023u;
+    const unsigned loCode=numerator/255u,hiCode=(numerator+254u)/255u;
+    if(packedCodes[k]<loCode||packedCodes[k]>hiCode){
+     fprintf(stderr,"RADIAL_PACKED_UNIFORM_MISMATCH kind=%d channel=%d source=%d measured=%u floor=%u ceil=%u\n",kind,k,codes[k],packedCodes[k],loCode,hiCode);return 64;
+    }
+   }
+   fprintf(stderr,"RADIAL_PACKED_UNIFORM_PASS kind=%d codes=%u,%u,%u\n",kind,packedCodes[0],packedCodes[1],packedCodes[2]);
+   double maxBias=0.;std::vector<float> precision;int boundaryProofs=0;
    for(int y=0;y<96;++y){
     double t=(96-y-.5)/96.,gain=1.+(.8*.35-1.)*t*t*(3.-2.*t);
     std::array<double,3> sums{};std::array<int,3> lo{255,255,255},hi{};
     for(int x=20;x<W-20;++x){auto c=image.pixelColor(x,y);std::array<int,3> actual{c.red(),c.green(),c.blue()};
      if(kind==6&&(actual[0]!=actual[1]||actual[0]!=actual[2]))return 54;
-     for(int k=0;k<3;++k){const double pc=std::round(codes[k]*1023./255.)*255./1023.;
+     for(int k=0;k<3;++k){const double pc=packedCodes[k]*255./1023.;
       const double tNear=std::clamp((96-y-.5)/4.,0.,1.);
       const double input=codes[k]+(pc-codes[k])*tNear*tNear*(3.-2.*tNear);
       const double expected=expectedCode(input,gain);
-      if(actual[k]<std::floor(expected+1e-5)||actual[k]>std::ceil(expected-1e-5))return 55;
+      if(actual[k]<std::floor(expected+1e-5)||actual[k]>std::ceil(expected-1e-5)){
+       fprintf(stderr,"RADIAL_PERCEPTUAL_MISMATCH kind=%d x=%d y=%d channel=%d actual=%d expected=%.12f floor=%d ceil=%d raw10=%u direct=%d mixed=%.12f blend=%.12f gain=%.12f\n",kind,x,y,k,actual[k],expected,int(std::floor(expected+1e-5)),int(std::ceil(expected-1e-5)),packedCodes[k],codes[k],input,tNear*tNear*(3.-2.*tNear),gain);
+       if(precision.empty()){
+        // One extra synthetic high-precision draw only if actual output
+        // lands outside the independent double-precision adjacent pair.
+        if(radialPaint(0,true,false,false,1.f,false,nullptr,&precision).isNull()||
+           precision.size()!=size_t(image.width())*image.height()*4)return 55;
+       }
+       const double gpu=double(precision[(size_t(image.height()-1-y)*image.width()+x)*4+k])*255.;
+       if(!std::isfinite(gpu)||gpu<0.||gpu>255.){
+        fprintf(stderr,"RADIAL_PERCEPTUAL_NONFINITE_OR_RANGE x=%d y=%d channel=%d gpu=%.12f\n",x,y,k,gpu);return 55;
+       }
+       const double integer=std::round(expected),bound=1./128.;
+       const int gpuFloor=int(std::floor(gpu)),gpuCeil=int(std::ceil(gpu));
+       const bool straddle=(expected<=integer&&gpu>=integer)||(expected>=integer&&gpu<=integer);
+       const bool adjacent=actual[k]>=gpuFloor&&actual[k]<=gpuCeil;
+       fprintf(stderr,"RADIAL_PERCEPTUAL_PREQUANT kind=%d x=%d y=%d channel=%d gpu=%.12f ideal=%.12f delta=%.12f floor=%d ceil=%d straddle=%d adjacent=%d\n",kind,x,y,k,gpu,expected,std::abs(gpu-expected),gpuFloor,gpuCeil,int(straddle),int(adjacent));
+       if(std::abs(gpu-expected)>bound||!straddle||std::abs(expected-integer)>bound||std::abs(gpu-integer)>bound||!adjacent)return 55;
+       ++boundaryProofs;
+      }
       sums[k]+=actual[k];lo[k]=std::min(lo[k],actual[k]);hi[k]=std::max(hi[k],actual[k]);}
     }
-    for(int k=0;k<3;++k){double pc=std::round(codes[k]*1023./255.)*255./1023.;
+    for(int k=0;k<3;++k){double pc=packedCodes[k]*255./1023.;
      double tNear=std::clamp((96-y-.5)/4.,0.,1.),input=codes[k]+(pc-codes[k])*tNear*tNear*(3.-2.*tNear);
      double expected=expectedCode(input,gain);maxBias=std::max(maxBias,std::abs(sums[k]/(W-40)-expected));
      if(std::abs(expected-std::round(expected))>.20&&lo[k]==hi[k])return 56;}
    }
    if(maxBias>.12)return 57;
-   fprintf(stderr,"VID_RADIAL_PERCEPTUAL kind=%d maxBias=%.5f stable neutral/chromatic adjacent codes PASS\n",kind,maxBias);
+   fprintf(stderr,"VID_RADIAL_PERCEPTUAL kind=%d maxBias=%.5f boundaryProofs=%d stable neutral/chromatic adjacent codes PASS\n",kind,maxBias,boundaryProofs);
   }
   // Same source/fit at fractional physical scaling: compare normalized
   // impulse width to the already qualified physical profile.
@@ -263,7 +355,7 @@ int main(int argc,char** argv){
   double last=-1.;int refIndex=0;for(int d:{3,30,98}){double sum=0.,moment=0.;for(int x=0;x<480;++x){int v=std::max(0,dprOn.pixelColor(x,120-d).red()-dprBase.pixelColor(x,120-d).red());double dx=x+.5-240.;sum+=v;moment+=v*dx*dx;}
    if(sum<=0)return 62;double radius=std::sqrt(moment/sum)/1.25;
    if(radius+1.<last||std::abs(radius-referenceRGB[refIndex])>std::max(4.,referenceRGB[refIndex]*.25))return 63;++refIndex;last=radius;fprintf(stderr,"VID_RADIAL_DPR125 distance=%d normalizedRadius=%.3f PASS\n",d,radius);}
-  puts("VID_RADIAL_OUTER_ACTIVE_EDGE_PASS");gl->glDeleteTextures(2,tex);return 0;
+  puts(remaining?"VID_RADIAL_GL_REMAINING_PASS":"VID_RADIAL_OUTER_ACTIVE_EDGE_PASS");gl->glDeleteTextures(2,tex);return 0;
  }
  for(bool packed:{true,false})for(int format:{0,1,2}){
   if(!source(format,false))return 9;

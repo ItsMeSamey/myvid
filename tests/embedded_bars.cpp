@@ -37,7 +37,7 @@ int main(int argc,char** argv){
  QOpenGLFramebufferObject a(82,4,rgba),b(82,4,rgba),pa(82,4,rgb10),pb(82,4,rgb10),out(W,H,rgba);
  if(!a.isValid()||!b.isValid()||!pa.isValid()||!pb.isValid()||!out.isValid())return 5;
  bool packed=true;
- for(auto* f:{&pa,&pb}){if(!f->bind())return 5;for(GLenum channel:{GL_COLOR_ATTACHMENT_RED_SIZE,GL_COLOR_ATTACHMENT_GREEN_SIZE,GL_COLOR_ATTACHMENT_BLUE_SIZE}){GLint bits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,channel,&bits);if(bits!=10)return 5;}}
+ for(auto* f:{&pa,&pb}){if(!f->bind())return 5;for(GLenum channel:{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE}){GLint bits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,channel,&bits);if(bits!=10)return 5;}}
  // All 8-bit state values recover from normalized 10-bit attachment
  // rounding (alpha is never used for depth or confidence).
  for(unsigned v=0;v<256;++v)if((((v*1023u+127u)/255u)*255u+511u)/1023u!=v)return 18;
