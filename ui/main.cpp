@@ -33,6 +33,7 @@
 #include "ui_presentation_abi.hpp"
 #include "model_abi.hpp"
 #include "compact_effects.hpp"
+#include "ambient_temporal.hpp"
 #include "video_memory.hpp"
 #include "idle_reclaim.hpp"
 #include "theme.hpp"
@@ -338,9 +339,11 @@ public:
   gl->glActiveTexture(GL_TEXTURE9);gl->glBindSampler(9,0);gl->glBindTexture(GL_TEXTURE_2D,embeddedReady?embedded[embeddedRead]->texture():0);
   bindVideo(effect,gl);effect.setUniformValue("historyPass",8);effect.setUniformValue("embeddedEnabled",0);effect.setUniformValue("embeddedPreviousValid",embeddedReady?1:0);
   effect.setUniformValue("externalEdgeAxis",knownAxis);effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(physicalTarget.width(),physicalTarget.height()));
-  const float alpha=knownAxis&&embeddedReady&&edgeClock.isValid()?float(1-std::exp(-qBound(.001,edgeClock.restart()/1000.,1.)/.20)):1.f;
+  const bool continueHistory=embeddedReady&&edgeClock.isValid();
+  const auto rates=ambient_temporal::rates(continueHistory?edgeClock.restart()/1000.:0.,continueHistory);
   if(!edgeClock.isValid())edgeClock.start();
-  effect.setUniformValue("edgeHistoryAlpha",alpha);
+  effect.setUniformValue("edgeHistoryAlpha",rates.slow);
+  effect.setUniformValue("edgeHistoryFastAlpha",rates.fast);
   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
   if(gl->glGetError()!=GL_NO_ERROR)return fail();
   embeddedRead=write;embeddedReady=true;embeddedEpoch=info.epoch;embeddedUpload=uploads;embeddedSize=dims;embeddedRect=rect;edgeMode=knownAxis;edgeTarget=physicalTarget;

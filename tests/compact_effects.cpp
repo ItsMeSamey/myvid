@@ -134,7 +134,7 @@ int main(int argc,char** argv){
    bind(0,tex[0]);if(format)bind(1,tex[1]);bind(9,0);
    p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",radialSide?2:1);
    p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("embeddedEnabled",0);
-   p.setUniformValue("edgeHistoryAlpha",1.f);
+   p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);
    const QSize physical(qRound((sourceW+(radialSide?192:0))*scale),qRound((sourceH+(radialSide?0:192))*scale));
    const QVector4D fit=radialSide?QVector4D(96.f/(sourceW+192),0,float(sourceW)/(sourceW+192),1):QVector4D(0,96.f/(sourceH+192),1,float(sourceH)/(sourceH+192));
    p.setUniformValue("videoRect",fit);p.setUniformValue("targetPixels",QVector2D(physical.width(),physical.height()));
@@ -159,13 +159,13 @@ int main(int argc,char** argv){
     if(!old.isValid()||!old.bind())return QImage();
     gl->glViewport(0,0,82,4);gl->glClearColor(.4f,.4f,.4f,1.f);gl->glClear(GL_COLOR_BUFFER_BIT);
     if(!edge.bind()||!p.bind())return QImage();filter(9,old.texture());
-    p.setUniformValue("embeddedPreviousValid",1);p.setUniformValue("edgeHistoryAlpha",.5f);
+    p.setUniformValue("embeddedPreviousValid",1);p.setUniformValue("edgeHistoryAlpha",.5f);p.setUniformValue("edgeHistoryFastAlpha",.5f);
     vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
     GLuint blended=0;gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&blended);
     const int target=qRound((qRound(.4*1023.)+12.*1023./255.)*.5);
     if(std::abs(int(blended&1023u)-target)>1)return QImage();
     if(!p.bind())return QImage();bind(9,0);
-    p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("edgeHistoryAlpha",1.f);
+    p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);
     vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
     GLuint reset=0;gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&reset);
     if((reset&1023u)!=unsigned(qRound(12.*1023./255.))||gl->glGetError()!=GL_NO_ERROR)return QImage();
@@ -308,7 +308,7 @@ int main(int argc,char** argv){
    fprintf(stderr,"RADIAL_PACKED_UNIFORM_PASS kind=%d codes=%u,%u,%u\n",kind,packedCodes[0],packedCodes[1],packedCodes[2]);
    double maxBias=0.;std::vector<float> precision;int boundaryProofs=0;
    for(int y=0;y<96;++y){
-    double t=(96-y-.5)/96.,gain=1.+(.8*.35-1.)*t*t*(3.-2.*t);
+    double t=(96-y-.5)/96.,tail=std::clamp((t-.55)/.45,0.,1.),gain=1.+(.8*.35-1.)*t*t*(3.-2.*t)+.18*(1.-.8*.35)*tail*tail*(3.-2.*tail);
     std::array<double,3> sums{};std::array<int,3> lo{255,255,255},hi{};
     for(int x=20;x<W-20;++x){auto c=image.pixelColor(x,y);std::array<int,3> actual{c.red(),c.green(),c.blue()};
      if(kind==6&&(actual[0]!=actual[1]||actual[0]!=actual[2]))return 54;

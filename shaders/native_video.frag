@@ -61,7 +61,7 @@ uniform int ambientHistoryMissing; // default 0; direct margin fallback only
 // for vertical/horizontal candidates. Never read back on the CPU.
 uniform sampler2D embeddedState;
 uniform int embeddedEnabled,embeddedPreviousValid,externalEdgeAxis,externalEdgeReady;
-uniform float edgeHistoryAlpha;
+uniform float edgeHistoryAlpha,edgeHistoryFastAlpha;
 uniform float overlayStrength;
 // Compact production effects. Legacy area/ambient tests leave mode 0.
 uniform int compactMode,compactPacked,compactOverlay,compactAmbientScene;
@@ -121,6 +121,18 @@ vec3 perceptualAmbientGain(vec3 rgb,float gain){
     vec3 linear=mix(rgb/12.92,pow((rgb+.055)/1.055,vec3(2.4)),step(vec3(.04045),rgb));
     linear*=gain*gain*gain;
     return mix(linear*12.92,1.055*pow(max(linear,0.),vec3(1./2.4))-.055,step(vec3(.0031308),linear));
+}
+
+// Keep the accepted near-edge profile. Broad margins can spend most of
+// their last half below visible output codes when gain is cubed in linear
+// light. Lift only the late perceptual tail, without adding any RGB/white.
+// Both joins are C1. The .18 lift stays below (1-.55)^2=.2025, so the
+// derivative never becomes positive, even at maximum broad-margin lift.
+float ambientPerceptualFalloff(float t,float extent,float strength){
+    float broad=smoothstep(12.,96.,extent);
+    float endGain=strength*mix(.90,.35,broad);
+    float original=mix(1.,endGain,smoothstep(0.,1.,t));
+    return original+.18*(1.-endGain)*broad*smoothstep(.55,1.,t);
 }
 
 // Smooth compact biweight cross-section of a radial distance kernel. Physical outward
@@ -272,11 +284,16 @@ vec4 embeddedStrip(ivec2 cell){
     int axis=cell.y/2;
     if(isExternal&&externalEdgeAxis!=axis+1)return vec4(0.);
     int depth=0;
+    bool persist=isExternal;
     if(!isExternal){
         if(embeddedPreviousValid==0)return vec4(0.);
         ivec2 old=unpackEmbedded(texelFetch(embeddedState,ivec2(axis,0),0));
         if(old.y<23||old.x<=0)return vec4(0.);
         depth=old.x;
+        // A newly admitted embedded strip starts fresh. A contradictory
+        // frame's new detector state immediately suppresses presentation,
+        // so previous-depth color can never leak into newly admitted bars.
+        persist=old.y>=24;
     }
     bool vertical=axis==0;
     int normalN=barAxisSize(axis),tangentN=barAxisSize(1-axis);
@@ -291,8 +308,16 @@ vec4 embeddedStrip(ivec2 cell){
     // Stable geometry and decoder epoch allow the same temporal mixture
     // whether or not a popup is visible. Embedded classification retains
     // its immediate rejection and does not blend from a mismatched depth.
-    if(isExternal&&embeddedPreviousValid!=0&&edgeHistoryAlpha<1.)
-        v=mix(texelFetch(embeddedState,cell,0).rgb,v,edgeHistoryAlpha);
+    if(persist&&embeddedPreviousValid!=0&&edgeHistoryAlpha<1.){
+        vec3 prior=texelFetch(embeddedState,cell,0).rgb;
+        vec3 delta=abs(v-prior);
+        float change=max(max(delta.r,delta.g),delta.b);
+        // A bounded per-cell adaptive rate: fast for a large change,
+        // easing into the .20s tail as it settles. No per-pixel power,
+        // new buffers, or frame-rate-dependent smoothing of dt itself.
+        float rate=mix(edgeHistoryAlpha,max(edgeHistoryAlpha,edgeHistoryFastAlpha),smoothstep(.04,.35,change));
+        v=mix(prior,v,rate);
+    }
     // Renderable RGB10_A2 keeps normalized 10-bit component codes.
     // RGBA8 fallback rounds at the attachment; intentional dither is
     // applied only to the final display-encoded ambient output.
@@ -314,8 +339,7 @@ bool embeddedColor(vec2 p,out vec3 c){
     float along=vertical?p.x:p.y,normal=vertical?edge.y:edge.x;
     float hp=.5/float(barAxisSize(vertical?0:1));
     normal+=normal<.5?hp:-hp;
-    float floorGain=mix(.90,.35,smoothstep(12.,96.,extent));
-    float gain=mix(1.,.8*floorGain,smoothstep(0.,1.,clamp(d/max(extent,.0001),0.,1.)));
+    float gain=ambientPerceptualFalloff(clamp(d/max(extent,.0001),0.,1.),extent,.8);
     c=perceptualAmbientGain(adjusted(radialEdgeStrip(vertical,row,along,normal,d,scale,extent)),gain);
     return true;
 }
@@ -667,8 +691,7 @@ vec3 ambientColor(vec2 p,vec2 edge) {
     float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);
     vec2 dp=delta*targetPixels,mp=margin*targetPixels;
     float extent=max(dp.x>0.0?mp.x:0.0,dp.y>0.0?mp.y:0.0);
-    float floorGain=mix(.90,.35,smoothstep(12.0,96.0,extent));
-    float gain=mix(1.0,ambientStrength*floorGain,smoothstep(0.0,1.0,t));
+    float gain=ambientPerceptualFalloff(t,extent,ambientStrength);
     return perceptualAmbientGain(diffuseAmbient(p,edge),gain);
 }
 float interleavedNoise(vec2 pixel) {

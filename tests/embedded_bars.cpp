@@ -93,7 +93,7 @@ int main(int argc,char** argv){
    auto& target=packed?(current?pa:pb):(current?a:b);auto& previous=packed?(current?pb:pa):(current?b:a);
    if(!target.bind()||!p.bind())return false;
    bind(0,tex[0]);if(format)bind(1,tex[1]);if(valid)filter(9,previous.texture());else bind(9,0);
-   gl->glViewport(0,0,82,4);p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",0);p.setUniformValue("embeddedEnabled",0);p.setUniformValue("embeddedPreviousValid",valid?1:0);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
+   gl->glViewport(0,0,82,4);p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",0);p.setUniformValue("embeddedEnabled",0);p.setUniformValue("embeddedPreviousValid",valid?1:0);p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
    if(gl->glGetError()!=GL_NO_ERROR)return false;
    if(!valid){priorDepth={0,0};priorConfidence={0,0};}
    std::array<unsigned,8> state{};
