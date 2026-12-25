@@ -46,17 +46,24 @@ int main(int argc,char** argv){
  auto bind=[&](int n,GLuint t){gl->glActiveTexture(GL_TEXTURE0+n);gl->glBindSampler(n,0);gl->glBindTexture(GL_TEXTURE_2D,t);};
  auto filter=[&](int n,GLuint t){bind(n,t);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);};
  gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);gl->glDisable(GL_DEPTH_TEST);gl->glPixelStorei(GL_UNPACK_ALIGNMENT,1);
- enum Scene{Top,Side,Dark,NearBlack,Asymmetric,Noisy,Burned,Shifted,ImpulseBase,Impulse};
- int format=0;std::array<int,2> expectedDepth{},priorDepth{},priorConfidence{};
+ enum Scene{Top,Side,Dark,NearBlack,Asymmetric,Noisy,Burned,Shifted,ImpulseBase,Impulse,ChromaTop,ChromaSide,SameDepthLuma};
+ int format=0;std::array<int,2> expectedDepth{},priorDepth{},priorConfidence{},expectedChroma{},priorChroma{};
  auto upload=[&](Scene scene){
-  expectedDepth={0,0};
+  expectedDepth={0,0};expectedChroma={0,0};
   if(scene==Top||scene==Burned||scene==ImpulseBase||scene==Impulse)expectedDepth[0]=16;
   if(scene==Shifted)expectedDepth[0]=24;
   if(scene==Side)expectedDepth[1]=24;
+  const bool chroma=scene==ChromaTop||scene==ChromaSide;
+  const bool side=scene==Side||scene==ChromaSide;
+  if(scene==ChromaTop){expectedDepth[0]=15;expectedChroma[0]=1;}
+  if(scene==ChromaSide){expectedDepth[1]=23;expectedChroma[1]=1;}
+  if(scene==SameDepthLuma)expectedDepth[0]=15;
+
   std::vector<unsigned char> luma(W*H);
   for(int y=0;y<H;++y)for(int x=0;x<W;++x){
-   bool black=scene==Side?(x<24||x>=W-24):(y<(scene==Shifted?24:16)||y>=H-(scene==Asymmetric?32:scene==Shifted?24:16));
-   int value=black?16:180;
+   const int top=scene==Shifted?24:scene==SameDepthLuma?15:16;
+   bool black=side?(x<24||x>=W-24):(y<top||y>=H-(scene==Asymmetric?32:top));
+   int value=black?16:chroma?95:180;
    if(scene==ImpulseBase||scene==Impulse){
     value=black?16:70;
     if(scene==Impulse&&x>=W/2-1&&x<W/2+1&&y>=16&&y<18)value=235;
@@ -68,6 +75,14 @@ int main(int argc,char** argv){
    if(scene==Burned&&x>=0&&x<3&&y>=5&&y<8)value=235;
    luma[y*W+x]=value;
   }
+  // Centered 4:2:0 chroma tent bleeds into the black-luma row
+  // immediately outside an even native edge. CSS half-intensity green
+  // approximate BT.709 limited-range codes, matching the native failure.
+  std::vector<unsigned char> uv8(W*H/2,128);
+  if(chroma)for(int cy=0;cy<H/2;++cy)for(int cx=0;cx<W/2;++cx){
+   bool active=side?(cx>=12&&cx<W/2-12):(cy>=8&&cy<H/2-8);
+   if(active){uv8[(cy*(W/2)+cx)*2]=85;uv8[(cy*(W/2)+cx)*2+1]=77;}
+  }
   if(!p.bind())return false;
   p.setUniformValue("pixelLayout",format?1:0);p.setUniformValue("sourceTenBit",format==2?1:0);p.release();
   filter(0,tex[0]);
@@ -77,9 +92,9 @@ int main(int argc,char** argv){
    gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,W,H,0,GL_RGBA,GL_UNSIGNED_BYTE,rgb.data());
   }else{
    if(format==1){
-    gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R8,W,H,0,GL_RED,GL_UNSIGNED_BYTE,luma.data());filter(1,tex[1]);std::vector<unsigned char> uv(W*H/2,128);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG8,W/2,H/2,0,GL_RG,GL_UNSIGNED_BYTE,uv.data());
+    gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R8,W,H,0,GL_RED,GL_UNSIGNED_BYTE,luma.data());filter(1,tex[1]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG8,W/2,H/2,0,GL_RG,GL_UNSIGNED_BYTE,uv8.data());
    }else{
-    std::vector<unsigned short> y(W*H),uv(W*H/2,128u*256u);for(size_t i=0;i<y.size();++i)y[i]=unsigned(luma[i])*256u;
+    std::vector<unsigned short> y(W*H),uv(W*H/2);for(size_t i=0;i<y.size();++i)y[i]=unsigned(luma[i])*256u;for(size_t i=0;i<uv.size();++i)uv[i]=unsigned(uv8[i])*256u;
     gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R16,W,H,0,GL_RED,GL_UNSIGNED_SHORT,y.data());filter(1,tex[1]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG16,W/2,H/2,0,GL_RG,GL_UNSIGNED_SHORT,uv.data());
    }
    if(!p.bind())return false;constexpr float kr=.2126f,kb=.0722f,kg=1-kr-kb;const float m[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};p.setUniformValue("yuvMatrix",QMatrix3x3(m));float storage=format==2?65535.f:255.f,unit=format==2?256.f:1.f;
@@ -95,16 +110,17 @@ int main(int argc,char** argv){
    bind(0,tex[0]);if(format)bind(1,tex[1]);if(valid)filter(9,previous.texture());else bind(9,0);
    gl->glViewport(0,0,82,4);p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",0);p.setUniformValue("embeddedEnabled",0);p.setUniformValue("embeddedPreviousValid",valid?1:0);p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
    if(gl->glGetError()!=GL_NO_ERROR)return false;
-   if(!valid){priorDepth={0,0};priorConfidence={0,0};}
+   if(!valid){priorDepth={0,0};priorConfidence={0,0};priorChroma={0,0};}
    std::array<unsigned,8> state{};
    if(packed){std::array<GLuint,2> raw{};gl->glReadPixels(0,0,2,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,raw.data());
-    for(int k=0;k<2;++k)for(int c=0;c<3;++c)state[k*4+c]=(((raw[k]>>(10*c))&1023u)*255u+511u)/1023u;
+    for(int k=0;k<2;++k){for(int c=0;c<3;++c)state[k*4+c]=(((raw[k]>>(10*c))&1023u)*255u+511u)/1023u;state[k*4+3]=(raw[k]>>30)*85u;}
    }else{std::array<unsigned char,8> raw{};gl->glReadPixels(0,0,2,1,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());std::copy(raw.begin(),raw.end(),state.begin());}
    if(gl->glGetError()!=GL_NO_ERROR)return false;
    for(int k=0;k<2;++k){int depth=state[k*4]+256*state[k*4+1],confidence=state[k*4+2];
-    int expected=expectedDepth[k],want=expected?(priorDepth[k]==expected?std::min(24,priorConfidence[k]+1):1):0;
-    if(depth!=expected||confidence!=want){fprintf(stderr,"detector state mismatch packed=%d axis=%d depth=%d/%d confidence=%d/%d\n",int(packed),k,depth,expected,confidence,want);return false;}
-    priorDepth[k]=depth;priorConfidence[k]=confidence;
+    int flag=state[k*4+3]==255?1:0;
+    int expected=expectedDepth[k],want=expected?(priorDepth[k]==expected&&priorChroma[k]==expectedChroma[k]?std::min(24,priorConfidence[k]+1):1):0;
+    if(depth!=expected||confidence!=want||flag!=expectedChroma[k]||state[k*4+3]!=unsigned(flag*255)){fprintf(stderr,"detector state mismatch packed=%d axis=%d depth=%d/%d confidence=%d/%d flag=%d/%d\n",int(packed),k,depth,expected,confidence,want,flag,expectedChroma[k]);return false;}
+    priorDepth[k]=depth;priorConfidence[k]=confidence;priorChroma[k]=flag;
    }
    current=1-current;valid=true;
   }
@@ -139,6 +155,43 @@ int main(int argc,char** argv){
   }
   return prior>4.;
  };
+ // Focus only the native chroma-leakage reference regression when
+ // requested. Existing impulse and classifier gates remain unchanged.
+ if(qEnvironmentVariableIsSet("MYVID_EMBEDDED_CHROMA_REFERENCE_ONLY")){
+  for(bool usePacked:{true,false}){packed=usePacked;
+   for(format=1;format<=2;++format){
+    if(!embeddedImpulse())return 17; // no loss of real edge luma impulses
+    for(Scene scene:{ChromaTop,ChromaSide}){
+     valid=false;if(!upload(scene)||!detect(23))return 19;
+     const auto before=paint(true),beforeOff=paint(false);
+     if(before.isNull()||beforeOff.isNull()||before!=beforeOff)return 19;
+     if(!detect(1))return 20;
+     const auto direct=paint(false),filled=paint(true);if(direct.isNull()||filled.isNull())return 21;
+     const bool side=scene==ChromaSide;
+     // Sample both opposite margins at mid-depth. Half-intensity green
+     // must be continued from actual contrasting luma, not chroma bleed.
+     for(int k=0;k<2;++k){
+      const auto c=side?filled.pixelColor(k?W-12:11,H/2):filled.pixelColor(W/2,k?H-8:7);
+      if(c.green()<70||c.green()-std::max(c.red(),c.blue())<60)return 22;
+      fprintf(stderr,"EMBEDDED_CHROMA_REFERENCE format=%d packed=%d axis=%d side=%d rgb=%d,%d,%d depth=%d flag=1\n",format,int(packed),int(side),k,c.red(),c.green(),c.blue(),expectedDepth[side?1:0]);
+     }
+     for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+      const bool preserved=side?(x>=23&&x<W-23):(y>=15&&y<H-15);
+      if(preserved&&direct.pixelColor(x,y)!=filled.pixelColor(x,y))return 23;
+     }
+     // Same numerical depth, but genuine luma at the edge rather than
+     // chroma leakage. A flag contradiction must immediately suppress
+     // old strip output until the newly classified frame is admitted.
+     if(!side){
+      if(!upload(SameDepthLuma)||!detect(1))return 24;
+      const auto contradictory=paint(true),contradictoryOff=paint(false);
+      if(contradictory.isNull()||contradictoryOff.isNull()||contradictory!=contradictoryOff||!detect(23))return 24;
+     }
+    }
+   }
+  }
+  puts("VID_EMBEDDED_CHROMA_REFERENCE_PASS");gl->glDeleteTextures(2,tex);return 0;
+ }
  for(bool usePacked:{true,false}){
  packed=usePacked;
  for(format=0;format<(packed?3:1);++format){

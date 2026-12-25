@@ -3291,6 +3291,11 @@ impl Progressive {
 
     pub(crate) fn cache_identity(&self) -> u64 { self.endpoint.cache.id() }
 
+    #[cfg(test)]
+    pub(crate) fn test_reader_generation(&self) -> u64 {
+        self.endpoint.seek_generation.load(Ordering::Acquire)
+    }
+
     pub(crate) fn transfer_health(&self)->Option<&'static str>{
         if self.extracted_zip(){return None;}
         if self.endpoint.cache.try_reclaimed()?{return Some("restart-required");}

@@ -380,6 +380,15 @@ impl Entry {
 
 const UNVERIFIED_COLD_SEEK:&str="Cannot seek beyond buffered media: the server does not verify byte ranges";
 
+// A registered own RAM route is a local reader of the already admitted
+// transport, not another origin. Do not impose an independent five-second
+// socket deadline/reconnect on it: the producer owns its bounded idle,
+// validator and retry decisions and publishes terminal close/cancellation.
+// Direct adaptive or unrelated HTTP inputs retain their existing policy.
+fn owns_cache_read_policy(path:&str,direct:bool)->bool{
+    !direct && crate::transport::is_ram_cache_route(path)
+}
+
 fn open_input(
     path: &str,
     direct: bool,
@@ -388,7 +397,8 @@ fn open_input(
     seek: &Arc<SeekControl>,
 ) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
     let mut options = ffmpeg::Dictionary::new();
-    if direct || path.starts_with("https://") || path.starts_with("http://") {
+    let owned_cache = owns_cache_read_policy(path,direct);
+    if !owned_cache && (direct || path.starts_with("https://") || path.starts_with("http://")) {
         for (k, v) in [
             ("rw_timeout", "5000000"),
             ("reconnect", "1"),
@@ -405,7 +415,7 @@ fn open_input(
     // Interrupting local AVIO mid-packet can leave a partial cached packet
     // (e.g. truncated MP4 NAL units). Keep interrupt-driven supersession
     // for network, pipes, and other potentially stalled input protocols.
-    let interrupt_for_seek = direct
+    let interrupt_for_seek = owned_cache || direct
         || !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file());
     let revision = Arc::clone(revision);
     let seek = Arc::clone(seek);
@@ -4785,4 +4795,172 @@ fn queue_eviction_and_invalidation_transfer_exact_surfaces() {
     assert_eq!(queue.dequeued,0);
     assert!(queue.submit(frame(2,4.0)).is_none());
     assert_eq!(queue.take().unwrap().pts,4.0);
+}
+
+#[cfg(test)]
+mod own_cache_io_tests {
+    use super::*;
+    use std::{
+        io::{Read,Write},
+        net::{TcpListener,TcpStream},
+        sync::mpsc,
+        thread,
+    };
+
+    // A tiny, anonymous YUV4MPEG2 source: no file, audio, decoder,
+    // user media or external network. Unique pixel bytes per frame
+    // detect loss, duplication and generation-crossed range splicing.
+    const WIDTH:usize=64;
+    const HEIGHT:usize=64;
+    const FRAME_BYTES:usize=WIDTH*HEIGHT*3/2;
+    const PREFIX:usize=64;
+    const FRAMES:usize=128;
+    const HEADER:&[u8]=b"YUV4MPEG2 W64 H64 F25:1 Ip A1:1 C420jpeg\n";
+    fn frame_value(index:usize)->u8{(32+index) as u8}
+
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum End{Resume,Terminal,Revision,Seek}
+    #[derive(Debug)]
+    struct ReadResult{frames:usize,terminal:ffmpeg::Error,longest:Duration}
+
+    fn accept_origin(listener:&TcpListener)->TcpStream{
+        listener.set_nonblocking(true).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(8);
+        loop{
+            match listener.accept(){
+                Ok((stream,addr))=>{assert!(addr.ip().is_loopback());return stream;},
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),
+                Err(e)=>panic!("synthetic origin accept: {e}"),
+            }
+        }
+    }
+    fn serve_origin(listener:TcpListener,end:End,release:mpsc::Receiver<()>){
+        let mut stream=accept_origin(&listener);
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request=Vec::new();
+        while !request.ends_with(b"\r\n\r\n"){
+            assert!(request.len()<16384);
+            let mut b=[0];stream.read_exact(&mut b).unwrap();request.push(b[0]);
+        }
+        assert!(request.starts_with(b"GET /silent-cache.y4m HTTP/"));
+        // No ETag: a deliberately truncated terminal fixture must not
+        // retry against an unverified representation. For the successful
+        // fixture the same admitted origin/socket survives the hiatus.
+        let length=HEADER.len()+FRAMES*(6+FRAME_BYTES);
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(HEADER).unwrap();
+        let write_frames=|stream:&mut TcpStream,first:usize,last:usize|{
+            let mut pixels=[0u8;FRAME_BYTES];
+            for i in first..last{
+                pixels.fill(frame_value(i));
+                stream.write_all(b"FRAME\n").unwrap();
+                stream.write_all(&pixels).unwrap();
+            }
+        };
+        write_frames(&mut stream,0,PREFIX);
+        if end==End::Resume{
+            thread::sleep(Duration::from_millis(6500));
+            write_frames(&mut stream,PREFIX,FRAMES);
+        }else{
+            // Always bound the fixture even if the interrupt is broken.
+            // The main test asserts cancellation/EOF before releasing an
+            // interrupted origin; only Terminal explicitly requests close.
+            let _=release.recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    fn read_route(path:&str,revision:&Arc<AtomicU64>,seek:&Arc<SeekControl>,
+                  seen:mpsc::Sender<()>,result:mpsc::Sender<ReadResult>){
+        ffmpeg::init().unwrap();
+        let _io=seek.enable_io();
+        let before=Instant::now();
+        let mut input=open_input(path,false,revision,1,seek).expect("open admitted silent source");
+        let mut longest=before.elapsed();
+        assert_eq!(input.streams().best(ffmpeg::media::Type::Video).unwrap().parameters().id(),ffmpeg::codec::Id::RAWVIDEO);
+        let mut frames=0;
+        let terminal=loop{
+            let before=Instant::now();
+            let mut packet=ffmpeg::Packet::empty();
+            let (read,interrupted)=read_pack(&mut packet,&mut input,seek);
+            assert!(!interrupted,"no pause command in this fixture");
+            longest=longest.max(before.elapsed());
+            match read{
+                Ok(())=>{
+                    assert!(frames<FRAMES);
+                    let data=packet.data().expect("raw synthetic frame");
+                    assert_eq!(data.len(),FRAME_BYTES);
+                    assert!(data.iter().all(|&b|b==frame_value(frames)),"exact frame bytes/order at {frames}");
+                    frames+=1;
+                    if frames==PREFIX-8{seen.send(()).unwrap();}
+                },
+                Err(e)=>break e,
+            }
+        };
+        drop(input);
+        result.send(ReadResult{frames,terminal,longest}).unwrap();
+    }
+
+    fn scenario(end:End){
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/silent-cache.y4m",listener.local_addr().unwrap());
+        let route=crate::transport::progressive_ram(url.clone()).unwrap();
+        assert!(owns_cache_read_policy(&route.url,false));
+        assert!(!owns_cache_read_policy(&route.url,true),"direct/adaptive policy unchanged");
+        assert!(!owns_cache_read_policy(&url,false),"arbitrary loopback is not owned");
+        assert!(!owns_cache_read_policy(&format!("{}/lookalike",route.url),false));
+        let revision=Arc::new(AtomicU64::new(1));
+        let seek=Arc::new(SeekControl::default());seek.begin_row(1,1);
+        let (release,hold)=mpsc::channel();
+        let (seen,first)=mpsc::channel();
+        let (result,done)=mpsc::channel();
+        thread::scope(|scope|{
+            scope.spawn(move||serve_origin(listener,end,hold));
+            scope.spawn(||read_route(&route.url,&revision,&seek,seen,result));
+            first.recv_timeout(Duration::from_secs(9)).expect("decoder reached prefix before hiatus");
+            let generation=route.test_reader_generation();
+            assert!(generation>0);
+            match end{
+                End::Resume=>{},
+                End::Terminal=>{release.send(()).unwrap();},
+                End::Revision|End::Seek=>{
+                    // Give the reader time to drain its eight remaining
+                    // raw packets and actually block in loopback AVIO.
+                    thread::sleep(Duration::from_millis(250));
+                    if end==End::Revision{revision.store(2,Ordering::Release);}
+                    else{assert!(seek.offer(1,1,1.0,"absolute",0.0,5.12,||{}).is_some());}
+                },
+            }
+            let report=done.recv_timeout(if end==End::Resume{Duration::from_secs(9)}else{Duration::from_secs(3)})
+                .expect("own reader terminal/cancel must complete before origin hold expires");
+            assert_eq!(route.test_reader_generation(),generation,"no autonomous FFmpeg reconnection");
+            match end{
+                End::Resume=>{
+                    assert_eq!(report.frames,FRAMES);
+                    assert_eq!(report.terminal,ffmpeg::Error::Eof);
+                    assert!(report.longest>=Duration::from_millis(5200),"actual >5s blocked read/open");
+                },
+                End::Terminal=>{
+                    assert_eq!(report.frames,PREFIX,"truncated entity must not fabricate tail");
+                    assert!(matches!(route.transfer_health(),Some("restart-required")),"producer published terminal failure");
+                },
+                End::Revision|End::Seek=>{
+                    assert_eq!(report.frames,PREFIX,"cancel only once prefix drained");
+                    assert_eq!(report.terminal,ffmpeg::Error::Exit);
+                    // Origin stays alive until the asynchronous reader exit.
+                    release.send(()).unwrap();
+                },
+            }
+        });
+        drop(route);
+    }
+
+    #[test]
+    fn owned_cache_survives_origin_hiatus_beyond_ffmpeg_timeout(){scenario(End::Resume);}
+    #[test]
+    fn owned_cache_terminal_failure_closes_reader(){scenario(End::Terminal);}
+    #[test]
+    fn owned_cache_revision_and_seek_interrupt_blocked_reader(){
+        scenario(End::Revision);scenario(End::Seek);
+    }
 }

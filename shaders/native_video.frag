@@ -57,7 +57,7 @@ uniform float gammaValue;
 uniform float hue;
 uniform float ambientStrength;
 uniform int ambientHistoryMissing; // default 0; direct margin fallback only
-// Two RGBA8 texels carry symmetric edge depth (16-bit) and confidence
+// Two RGBA state texels carry symmetric edge depth (16-bit), confidence, and a binary chroma-only reference flag
 // for vertical/horizontal candidates. Never read back on the CPU.
 uniform sampler2D embeddedState;
 uniform int embeddedEnabled,embeddedPreviousValid,externalEdgeAxis,externalEdgeReady;
@@ -84,7 +84,7 @@ vec3 compactSample(sampler2D image,vec2 p,float factor){
     return compactDecode(compactRaw(image,p,factor));
 }
 in vec2 uv;
-flat in ivec2 embeddedBar;
+flat in ivec3 embeddedBar;
 out vec4 color;
 
 vec3 adjusted(vec3 c) {
@@ -225,13 +225,21 @@ vec2 barCoord(int axis,float along,float depth){
     return axis==0?vec2(along,depth):vec2(depth,along);
 }
 int barAxisSize(int axis){ivec2 dim=textureSize(planeY,0);return axis==0?dim.y:dim.x;}
-bool blackBorderRow(int axis,int depth,int dimension){
+// Reuse the exact native component samples classifying each candidate
+// row. A nonblack RGB row can still have digital-black Y on both sides
+// because the centered 4:2:0 chroma tent crosses the padded border.
+bool blackBorderRow(int axis,int depth,int dimension,out bool lumaBlack){
     float at=(float(depth)+.5)/float(dimension);
+    bool black=true;lumaBlack=pixelLayout!=0;
     for(int i=0;i<17;++i){
         float along=(float(i)+.5)/17.;
-        if(!exactBlack(barCoord(axis,along,at))||!exactBlack(barCoord(axis,along,1.-at)))return false;
+        vec3 a=sourceComponents(barCoord(axis,along,at));
+        vec3 b=sourceComponents(barCoord(axis,along,1.-at));
+        black=black&&sourceMagnitude(compactDecode(a))<=.0002&&sourceMagnitude(compactDecode(b))<=.0002;
+        lumaBlack=lumaBlack&&max(abs(a.r-yuvOffset.x),abs(b.r-yuvOffset.x))*yuvScale.x<=.0002;
+        if(!black&&!lumaBlack)return false;
     }
-    return true;
+    return black;
 }
 bool contrastedBorderRow(int axis,int depth,int dimension){
     float at=(float(depth)+.5)/float(dimension);
@@ -243,28 +251,31 @@ bool contrastedBorderRow(int axis,int depth,int dimension){
     }
     return a>=12&&b>=12;
 }
-int embeddedDepth(int axis){
+int embeddedDepth(int axis,out bool chromaOnly){
+    chromaOnly=false;
     int dimension=barAxisSize(axis);
     if(dimension<128||dimension>16384)return 0;
     int cap=dimension/4,step=max(1,(cap+31)/32);
-    if(!blackBorderRow(axis,0,dimension))return 0;
+    bool lumaBlack=false,hiLumaBlack=false;
+    if(!blackBorderRow(axis,0,dimension,lumaBlack))return 0;
     int lo=0,hi=0;
     // Coarse edge search (at most 33 probes), then exact row-center
     // narrowing. Any nonblack sample on either opposite edge stops it.
     for(int i=1;i<=33;++i){
         int row=min(cap,i*step);
-        if(!blackBorderRow(axis,row,dimension)){hi=row;break;}
+        if(!blackBorderRow(axis,row,dimension,lumaBlack)){hi=row;hiLumaBlack=lumaBlack;break;}
         lo=row;if(row==cap)return 0;
     }
     if(hi==0)return 0;
     for(int i=0;i<12&&hi-lo>1;++i){
         int mid=(hi+lo)/2;
-        if(blackBorderRow(axis,mid,dimension))lo=mid;else hi=mid;
+        if(blackBorderRow(axis,mid,dimension,lumaBlack))lo=mid;else{hi=mid;hiLumaBlack=lumaBlack;}
     }
     if(hi<max(8,dimension/100)||!contrastedBorderRow(axis,min(hi+2,cap),dimension))return 0;
     // Reject narrow black stripe crossing a dark center or mismatched
     // opposite edges: require contrasting row immediately inside BOTH.
     if(!contrastedBorderRow(axis,dimension/2,dimension))return 0;
+    chromaOnly=hiLumaBlack;
     return hi;
 }
 ivec2 unpackEmbedded(vec4 v){
@@ -272,11 +283,16 @@ ivec2 unpackEmbedded(vec4 v){
     return ivec2(bytes.r+256*bytes.g,bytes.b);
 }
 vec4 nextEmbedded(int axis){
-    int depth=embeddedDepth(axis);
+    bool chromaOnly=false;
+    int depth=embeddedDepth(axis,chromaOnly);
     if(depth==0)return vec4(0);
-    ivec2 old=embeddedPreviousValid!=0?unpackEmbedded(texelFetch(embeddedState,ivec2(axis,0),0)):ivec2(0);
-    int confidence=old.x==depth?min(old.y+1,24):1;
-    return vec4(float(depth%256),float(depth/256),float(confidence),255.)/255.;
+    vec4 prior=embeddedPreviousValid!=0?texelFetch(embeddedState,ivec2(axis,0),0):vec4(0.);
+    ivec2 old=unpackEmbedded(prior);
+    bool same=old.x==depth&&((prior.a>.5)==chromaOnly);
+    int confidence=same?min(old.y+1,24):1;
+    // Alpha is a binary flag, exact in both RGB10_A2 and RGBA8.
+    // RGB keeps the existing byte-round-trip depth/confidence contract.
+    return vec4(vec3(float(depth%256),float(depth/256),float(confidence))/255.,chromaOnly?1.:0.);
 }
 vec4 embeddedStrip(ivec2 cell){
     bool isExternal=externalEdgeAxis!=0;
@@ -284,10 +300,12 @@ vec4 embeddedStrip(ivec2 cell){
     int axis=cell.y/2;
     if(isExternal&&externalEdgeAxis!=axis+1)return vec4(0.);
     int depth=0;
-    bool persist=isExternal;
+    bool persist=isExternal,chromaOnly=false;
     if(!isExternal){
         if(embeddedPreviousValid==0)return vec4(0.);
-        ivec2 old=unpackEmbedded(texelFetch(embeddedState,ivec2(axis,0),0));
+        vec4 prior=texelFetch(embeddedState,ivec2(axis,0),0);
+        ivec2 old=unpackEmbedded(prior);
+        chromaOnly=prior.a>.5;
         if(old.y<23||old.x<=0)return vec4(0.);
         depth=old.x;
         // A newly admitted embedded strip starts fresh. A contradictory
@@ -301,7 +319,12 @@ vec4 embeddedStrip(ivec2 cell){
     float extent=isExternal?externalMarginPx(vertical):float(depth)/float(normalN)*(vertical?fitted.y:fitted.x);
     int n=stripCells(vertical,fitted,extent),i=cell.x-2;
     if(i>=n||normalN<2*depth+1)return vec4(0.);
-    float normal=(float(depth)+.5)/float(normalN);
+    // A centered 4:2:0 chroma tent can make a black-luma row immediately
+    // outside the picture appear nonblack. Sample the same contrasting
+    // interior row already verified by embeddedDepth, not that transition.
+    // Keep the detected depth for classification, coverage and falloff.
+    int colorDepth=chromaOnly?min(depth+2,normalN/4):depth;
+    float normal=(float(colorDepth)+.5)/float(normalN);
     if((cell.y&1)!=0)normal=1.-normal;
     int lo=i*tangentN/n,hi=(i+1)*tangentN/n;
     vec3 v=clamp(edgeBin(vertical,lo,hi,tangentN,normal),0.,1.);
@@ -336,9 +359,11 @@ bool embeddedColor(vec2 p,out vec3 c){
     vec2 scale=max(videoRect.zw*targetPixels,vec2(1.));
     float d=length((p-edge)*scale),extent=max(depth.x*scale.x,depth.y*scale.y);
     int row=vertical?(p.y<.5?0:1):(p.x<.5?2:3);
-    float along=vertical?p.x:p.y,normal=vertical?edge.y:edge.x;
-    float hp=.5/float(barAxisSize(vertical?0:1));
-    normal+=normal<.5?hp:-hp;
+    float along=vertical?p.x:p.y;
+    int normalN=barAxisSize(vertical?0:1);
+    int colorDepth=embeddedBar.z!=0?min(embeddedBar.y+2,normalN/4):embeddedBar.y;
+    float normal=(float(colorDepth)+.5)/float(normalN);
+    if(row==1||row==3)normal=1.-normal;
     float gain=ambientPerceptualFalloff(clamp(d/max(extent,.0001),0.,1.),extent,.8);
     c=perceptualAmbientGain(adjusted(radialEdgeStrip(vertical,row,along,normal,d,scale,extent)),gain);
     return true;
