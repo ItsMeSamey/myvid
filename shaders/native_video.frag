@@ -1,4 +1,13 @@
 #version 330 core
+// Optional desktop gather gives four exact texels in one instruction.
+// Both extensions are required for a component-selecting gather in GLSL
+// 330. Core ES 300 and desktop without them use exact texelFetch instead.
+// The extension guard is compile-time; no new GL capability is required.
+#if !defined(GL_ES) && defined(GL_ARB_texture_gather) && defined(GL_ARB_gpu_shader5)
+#extension GL_ARB_texture_gather : enable
+#extension GL_ARB_gpu_shader5 : enable
+#define MYVID_AREA_GATHER 1
+#endif
 #ifdef GL_ES
 // ES defaults sampler2D precision to lowp, even with highp float.
 // Preserve 10-bit decoder samples and fractional half-float history/atlas.
@@ -30,6 +39,7 @@ uniform int subtitleVisible;
 uniform vec4 subtitleRect; // top-left in fitted video coordinates
 uniform int flipVideo;
 uniform int pixelLayout; // 0 RGB, 1 NV12/P010, 2 planar YUV
+uniform int sourceTenBit; // only history area filtering precision
 uniform mat3 yuvMatrix;
 uniform vec3 yuvOffset;
 uniform vec3 yuvScale;
@@ -82,6 +92,135 @@ vec3 sourceVideo(vec2 p) {
     return yuvMatrix*((vec3(texture(planeY,p).r,chroma)-yuvOffset)*yuvScale);
 }
 vec3 video(vec2 p) { return adjusted(sourceVideo(p)); }
+#ifndef MYVID_AMBIENT_ATLAS_PROGRAM
+// Integral of one normalized, centered, CLAMP_TO_EDGE chroma tent
+// over the luma centers [lo, hi). A 2x2 luma midpoint alone is not
+// exact: in 4:2:0 a chroma knot may sit at that midpoint. On even
+// dimensions the four possible luma-center contributions are the
+// fixed weights .25,.75,.75,.25, with a clamped boundary correction.
+// For odd dimensions use the true normalized coordinate model;
+// chroma has ceil(luma/2) texels, so at most four contributing luma
+// centers (plus one candidate just outside the support) are needed.
+float chromaWeight(int k,int lo,int hi,int luma,int chroma){
+    if(k<0||k>=chroma)return 0.;
+    if(chroma==1)return float(hi-lo);
+    if(luma==2*chroma){
+        int a=2*k;
+        if(lo<=a-1&&a+2<hi)return 2.;
+        float w=(lo<=a-1&&a-1<hi?.25:0.)+(lo<=a&&a<hi?.75:0.)
+               +(lo<=a+1&&a+1<hi?.75:0.)+(lo<=a+2&&a+2<hi?.25:0.);
+        if(k==0&&lo==0)w+=.25;
+        if(k==chroma-1&&hi==luma)w+=.25;
+        return w;
+    }
+    float ratio=float(chroma)/float(luma);
+    int first=max(lo,int(floor((float(k)-.5)/ratio-.5)));
+    float w=0.;
+    for(int j=0;j<5;++j){
+        int i=first+j;
+        if(i>=hi)break;
+        float z=clamp((float(i)+.5)*ratio-.5,0.,float(chroma-1));
+        w+=max(0.,1.-abs(float(k)-z));
+    }
+    return w;
+}
+// R8/RG8 linear sampling may quantize a weighted result back to
+// one code before the affine YUV conversion. Exact texel centers avoid
+// that loss (the worst measured 8-bit odd bin drifted in Y, U and V).
+// For a full luma pair, gather returns four unfiltered texel centers.
+// Partial pairs fetch only valid centers. Flip source coordinates rather
+// than changing the existing normalized-centered chroma siting.
+ivec2 areaTexel(ivec2 p,int height){
+    if(flipVideo!=0)p.y=height-1-p.y;
+    return p;
+}
+float areaLuma8(ivec2 p,ivec2 size){
+#ifdef MYVID_AREA_GATHER
+    if(all(equal(size,ivec2(2)))){
+        vec2 at=(vec2(p)+1.)/vec2(framePixels);
+        if(flipVideo!=0)at.y=1.-at.y;
+        return dot(textureGather(planeY,at),vec4(1.));
+    }
+#endif
+    float sum=0.;
+    for(int y=0;y<size.y;++y)for(int x=0;x<size.x;++x)
+        sum+=texelFetch(planeY,areaTexel(p+ivec2(x,y),framePixels.y),0).r;
+    return sum;
+}
+vec2 areaChromaTexel8(ivec2 p,int height){
+    p=areaTexel(p,height);
+    if(pixelLayout==1)return texelFetch(planeUV,p,0).rg;
+    return vec2(texelFetch(planeUV,p,0).r,texelFetch(planeV,p,0).r);
+}
+vec2 areaChroma8(ivec2 p,ivec2 extent,float c,float d,float a,float b){
+#ifdef MYVID_AREA_GATHER
+    // textureGather returns (x,y+1), (x+1,y+1), (x+1,y), (x,y).
+    // The vertical flip reverses logical row weights. The zero weight
+    // for an absent neighbor also safely covers the clamped edge.
+    vec2 at=(vec2(p)+1.)/vec2(extent);
+    if(flipVideo!=0)at.y=1.-at.y;
+    vec4 w=flipVideo!=0?vec4(c*a,d*a,d*b,c*b):vec4(c*b,d*b,d*a,c*a);
+    vec4 u=textureGather(planeUV,at,0);
+    vec4 v=pixelLayout==1?textureGather(planeUV,at,1):textureGather(planeV,at,0);
+    return vec2(dot(u,w),dot(v,w));
+#else
+    // chromaWeight is zero outside either valid dimension. Never fetch
+    // an absent odd/singleton neighbor in the texelFetch fallback.
+    vec2 sum=vec2(0.);
+    if(c>0.&&a>0.)sum+=areaChromaTexel8(p,extent.y)*(c*a);
+    if(d>0.&&a>0.)sum+=areaChromaTexel8(p+ivec2(1,0),extent.y)*(d*a);
+    if(c>0.&&b>0.)sum+=areaChromaTexel8(p+ivec2(0,1),extent.y)*(c*b);
+    if(d>0.&&b>0.)sum+=areaChromaTexel8(p+ivec2(1,1),extent.y)*(d*b);
+    return sum;
+#endif
+}
+// YUV conversion is affine before color adjustments: integrate luma
+// and chroma independently and transform sums once. Preserve the passed
+// normalized-16 P010/planar10 bilinear pairing path. For 8-bit, gather
+// or exact texel centers avoid quantized midpoint bias. No extra buffer
+// or full-frame pass.
+
+vec3 exactYuvArea(ivec2 lo,ivec2 hi){
+    ivec2 span=hi-lo;
+    if(any(lessThanEqual(span,ivec2(0))))return vec3(0.);
+    float ySum=0.;
+    for(int y=0;y<span.y;y+=2)for(int x=0;x<span.x;x+=2){
+        ivec2 size=min(ivec2(2),span-ivec2(x,y));
+        ivec2 p=lo+ivec2(x,y);
+        if(sourceTenBit==0)ySum+=areaLuma8(p,size);
+        else{
+            vec2 at=(vec2(p)+.5*vec2(size))/vec2(framePixels);
+            if(flipVideo!=0)at.y=1.-at.y;
+            ySum+=texture(planeY,at).r*float(size.x*size.y);
+        }
+    }
+    ivec2 chroma=textureSize(planeUV,0);
+    vec2 ratio=vec2(chroma)/vec2(framePixels);
+    ivec2 first=clamp(ivec2(floor((vec2(lo)+.5)*ratio-.5)),ivec2(0),chroma-1);
+    ivec2 last=clamp(ivec2(ceil((vec2(hi)-.5)*ratio-.5)),ivec2(0),chroma-1);
+    vec2 uvSum=vec2(0.);
+    for(int y=first.y;y<=last.y;y+=2){
+        float a=chromaWeight(y,lo.y,hi.y,framePixels.y,chroma.y);
+        float b=chromaWeight(y+1,lo.y,hi.y,framePixels.y,chroma.y);
+        float wy=a+b;if(wy<=0.)continue;
+        float ty=float(y)+.5+b/wy;
+        for(int x=first.x;x<=last.x;x+=2){
+            float c=chromaWeight(x,lo.x,hi.x,framePixels.x,chroma.x);
+            float d=chromaWeight(x+1,lo.x,hi.x,framePixels.x,chroma.x);
+            float wx=c+d;if(wx<=0.)continue;
+            if(sourceTenBit==0)uvSum+=areaChroma8(ivec2(x,y),chroma,c,d,a,b);
+            else{
+                vec2 at=vec2(float(x)+.5+d/wx,ty)/vec2(chroma);
+                if(flipVideo!=0)at.y=1.-at.y;
+                vec2 uv= pixelLayout==1?texture(planeUV,at).rg:vec2(texture(planeUV,at).r,texture(planeV,at).r);
+                uvSum+=uv*(wx*wy);
+            }
+        }
+    }
+    float count=float(span.x*span.y);
+    return yuvMatrix*((vec3(ySum,uvSum)-yuvOffset*count)*yuvScale);
+}
+#endif
 vec3 softRaw(vec2 p) {
     vec2 halfTexel=backdropTexel*0.5;
     vec3 c=vec3(0);
@@ -311,14 +450,16 @@ void main() {
         color=vec4(softRaw(p),1.0);return;
     }
     if(historyPass==3){
-        // Exact rectangular area integration with 2x2 bilinear pairs.
-        // Partition integer source pixels, including odd dimensions.
+        // Exact rectangular area integration. Partition integer source
+        // pixels, including odd dimensions. RGB and luma can use 2x2
+        // pairs; subsampled YUV needs its separate chroma tent integral.
         ivec2 cell=ivec2(gl_FragCoord.xy);
         ivec2 lo=cell*framePixels/prefilterPixels;
         ivec2 hi=(cell+ivec2(1))*framePixels/prefilterPixels;
         ivec2 span=hi-lo;
         vec3 acc=vec3(0);
-        for(int y=0;y<span.y;y+=2)for(int x=0;x<span.x;x+=2){
+        if(pixelLayout!=0)acc=exactYuvArea(lo,hi);
+        else for(int y=0;y<span.y;y+=2)for(int x=0;x<span.x;x+=2){
             ivec2 pairSize=min(ivec2(2),span-ivec2(x,y));
             vec2 at=(vec2(lo+ivec2(x,y))+.5*vec2(pairSize))/vec2(framePixels);
             acc+=sourceVideo(at)*float(pairSize.x*pairSize.y);

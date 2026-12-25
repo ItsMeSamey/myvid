@@ -12,6 +12,7 @@ g++ -std=c++17 -O2 -fPIC "$root/tests/ambient_shader.cpp" -o "$work/probe" $(pkg
 bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent --clearenv \
   --setenv PATH /usr/bin:/bin --setenv HOME "$work" --setenv XDG_RUNTIME_DIR "$work/runtime" --setenv WAYLAND_DISPLAY ambient-test \
   --setenv QT_QPA_PLATFORM wayland --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv GALLIUM_DRIVER llvmpipe --setenv LP_NUM_THREADS 1 \
+  --setenv MYVID_CHROMA_PREFILTER_TEST 1 \
   --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/50_mesa.json --setenv TMPDIR "$work" --setenv WORK "$work" --setenv TEST_FLAGS "$flags" --setenv ROOT "$root" /bin/sh -c '
 set -eu
 [ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ]

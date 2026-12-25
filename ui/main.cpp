@@ -325,6 +325,7 @@ public:
        QVector3D(storage/(219.f*codeUnit),storage/(224.f*codeUnit),storage/(224.f*codeUnit)));
   }
   shader.setUniformValue("pixelLayout",int(info.layout));
+  shader.setUniformValue("sourceTenBit",int(info.ten_bit!=0));
  }
  void preparePlanes(QOpenGLExtraFunctions* gl,const NativeFrameInfo& next){
   if(planes[0]&&next.width==info.width&&next.height==info.height&&next.ten_bit==info.ten_bit&&next.layout==info.layout&&next.dma_buf==info.dma_buf)return;

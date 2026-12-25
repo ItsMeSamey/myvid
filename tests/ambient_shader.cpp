@@ -10,6 +10,7 @@
 #include <QOpenGLVertexArrayObject>
 #include <QFile>
 #include <QImage>
+#include <QVector3D>
 #include <QVector4D>
 #include <QMatrix3x3>
 #include <set>
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <limits>
 
 static QByteArray readShader(const char* path, bool es){
     QFile f(QString::fromUtf8(path)); if(!f.open(QIODevice::ReadOnly))return {};
@@ -403,6 +405,110 @@ int main(int argc,char** argv){
     }
     fprintf(stderr,"area prefilter max channel error=%.6f (before presentation)\n",maxAreaError);
     if(maxAreaError>.004)return 22;
+    // This opt-in test covers a missing invariant in the prior RGB-only
+    // area fixture: a 2x2 luma pair can contain a linear-interpolation
+    // knot of a subsampled chroma plane. The normalized P010 and NV12
+    // result must match independent per-luma-center bilinear integration.
+    if(qEnvironmentVariableIntValue("MYVID_CHROMA_PREFILTER_TEST")==1){
+        auto checkGl=[&](const char* stage){
+            GLenum error=gl->glGetError();
+            if(error!=GL_NO_ERROR)fprintf(stderr,"Chroma fixture GL error 0x%x at %s\n",unsigned(error),stage);
+            return error==GL_NO_ERROR;
+        };
+        if(!checkGl("before fixture"))return 52;
+        GLuint planes[3];gl->glGenTextures(3,planes);
+        auto setup=[&](int unit){
+            gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindTexture(GL_TEXTURE_2D,planes[unit]);
+            gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+            gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        };
+        GLint alignment=4;gl->glGetIntegerv(GL_UNPACK_ALIGNMENT,&alignment);gl->glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        QMatrix3x3 identity;identity.setToIdentity();
+        bool norm16=!ctx.isOpenGLES()||ctx.hasExtension(QByteArrayLiteral("GL_EXT_texture_norm16"));
+        for(bool ten:{false,true}){
+            if(ten&&!norm16){fprintf(stderr,"SKIP P010 chroma fixture on GLES: GL_EXT_texture_norm16 unavailable (not a P010 pass)\n");continue;}
+            double maximum=0.;uint64_t compared=0;
+            for(bool planar:{false,true})for(bool flip:{false,true})
+            for(auto source:{QSize(96,48),QSize(95,47),QSize(97,49),QSize(73,1),QSize(1,59),QSize(1,1)}){
+                const int w=source.width(),h=source.height(),cw=(w+1)/2,ch=(h+1)/2;
+                const QSize raw(qMax(1,(w+47)/48),qMax(1,(h+47)/48)),pre(raw.width()*6,raw.height()*6);
+                const int norm=((w+pre.width()-1)/pre.width())*((h+pre.height()-1)/pre.height());
+                const double divisor=ten?65535.:255.;
+                auto code=[&](int n){return uint16_t(ten?((n&1023)<<6):(n&255));};
+                std::vector<uint16_t> y(w*h),u(cw*ch),v(cw*ch),uv(cw*ch*2);
+                for(int j=0;j<h;++j)for(int i=0;i<w;++i)y[j*w+i]=code(ten?(i*31+j*11+64):(i*11+j*3+16));
+                for(int j=0;j<ch;++j)for(int i=0;i<cw;++i){
+                    // Aperiodic high-contrast chroma, including transitions
+                    // across prefilter-cell boundaries.
+                    const bool a=(i*7+j*3)%11<3,b=(i*2+j*5)%7<2;
+                    int k=j*cw+i;u[k]=code(ten?(a?960:96):(a?240:24));v[k]=code(ten?(b?896:160):(b?224:40));
+                    uv[2*k]=u[k];uv[2*k+1]=v[k];
+                }
+                auto upload=[&](int unit,int pw,int ph,bool paired,const std::vector<uint16_t>& src){
+                    setup(unit);
+                    if(ten)gl->glTexImage2D(GL_TEXTURE_2D,0,paired?GL_RG16:GL_R16,pw,ph,0,paired?GL_RG:GL_RED,GL_UNSIGNED_SHORT,src.data());
+                    else{std::vector<uint8_t> bytes(src.begin(),src.end());gl->glTexImage2D(GL_TEXTURE_2D,0,paired?GL_RG8:GL_R8,pw,ph,0,paired?GL_RG:GL_RED,GL_UNSIGNED_BYTE,bytes.data());}
+                };
+                upload(0,w,h,false,y);upload(1,cw,ch,!planar,planar?u:uv);if(planar)upload(2,cw,ch,false,v);
+                if(!checkGl("plane upload"))return 52;
+                QOpenGLFramebufferObjectFormat half;half.setInternalTextureFormat(GL_RGBA16F);
+                QOpenGLFramebufferObject target(pre,half);if(!target.isValid()||!target.bind()||!checkGl("target bind"))return 52;
+                gl->glViewport(0,0,pre.width(),pre.height());gl->glDisable(GL_BLEND);gl->glDisable(GL_DITHER);
+                // FBO construction may have changed the active texture.
+                setup(0);setup(1);if(planar)setup(2);
+                if(!shader.bind())return 52;shader.setUniformValue("historyPass",3);shader.setUniformValue("pixelLayout",planar?2:1);
+                shader.setUniformValue("sourceTenBit",ten?1:0);
+                shader.setUniformValue("planeY",0);shader.setUniformValue("planeUV",1);shader.setUniformValue("planeV",2);
+                shader.setUniformValue("flipVideo",flip?1:0);shader.setUniformValue("yuvMatrix",identity);
+                shader.setUniformValue("yuvOffset",QVector3D(0,0,0));shader.setUniformValue("yuvScale",QVector3D(1,1,1));
+                gl->glUniform2i(shader.uniformLocation("framePixels"),w,h);gl->glUniform2i(shader.uniformLocation("prefilterPixels"),pre.width(),pre.height());
+                vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();shader.release();
+                if(!checkGl("draw"))return 52;
+                std::vector<float> actual(pre.width()*pre.height()*4,std::numeric_limits<float>::quiet_NaN());
+                gl->glReadPixels(0,0,pre.width(),pre.height(),GL_RGBA,GL_FLOAT,actual.data());
+                if(!checkGl("readback"))return 52;
+                // This reference never groups pairs. It reconstructs the
+                // exact existing normalized-centered CLAMP_TO_EDGE chroma
+                // sampling model at every luma-pixel center, including odd
+                // dimensions and the source vertical flip.
+                auto bilinear=[&](const std::vector<uint16_t>& data,int lx,int ly){
+                    double cx=std::clamp((lx+.5)*cw/w-.5,0.,double(cw-1));
+                    double cy=std::clamp((ly+.5)*ch/h-.5,0.,double(ch-1));
+                    int x=int(cx),z=int(cy),xx=qMin(x+1,cw-1),zz=qMin(z+1,ch-1);
+                    double a=cx-x,b=cy-z;
+                    return ((1.-b)*((1.-a)*data[z*cw+x]+a*data[z*cw+xx])+b*((1.-a)*data[zz*cw+x]+a*data[zz*cw+xx]))/divisor;
+                };
+                for(int j=0;j<pre.height();++j)for(int i=0;i<pre.width();++i){
+                    const int l=i*w/pre.width(),r=(i+1)*w/pre.width(),b=j*h/pre.height(),t=(j+1)*h/pre.height();
+                    double expected[4]={0,0,0,double((r-l)*(t-b))/norm};
+                    for(int yy=b;yy<t;++yy)for(int xx=l;xx<r;++xx){
+                        int sy=flip?h-yy-1:yy;
+                        expected[0]+=y[sy*w+xx]/divisor/norm;
+                        expected[1]+=bilinear(u,xx,sy)/norm;expected[2]+=bilinear(v,xx,sy)/norm;
+                    }
+                    for(int c=0;c<4;++c){
+                        const double value=actual[4*(j*pre.width()+i)+c];
+                        const double err=std::abs(expected[c]-value);
+                        if(!std::isfinite(value)||!std::isfinite(expected[c])||!std::isfinite(err)){
+                            fprintf(stderr,"Nonfinite chroma fixture %dx%d cell %d,%d channel %d\n",w,h,i,j,c);return 53;
+                        }
+                        maximum=std::max(maximum,err);++compared;
+                    }
+                }
+            }
+            fprintf(stderr,"normalized chroma exact area %s max=%.6f components=%llu\n",ten?"P010/16":"NV12/8",maximum,static_cast<unsigned long long>(compared));
+            if(!ten)fprintf(stderr,"normalized exact8 old max=0.003888 candidate max=%.6f (same fixture)\n",maximum);
+            // 8-bit bilinear hardware interpolation can round subcodes;
+            // tolerate a single 8-bit code, never the much larger missing
+            // chroma-knot weight. 16-bit packing has tighter tolerance.
+            if(!compared||!std::isfinite(maximum)||maximum>(ten?.0015:.004))return 53;
+        }
+        gl->glDeleteTextures(3,planes);gl->glPixelStorei(GL_UNPACK_ALIGNMENT,alignment);
+        if(!shader.bind())return 52;shader.setUniformValue("pixelLayout",0);shader.setUniformValue("sourceTenBit",0);shader.setUniformValue("flipVideo",0);shader.release();
+        if(!checkGl("fixture cleanup"))return 52;
+    }
     gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,tex[0]);const unsigned char restored[]={204,204,204,255};gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,restored);
     shader.bind();shader.setUniformValue("prefilterEnabled",0);shader.release();
     // Independent CPU convolution at every phase-grid node (including
