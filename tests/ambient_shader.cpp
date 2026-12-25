@@ -1,5 +1,6 @@
 #include <array>
 #include "../ui/stack_filter.hpp"
+#include "../ui/ambient_footprint.hpp"
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
@@ -245,6 +246,55 @@ int main(int argc,char** argv){
             // Fitted movie must remain bit-for-bit unchanged.
             for(int y=H/3;y<H*2/3;y+=7)for(int x=W/3;x<W*2/3;x+=7)
                 if(image.pixel(x,y)!=plain.pixel(x,y))return 39;
+        }
+        // The old dual hard cap makes distal chroma identical after
+        // removing brightness, even when source color varies in depth.
+        // Preserve the original narrow footprint exactly; then require
+        // actual pixels of broad letterbox and pillarbox to evolve after
+        // both of the old caps would already have saturated.
+        for(double cap:{.30,.35,30.,35.,240.}){
+            double previous=0.;
+            for(double f:{0.,.1,.5,.99,1.,1.01,1.1,1.5,2.,4.,10.}){
+                const double requested=cap*f,next=ambient_footprint::continued(requested,cap);
+                if((requested<=cap&&next!=requested)||next<previous||next>=1.25*cap)return 43;
+                if(requested>cap&&next<=previous)return 43;
+                previous=next;
+            }
+        }
+        for(bool sideways:{false,true}){
+            const int normal=sideways?N:M,tangent=sideways?M:N;
+            for(int y=0;y<M;++y)for(int x=0;x<N;++x){
+                const int v=sideways?x:y,u=sideways?y:x;
+                const double depth=(v+.5)/normal;
+                const int opponent=int(100.*(2.*depth-1.)+24.*std::sin(6.283185307*(u+.5)/tangent));
+                auto* c=&raw[(y*N+x)*4];
+                c[0]=128+opponent;c[1]=128;c[2]=128-opponent;c[3]=255;
+            }
+            gl->glActiveTexture(GL_TEXTURE3);gl->glBindTexture(GL_TEXTURE_2D,tex[1]);
+            gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,N,M,0,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
+            const auto fit=sideways?QVector4D(.4f,0,.2f,1):QVector4D(0,.4f,1,.2f);
+            const int extent=int(.4*(sideways?W:H)),length=sideways?H:W;
+            const double shortSide=.2*(sideways?W:H);
+            const int near=int(std::ceil(.56*shortSide)),far=extent-8;
+            if(near+8>=far||ambient_footprint::reach(far,shortSide)<=ambient_footprint::reach(near,shortSide))return 43;
+            for(bool atlas:{false,true}){
+                auto image=draw(false,8,tex[1],QSize(N,M),false,1,0,fit,.8f,atlas);
+                if(image.isNull())return 43;
+                auto profile=[&](int d,int u){
+                    return chroma(sideways?image.pixel(extent-1-d,H-1-u):image.pixel(u,H-1-(extent-1-d)));
+                };
+                double delta=0.;int count=0;
+                for(int u=length/8;u<length*7/8;++u){
+                    delta+=profile(far,u)-profile(near,u);
+                    ++count;
+                }
+                delta/=count;
+                fprintf(stderr,"ambient broad continuation %c atlas=%d near=%d far=%d mean normalized chroma delta=%.5f\n",sideways?'x':'y',int(atlas),near,far,delta);
+                // Average many tangent pixels to eliminate one-code
+                // stochastic rounding. The independent linear source
+                // gradient increases toward the video interior.
+                if(delta<.012)return 43;
+            }
         }
         // Local colored patch on neutral surroundings: peak-normalized
         // lateral second moment must increase with outward distance.

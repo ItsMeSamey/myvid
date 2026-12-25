@@ -1916,6 +1916,7 @@ impl Playback {
         self.stop();
         self.index = index;
         if let Some(source) = self.list[index].deferred.clone() {
+            crate::transport::select_playback_cache(None);
             self.resolution_generation = self.resolution_generation.checked_add(1).expect("playlist selection generation exhausted");
             self.resolving = Some(ResolutionRequest {
                 source,
@@ -1928,6 +1929,18 @@ impl Playback {
             return;
         }
         let saved=if restore{self.list[index].resume_at}else{0.0};
+        if crate::transport::select_playback_cache(Some(&self.list[index].row.path)) {
+            // The previous nonseekable stream lost retained bytes only
+            // when a different selected source needed the bounded pool.
+            // Freeze the saved cursor and offer the existing explicit
+            // restart action. Never silently issue a replacement GET.
+            self.serial=next_serial;
+            self.paused=true;
+            self.anchor=(Instant::now(),if saved.is_finite(){saved.max(0.0)}else{0.0});
+            self.restart_failed=true;
+            self.status="Previous stream cache reclaimed; restart to redownload to the saved position.".into();
+            return;
+        }
         // Establish the restore ticket before opening; a newer seek from the
         // UI while open blocks supersedes this ticket, not the reverse.
         let resume=if saved.is_finite()&&saved>0.05 {
@@ -2179,7 +2192,7 @@ impl Playback {
             .unwrap_or(default)
     }
     fn clock_running(&self) -> bool {
-        !self.paused && !self.hidden_hold && !self.ended && self.preroll.is_none()
+        !self.restart_failed && !self.paused && !self.hidden_hold && !self.ended && self.preroll.is_none()
             && self.active_seek.is_none() && self.scrub_preview.is_none()
     }
     fn unclamped_position(&self) -> f64 {
@@ -2603,6 +2616,7 @@ impl Playback {
                 }
             }
             "seek" => {
+                if self.restart_failed{return Err(ffmpeg::Error::InvalidData);}
                 let n = b.parse::<f64>().map_err(|_| ffmpeg::Error::InvalidData)?;
                 let at = if c.starts_with("absolute-percent") {
                     self.file.as_ref().map_or(0.0, |f| f.duration) * n / 100.0
@@ -2652,6 +2666,7 @@ impl Playback {
                         if !pause { self.advance_archive_wait_if_ready(); }
                         return Ok(());
                     }
+                    if self.restart_failed{return Ok(());}
                     if (self.restart_scan.is_some()||self.resume_scan)&&!pause{return Ok(());}
                     if !pause&&self.resume_ticket.is_some()&&self.active_seek.is_none(){self.resume_ticket=None;}
                     if pause != self.paused || (!pause && self.pause_read_cut.is_some()) {
@@ -2774,6 +2789,7 @@ impl Playback {
     pub fn has_media(&self) -> bool {
         self.file.is_some()
     }
+    pub(crate) fn requires_explicit_restart(&self)->bool{self.restart_failed}
     // Keep the decoder and final presentation while a settled local still
     // sleeps. Pending seeks, preroll, previews, and visible frame delivery
     // still require pump progress.
@@ -2811,7 +2827,7 @@ impl Playback {
         if request.source != self.epoch || self.seek_control.newer_than(request) {
             return;
         }
-        if request.serial != self.serial {
+        if request.serial != self.serial || self.restart_failed {
             self.seek_control.settle(request,Err(()));
             return;
         }
@@ -3746,6 +3762,11 @@ impl Playback {
             ""
         }
     }
+    // A reclaimed row has no demuxer yet, but still has a real route
+    // and saved position for the explicit restart action/telemetry.
+    pub(crate) fn cache_report_path(&self)->&str {
+        if self.restart_failed {self.current_entry_path().unwrap_or_default()}else{self.subtitle_path()}
+    }
     pub(crate) fn cache_seek_generation(&self)->u64{self.seek_count}
     pub(crate) fn cache_probe(&self)->Option<Observation>{
         self.file.as_ref()?.cache_probe(self.position())
@@ -3765,7 +3786,7 @@ impl Playback {
             p.put(k, v);
         }
         p.put("playlist-count", self.list.len());
-        if active || self.resolving.is_some() { p.put("playlist-pos", self.index); }
+        if active || self.resolving.is_some() || self.restart_failed { p.put("playlist-pos", self.index); }
         else { p.put("playlist-pos", "-1"); }
         p.put("present-preroll", self.preroll_result);
         p.put("present-preroll-wait-ms", self.preroll_wait_ms);
@@ -4011,6 +4032,27 @@ mod lazy_queue_tests {
         assert_eq!(p.list[p.index].row_id, neighbor);
         assert_eq!(p.list[0].row_id, request.row);
         assert!(p.finish_resolution_group(&request));
+    }
+
+    #[test]
+    fn reclaimed_row_ordinary_controls_keep_the_manual_restart_position() {
+        let mut p=controller();
+        p.serial=1;
+        p.seek_control.begin_row(p.epoch,p.serial);
+        p.restart_failed=true;
+        p.paused=true;
+        p.anchor=(Instant::now()-Duration::from_secs(10),37.5);
+        p.status="restart required".into();
+        p.command("set","pause","no").unwrap();
+        assert!(p.paused && p.requires_explicit_restart());
+        assert_eq!(p.position(),37.5);
+        assert!(p.command("seek","5","relative").is_err());
+        let (request,_)=p.seek_control.offer(p.epoch,p.serial,50.0,"absolute+exact",37.5,100.0,||{}).unwrap();
+        assert_eq!(p.seek_control.take(p.epoch,p.serial).unwrap().ticket,request.ticket);
+        p.apply_seek(request);
+        assert!(p.requires_explicit_restart());
+        assert_eq!(p.status,"restart required");
+        assert_eq!(p.position(),37.5);
     }
 
     #[test]

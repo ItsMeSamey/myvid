@@ -34,6 +34,7 @@
 #include "model_abi.hpp"
 #include "backdrop.hpp"
 #include "stack_filter.hpp"
+#include "ambient_footprint.hpp"
 #include "theme.hpp"
 #include "wheel_peer.hpp"
 #include "scroll_style.hpp"
@@ -479,7 +480,7 @@ public:
     const qreal horizontal=qMax(fitted.left(),viewport.width()-fitted.right());
     const qreal vertical=qMax(fitted.top(),viewport.height()-fitted.bottom());
     const qreal d=std::hypot(horizontal,vertical),side=qMin(fitted.width(),fitted.height());
-    const qreal reach=qMin(.65*d,.30*side)+1.4*qMin(.85*d,.35*side);
+    const qreal reach=ambient_footprint::reach(d,side);
     if(fitted.top()>0)add(QRectF(0,0,viewport.width(),fitted.top()+reach));
     if(fitted.bottom()<viewport.height())add(QRectF(0,fitted.bottom()-reach,viewport.width(),viewport.height()-fitted.bottom()+reach));
     if(fitted.left()>0)add(QRectF(0,fitted.top(),fitted.left()+reach,fitted.height()));
@@ -3640,6 +3641,70 @@ public:
    }
   });check->start(25);
  }
+ void cachePressureSelftest(const QString& first){
+  // Private opt-in fixture only. Use actual queue controls and the existing
+  // restart button; no synthetic backend result or altered cache policy.
+  const auto second=qEnvironmentVariable("MYVID_PRESSURE_NEXT"),receipt=qEnvironmentVariable("MYVID_PRESSURE_RESTART_RECEIPT");
+  const QUrl a(first),b(second);
+  const QFileInfo marker(receipt);
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
+     qEnvironmentVariable("PULSE_SINK")!="myvid_null"||qEnvironmentVariableIntValue("MYVID_COMPRESSED_CACHE_MIB")!=16||
+     a.scheme()!="http"||b.scheme()!="http"||a.host()!="127.0.0.1"||b.host()!=a.host()||
+     a.port()<=0||b.port()!=a.port()||a.path()!="/one.ts"||b.path()!="/two.ts"||
+     !a.userInfo().isEmpty()||!b.userInfo().isEmpty()||a.hasQuery()||b.hasQuery()||a.hasFragment()||b.hasFragment()||
+     marker.fileName()!="myvid-cache-pressure-restart"||marker.exists()||
+     QFileInfo(marker.absolutePath()).canonicalFilePath()!=QFileInfo(QDir::tempPath()).canonicalFilePath()){
+   QCoreApplication::exit(97);return;
+  }
+  changeVolume(5);open(first);auto* check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,second,receipt,step=0,one=quint64{},two=quint64{},failed=quint64{},saved=0.,swaps=quint64{},freezeAt=qint64{}]()mutable{
+   constexpr quint64 ahead=9ULL*1024*1024;
+   auto pos=[this]{return get("time-pos").toDouble();};
+   auto finish=[&](bool ok){fprintf(stderr,"CACHE_PRESSURE_GUI %s step=%d rows=%s row=%s restart=%s health=%s pause=%s ahead=%s saved=%.3f actual=%.3f serial=%llu\n",ok?"PASS":"FAIL",step,qPrintable(get("playlist-count")),qPrintable(get("playlist-pos")),qPrintable(get("restart-state")),qPrintable(get("cache-health")),qPrintable(get("pause")),qPrintable(get("cache-retained-ahead-bytes")),saved,pos(),static_cast<unsigned long long>(loadedSerial()));check->stop();QCoreApplication::exit(ok?0:97);};
+   if(elapsed->elapsed()>35000){finish(false);return;}
+   if(step==0){
+    if(!loadedSerial()||!video||video->presentedFrames()<2||pos()<.25||get("playlist-pos")!="0")return;
+    one=loadedSerial();cmd("set","pause","yes");step=1;return;
+   }
+   if(step==1){
+    if(get("pause")!="yes"||get("cache-retained-ahead-bytes").toULongLong()<ahead)return;
+    if(loadedSerial()!=one||get("cache-range-verified")=="yes"){finish(false);return;}
+    saved=pos();swaps=video->actualSwaps();enqueue(second);step=2;return;
+   }
+   if(step==2){
+    if(get("playlist-count")!="2")return;
+    cmd("playlist-next","force");step=3;return;
+   }
+   if(step==3){
+    if(!video||loadedSerial()==one||get("playlist-pos")!="1"||pos()<.25||video->actualSwaps()<=swaps)return;
+    two=loadedSerial();cmd("set","pause","yes");step=4;return;
+   }
+   if(step==4){
+    if(get("pause")!="yes"||get("cache-retained-ahead-bytes").toULongLong()<ahead)return;
+    if(loadedSerial()!=two||get("cache-range-verified")=="yes"){finish(false);return;}
+    cmd("playlist-prev","force");step=5;return;
+   }
+   if(step==5){
+    if(get("playlist-pos")!="0"||get("restart-state")!="failed"||get("cache-health")!="restart-required")return;
+    if(!loadedSerial()||loadedSerial()==two||qAbs(pos()-saved)>.1||!restartButton->isVisible()){finish(false);return;}
+    failed=loadedSerial();saved=pos();freezeAt=elapsed->elapsed();
+    cmd("set","pause","no");cmd("seek","5","relative");step=6;return;
+   }
+   if(step==6&&elapsed->elapsed()-freezeAt>=800){
+    if(loadedSerial()!=failed||get("restart-state")!="failed"||get("pause")!="yes"||
+       qAbs(pos()-saved)>.01||get("playlist-pos")!="0"||!restartButton->isVisible()){finish(false);return;}
+    // The loopback server refuses any second GET until this exact
+    // pre-click receipt exists; a silent auto-restart therefore fails.
+    QFile marker(receipt);
+    if(!marker.open(QIODevice::WriteOnly|QIODevice::NewOnly)||marker.write("restart-button\n")!=15||!marker.flush()){finish(false);return;}
+    marker.close();restartButton->click();step=7;return;
+   }
+   if(step==7&&loadedSerial()!=failed&&get("restart-state").isEmpty()&&get("seek-outcome")=="presented"){
+    const double actual=pos();finish(get("playlist-count")=="2"&&get("playlist-pos")=="0"&&get("pause")=="yes"&&
+      !restartButton->isVisible()&&actual>=saved-.001&&actual-saved<.25);
+   }
+  });check->start(25);
+ }
  void recoverySelftest(const QString& url){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(90);return;}
   changeVolume(5);open(url);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
@@ -3889,6 +3954,7 @@ public:
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
+  if(qEnvironmentVariableIsSet("MYVID_PRESSURE_NEXT")){cachePressureSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_SUBTITLE_SEARCH_TEST")){subtitlePanelSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_SYSTEM_THEME_TEST")){systemThemeSelftest(file);return;}

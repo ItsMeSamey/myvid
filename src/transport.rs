@@ -1092,6 +1092,80 @@ mod tests {
     }
 
     #[test]
+    fn admitted_redirect_cookie_is_kept_only_within_media_handle() {
+        use std::{net::{TcpListener, TcpStream}, time::{Duration, Instant}};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first = format!("{base}/redirect");
+        let separate = format!("{base}/protected/independent");
+        let peer = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let request = || -> (TcpStream, String) {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing redirected GET");
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() <= 16384);
+                }
+                (stream, String::from_utf8(request).unwrap().to_ascii_lowercase())
+            };
+            let (mut stream, initial) = request();
+            assert!(initial.starts_with("get /redirect "));
+            assert!(!initial.contains("\r\ncookie:"));
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /protected/media\r\nSet-Cookie: fixture=redirect-session; Path=/protected; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            drop(stream);
+            let (mut stream, redirected) = request();
+            assert!(redirected.starts_with("get /protected/media "));
+            if !redirected.contains("\r\ncookie: fixture=redirect-session\r\n") {
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                panic!("redirected media GET omitted the required cookie");
+            }
+            let body = b"synthetic redirected bytes";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+            drop(stream);
+
+            let (mut stream, independent) = request();
+            assert!(independent.starts_with("get /protected/independent "));
+            assert!(!independent.contains("\r\ncookie:"), "cookie escaped its media handle");
+            let body = b"independent synthetic bytes";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+            drop(stream);
+            assert!(listener.accept().is_err(), "unexpected additional origin request");
+        });
+        let cancel = AtomicBool::new(false);
+        let SniffedRemote::Media(media) = sniff_remote(first, &cancel, 1024).unwrap() else {
+            panic!("redirected media classified as archive");
+        };
+        let response = local_request(&media.url, "");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.ends_with("synthetic redirected bytes"), "{response}");
+        drop(media);
+        let SniffedRemote::Media(media) = sniff_remote(separate, &cancel, 1024).unwrap() else {
+            panic!("independent media classified as archive");
+        };
+        let response = local_request(&media.url, "");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.ends_with("independent synthetic bytes"), "{response}");
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn admitted_archive_enforces_wire_limit_before_continuing_body() {
         use std::{net::TcpListener, time::Duration};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1767,6 +1841,141 @@ mod tests {
     }
 
     #[test]
+    #[ignore="single process-wide selected route; run alone with 16MiB pool"]
+    fn parked_frontier_reader_retires_and_reselection_reuses_exact_origin() {
+        use std::{io::{BufRead,BufReader,Read},net::TcpListener,time::{Duration,Instant}};
+        // The single real origin deliberately stalls at the frontier while
+        // the old decoder waits for a byte. No protected media or network
+        // route other than this private loopback listener.
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/parked",listener.local_addr().unwrap());
+        let (release,wait)=std::sync::mpsc::channel();
+        let server=std::thread::spawn(move||{
+            let (mut upstream,_)=listener.accept().unwrap();
+            upstream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n")&&request.len()<16384{
+                let mut byte=[0];upstream.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /parked "));
+            upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABCD").unwrap();
+            wait.recv_timeout(Duration::from_secs(8)).unwrap();
+            upstream.write_all(b"EFGH").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"no second origin GET");
+        });
+        let old=progressive_ram(url).unwrap();
+        assert!(!select_playback_cache(Some(&old.url)));
+        let (host,path)=old.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let connect=||{
+            let mut c=TcpStream::connect(host).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(c,"GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut c=BufReader::new(c);
+            let mut header=String::new();
+            while !header.ends_with("\r\n\r\n"){assert!(c.read_line(&mut header).unwrap()>0);}
+            assert!(header.starts_with("HTTP/1.1 200"));
+            c
+        };
+        let mut stale=connect();
+        let mut prefix=[0;4];stale.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix,b"ABCD");
+        let generation=old.endpoint.seek_generation.load(Ordering::Acquire);
+        assert_eq!(old.endpoint.readers.load(Ordering::Acquire),1);
+        assert!(!select_playback_cache(None)); // deferred/new local row
+        let retired=old.endpoint.seek_generation.load(Ordering::Acquire);
+        assert_eq!(retired,generation+1);
+        assert_eq!(stale.read(&mut [0]).unwrap(),0,"parked stale reader must close without origin progress");
+        let deadline=Instant::now()+Duration::from_secs(1);
+        while old.endpoint.readers.load(Ordering::Acquire)!=0{
+            assert!(Instant::now()<deadline,"parked reader slot leaked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(old.endpoint.cache.read(0,&mut prefix),4);
+        assert_eq!(&prefix,b"ABCD");
+        assert!(!old.endpoint.cache.reclaimed());
+        assert!(local_request(&old.url,"").starts_with("HTTP/1.1 409"));
+        assert_eq!(old.endpoint.seek_generation.load(Ordering::Acquire),retired,"late parked GET must not change reader generation");
+        assert!(!select_playback_cache(Some(&old.url)));
+        let mut resumed=connect();
+        resumed.read_exact(&mut prefix).unwrap();assert_eq!(&prefix,b"ABCD");
+        release.send(()).unwrap();
+        let mut tail=Vec::new();resumed.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail,b"EFGH");
+        assert_eq!(old.endpoint.seek_generation.load(Ordering::Acquire),retired+1);
+        assert!(!old.endpoint.cache.reclaimed());
+        server.join().unwrap();
+        drop(old);
+        select_playback_cache(None);
+    }
+
+    #[test]
+    #[ignore="single process-wide selected route; run alone with 16MiB pool"]
+    fn pre_park_header_request_cannot_override_reselected_decoder() {
+        use std::{io::{BufRead,BufReader,Read},net::TcpListener,time::Duration};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/epoch",listener.local_addr().unwrap());
+        let (first,first_wait)=std::sync::mpsc::channel();
+        let (tail,tail_wait)=std::sync::mpsc::channel();
+        let server=std::thread::spawn(move||{
+            let (mut origin,_)=listener.accept().unwrap();
+            origin.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n")&&request.len()<16384{
+                let mut byte=[0];origin.read_exact(&mut byte).unwrap();request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /epoch "));
+            // Unknown-length source: the decoder's first request waits
+            // before data/length arrives and subsequently holds a snapshot.
+            origin.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+            first_wait.recv_timeout(Duration::from_secs(6)).unwrap();
+            origin.write_all(b"4\r\nABCD\r\n").unwrap();
+            tail_wait.recv_timeout(Duration::from_secs(8)).unwrap();
+            origin.write_all(b"4\r\nEFGH\r\n0\r\n\r\n").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"one origin GET only");
+        });
+        let cache=progressive_ram(url).unwrap();
+        assert!(!select_playback_cache(Some(&cache.url)));
+        let (ready,header_snapshot)=std::sync::mpsc::channel();
+        let (go,resume_old)=std::sync::mpsc::channel();
+        *READER_ADMISSION_GATE.lock().unwrap()=Some((cache.endpoint.cache.id(),ready,resume_old));
+        let old_url=cache.url.clone();
+        let old=std::thread::spawn(move||local_request(&old_url,""));
+        first.send(()).unwrap();
+        header_snapshot.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(cache.endpoint.state.0.lock().unwrap().selection_epoch,0);
+        assert_eq!(cache.endpoint.seek_generation.load(Ordering::Acquire),0);
+        assert!(!select_playback_cache(None));
+        assert!(!select_playback_cache(Some(&cache.url)));
+        assert_eq!(cache.endpoint.state.0.lock().unwrap().selection_epoch,1);
+
+        // Admit the current decoder while the pre-park request is still
+        // stopped after its header snapshot. It must retain its generation.
+        let (host,path)=cache.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        let mut fresh=TcpStream::connect(host).unwrap();
+        fresh.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(fresh,"GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut fresh=BufReader::new(fresh);
+        let mut header=String::new();
+        while !header.ends_with("\r\n\r\n"){assert!(fresh.read_line(&mut header).unwrap()>0);}
+        assert!(header.starts_with("HTTP/1.1 200")&&header.contains("Transfer-Encoding: chunked"));
+        let mut block=[0;9];fresh.read_exact(&mut block).unwrap();assert_eq!(&block,b"4\r\nABCD\r\n");
+        let generation=cache.endpoint.seek_generation.load(Ordering::Acquire);
+        go.send(()).unwrap();
+        assert!(old.join().unwrap().starts_with("HTTP/1.1 409"));
+        assert_eq!(cache.endpoint.seek_generation.load(Ordering::Acquire),generation);
+        assert!(!cache.endpoint.cold_refused.load(Ordering::Acquire));
+        assert!(!cache.endpoint.cache.reclaimed());
+        tail.send(()).unwrap();
+        let mut body=Vec::new();fresh.read_to_end(&mut body).unwrap();
+        assert_eq!(body,b"4\r\nEFGH\r\n0\r\n\r\n");
+        server.join().unwrap();
+        drop(cache);
+        select_playback_cache(None);
+    }
+
+    #[test]
     fn dropping_cache_wakes_waiting_reader() {
         use std::{
             io::Read,
@@ -1917,6 +2126,18 @@ impl Curl {
         h.long(45, 1);
         h.long(78, 10);
         h.long(99, 1);
+        Ok(h)
+    }
+    // Media origins may establish a session while redirecting to a file.
+    // An empty CURLOPT_COOKIEFILE enables libcurl's in-memory cookie engine
+    // without reading or writing a cookie file. Each easy handle retains
+    // only its own cookies, including libcurl's normal domain/path checks.
+    // Separate range requests do not inherit the original handle's jar.
+    fn new_media(url: &str) -> Result<Self, String> {
+        let h = Self::new(url)?;
+        if unsafe { curl_easy_setopt(h.0, 10031, c"".as_ptr()) } != 0 {
+            return Err("curl rejected in-memory media cookie engine".into());
+        }
         Ok(h)
     }
     fn long(&self, opt: i32, value: std::ffi::c_long) {
@@ -2217,7 +2438,7 @@ fn remote_archive_signature(url: &str) -> Option<bool> {
         p.len += take;
         if p.len == p.bytes.len() { 0 } else { count }
     }
-    let h = Curl::new(url).ok()?;
+    let h = Curl::new_media(url).ok()?;
     h.long(155, 1500);
     let mut p = Prefix { status: 0, range: None, encoded: false, bad_range: false, bytes: [0; ARCHIVE_PROBE_BYTES], len: 0 };
     let user = (&mut p as *mut Prefix).cast::<c_void>();
@@ -2295,7 +2516,7 @@ pub fn remote_info(url: &str) -> (bool, bool) {
 }
 
 fn remote_headers(url: &str) -> (bool, RemoteKind) {
-    let Ok(h) = Curl::new(url) else {
+    let Ok(h) = Curl::new_media(url) else {
         return (false, RemoteKind::Media);
     };
     let mut headers = Vec::<u8>::new();
@@ -2365,7 +2586,7 @@ pub fn download_cancelled(
     if cancelled.load(Ordering::Acquire) {
         return Err("Remote download cancelled".into());
     }
-    let h = Curl::new(url)?;
+    let h = Curl::new_media(url)?;
     h.long(43, 0);
     h.long(19, 1);
     h.long(20, 30);
@@ -2646,7 +2867,7 @@ fn extract_remote_inner(
             activity,
         };
         let worker = scope.spawn(move || {
-            let h = Curl::new(url)?;
+            let h = Curl::new_media(url)?;
             h.long(43, 0);
             h.long(19, 0);
             h.long(20, 0);
@@ -2948,6 +3169,7 @@ impl Progressive {
 
     pub(crate) fn transfer_health(&self)->Option<&'static str>{
         if self.extracted_zip(){return None;}
+        if self.endpoint.cache.try_reclaimed()?{return Some("restart-required");}
         let s=self.endpoint.state.0.try_lock().ok()?;
         Some(match s.range_health {
             RangeHealth::Retrying=>"retrying",
@@ -2977,6 +3199,7 @@ impl Drop for Progressive {
         // Serialize notification against an origin entering its wait.
         // The atomic cancellation flag is checked while holding this lock.
         {let _state=self.endpoint.state.0.lock();self.endpoint.state.1.notify_all();}
+        self.endpoint.cache.wake_waiters();
         if let Ok(hub) = cache_hub() {
             hub.routes.lock().unwrap().remove(&self.endpoint.cache.id());
         }
@@ -3364,7 +3587,7 @@ fn relay_random_range(
         drop(pipe);
         // Same bounded pool as ordinary reads. Publish the frontier only
         // after the exact validated bytes are available; no second payload queue.
-        if !relay.cache.write_sequential(start, bytes, relay.cancelled) {
+        if !relay.cache.write_while(start, bytes, ||relay.current()) {
             return 0;
         }
         relay.pipe.0.lock().unwrap().frontier = end;
@@ -3400,7 +3623,7 @@ fn relay_random_range(
         let Ok(range)=CString::new(format!("{next}-{origin_end}")) else{return (Admission::Failed,false)};
         let headers_list =
             CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
-        let Ok(curl) = Curl::new(url) else {
+        let Ok(curl) = Curl::new_media(url) else {
             return (Admission::Failed,false);
         };
         if headers_list.0.is_null() {
@@ -3617,7 +3840,7 @@ fn relay_random_range(
         // reader or actual disconnect still cancels immediately.
         if consumer_complete&&current(){
             let _=stream.shutdown(std::net::Shutdown::Write);
-        }else{cancelled.store(true,Ordering::Release);}
+        }else{cancelled.store(true,Ordering::Release);cache.wake_waiters();}
         pipe.1.notify_all();
         result
     });
@@ -3651,6 +3874,10 @@ enum Admission {
 #[derive(Default)]
 struct Transfer {
     admission: Admission,
+    // Unlike seek_generation, this changes only when playlist selection
+    // retires this endpoint. An admitted request may not cross that boundary
+    // even if the endpoint is already selected again when its headers arrive.
+    selection_epoch:u64,
     frontier: u64,
     length: Option<u64>,
     done: bool,
@@ -3743,6 +3970,13 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         // Only a real sequential reader grants read-ahead, even when the
         // origin has no declared length. A validated direct range is independent.
         loop {
+            if w.cache.parked_or_reclaimed(){
+                s.writer_waiting=false;
+                drop(s);
+                if !w.cache.wait_until_selected(&w.stop){return 0;}
+                s=match w.state.0.lock(){Ok(s)=>s,Err(_)=>return 0};
+                continue;
+            }
             let grant = match s.admission {
                 Admission::Peek | Admission::PeekedMedia => DISPATCH_PREFIX_WINDOW,
                 Admission::Archive { wire_limit } => {
@@ -3935,7 +4169,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     break;
                 }
                 let mut headers = CurlHeaders(std::ptr::null_mut());
-                let h = Curl::new(&source)?;
+                let h = Curl::new_media(&source)?;
                 unsafe {
                     curl_easy_setopt(
                         h.0,
@@ -4002,6 +4236,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 if !(matches!(result,6|7|16|18|28|52|55|56|92)||result==42&&writer.stalled||writer.resume_from.is_some()&&(500..600).contains(&writer.status))
                     || (!writer.ready&&writer.resume_from.is_none())
                     || state.identity_refused
+                    || writer.cache.reclaimed()
                     || writer.original_validator.is_none()
                     || offset==0||offset>=total
                 {
@@ -4153,6 +4388,36 @@ pub(crate) fn unavailable_unverified_cut(path:&str,pos:u64)->bool {
     let Ok(state)=ep.state.0.lock() else{return false;};
     !state.failed&&ep.unavailable_unverified_cut(pos,state.frontier,state.identity_refused)
 }
+/// Set the selected playlist RAM route before opening it (or clear the
+/// active route for a placeholder/local file). The pool itself observes
+/// pressure, not an arbitrary timer or a forced network restart.
+pub(crate) fn select_playback_cache(path:Option<&str>)->bool {
+    // Playlist updates are exceptionally infrequent, unlike cache reads.
+    // Serialize only selection and use the existing state -> pool order
+    // to park and invalidate a former reader against late HTTP admission.
+    static SELECTION:Mutex<()>=Mutex::new(());
+    let _selection=SELECTION.lock().unwrap();
+    let route=path.and_then(live_cache_route);
+    let next=route.as_ref().map(|route|route.cache.id());
+    let previous=ByteCache::active_playback().filter(|id|Some(*id)!=next)
+        .and_then(|id|HUB.get().and_then(|hub|hub.as_ref().ok())
+            .and_then(|hub|hub.routes.lock().ok()?.get(&id)?.upgrade()));
+    if let Some(previous)=previous {
+        // The retained origin is intentionally parked, not cancelled. Its
+        // former demuxer reader must leave even if no more bytes arrive.
+        // Invalidate before publishing the parked cursor; while holding
+        // transfer state no late reader can change generation in between.
+        let mut state=previous.state.0.lock().unwrap();
+        state.selection_epoch=state.selection_epoch.wrapping_add(1);
+        let generation=previous.seek_generation.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
+        previous.cache.retire_reader(generation);
+        let (reclaimed,_)=ByteCache::select_playback(route.as_ref().map(|route|route.cache.as_ref()));
+        previous.state.1.notify_all();
+        reclaimed
+    }else{
+        ByteCache::select_playback(route.as_ref().map(|route|route.cache.as_ref())).0
+    }
+}
 pub(crate) fn is_ram_cache_route(path:&str)->bool {
     live_cache_route(path).is_some()
 }
@@ -4220,6 +4485,21 @@ fn cache_hub() -> Result<&'static CacheHub, String> {
 // its generation. BrokenPipe/Reset and cancellation stop promptly.
 #[cfg(test)]
 static LOCAL_WRITE_TIMEOUTS:AtomicU64=AtomicU64::new(0);
+#[cfg(test)]
+type ReaderAdmissionGate=(u64,std::sync::mpsc::Sender<()>,std::sync::mpsc::Receiver<()>);
+#[cfg(test)]
+static READER_ADMISSION_GATE:Mutex<Option<ReaderAdmissionGate>>=Mutex::new(None);
+#[cfg(test)]
+fn reader_admission_gate(id:u64){
+    let gate={
+        let mut g=READER_ADMISSION_GATE.lock().unwrap();
+        if g.as_ref().is_some_and(|(target,_,_)|*target==id){g.take()}else{None}
+    };
+    if let Some((_,ready,go))=gate{
+        ready.send(()).unwrap();
+        go.recv_timeout(std::time::Duration::from_secs(6)).unwrap();
+    }
+}
 struct CurrentWriter<'a,F>{stream:&'a mut TcpStream,current:&'a F}
 impl<F:Fn()->bool> Write for CurrentWriter<'_,F>{
     fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
@@ -4300,6 +4580,11 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     if stop.load(Ordering::Acquire) {
         return;
     }
+    let parked_status=||if file.is_none(){cache.unavailable_reader_status()}else{None};
+    let reject=|stream:&mut TcpStream,status:&str| {
+        let _=write!(stream,"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    };
+    if let Some(status)=parked_status(){reject(&mut stream,status);return;}
     let chunk_capable = method.next() == Some("HTTP/1.1");
     let raw_range = lines
         .filter_map(|line| line.split_once(':'))
@@ -4308,6 +4593,11 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     let range = raw_range.map(parse_range).transpose();
     drop(request_bytes);
     let mut s = state.0.lock().unwrap();
+    // Selection can race a late request after its initial status check.
+    if let Some(status)=parked_status(){drop(s);reject(&mut stream,status);return;}
+    let admitted_epoch=s.selection_epoch;
+    let admission_status=|state:&Transfer|parked_status().or_else(||
+        (state.selection_epoch!=admitted_epoch).then_some("409 Conflict"));
     match s.admission {
         Admission::Peek | Admission::Archive { .. } => {
             // These sources have no public decoder consumer until the
@@ -4325,12 +4615,14 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     }
     endpoint.admit(&mut s, head);
     while s.length.is_none() && s.frontier == 0 && !s.done && !stop.load(Ordering::Acquire) {
+        if let Some(status)=admission_status(&s){drop(s);reject(&mut stream,status);return;}
         s = state
             .1
             .wait_timeout(s, Duration::from_millis(100))
             .unwrap()
             .0;
     }
+    if let Some(status)=admission_status(&s){drop(s);reject(&mut stream,status);return;}
     let total = s.length.or(if s.done && !s.failed {
         Some(s.frontier)
     } else {
@@ -4341,6 +4633,8 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     }
     let (frontier, done, failed, identity_refused, header_prefetch) = (s.frontier, s.done, s.failed, s.identity_refused, s.header_prefetch);
     drop(s);
+    #[cfg(test)]
+    reader_admission_gate(id);
     let partial = range.as_ref().is_ok_and(|r| r.is_some()) && total.is_some();
     let bounds = match (range, total) {
         (Ok(Some(range)), Some(n)) => range.resolve(n),
@@ -4368,11 +4662,6 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         && frontier>0 && start>=frontier
         && total.is_some_and(|n|n.saturating_sub(frontier)<=cache.read_ahead().min(CACHE_READ_AHEAD));
     let unavailable=!head&&!failed&&endpoint.unavailable_unverified_cut(start,frontier,identity_refused);
-    if unavailable&&!prefetched_tail {
-        endpoint.cold_refused.store(true,Ordering::Release);
-        let _=stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        return;
-    }
     let mut response = format!(
         "HTTP/1.1 {}\r\nConnection: close\r\n",
         if partial {
@@ -4405,10 +4694,17 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
     }
     response.push_str("\r\n");
-    let generation = if head {
-        seek_generation.load(Ordering::Acquire)
-    } else {
+    let generation = {
         let mut s = state.0.lock().unwrap();
+        // A rapid park -> reselect can clear parked before this old GET
+        // reaches admission. Its original epoch must still match. Never
+        // publish a stale cold refusal or mutate the new reader's pins.
+        if let Some(status)=admission_status(&s){drop(s);reject(&mut stream,status);return;}
+        if unavailable&&!prefetched_tail {
+            endpoint.cold_refused.store(true,Ordering::Release);
+            drop(s);reject(&mut stream,"409 Conflict");return;
+        }
+        if head {seek_generation.load(Ordering::Acquire)}else{
         let generation = if unavailable {
             // Exactly one first reader may use the header-prefetch exception.
             if seek_generation.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){
@@ -4428,6 +4724,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         if file.is_none(){cache.begin_read(generation,start);}
         state.1.notify_all();
         generation
+        }
     };
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
@@ -4534,6 +4831,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         };
         if len == 0 {
             let mut s = state.0.lock().unwrap();
+            if !current(){return;}
             // Re-read after a new sequential publication raced the
             // first lookup; only a positively missing old byte
             // can be treated as an eviction.
@@ -4590,6 +4888,7 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         }
         pos += len as u64;
         let mut s = state.0.lock().unwrap();
+        if !current(){return;}
         // Consuming a far sparse range must not make the original
         // sequential producer download all skipped bytes.
         let sequential = pos <= s.frontier && pos > s.demand;

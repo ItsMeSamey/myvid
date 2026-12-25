@@ -26,6 +26,7 @@ struct Pool {
     cursors: HashMap<u64, Cursor>,
     limit: usize,
     tick: u64,
+    active_playback: Option<u64>,
 }
 
 #[derive(Default)]
@@ -37,6 +38,10 @@ struct Cursor {
     archive_stream: bool,
     range_pin: Option<(u64, u64)>,
     sequential_waiting: Option<u64>,
+    // A previously selected playlist stream can keep its bytes while
+    // there is spare RAM, but must not pin the next selected source out.
+    parked: bool,
+    reclaimed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +74,7 @@ fn pool() -> &'static (Mutex<Pool>, Condvar) {
                 cursors: HashMap::new(),
                 limit: mib * 1024 * 1024 / PAGE,
                 tick: 0,
+                active_playback: None,
             }),
             Condvar::new(),
         )
@@ -85,6 +91,9 @@ impl Pool {
             return 0;
         };
         let (lo, hi) = (page.key.1, page.key.1.saturating_add(PAGE as u64));
+        if cursor.parked || cursor.reclaimed {
+            return 0;
+        }
         if cursor.archive_stream {
             return if hi > cursor.sequential { 3 } else { 0 };
         }
@@ -121,6 +130,34 @@ impl Pool {
             .map(|(i, _, _)| i)
     }
 
+    fn select_playback(&mut self,id:Option<u64>)->bool {
+        if self.active_playback != id {
+            if let Some(previous)=self.active_playback {
+                if let Some(cursor)=self.cursors.get_mut(&previous){cursor.parked=true;}
+            }
+            self.active_playback=id;
+        }
+        if let Some(id)=id {
+            let cursor=self.cursors.entry(id).or_default();
+            cursor.parked=false;
+            cursor.reclaimed
+        }else{false}
+    }
+
+    fn evict(&mut self,i:usize)->(Page,bool) {
+        let page=self.pages[i].take().unwrap();
+        self.index.remove(&page.key);
+        let mut lost=false;
+        if let Some(cursor)=self.cursors.get_mut(&page.key.0) {
+            // An unverified previous stream cannot recreate a missing
+            // header or unread byte. Do not silently pretend it can resume.
+            if cursor.parked && !cursor.recoverable && !cursor.archive_stream && !cursor.reclaimed {
+                cursor.reclaimed=true;lost=true;
+            }
+        }
+        (page,lost)
+    }
+
     fn free_slot(&mut self) -> usize {
         if self.index.len() < self.pages.len() {
             return self.pages.iter().position(Option::is_none).unwrap();
@@ -133,8 +170,7 @@ impl Pool {
     fn trim_reserve(&mut self) {
         while self.index.len() > self.limit {
             let Some(i) = self.victim() else { break };
-            let page = self.pages[i].take().unwrap();
-            self.index.remove(&page.key);
+            self.evict(i);
         }
     }
 
@@ -170,6 +206,81 @@ impl ByteCache {
 
     pub(super) fn id(&self) -> u64 {
         self.id
+    }
+
+    // Called by the playlist before opening a chosen row, not by a
+    // background archive or old socket. One selected playback authority.
+    pub(super) fn active_playback()->Option<u64> {
+        pool().0.lock().unwrap().active_playback
+    }
+
+    pub(super) fn select_playback(cache:Option<&Self>)->(bool,Option<u64>) {
+        let mut p=pool().0.lock().unwrap();
+        let next=cache.map(|cache|cache.id);
+        let previous=p.active_playback.filter(|id|Some(*id)!=next);
+        let lost=p.select_playback(next);
+        pool().1.notify_all();
+        (lost,previous)
+    }
+
+    pub(super) fn parked_or_reclaimed(&self)->bool {
+        pool().0.lock().unwrap().cursors.get(&self.id).is_some_and(|c|c.parked||c.reclaimed)
+    }
+
+    // A producer already waiting for reader demand can sleep on the pool
+    // instead after its selection changes. No transfer-state lock is held.
+    pub(super) fn wait_until_selected(&self, stop:&AtomicBool)->bool {
+        let mut p=pool().0.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Acquire){return false;}
+            match p.cursors.get(&self.id) {
+                Some(c) if c.reclaimed=>return false,
+                Some(c) if c.parked=>p=pool().1.wait(p).unwrap(),
+                _=>return true,
+            }
+        }
+    }
+
+    pub(super) fn reclaimed(&self)->bool {
+        pool().0.lock().unwrap().cursors.get(&self.id).is_some_and(|c|c.reclaimed)
+    }
+
+    // A parked endpoint remains available for later selection, but an old
+    // demuxer cannot admit another reader while playback belongs elsewhere.
+    pub(super) fn unavailable_reader_status(&self)->Option<&'static str> {
+        let p=pool().0.lock().unwrap();
+        let cursor=p.cursors.get(&self.id)?;
+        if cursor.reclaimed{Some("410 Gone")}
+        else if cursor.parked{Some("409 Conflict")}
+        else{None}
+    }
+
+    // Called under the endpoint's transfer-state lock after advancing its
+    // atomic reader generation. Preserve bytes and delivered/demand cursors;
+    // only discard the superseded reader's pins and pending demand.
+    pub(super) fn retire_reader(&self,generation:u64) {
+        let mut p=pool().0.lock().unwrap();
+        if let Some(cursor)=p.cursors.get_mut(&self.id) {
+            if generation>=cursor.generation {
+                cursor.generation=generation;
+                cursor.range_pin=None;
+                cursor.sequential_waiting=None;
+            }
+        }
+        // A range producer may be asleep on this CV with a stale generation.
+        // Wake it under the same mutex as its predicate.
+        pool().1.notify_all();
+    }
+
+    pub(super) fn try_reclaimed(&self)->Option<bool> {
+        Some(pool().0.try_lock().ok()?.cursors.get(&self.id).is_some_and(|c|c.reclaimed))
+    }
+
+    pub(super) fn wake_waiters(&self) {
+        // Cancellation uses the same pool lock as a parked writer's
+        // predicate check, so there is no lost notification.
+        let _pool=pool().0.lock().unwrap();
+        pool().1.notify_all();
     }
 
     pub(super) fn begin_read(&self, generation: u64, offset: u64) {
@@ -315,14 +426,18 @@ impl ByteCache {
 
     pub(super) fn write_sequential(
         &self,
-        mut offset: u64,
-        mut bytes: &[u8],
+        offset: u64,
+        bytes: &[u8],
         stop: &AtomicBool,
     ) -> bool {
+        self.write_while(offset,bytes,||!stop.load(Ordering::Acquire))
+    }
+
+    pub(super) fn write_while(&self,mut offset:u64,mut bytes:&[u8],current:impl Fn()->bool)->bool {
         let mut p = pool().0.lock().unwrap();
         p.cursors.entry(self.id).or_default();
         while !bytes.is_empty() {
-            if stop.load(Ordering::Acquire) {
+            if !current() || p.cursors.get(&self.id).is_some_and(|c|c.reclaimed) {
                 return false;
             }
             let base = offset / PAGE as u64 * PAGE as u64;
@@ -352,6 +467,13 @@ impl ByteCache {
                 } else if p.index.len() < p.limit {
                     p.free_slot()
                 } else {
+                    // A parked producer has no active playback demand; it
+                    // may retain free space, but must never evict another
+                    // route while its last reader is no longer selected.
+                    if p.cursors.get(&self.id).is_some_and(|c|c.parked) {
+                        p=pool().1.wait(p).unwrap();
+                        continue;
+                    }
                     let old = base
                         .checked_sub((p.limit * PAGE) as u64)
                         .and_then(|base| p.index.get(&(self.id, base)).copied())
@@ -375,8 +497,9 @@ impl ByteCache {
                 };
                 // Re-use the evicted memory. Even temporary replacement cannot
                 // allocate above the hard process-wide payload ceiling.
-                let data = if let Some(old) = p.pages[i].take() {
-                    p.index.remove(&old.key);
+                let data = if p.pages[i].is_some() {
+                    let (old,lost)=p.evict(i);
+                    if lost{pool().1.notify_all();}
                     old.data
                 } else {
                     Box::new([0; PAGE])
@@ -509,6 +632,7 @@ impl Drop for ByteCache {
         let mut p = pool().0.lock().unwrap();
         let p = &mut *p;
         p.cursors.remove(&self.id);
+        if p.active_playback==Some(self.id){p.active_playback=None;}
         p.index.retain(|(source, _), i| {
             if *source == self.id {
                 p.pages[*i] = None;
@@ -611,6 +735,116 @@ mod tests {
     }
 
     #[test]
+    fn selected_queue_can_reclaim_parked_nonresumable_bytes_without_silent_resume() {
+        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None};
+        let page_for=|p:&mut Pool,id:u64| {
+            let slot=p.free_slot();let key=(id,0);
+            p.pages[slot]=Some(Page{key,data:Box::new([0;PAGE]),start:0,end:PAGE,touched:id});
+            p.index.insert(key,slot);slot
+        };
+        assert!(!p.select_playback(Some(1)));
+        let old=page_for(&mut p,1);
+        assert!(!p.select_playback(Some(2)));
+        let current=page_for(&mut p,2);
+        assert!(p.cursors[&1].parked&&!p.cursors[&1].reclaimed);
+        assert_eq!(p.eviction_rank(p.pages[old].as_ref().unwrap()),0);
+        assert_eq!(p.eviction_rank(p.pages[current].as_ref().unwrap()),3);
+        assert_eq!(p.victim(),Some(old));
+        p.evict(old);
+        assert!(p.cursors[&1].reclaimed);
+        assert!(!p.cursors[&2].reclaimed);
+        assert!(p.select_playback(Some(1))); // explicit restart, not fake resume
+        assert!(!p.select_playback(Some(3)));
+        let slot=page_for(&mut p,3);
+        p.cursors.get_mut(&3).unwrap().recoverable=true;
+        p.select_playback(Some(2));
+        p.evict(slot);
+        assert!(!p.cursors[&3].reclaimed); // verified range can refill
+    }
+
+    #[test]
+    #[ignore = "run with MYVID_COMPRESSED_CACHE_MIB=16 and one test thread"]
+    fn parked_verified_writer_wakes_on_generation_change_and_stop_then_refills() {
+        use std::{
+            sync::{mpsc, Arc},
+            time::Duration,
+        };
+        let old = Arc::new(ByteCache::new());
+        let selected = ByteCache::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
+        let limit = {
+            let p = pool().0.lock().unwrap();
+            assert_eq!(p.limit * PAGE, 16 * 1024 * 1024);
+            assert!(p.index.is_empty(), "run this focused case in its own process");
+            p.limit
+        };
+        assert!(!ByteCache::select_playback(Some(&old)).0);
+        old.begin_read(1, 0);
+        assert!(old.range_verified(1, 0));
+        assert!(old.write_sequential(0, &[7; PAGE], &stop));
+
+        assert!(!ByteCache::select_playback(Some(&selected)).0);
+        let page = [3; PAGE];
+        for i in 0..limit {
+            assert!(selected.write_sequential((i * PAGE) as u64, &page, &stop));
+        }
+        assert!(!old.has_byte(0), "selected route must reclaim parked bytes");
+        assert!(!old.reclaimed(), "verified old route may refill a reclaimed byte");
+
+        // Like a validated sparse curl callback, a parked writer must
+        // not evict the active route. Its full-pool wait must wake upon
+        // either seek-generation supersession or endpoint cancellation.
+        for cancel_generation in [true, false] {
+            let expected = generation.load(Ordering::Acquire);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let writer = {
+                let old = old.clone();
+                let stop = stop.clone();
+                let generation = generation.clone();
+                std::thread::spawn(move || {
+                    let first = AtomicBool::new(true);
+                    let result = old.write_while(17 * PAGE as u64, &[5; PAGE], || {
+                        if first.swap(false, Ordering::AcqRel) {
+                            entered_tx.send(()).unwrap();
+                        }
+                        !stop.load(Ordering::Acquire)
+                            && generation.load(Ordering::Acquire) == expected
+                    });
+                    done_tx.send(result).unwrap();
+                })
+            };
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // The predicate ran under the pool lock. Acquiring it now
+            // fences admission and confirms the write entered its wait.
+            {
+                let p = pool().0.lock().unwrap();
+                assert_eq!(p.index.len(), limit);
+                assert!(!p.index.contains_key(&(old.id(), 17 * PAGE as u64)));
+            }
+            assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
+            if cancel_generation {
+                generation.fetch_add(1, Ordering::AcqRel);
+                old.begin_read(expected + 1, 0);
+            } else {
+                stop.store(true, Ordering::Release);
+                old.wake_waiters();
+            }
+            assert!(!done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            writer.join().unwrap();
+        }
+        stop.store(false, Ordering::Release);
+        assert!(!ByteCache::select_playback(Some(&old)).0);
+        assert!(old.write_sequential(0, &[9; PAGE], &stop));
+        let mut readback = [0; PAGE];
+        assert_eq!(old.read(0, &mut readback), PAGE);
+        assert_eq!(readback, [9; PAGE]);
+        assert!(!old.reclaimed());
+        ByteCache::select_playback(None);
+    }
+
+    #[test]
     fn reserve_only_admits_waiting_readers_and_releases_consumed_pages() {
         let mut p = Pool {
             pages: Vec::new(),
@@ -618,6 +852,7 @@ mod tests {
             cursors: HashMap::new(),
             limit: 2,
             tick: 0,
+            active_playback: None,
         };
         for id in 1..=3 {
             p.cursors.insert(id, Cursor::default());

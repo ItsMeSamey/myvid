@@ -111,13 +111,23 @@ vec3 softSample(vec2 p){return adjusted(softLinear(p));}
 // to the already filtered tiny history, not to source video/decoder planes.
 // A broad margin therefore carries wider mixtures of nearby colors, rather
 // than scaling the same hue down an entire stripe.
+// Preserve the previous footprint exactly through its original cap.
+// Beyond it continue with a C1 rational knee, asymptotic to 1.25*cap.
+// A distant margin keeps evolving instead of abruptly becoming scalar
+// stripes, while filter support remains tightly bounded. Keep the CPU
+// coverage envelope in ui/ambient_footprint.hpp in sync.
+float ambientContinued(float requested,float cap){
+    if(requested<=cap)return requested;
+    float extra=.25*cap,over=requested-cap;
+    return cap+extra*over/(extra+over);
+}
 void ambientFootprint(vec2 p,vec2 edge,out vec2 center,out vec2 radius){
     vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.0));
     vec2 outside=(p-edge)*fitted;
     float d=length(outside);
     float shortSide=min(fitted.x,fitted.y);
-    float shift=min(.65*d,.30*shortSide);
-    float spread=min(.85*d,.35*shortSide);
+    float shift=ambientContinued(.65*d,.30*shortSide);
+    float spread=ambientContinued(.85*d,.35*shortSide);
     center=edge-outside*(shift/max(d,.00001))/fitted;
     radius=vec2(spread)/fitted;
 }

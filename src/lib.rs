@@ -358,7 +358,8 @@ pub extern "C" fn my_new() -> *mut c_void {
             if changed || sought || published_dormant != dormant_after
                 || last_snapshot.elapsed() >= Duration::from_millis(35)
             {
-                let source = p.names.get(&p.loaded_path).unwrap_or(&p.loaded_path);
+                let cache_path=p.engine.cache_report_path();
+                let source = p.names.get(cache_path).map(String::as_str).unwrap_or(cache_path);
                 #[cfg(test)]
                 if let Some(probe) = &mut producer_probe { probe.begin(); }
                 let mut next=retired_snapshot.take();
@@ -375,7 +376,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 p.cache_view.update(
                     next.revision,
                     next.serial,
-                    &p.loaded_path,
+                    cache_path,
                     p.adapter.as_ref().map(|adapter| adapter.streams.as_ref()),
                     Some(&p.engine),
                     &mut properties,
@@ -873,7 +874,7 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
 }
 
 fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
-    if !p.engine.has_media() && p.adapter.as_ref().is_none_or(Adapter::can_park)
+    if !p.engine.has_media() && !p.engine.requires_explicit_restart() && p.adapter.as_ref().is_none_or(Adapter::can_park)
         && !(p.lazy_mode && p.adapter.is_some()) {
         // Idle or explicitly stopped: the first new URL starts playback.
         open_player(p, raw, forward);
