@@ -44,5 +44,41 @@ int main(){
  assert(!edge.select(0).admits(105)&&edge.select(0).admits(106));
  edge.reset();
  assert(edge.select(0).admits(106)&&edge.select(1).admits(106));
+ // Only an actual encoded-border paint suppressed by seeking owes a
+ // final retained-frame update. External margins still draw during seek;
+ // off, idle and visible non-seek paints owe nothing.
+ effect_retry::SeekResume resume;
+ unsigned checks=0;
+ auto eligible=[&]{++checks;return true;};
+ assert(!resume.settle(eligible)&&checks==0);
+ for(auto axis:{1,2}){assert(resume.painted(true,true,axis));assert(!resume.settle(eligible));}
+ assert(!resume.painted(false,true,0));assert(!resume.settle(eligible));
+ assert(resume.painted(true,false,0));assert(!resume.settle(eligible)&&checks==0);
+ assert(!resume.painted(true,true,0));
+ assert(!resume.painted(true,true,0));
+ assert(resume.settle(eligible)&&checks==1);
+ assert(!resume.settle(eligible)&&checks==1); // explicit + timeout cannot repeat
+ // Eligibility is checked only for an obligation; hidden, stale/blank
+ // and ambient disabled settlements consume it without requesting work.
+ for(unsigned reason=0;reason<3;++reason){
+  resume.painted(true,true,0);
+  const bool ambient=reason!=0,visible=reason!=1,current=reason!=2;
+  auto unavailable=[&]{++checks;return ambient&&visible&&current;};
+  assert(!resume.settle(unavailable));
+  assert(!resume.settle(eligible));
+ }
+ assert(checks==4);
+ // A later non-encoded paint, blank/exposure retirement or fresh seek
+ // clears the previous obligation. The fresh paint may owe its own one.
+ resume.painted(true,true,0);resume.painted(true,true,1);
+ assert(!resume.settle(eligible)&&checks==4);
+ for(unsigned boundary=0;boundary<3;++boundary){
+  resume.painted(true,true,0);resume.clear();
+  assert(!resume.settle(eligible));
+ }
+ resume.painted(true,true,0);resume.clear();resume.painted(true,true,0);
+ assert(resume.settle(eligible)&&checks==5);
+ assert(!resume.settle(eligible)&&checks==5);
+ std::puts("EFFECT_SEEK_RESUME_PASS");
  std::puts("EFFECT_RETRY_ADMISSION_PASS");
 }

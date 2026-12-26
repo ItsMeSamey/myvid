@@ -337,6 +337,10 @@ impl PlaybackRenderer {
             self.gl_retry_used = true;
             self.current = Some(frame);
             self.retry_transfer = true;
+        } else {
+            // No further attempt owns this conversion. On a paused failed
+            // frame there may be no later upload/idle event to retire it.
+            retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
         }
     }
     fn clear_transfer(&mut self) {
@@ -583,6 +587,10 @@ pub unsafe extern "C" fn my_video_next(
             .present_revision
             .load(std::sync::atomic::Ordering::Acquire)
     {
+        if transfer_retry {
+            // The exact retained retry was superseded before preparation.
+            retire_rgba_cache(&mut renderer.rgba,&mut renderer.scale,&mut renderer.scale_color);
+        }
         return 0;
     }
     renderer.current = Some(frame);
@@ -667,6 +675,7 @@ pub unsafe extern "C" fn my_video_next(
         Err(_) => {
             renderer.current.take();
             renderer.clear_transfer();
+            retire_rgba_cache(&mut renderer.rgba,&mut renderer.scale,&mut renderer.scale_color);
             -1
         }
     }
@@ -777,6 +786,11 @@ pub unsafe extern "C" fn my_video_upload(
     let epoch = frame.epoch;
     if epoch != r.present_revision.load(std::sync::atomic::Ordering::Acquire) {
         r.clear_transfer();
+        // A superseded bounded GL retry has no subsequent owner. Ordinary
+        // successful software conversion reuse remains unchanged.
+        if r.gl_retry_used {
+            retire_rgba_cache(&mut r.rgba,&mut r.scale,&mut r.scale_color);
+        }
         return -1;
     }
     if y == 0 {
@@ -1249,6 +1263,74 @@ mod render_queue_tests {
         renderer.present_revision.store(11,Ordering::Release);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
         assert!(renderer.current.is_none()&&!renderer.retry_transfer);
+    }
+    #[test]
+    fn exhausted_or_superseded_rgba_retry_retires_conversion_scratch() {
+        use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
+        let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
+        let mut renderer=PlaybackRenderer {
+            frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+            current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let mut info=PlaybackFrameInfo {
+            width:0,height:0,ten_bit:0,pts:0.0,context:std::ptr::null_mut(),
+            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,sample_aspect:0.0,
+        };
+        let enqueue=|epoch|{
+            let mut frame=ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB24,32,16);
+            frame.data_mut(0).fill(0x52);
+            let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{
+                epoch,pts:2.5,sample_aspect:1.0,frame
+            }),epoch);
+            assert!(retired.iter().all(Option::is_none));
+        };
+        fn scratch(r:&PlaybackRenderer)->u64{rgba_scratch_pitched_bytes(&r.rgba)}
+        fn retired(r:&PlaybackRenderer){
+            assert_eq!(scratch(r),0);
+            assert!(r.scale.is_none()&&r.scale_color.is_none()&&r.current.is_none()&&!r.retry_transfer&&r.cpu_upload.is_none());
+        }
+        enqueue(9);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert_eq!((info.layout,info.software),(0,1));
+        let bytes=scratch(&renderer);
+        assert!(bytes>=32*16*4&&renderer.scale.is_some());
+        let rgba_ptr=unsafe{(*renderer.rgba.as_ptr()).data[0]};
+        let exact=unsafe{renderer.current.as_ref().unwrap().frame.as_ptr()};
+        // Zero texture means allocation failure before any GL call.
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        assert!(renderer.retry_transfer&&renderer.gl_retry_used);
+        assert_eq!(unsafe{renderer.current.as_ref().unwrap().frame.as_ptr()},exact);
+        assert_eq!(scratch(&renderer),bytes);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert_eq!(unsafe{(*renderer.rgba.as_ptr()).data[0]},rgba_ptr);
+        assert_eq!(unsafe{renderer.current.as_ref().unwrap().frame.as_ptr()},exact);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        retired(&renderer);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
+        retired(&renderer);
+
+        // Supersession can retire the exact retry before its next prepare.
+        enqueue(9);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert!(scratch(&renderer)>0);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        renderer.present_revision.store(10,Ordering::Release);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
+        retired(&renderer);
+
+        // Or after retry preparation, but before the caller uploads it.
+        enqueue(10);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert!(scratch(&renderer)>0);
+        renderer.present_revision.store(11,Ordering::Release);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        retired(&renderer);
     }
     #[test]
     fn render_busy_queue_preserves_frame_and_retries_without_waiting() {

@@ -1,6 +1,6 @@
 use crate::transport::{is_adaptive_manifest, CacheStats, Progressive};
 use crate::snapshot::PropertySink;
-use crate::cache_time::Projection;
+use crate::cache_time::{Bytes,Projection};
 use crate::playback::Playback;
 use std::{
     sync::Mutex,
@@ -28,6 +28,22 @@ enum View {
     Adaptive,
     ExtractedZip,
     Ram(Option<CacheStats>),
+}
+
+// Only small owned telemetry crosses the route-registry lock boundary.
+// The actor's timestamp/index projection does not need a live Progressive.
+enum RouteSample {
+    Missing,
+    Zip,
+    Ram {
+        id: u64,
+        sample: Option<(CacheStats, Option<Bytes>)>,
+        health: Option<&'static str>,
+    },
+}
+fn sample_registry<T,R>(registry:&Mutex<T>,sample:impl FnOnce(&T)->R)->Option<R>{
+    let routes=registry.try_lock().ok()?;
+    Some(sample(&routes))
 }
 
 impl CacheView {
@@ -72,6 +88,27 @@ impl CacheView {
         }
     }
 
+    fn apply_sample(
+        &mut self,
+        sample:Option<RouteSample>,
+        direct:impl FnOnce()->View,
+        project:impl FnOnce(CacheStats,Option<Bytes>)->Projection,
+    )->bool {
+        match sample {
+            None=>{self.mark_missed();false}
+            Some(RouteSample::Missing)=>{self.classify(direct());true}
+            Some(RouteSample::Zip)=>{self.classify(View::ExtractedZip);true}
+            Some(RouteSample::Ram{id,sample,health})=>{
+                let sampled=self.record_ram(id,sample.map(|s|s.0));
+                if let Some((stats,media))=sample{
+                    self.projection=project(stats,media);
+                }
+                if let Some(health)=health{self.health=Some(health);}
+                sampled
+            }
+        }
+    }
+
     pub fn update(
         &mut self,
         epoch: u64,
@@ -100,35 +137,25 @@ impl CacheView {
                     View::Direct
                 } else { View::None }
             };
-            let sampled = if let Some(streams) = streams {
-                if let Ok(streams) = streams.try_lock() {
-                    if let Some(stream) = streams.iter().find(|s| s.url == path) {
-                        if stream.extracted_zip() {
-                            self.classify(View::ExtractedZip);
-                            true
-                        } else {
-                            let probe=playback.and_then(Playback::cache_probe);
-                            let sample=stream.cache_stats_with_probe(probe.map(|p|p.bytes.0));
-                            let sampled=self.record_ram(stream.cache_identity(),sample.map(|s|s.0));
-                            if let Some((stats,media))=sample{
-                                self.projection=playback.map_or_else(Projection::default,|p|
-                                    p.cache_projection(probe,stats.interval,media,stats.source_length));
-                            }
-                            if let Some(health)=stream.transfer_health(){self.health=Some(health);}
-                            sampled
-                        }
-                    } else {
-                        self.classify(direct());
-                        true
+            // The probe and potentially thousands of index observations
+            // depend only on actor-owned playback state, not route ownership.
+            // A producer publishing its admitted stream must not wait for
+            // our temporal projection while this registry guard is held.
+            let probe=streams.and(playback).and_then(Playback::cache_probe);
+            let sample=if let Some(streams)=streams{
+                sample_registry(streams,|streams|{
+                    let Some(stream)=streams.iter().find(|s|s.url==path)else{return RouteSample::Missing};
+                    if stream.extracted_zip(){return RouteSample::Zip}
+                    RouteSample::Ram{
+                        id:stream.cache_identity(),
+                        sample:stream.cache_stats_with_probe(probe.map(|p|p.bytes.0)),
+                        health:stream.transfer_health(),
                     }
-                } else {
-                    self.mark_missed();
-                    false
-                }
-            } else {
-                self.classify(direct());
-                true
-            };
+                })
+            }else{Some(RouteSample::Missing)};
+            let sampled=self.apply_sample(sample,direct,|stats,media|
+                playback.map_or_else(Projection::default,|p|
+                    p.cache_projection(probe,stats.interval,media,stats.source_length)));
             // Existing actor snapshots retry a missed lock promptly, without
             // creating a separate timer or blocking a decoder/transport.
             self.next_sample = Some(now + Duration::from_millis(if sampled {250} else {50}));
@@ -264,6 +291,42 @@ mod tests {
         assert!(!cache.stale);
         out.clear();cache.view.write(&mut out);assert!(out.is_empty());
     }
+    #[test]
+    fn temporal_projection_releases_registry_before_actor_work() {
+        let registry=Mutex::new(vec![123u64]);
+        let stats=CacheStats {
+            allocated_bytes:256,limit_bytes:1024,reserve_bytes:0,reserve_limit_bytes:128,
+            source_allocated_bytes:128,source_valid_bytes:70,cursor:75,interval:Some((50,100)),
+            source_length:Some(200),range_verified:true,strong_validator:true,
+        };
+        let sample=sample_registry(&registry,|routes|{
+            assert!(registry.try_lock().is_err(),"sample only under registry guard");
+            RouteSample::Ram{id:routes[0],sample:Some((stats,Some((60,90)))),health:Some("downloading")}
+        });
+        let mut cache=CacheView::default();
+        cache.reset_source(1,1,"https://example.invalid/one");
+        assert!(cache.apply_sample(sample,||panic!("not direct"),|stats,media|{
+            // Model the actual adapter producer publishing a newly admitted
+            // stream while the actor expands a potentially large timestamp map.
+            registry.try_lock().expect("producer registry must be available during projection").push(124);
+            assert_eq!(stats.interval,Some((50,100)));
+            assert_eq!(media,Some((60,90)));
+            Projection::whole(3.)
+        }));
+        assert_eq!(cache.ram_id,Some(123));
+        assert!(!cache.stale&&cache.projection.complete);
+        assert_eq!(cache.health,Some("downloading"));
+        let guard=registry.lock().unwrap();
+        let missing=sample_registry(&registry,|_|panic!("busy registry must not be sampled"));
+        assert!(!cache.apply_sample(missing,||panic!("miss is not absence"),|_,_|panic!("miss must not project")));
+        assert!(cache.stale&&cache.projection.complete);
+        drop(guard);
+        let replacement=sample_registry(&registry,|routes|RouteSample::Ram{id:routes[1],sample:None,health:None});
+        assert!(!cache.apply_sample(replacement,||panic!("not direct"),|_,_|panic!("missing replacement must not project")));
+        assert_eq!(cache.ram_id,Some(124));
+        assert!(!cache.stale&&cache.projection.ranges().is_empty()&&cache.health.is_none());
+    }
+
     #[test]
     fn transitions_do_not_reuse_old_source_telemetry() {
         let mut view = CacheView::default();

@@ -19,6 +19,23 @@ struct Gate {
     constexpr void success() { reset(); }
     constexpr bool exhausted() const { return failures >= 2; }
 };
+// A seek deliberately skips encoded-border classification for its actual
+// paints. A static retained frame needs one coalesced repaint when that
+// suppression ends, but only if a paint really skipped the encoded route.
+struct SeekResume {
+    bool suppressed = false;
+    constexpr bool painted(bool ambient, bool seeking, int knownAxis) {
+        suppressed = ambient && seeking && knownAxis == 0;
+        return ambient && !suppressed;
+    }
+    constexpr void clear() { suppressed = false; }
+    template<class Eligible>
+    constexpr bool settle(Eligible eligible) {
+        const bool pending = suppressed;
+        clear();
+        return pending && eligible();
+    }
+};
 // The direct external-margin fallback is independent of encoded-bar
 // classification. A source may first present with its previous aspect and
 // only later receive the new metadata. Exhausting either GL route must not

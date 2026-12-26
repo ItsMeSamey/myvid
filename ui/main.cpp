@@ -703,6 +703,7 @@ class Video:public QOpenGLWidget{
  void* player; NativeSurface renderer;
  QTimer videoTick,idleReclaim,importRetry; QSocketNotifier* displayEvents=nullptr;
  QElapsedTimer seekFrameDeadline;
+ effect_retry::SeekResume seekEffectResume;
  bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
  bool surfaceExposed=true,demandVisible=false,hiddenReleasePending=false,hiddenStillRetained=false,restoringHidden=false;
  uint64_t lostStillEpoch=0;double lostStillPts=0;
@@ -789,6 +790,7 @@ class Video:public QOpenGLWidget{
   if(demandVisible==visible)return;
   demandVisible=visible;
   if(!visible){
+   seekEffectResume.clear();
    my_video_expect(player,false);pendingSwapEpoch=0;videoTick.stop();importRetry.stop();idleReclaim.stop();
    if(noVideo)idleGate.defer();
    if(displayEvents)displayEvents->setEnabled(false);
@@ -805,6 +807,7 @@ class Video:public QOpenGLWidget{
   // A destroyed GL backing target cannot earn a later composition swap
   // receipt, even if the replacement context presents the same epoch.
   pendingSwapEpoch=0;pendingSwapPts=0;pendingSwapRoute=UploadRoute::Cpu;
+  seekEffectResume.clear();
   videoTick.stop();importRetry.stop();
   lastReportedFbo=0;lastReportedTarget={};lastReportedTargetBits=0;lastReportedTargetSamples=0;lastReportedTargetBytes=0;
   if(!context()||(!renderer.renderer&&!presentation))return;
@@ -881,7 +884,7 @@ public:
   });
   videoTick.setTimerType(Qt::PreciseTimer);
   connect(&videoTick,&QTimer::timeout,this,[this]{
-   if(seekDemand&&seekFrameDeadline.hasExpired(2200)){seekDemand=false;refreshWatchdog();}
+   if(seekDemand&&seekFrameDeadline.hasExpired(2200))endSeekFrame();
    if(nativePending())requestPaint();
   });
  }
@@ -931,8 +934,20 @@ public:
   idleReclaim.start(300);
  }
  void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;refreshWatchdog();if(active&&nativePending())requestPaint();}}
- void startSeekFrame(){renderer.invalidateEmbedded();pendingSwapEpoch=0;seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
- void endSeekFrame(){if(seekDemand){seekDemand=false;refreshWatchdog();}}
+ void startSeekFrame(){seekEffectResume.clear();renderer.invalidateEmbedded();pendingSwapEpoch=0;seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
+ void endSeekFrame(){
+  if(!seekDemand)return;
+  seekDemand=false;refreshWatchdog();
+  // The last decoded frame may already have swapped while seekDemand
+  // suppressed encoded ambience. A paused/static queue has no new frame
+  // notification. Repaint that retained current frame once; requestPaint
+  // coalesces it with any existing display/import update. The native epoch
+  // check is only one atomic read, and only if an actual paint suppressed.
+  if(seekEffectResume.settle([this]{
+   return renderer.ambient&&canDemand()&&!noVideo&&renderer.haveFrame&&!renderer.clearFrame&&
+       renderer.renderer&&my_video_surface_current(renderer.renderer,renderer.info.epoch);
+  }))requestPaint();
+ }
  bool seekingFrame()const{return seekDemand;}
  bool expectsSeekSwap()const{return canDemand()&&renderer.renderer&&presentation;}
  uint64_t presentedEpoch()const{return lastSwapEpoch;}
@@ -941,8 +956,8 @@ public:
  uint64_t staleSeekPaints()const{return rejectedSeekSwaps;}
 
  bool colorAdjustmentsUnavailable()const{return activeAdjustments&&presentationNeutral&&adjustedAttempted&&!adjustedPresentation;}
- void resetAmbient(){renderer.resetEffectAdmission();requestPaint();}
- void clearVideo(){renderer.resetEffectAdmission();pendingSwapEpoch=0;renderer.clearFrame=true;requestPaint();}
+ void resetAmbient(){seekEffectResume.clear();renderer.resetEffectAdmission();requestPaint();}
+ void clearVideo(){seekEffectResume.clear();renderer.resetEffectAdmission();pendingSwapEpoch=0;renderer.clearFrame=true;requestPaint();}
  void setAdjustment(const QByteArray& key,int value){
   const int old=adjustments.value(key);
   if(old==value)return;
@@ -950,7 +965,7 @@ public:
   if(value)adjustments.insert(key,value);else adjustments.remove(key);
   adjustmentsDirty=true;requestPaint();
  }
- void setAmbient(bool on){if(renderer.ambient!=on){if(on)renderer.resetEffectAdmission();else renderer.invalidateEmbedded();renderer.ambient=on;requestPaint();}}
+ void setAmbient(bool on){if(renderer.ambient!=on){seekEffectResume.clear();if(on)renderer.resetEffectAdmission();else renderer.invalidateEmbedded();renderer.ambient=on;requestPaint();}}
  // Isolated self-test only: exercise the very same failure admission path
  // as a real edge bind/draw error without touching a user frame or driver.
  void testFailNextEdge(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;renderer.testFailEdge=true;renderer.invalidateEmbedded();requestPaint();}
@@ -1066,7 +1081,7 @@ public:
    if(renderer.info.epoch==lastSwapEpoch&&renderer.info.pts==lastSwapPts)advanced=false;
   }
   if(nativePending())requestPaint();
-  if(!renderer.haveFrame||!presentation){gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;return;}
+  if(!renderer.haveFrame||!presentation){seekEffectResume.clear();gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    const double ar=frameAspect();
@@ -1083,7 +1098,7 @@ public:
    // RGB threshold, including on an RGBA8 history fallback.
    gl->glDisable(GL_DITHER);
    const int knownEdgeAxis=marginVisible?(fittedH<height()?1:2):0;
-   const bool embeddedCandidate=renderer.ambient&&(knownEdgeAxis!=0||!seekDemand);
+   const bool embeddedCandidate=seekEffectResume.painted(renderer.ambient,seekDemand,knownEdgeAxis);
    if(!embeddedCandidate&&renderer.embedded[0])renderer.clearEmbedded(); // retire before expanding compact budget
    renderer.updateHistory(gl,*presentation,presentationVao,advanced,overlayVisible,embeddedCandidate,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())));
    // Same tiny edge storage for known external margins or conservatively
