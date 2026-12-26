@@ -314,7 +314,7 @@ public:
  int edgeMode=0;QElapsedTimer edgeClock;
  QSize embeddedSize,edgeTarget;QVector4D embeddedRect;
  bool embeddedReady=false,edgePacked=true;
- effect_retry::Gate edgeRetry,compactRetry;
+ effect_retry::EdgeGate edgeRetry;effect_retry::Gate compactRetry;
  bool testFailEdge=false;
  void invalidateEmbedded(){embeddedReady=false;embeddedEpoch=0;embeddedUpload=0;edgeClock.invalidate();}
  void clearEmbedded(){embedded[0].reset();embedded[1].reset();invalidateEmbedded();}
@@ -331,11 +331,12 @@ public:
  }
  bool updateEmbedded(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool enabled,QVector4D rect,int knownAxis,QSize physicalTarget){
   if(!enabled){clearEmbedded();return false;}
-  if(!edgeRetry.admits(uploads))return false;
+  auto& retry=edgeRetry.select(knownAxis);
+  if(!retry.admits(uploads))return false;
   const QSize dims(info.width,info.height);
   if(embeddedEpoch!=info.epoch||embeddedSize!=dims||embeddedRect!=rect||edgeMode!=knownAxis||edgeTarget!=physicalTarget)invalidateEmbedded();
   if(embeddedReady&&embeddedUpload==uploads)return true;
-  auto fail=[&]{clearEmbedded();edgeRetry.fail(uploads);return false;};
+  auto fail=[&]{clearEmbedded();retry.fail(uploads);return false;};
   if(std::exchange(testFailEdge,false))return fail();
   if(!embedded[0]||!embedded[1]){
    if(!prepareEffectAllocation(gl,"edge strip"))return fail();
@@ -375,7 +376,7 @@ public:
   effect.setUniformValue("edgeHistoryFastAlpha",rates.fast);
   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
   if(gl->glGetError()!=GL_NO_ERROR)return fail();
-  edgeRetry.success();embeddedRead=write;embeddedReady=true;embeddedEpoch=info.epoch;embeddedUpload=uploads;embeddedSize=dims;embeddedRect=rect;edgeMode=knownAxis;edgeTarget=physicalTarget;
+  retry.success();embeddedRead=write;embeddedReady=true;embeddedEpoch=info.epoch;embeddedUpload=uploads;embeddedSize=dims;embeddedRect=rect;edgeMode=knownAxis;edgeTarget=physicalTarget;
   return true;
  }
  GLuint embeddedTexture()const{return embeddedReady&&embedded[embeddedRead]?embedded[embeddedRead]->texture():0;}
@@ -563,6 +564,10 @@ public:
    planes[0]=planes[1]=planes[2]=0;haveFrame=false;
   }
   clearSubtitle(gl,true);clearEffects();resetHistory=true;
+  // Actual visibility retirement is a new allocation opportunity. The
+  // next exposure (including a retained paused still) gets one bounded
+  // attempt; no timer, per-paint or resize retry is introduced.
+  edgeRetry.reset();
   return keep;
  }
  void reclaimBlank(QOpenGLExtraFunctions* gl){
@@ -949,8 +954,8 @@ public:
  // as a real edge bind/draw error without touching a user frame or driver.
  void testFailNextEdge(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;renderer.testFailEdge=true;renderer.invalidateEmbedded();requestPaint();}
  bool testEdgeReady()const{return renderer.embeddedReady&&renderer.embeddedEpoch==renderer.info.epoch&&renderer.haveFrame;}
- bool testEdgeExhausted()const{return renderer.edgeRetry.exhausted();}
- unsigned testEdgeFailures()const{return renderer.edgeRetry.failures;}
+ bool testEdgeExhausted()const{return renderer.edgeRetry.current().exhausted();}
+ unsigned testEdgeFailures()const{return renderer.edgeRetry.current().failures;}
  struct TestEdgeProbe {
   bool geometry=false,read=false,glow=false,state=false;
   int width=0,height=0,x=0,y=0,red=-1,green=-1,blue=-1,depth[2]={-1,-1},confidence[2]={-1,-1};

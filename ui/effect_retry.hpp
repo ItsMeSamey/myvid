@@ -19,4 +19,20 @@ struct Gate {
     constexpr void success() { reset(); }
     constexpr bool exhausted() const { return failures >= 2; }
 };
+// The direct external-margin fallback is independent of encoded-bar
+// classification. A source may first present with its previous aspect and
+// only later receive the new metadata. Exhausting either GL route must not
+// permanently suppress the other, but oscillating viewport modes must not
+// earn a fresh retry budget for each change.
+class EdgeGate {
+    Gate modes[2]{};
+    unsigned active = 0;
+public:
+    constexpr Gate& select(int knownAxis) {
+        active = knownAxis != 0;
+        return modes[active];
+    }
+    constexpr const Gate& current() const { return modes[active]; }
+    constexpr void reset() { modes[0].reset(); modes[1].reset(); }
+};
 }
