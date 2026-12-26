@@ -91,7 +91,8 @@ impl Observations {
         if self.stream!=Some(stream)||!at.is_finite(){return None}
         // B-frames are not received in PTS order. Prefer a containing
         // observation, never extrapolate from the newest demux packet.
-        self.points.iter().rev().copied().filter(|p|p.time.start<=at+1e-6&&at<p.time.end)
+        // max_by breaks equal timestamps in favour of the last observation.
+        self.points.iter().copied().filter(|p|p.time.start<=at+1e-6&&at<p.time.end)
             .max_by(|a,b|a.time.start.total_cmp(&b.time.start))
     }
     // An actual packet PTS takes precedence over an estimated index/DTS
@@ -99,7 +100,17 @@ impl Observations {
     // window (there may be other unsampled cache islands: leave unknown).
     pub fn reconcile(&self,stream:usize,windows:&[Bytes],duration:f64,out:&mut Projection){
         if self.stream!=Some(stream){return}
-        for p in &self.points{if !windows.iter().any(|&window|contains(window,p.bytes)){out.subtract(p.time,duration);}}
+        for p in &self.points {
+            if windows.iter().any(|&window|contains(window,p.bytes)){continue}
+            // Duplicate PTS and overlapping durations make a single retained
+            // packet ambiguous. Do not let ensure_current repaint a hole.
+            if let Some((current,true))=out.current {
+                if current.start<p.time.end && p.time.start<current.end {
+                    out.current=None;
+                }
+            }
+            out.subtract(p.time,duration);
+        }
         out.ensure_current(duration);
     }
     pub fn map(&self,stream:usize,windows:&[Bytes],duration:f64,out:&mut Projection){
@@ -194,5 +205,32 @@ mod tests{
         map_index(entries.len(),|i|entries.get(i).copied(),(100,300),0.,3.,&mut out);
         assert_eq!(out.ranges(),&[TimeRange{start:0.,end:1.},TimeRange{start:2.,end:3.}]);
         assert_eq!(Projection::whole(5.).ranges(),&[TimeRange{start:0.,end:5.}]);
+    }
+    #[test]
+    fn retained_current_cannot_restore_missing_packet_time(){
+        for missing_start in [1.,1.5,2.] {
+            for reverse in [false,true] {
+                let mut observations=Observations::default();
+                let mut packets=[(0,1.),(100,missing_start)];
+                if reverse { packets.reverse(); }
+                for (pos,pts) in packets { observations.note(2,pos,100,pts,1.); }
+                let windows=[(0,100)];
+                let probe=observations.probe(2,1.25).unwrap();
+                let mut result=Projection::default();
+                observations.map(2,&windows,3.,&mut result);
+                result.current=Some((probe.time,contains(windows[0],probe.bytes)));
+                observations.reconcile(2,&windows,3.,&mut result);
+                if missing_start==1. {
+                    assert!(result.ranges().is_empty());
+                } else {
+                    assert_eq!(result.ranges(),&[TimeRange{start:1.,end:missing_start}]);
+                }
+                if missing_start==2. {
+                    assert_eq!(result.current,Some((probe.time,true)));
+                } else {
+                    assert!(!matches!(result.current,Some((_,true))));
+                }
+            }
+        }
     }
 }
