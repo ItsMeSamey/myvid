@@ -1636,6 +1636,85 @@ mod tests {
     }
 
     #[test]
+    fn progressive_capped_ranges_resume_contiguous_only() {
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        // Direct primary producer: no second downstream range worker can
+        // rescue it. A complete short 206 is followed immediately by the
+        // next range; a truncated short 206 uses the existing retry budget.
+        for case in 0..6 {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/capped",listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let origin=std::thread::spawn(move||{
+                let (mut initial,request)=reconnect_fixture_request(&listener);
+                assert!(!request.contains("\r\nrange:"));
+                initial.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n012").unwrap();
+                drop(initial);
+                // requested offset, actual range start/end, total, length,
+                // validator, body (one intentional short transport error).
+                let responses:Vec<(u64,u64,u64,u64,u64,&str,&str)>=match case{
+                    0=>vec![(3,3,4,10,2,"fixed","34"),(5,5,7,10,3,"fixed","5"),
+                        (6,6,7,10,2,"fixed","67"),(8,8,9,10,2,"fixed","89")],
+                    1=>vec![(3,4,5,10,2,"fixed","45")],
+                    2=>vec![(3,3,4,11,2,"fixed","34")],
+                    3=>vec![(3,3,4,10,2,"changed","34")],
+                    4=>vec![(3,3,4,10,3,"fixed","345")],
+                    _=>vec![(3,3,10,10,8,"fixed","34567890")],
+                };
+                for (offset,first,last,total,length,tag,body) in responses{
+                    let(mut media,request)=reconnect_fixture_request(&listener);
+                    assert!(request.starts_with("get /capped "));
+                    assert!(request.contains(&format!("\r\nrange: bytes={offset}-\r\n")));
+                    assert!(request.contains("\r\nif-range: \"fixed\"\r\n"));
+                    write!(media,"HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {first}-{last}/{total}\r\nETag: \"{tag}\"\r\nConnection: close\r\n\r\n{body}").unwrap();
+                }
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until{
+                    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected extra GET case={case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let cache=progressive_ram(url).unwrap();
+            {
+                let mut s=cache.endpoint.state.0.lock().unwrap();
+                cache.endpoint.admit(&mut s,true);
+            }
+            origin.join().unwrap();
+            let s=cache.endpoint.state.0.lock().unwrap();
+            let(s,timeout)=cache.endpoint.state.1.wait_timeout_while(s,Duration::from_secs(2),|s|!s.done).unwrap();
+            assert!(!timeout.timed_out()&&s.done&&!s.retrying,"case={case}");
+            let mut bytes=[0;10];
+            if case==0{
+                assert!(!s.failed&&!s.identity_refused);
+                assert_eq!(s.frontier,10);
+                assert_eq!(cache.endpoint.cache.read(0,&mut bytes),10);
+                assert_eq!(&bytes,b"0123456789");
+            }else{
+                assert!(s.failed&&s.identity_refused,"case={case}");
+                assert_eq!(s.frontier,3);
+                assert_eq!(cache.endpoint.cache.read(0,&mut bytes),3);
+                assert_eq!(&bytes[..3],b"012");
+            }
+        }
+    }
+
+    #[test]
+    fn progressive_capped_response_fences_exclusive_body_end() {
+        // Direct production helper: libcurl may itself reject/truncate a
+        // malformed overlong wire body before our callback observes it.
+        let end=progressive_response_end(Some((3,4,10)),Some(2),3,10);
+        assert_eq!(end,Some(5));
+        assert_eq!(progressive_body_end(3,2,end),Some(5));
+        assert_eq!(progressive_body_end(3,3,end),None);
+        assert_eq!(progressive_body_end(5,1,end),None);
+        assert_eq!(progressive_response_end(Some((3,2,10)),Some(0),3,10),None);
+        assert_eq!(progressive_response_end(Some((3,10,10)),Some(8),3,10),None);
+        assert_eq!(progressive_response_end(Some((3,4,10)),None,3,10),None);
+        assert_eq!(progressive_response_end(Some((u64::MAX-1,u64::MAX-1,u64::MAX)),Some(1),u64::MAX-1,u64::MAX),Some(u64::MAX));
+        assert_eq!(progressive_body_end(u64::MAX,1,None),None);
+    }
+
+    #[test]
     fn finite_range_reconnect_keeps_worker_cookie_and_progress_budget(){
         use std::{net::TcpListener,sync::mpsc,time::Duration};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3669,6 +3748,28 @@ fn response_range(s: &str) -> Option<(u64, u64, u64)> {
     Some((number(start)?, number(end)?, number(total)?))
 }
 
+// A CDN may cap an open-ended range to a smaller contiguous response.
+// Only the precise requested start and identified total can extend the
+// primary frontier; the admitted exclusive end also fences body writes.
+fn progressive_response_end(
+    range: Option<(u64, u64, u64)>,
+    length: Option<u64>,
+    start: u64,
+    total: u64,
+) -> Option<u64> {
+    let (first, last, representation_size) = range?;
+    if first != start || representation_size != total || last < first || last >= total {
+        return None;
+    }
+    let end = last.checked_add(1)?;
+    (length == Some(end - first)).then_some(end)
+}
+
+fn progressive_body_end(frontier: u64, len: u64, response_end: Option<u64>) -> Option<u64> {
+    let end = frontier.checked_add(len)?;
+    response_end.is_none_or(|limit| end <= limit).then_some(end)
+}
+
 enum RandomRead {
     Sequential,
     Finished,
@@ -4221,6 +4322,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         bad_headers: bool,
         started: bool,
         resume_from: Option<u64>,
+        response_end: Option<u64>,
         original_validator: Option<RangeValidator>,
         original_url: Option<CString>,
         seek_entity: Arc<std::sync::OnceLock<SeekEntity>>,
@@ -4247,7 +4349,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         let Ok(mut s) = w.state.0.lock() else {
             return 0;
         };
-        let Some(end) = s.frontier.checked_add(len as u64) else {
+        let Some(end) = progressive_body_end(s.frontier, len as u64, w.response_end) else {
             return 0;
         };
         if s.length.is_some_and(|total| end > total) {
@@ -4333,6 +4435,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
             w.encoded = false;
             w.bad_headers = false;
             w.ready = false;
+            w.response_end = None;
             return len;
         }
         if line == "\r\n" {
@@ -4361,16 +4464,17 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 let Some(total) = state.length else {
                     return 0;
                 };
+                let end = progressive_response_end(w.content_range, w.length, start, total);
                 if w.status != 206
                     || state.frontier != start
-                    || w.content_range != Some((start, total - 1, total))
-                    || w.length != Some(total - start)
+                    || end.is_none()
                     || w.validators.strong().as_ref() != w.original_validator.as_ref()
                     || w.original_url.as_deref() != Some(url)
                 {
                     state.identity_refused = true;
                     return 0;
                 }
+                w.response_end = end;
                 if state.admission == Admission::Playback {
                     w.cache.range_recovered();
                 }
@@ -4389,6 +4493,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 }
                 w.started = true;
                 state.length = w.length;
+                w.response_end = w.length;
             }
             w.ready = true;
             w.state.1.notify_all();
@@ -4439,6 +4544,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         bad_headers: false,
         started: false,
         resume_from: None,
+        response_end: None,
         original_validator: None,
         original_url: None,
         seek_entity: Arc::clone(&seek_entity),
@@ -4499,6 +4605,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     }
                 }
                 writer.ready = false;
+                writer.response_end = None;
                 writer.status = 0;
                 writer.handle = h.0 as usize;
                 writer.last_activity = std::time::Instant::now();
@@ -4512,13 +4619,19 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 {
                     return Ok(());
                 }
-                // No blind replay: restarts attach only to the same identified
-                // representation and only after a resumable network failure.
+                // No blind replay: only the same identified representation
+                // may continue, after a complete capped segment or a
+                // resumable network failure at the committed frontier.
                 let Some(total) = state.length else {
                     break;
                 };
                 let offset = state.frontier;
-                if !(matches!(result,6|7|16|18|28|52|55|56|92)||result==42&&writer.stalled||writer.resume_from.is_some()&&(500..600).contains(&writer.status))
+                let completed_segment = result == 0
+                    && writer.ready
+                    && writer.resume_from.is_some()
+                    && writer.response_end == Some(offset)
+                    && offset > attempt_frontier;
+                if !(completed_segment||matches!(result,6|7|16|18|28|52|55|56|92)||result==42&&writer.stalled||writer.resume_from.is_some()&&(500..600).contains(&writer.status))
                     || (!writer.ready&&writer.resume_from.is_none())
                     || state.identity_refused
                     || writer.cache.reclaimed()
@@ -4542,8 +4655,14 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     }
                 }
                 drop(state);
-                writer.state.0.lock().unwrap().retrying=true;
                 writer.resume_from = Some(offset);
+                // A complete, advancing response is not a transport error.
+                // Reuse this handle/session immediately for the next segment
+                // (no backoff or transient retrying indicator).
+                if completed_segment {
+                    continue;
+                }
+                writer.state.0.lock().unwrap().retrying=true;
                 let delay = Duration::from_millis(120u64 << consecutive_no_progress);
                 let guard = writer.state.0.lock().unwrap();
                 drop(writer.state.1.wait_timeout_while(guard, delay, |_| {
