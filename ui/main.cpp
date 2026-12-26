@@ -332,9 +332,9 @@ public:
  bool updateEmbedded(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool enabled,QVector4D rect,int knownAxis,QSize physicalTarget){
   if(!enabled){clearEmbedded();return false;}
   auto& retry=edgeRetry.select(knownAxis);
-  if(!retry.admits(uploads))return false;
   const QSize dims(info.width,info.height);
-  if(embeddedEpoch!=info.epoch||embeddedSize!=dims||embeddedRect!=rect||edgeMode!=knownAxis||edgeTarget!=physicalTarget)invalidateEmbedded();
+  if(embeddedReady&&(embeddedEpoch!=info.epoch||embeddedSize!=dims||embeddedRect!=rect||edgeMode!=knownAxis||edgeTarget!=physicalTarget))invalidateEmbedded();
+  if(!retry.admits(uploads))return false;
   if(embeddedReady&&embeddedUpload==uploads)return true;
   auto fail=[&]{clearEmbedded();retry.fail(uploads);return false;};
   if(std::exchange(testFailEdge,false))return fail();
