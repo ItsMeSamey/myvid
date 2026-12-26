@@ -4389,6 +4389,18 @@ static int artworkStorageSelftest(const QString& runtime){
   if(!art.previewForTest(4,red,collide,&collision).isEmpty()||!collision.inserted||
      bytes(two)!=twoBytes||bytes(three)!=threeBytes||
      !cache.rmdir("4.jpg")||entries(cacheDir)!=QStringList({"2.jpg","3.jpg","fallback.png"}))return 107;
+  // Force old retirement failure after a complete candidate has committed.
+  // Suppress/roll back that candidate, preserve the current bytes and
+  // never unlink a replacement. Restoring the prior owned leaf must let
+  // publication continue normally rather than poison the entire cache.
+  if(!cache.rename("2.jpg","2.saved")||!cache.mkdir("2.jpg"))return 113;
+  if(!art.preview(4,red).isEmpty()||QFileInfo::exists(cache.filePath("4.jpg"))||
+     bytes(three)!=threeBytes||bytes(cache.filePath("2.saved"))!=twoBytes||!QFileInfo(cache.filePath("2.jpg")).isDir()||
+     entries(cacheDir)!=QStringList({"2.jpg","2.saved","3.jpg","fallback.png"}))return 113;
+  if(!cache.rmdir("2.jpg")||!cache.rename("2.saved","2.jpg"))return 114;
+  const auto four=local(art.preview(4,red));
+  if(four.isEmpty()||!QFile::exists(four)||QFile::exists(two)||bytes(three)!=threeBytes||
+     entries(cacheDir)!=QStringList({"3.jpg","4.jpg","fallback.png"}))return 114;
  }
  if(QFileInfo::exists(cacheDir)||entries(root.absolutePath())!=original)return 108;
  // Directory identity fence: never write to, or remove, a replacement of

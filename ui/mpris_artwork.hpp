@@ -149,7 +149,7 @@ class MprisArtwork {
   // The fixture can simulate loss of destination admission here, after
   // real image encoding and before the atomic no-replace rename.
   if(fence)fence(data);
-  if(!namedDirectory()||::syscall(SYS_renameat2,dirFd,temporary.name.constData(),dirFd,name.constData(),RENAME_NOREPLACE)!=0){
+  if(!namedDirectory()||!valid(temporary)||::syscall(SYS_renameat2,dirFd,temporary.name.constData(),dirFd,name.constData(),RENAME_NOREPLACE)!=0){
    discard(std::move(temporary));return {};
   }
   Record candidate{name,temporary.id};
