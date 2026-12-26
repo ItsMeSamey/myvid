@@ -1784,12 +1784,10 @@ mod tests {
 
     #[test]
     fn fast_failed_speculative_refill_does_not_reject_warm_bytes() {
-        use std::{io::Read,net::{TcpListener,TcpStream},time::Duration};
+        use std::{io::Read,net::{TcpListener,TcpStream},time::{Duration,Instant}};
         // Force a cold and two warm consumers to see the completed failure
         // first. The origin rejects the range; it never supplies new bytes.
         for (warm,end) in [(false,1027),(true,1027),(true,1031)] {
-            let (url,origin)=loopback(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            let entity=SeekEntity{url:CString::new(url).unwrap(),validator:RangeValidator::Tag("\"fixed\"".into()),length:4096};
             let cache=ByteCache::new();
             let stop=AtomicBool::new(false);
             let generation=AtomicU64::new(1);
@@ -1800,6 +1798,35 @@ mod tests {
             if warm {assert!(cache.write_sequential(start,b"good",&stop));}
             let missing=cache.contiguous_end(start);
             assert_eq!(missing,if warm{1028}else{1024});
+            let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let entity=SeekEntity{url:CString::new(format!("http://{}/sample",peer.local_addr().unwrap())).unwrap(),validator:RangeValidator::Tag("\"fixed\"".into()),length:4096};
+            let origin=std::thread::spawn(move|| {
+                let deadline=Instant::now()+Duration::from_secs(3);
+                let mut socket=loop {
+                    match peer.accept() {
+                        Ok((socket,_))=>break socket,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<deadline=>
+                            std::thread::sleep(Duration::from_millis(5)),
+                        Err(e)=>panic!("fixture origin accept failed: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+                let deadline=Instant::now()+Duration::from_secs(2);
+                let mut request=Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len()<16384&&Instant::now()<deadline,"fixture origin header deadline");
+                    let mut byte=[0];socket.read_exact(&mut byte).unwrap();request.push(byte[0]);
+                }
+                let request=String::from_utf8(request).unwrap();
+                assert!(request.starts_with("GET /sample "));
+                let request=request.to_ascii_lowercase();
+                assert!(request.contains(&format!("\r\nrange: bytes={missing}-4095\r\n")),"wrong cache frontier");
+                assert!(request.contains("\r\nif-range: \"fixed\"\r\n"),"missing exact validator");
+                socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
             let listener=TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
