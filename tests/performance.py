@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Measure the production Qt/FFmpeg path to EOF in private Wayland and audio sessions."""
+"""Measure the production Qt/FFmpeg path to EOF in private Wayland and audio sessions.
+
+The historical zero_copy_presented key is retired: it counted hardware-source
+draws, not zero-copy or even completed swaps. presented retains its historical
+unique-paint meaning; actual_swaps is the accepted unique Qt swap count. No
+counter here attests to Wayland direct scanout or physical display.
+"""
 import argparse
 import hashlib
 import json
@@ -25,6 +31,38 @@ FORMATS = {
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
 
+def upload_route_issues(metrics, backend, minimum_swaps):
+    """Validate decoder-to-GL route at accepted Qt swaps, not compositor scanout."""
+    graphics = metrics.get("graphics")
+    if not isinstance(graphics, dict):
+        return ["missing graphics route counters"]
+    fields = ("cpu_upload_swaps", "cuda_copy_swaps", "vaapi_dmabuf_swaps")
+    routes = [graphics.get(name) for name in fields]
+    if any(type(n) is not int or n < 0 for n in routes):
+        return ["missing or malformed decoder-to-GL route counts"]
+    cpu, cuda, vaapi = routes
+    swaps = metrics.get("actual_swaps")
+    hardware_paints = metrics.get("hardware_surface_paints")
+    paints = metrics.get("presented")
+    gpu_decoded = metrics.get("gpu_decoded")
+    observed_backend = metrics.get("backend")
+    if (any(type(n) is not int or n < 0 for n in (swaps, hardware_paints, paints, gpu_decoded))
+            or not isinstance(observed_backend, str)
+            or sum(routes) != swaps or swaps > paints or hardware_paints > paints
+            or cuda + vaapi > hardware_paints or cpu > paints - hardware_paints):
+        return ["decoder-to-GL routes do not reconcile with accepted Qt swaps"]
+    issues = []
+    if swaps < minimum_swaps:
+        issues.append(f"accepted Qt swaps {swaps}, below required {minimum_swaps:.2f}")
+    if backend == "cuda" and ("cuda" not in observed_backend.lower()
+                              or gpu_decoded < minimum_swaps
+                              or cuda < minimum_swaps):
+        issues.append("CUDA requested but sufficient GPU decode and device-to-GL copies were not observed")
+    if backend == "software" and (metrics["gpu_decoded"] or hardware_paints or cuda or vaapi):
+        issues.append("software requested but a hardware decoder surface route was observed")
+    return issues
+
+
 def args_for_run():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, default=Path(os.environ.get("MYVID_TEST_BIN", ROOT / "build/myvid")))
@@ -38,7 +76,7 @@ def args_for_run():
     p.add_argument("--expect-sha256", help="Refuse to run a different binary.")
     p.add_argument("--fixtures-from", type=Path, help="Reuse matching synthetic inputs from a prior .tmp benchmark.")
     p.add_argument("--min-presented-ratio", type=float, default=0.95,
-                   help="Fail if fewer than this fraction of input frames paint. Default: 0.95.")
+                   help="Fail if fewer than this fraction of input frames reach a unique accepted Qt swap. Default: 0.95.")
     p.add_argument("--require-vram", action="store_true", help="Require positive per-PID NVIDIA samples on CUDA.")
     p.add_argument("--queue", action="append", type=int, choices=(1, 2),
                    help="Request a private test queue limit; repeat 2 and 1 for paired A/B.")
@@ -229,32 +267,26 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
         raise RuntimeError(f"Production benchmark failed (exit {status}; {len(markers)} metrics records): {out}")
     metrics = json.loads(markers[0])
     required = {"first_paint_ms", "load_to_first_paint_ms", "elapsed_ms", "decoded", "presented",
-                "dropped", "gpu_decoded", "zero_copy_presented", "audio", "backend", "eof", "width", "height"}
+                "dropped", "gpu_decoded", "hardware_surface_paints", "actual_swaps", "graphics", "audio", "backend", "eof", "width", "height"}
     if missing := required - metrics.keys():
         raise RuntimeError(f"Missing production counters {sorted(missing)}: {out}")
-    counts = [metrics[k] for k in ("decoded", "presented", "dropped", "gpu_decoded", "zero_copy_presented", "audio")]
+    counts = [metrics[k] for k in ("decoded", "presented", "dropped", "gpu_decoded", "hardware_surface_paints", "actual_swaps", "audio")]
     expected_frames = args.fps * args.seconds
     issues = []
     if status != 0:
         issues.append(f"production executable failed during or after playback (exit {status})")
     if metrics["decoded"] != expected_frames:
         issues.append(f"reported decoded={metrics['decoded']} != fixture frames={expected_frames}")
-    if metrics["presented"] < expected_frames * args.min_presented_ratio:
-        issues.append(f"presented {metrics['presented']}/{expected_frames}, below {args.min_presented_ratio:.1%} threshold")
     if (any(type(n) is not int or n < 0 for n in counts)
             or not 0 < metrics["presented"] <= metrics["decoded"]
             or metrics["dropped"] > metrics["decoded"] or metrics["gpu_decoded"] > metrics["decoded"]
-            or metrics["zero_copy_presented"] > metrics["presented"] or not metrics["audio"]
+            or metrics["hardware_surface_paints"] > metrics["presented"] or metrics["actual_swaps"] > metrics["presented"] or not metrics["audio"]
             or metrics["eof"] is not True or (metrics["width"], metrics["height"]) != (args.width, args.height)):
         issues.append("incorrect or incomplete playback counters")
     times = [metrics[k] for k in ("load_to_first_paint_ms", "first_paint_ms", "elapsed_ms")]
     if any(type(t) not in (float, int) or not math.isfinite(t) or t <= 0 for t in times) or times != sorted(times):
         issues.append("invalid first-frame timings")
-    if backend == "cuda" and ("cuda" not in metrics["backend"].lower()
-                              or not metrics["gpu_decoded"] or not metrics["zero_copy_presented"]):
-        issues.append("CUDA requested but native GPU decode/zero-copy display was not observed")
-    if backend == "software" and (metrics["gpu_decoded"] or metrics["zero_copy_presented"]):
-        issues.append("software requested but a GPU decode surface was presented")
+    issues.extend(upload_route_issues(metrics, backend, expected_frames * args.min_presented_ratio))
     vram = gpu_samples(gpu, run.pid)
     if args.require_vram and backend == "cuda" and not any(m["peak_fb_mib"] for m in vram.values()):
         issues.append("no positive per-PID NVIDIA framebuffer sample")
@@ -296,7 +328,8 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
         "rss_high_water_kib_sampled": best_hwm if proc_samples else None,
         "swap_peak_kib_sampled": best_swap if proc_samples else None, "proc_samples": proc_samples,
         "hardware_memory": memory,
-        "nvidia_process_fb_mib": vram or None, "unpresented_decoded": metrics["decoded"] - metrics["presented"],
+        "nvidia_process_fb_mib": vram or None, "decoded_without_unique_paint": metrics["decoded"] - metrics["presented"],
+        "decoded_without_accepted_qt_swap": metrics["decoded"] - metrics["actual_swaps"],
         "log": out.name,
     }
 

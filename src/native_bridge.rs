@@ -201,6 +201,7 @@ pub struct PlaybackRenderer {
     context: *mut c_void,
     cpu_upload: Option<cpu_planes::Upload>,
     retry_transfer: bool,
+    gl_retry_used: bool,
     norm16: bool,
     vaapi: Option<vaapi_dma::VaapiDma>,
     vaapi_rejected: Option<(u32, u32, bool)>,
@@ -262,6 +263,7 @@ pub extern "C" fn my_video_renderer_new(
         context: std::ptr::null_mut(),
         cpu_upload: None,
         retry_transfer: false,
+        gl_retry_used: false,
         norm16,
         vaapi: None,
         vaapi_rejected: None,
@@ -327,6 +329,15 @@ pub unsafe extern "C" fn my_video_cpu_rgba_scratch_pitched_bytes(renderer: *cons
 }
 
 impl PlaybackRenderer {
+    // A failed GL allocation/upload has at most one retained frame retry.
+    // The original AVFrame moves, never copies, and only while still current.
+    fn retry_gl_upload(&mut self, frame: crate::playback::PresentedFrame) {
+        if !self.gl_retry_used && frame.epoch == self.present_revision.load(std::sync::atomic::Ordering::Acquire) {
+            self.gl_retry_used = true;
+            self.current = Some(frame);
+            self.retry_transfer = true;
+        }
+    }
     fn clear_transfer(&mut self) {
         unsafe { ffmpeg::ffi::av_frame_unref(self.transferred.as_mut_ptr()) }
     }
@@ -563,6 +574,7 @@ pub unsafe extern "C" fn my_video_next(
         }
     };
     let Some(frame) = frame else { return 0 };
+    if !transfer_retry { renderer.gl_retry_used = false; }
     renderer.cpu_upload = None;
     if frame.epoch
         != renderer
@@ -659,6 +671,7 @@ pub unsafe extern "C" fn my_video_next(
 #[link(name = "GL")]
 extern "C" {
     fn glGetIntegerv(parameter: u32, value: *mut i32);
+    fn glGetError() -> u32;
     fn glBindTexture(target: u32, texture: u32);
     fn glBindBuffer(target: u32, buffer: u32);
     fn glPixelStorei(name: u32, value: i32);
@@ -700,18 +713,25 @@ unsafe fn upload_cpu(upload: cpu_planes::Upload, textures: [u32; 3]) -> Result<(
         SKIP_ROWS,
         SKIP_PIXELS,
     ];
+    // The caller owns the current GL context. Do not silently attribute a
+    // pre-existing error to successful upload, or restore unproven state.
+    if glGetError() != 0 { return Err(-1); }
     let mut old = [0; 6];
     for (&key, value) in keys.iter().zip(&mut old) {
         glGetIntegerv(key, value);
     }
+    if glGetError() != 0 { return Err(-1); }
     glBindBuffer(UNPACK_BUFFER, 0);
     glPixelStorei(ALIGNMENT, 1);
     glPixelStorei(SKIP_ROWS, 0);
     glPixelStorei(SKIP_PIXELS, 0);
+    let mut okay = glGetError() == 0;
     for (plane, texture) in upload.planes.into_iter().zip(textures) {
+        if !okay { break; }
         let Some(plane) = plane else { continue };
         glBindTexture(TEXTURE_2D, texture);
         glPixelStorei(ROW_LENGTH, plane.row_pixels);
+        if glGetError() != 0 { okay = false; break; }
         glTexSubImage2D(
             TEXTURE_2D,
             0,
@@ -723,13 +743,15 @@ unsafe fn upload_cpu(upload: cpu_planes::Upload, textures: [u32; 3]) -> Result<(
             plane.kind,
             plane.data.cast(),
         );
+        okay = glGetError() == 0;
     }
     for (&key, &value) in keys[2..].iter().zip(&old[2..]) {
         glPixelStorei(key, value);
     }
     glBindBuffer(UNPACK_BUFFER, old[1] as u32);
     glBindTexture(TEXTURE_2D, old[0] as u32);
-    Ok(())
+    let restored = glGetError() == 0;
+    if okay && restored { Ok(()) } else { Err(-1) }
 }
 
 #[no_mangle]
@@ -749,12 +771,13 @@ pub unsafe extern "C" fn my_video_upload(
     };
     let cpu = r.cpu_upload.take();
     let epoch = frame.epoch;
-    if y == 0
-        || epoch
-            != r.present_revision
-                .load(std::sync::atomic::Ordering::Acquire)
-    {
+    if epoch != r.present_revision.load(std::sync::atomic::Ordering::Acquire) {
         r.clear_transfer();
+        return -1;
+    }
+    if y == 0 {
+        r.clear_transfer();
+        r.retry_gl_upload(frame);
         return -1;
     }
     if let Some(cpu) = cpu {
@@ -762,15 +785,11 @@ pub unsafe extern "C" fn my_video_upload(
         r.textures = [0; 2];
         let result = upload_cpu(cpu, [y, uv, v]);
         r.clear_transfer();
-        return if result.is_ok()
-            && epoch
-                == r.present_revision
-                    .load(std::sync::atomic::Ordering::Acquire)
-        {
-            0
-        } else {
-            -1
-        };
+        if result.is_err() {
+            r.retry_gl_upload(frame);
+            return -1;
+        }
+        return if epoch == r.present_revision.load(std::sync::atomic::Ordering::Acquire) { 0 } else { -1 };
     }
     let import_kind = std::mem::take(&mut r.importing);
     if import_kind == 1 {
@@ -918,6 +937,7 @@ pub unsafe extern "C" fn my_video_reclaim_idle(renderer: *mut PlaybackRenderer) 
         renderer.cpu_upload.take();
         renderer.current.take();
         renderer.retry_transfer = false;
+        renderer.gl_retry_used = false;
         renderer.import_busy_at = None;
         renderer.bitmap.take();
         renderer.clear_transfer();
@@ -1025,6 +1045,202 @@ mod rgba_retirement_tests {
 #[cfg(test)]
 mod render_queue_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires explicitly granted private surfaceless software EGL sandbox"]
+    fn cpu_second_plane_upload_error_restores_state_and_retries_exact_frame() {
+        use std::{ffi::{CStr,c_char},ptr::null_mut,
+            sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}}};
+        assert_eq!(std::env::var("MYVID_PRIVATE_GL_UPLOAD_TEST").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(),Ok("1"));
+        for path in ["/dev/dri","/dev/nvidia0","/dev/nvidiactl","/dev/nvidia-uvm","/run/user","/home/a"] {
+            assert!(!std::path::Path::new(path).exists(), "unexpected private sandbox path");
+        }
+        type Egl = *mut c_void;
+        #[link(name="EGL")]
+        extern "C" {
+            fn eglGetPlatformDisplay(platform:u32, native:Egl, attrs:*const isize)->Egl;
+            fn eglInitialize(display:Egl,major:*mut i32,minor:*mut i32)->u32;
+            fn eglBindAPI(api:u32)->u32;
+            fn eglChooseConfig(display:Egl,attrs:*const i32,config:*mut Egl,size:i32,count:*mut i32)->u32;
+            fn eglCreateContext(display:Egl,config:Egl,share:Egl,attrs:*const i32)->Egl;
+            fn eglCreatePbufferSurface(display:Egl,config:Egl,attrs:*const i32)->Egl;
+            fn eglMakeCurrent(display:Egl,draw:Egl,read:Egl,context:Egl)->u32;
+            fn eglDestroyContext(display:Egl,context:Egl)->u32;
+            fn eglDestroySurface(display:Egl,surface:Egl)->u32;
+            fn eglTerminate(display:Egl)->u32;
+        }
+        #[link(name="GL")]
+        extern "C" {
+            fn glGetString(name:u32)->*const u8;
+            fn glGenTextures(n:i32,textures:*mut u32);
+            fn glDeleteTextures(n:i32,textures:*const u32);
+            fn glGenBuffers(n:i32,buffers:*mut u32);
+            fn glDeleteBuffers(n:i32,buffers:*const u32);
+            fn glTexImage2D(target:u32,level:i32,internal:i32,width:i32,height:i32,border:i32,format:u32,kind:u32,pixels:*const c_void);
+            fn glGetTexImage(target:u32,level:i32,format:u32,kind:u32,pixels:*mut c_void);
+        }
+        struct Context { d:Egl,c:Egl,s:Egl }
+        impl Drop for Context {
+            fn drop(&mut self) { unsafe {
+                if !self.d.is_null() {
+                    eglMakeCurrent(self.d,null_mut(),null_mut(),null_mut());
+                    if !self.s.is_null() { eglDestroySurface(self.d,self.s); }
+                    if !self.c.is_null() { eglDestroyContext(self.d,self.c); }
+                    eglTerminate(self.d);
+                }
+            }}
+        }
+        unsafe {
+            let d=eglGetPlatformDisplay(0x31dd,null_mut(),std::ptr::null());
+            assert!(!d.is_null());
+            let mut gl=Context{d,c:null_mut(),s:null_mut()};
+            let (mut major,mut minor)=(0,0);
+            assert_ne!(eglInitialize(d,&mut major,&mut minor),0);
+            assert_ne!(eglBindAPI(0x30a2),0); // OpenGL, not implicit GLES
+            let mut cfg=null_mut();let mut count=0;
+            let attrs=[0x3033,1,0x3040,8,0x3038]; // PBUFFER/OPENGL
+            assert_ne!(eglChooseConfig(d,attrs.as_ptr(),&mut cfg,1,&mut count),0);
+            assert_eq!(count,1);
+            gl.c=eglCreateContext(d,cfg,null_mut(),[0x3098,3,0x30fb,3,0x30fd,1,0x3038].as_ptr());
+            assert!(!gl.c.is_null());
+            gl.s=eglCreatePbufferSurface(d,cfg,[0x3057,1,0x3056,1,0x3038].as_ptr());
+            assert!(!gl.s.is_null());
+            assert_ne!(eglMakeCurrent(d,gl.s,gl.s,gl.c),0);
+            let renderer_name=glGetString(0x1f01);
+            assert!(!renderer_name.is_null());
+            assert!(CStr::from_ptr(renderer_name.cast::<c_char>()).to_string_lossy().to_lowercase().contains("llvmpipe"));
+            let (mut gl_major,mut gl_minor)=(0,0);
+            glGetIntegerv(0x821b,&mut gl_major);glGetIntegerv(0x821c,&mut gl_minor);
+            assert!((gl_major,gl_minor)>=(3,3));
+            assert_eq!(glGetError(),0);
+
+            let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
+            let mut renderer=PlaybackRenderer {
+                frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
+                bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+                current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+                scale:None,scale_color:None,registered:None,textures:[0;2],context:null_mut(),
+                cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+                importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+            };
+            let mut frame=ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16);
+            for (plane,code) in [72,130,180].into_iter().enumerate() {
+                frame.data_mut(plane).fill(code);
+            }
+            let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{epoch:9,pts:2.5,frame}),9);
+            assert!(retired.iter().all(Option::is_none));
+            let mut info=PlaybackFrameInfo {
+                width:0,height:0,ten_bit:0,pts:0.0,context:null_mut(),
+                software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
+            };
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!((info.software,info.layout,info.width,info.height),(1,2,16,16));
+            let exact=renderer.current.as_ref().unwrap().frame.as_ptr();
+
+            const TARGET:u32=0x0de1;
+            const PBO:u32=0x88ec;
+            let mut textures=[0u32;4];let mut pbo=0u32;
+            glGenTextures(4,textures.as_mut_ptr());
+            assert!(textures.iter().all(|&v|v!=0));
+            for (i,side) in [16,4,8].into_iter().enumerate() {
+                glBindTexture(TARGET,textures[i]);
+                glTexImage2D(TARGET,0,0x8229,side,side,0,0x1903,0x1401,std::ptr::null());
+            }
+            glBindTexture(TARGET,textures[3]);
+            glGenBuffers(1,&mut pbo);glBindBuffer(PBO,pbo);assert_ne!(pbo,0);
+            let keys=[0x8069,0x88ef,0x0cf2,0x0cf5,0x0cf3,0x0cf4];
+            let expected=[textures[3] as i32,pbo as i32,31,8,2,3];
+            for (&key,&value) in keys[2..].iter().zip(&expected[2..]) { glPixelStorei(key,value); }
+            let check=|| {
+                let mut actual=[0;6];
+                for (&key,value) in keys.iter().zip(&mut actual) { glGetIntegerv(key,value); }
+                assert_eq!(actual,expected);
+                assert_eq!(glGetError(),0);
+            };
+            check();
+            // Luma fits, but the actual second plane is only 4x4. GL rejects
+            // the 8x8 sub-image; no test hook or simulated success/error.
+            assert_eq!(my_video_upload(&mut renderer,textures[0],textures[1],textures[2]),-1);
+            check();
+            assert!(renderer.retry_transfer&&renderer.gl_retry_used&&renderer.cpu_upload.is_none());
+            assert_eq!(renderer.current.as_ref().unwrap().frame.as_ptr(),exact);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!((info.epoch,info.pts),(9,2.5));
+            assert_eq!(renderer.current.as_ref().unwrap().frame.as_ptr(),exact);
+            // Repair the deliberate undersize without changing the frame.
+            glBindBuffer(PBO,0);glBindTexture(TARGET,textures[1]);
+            glTexImage2D(TARGET,0,0x8229,8,8,0,0x1903,0x1401,std::ptr::null());
+            glBindTexture(TARGET,textures[3]);glBindBuffer(PBO,pbo);
+            check();
+            assert_eq!(my_video_upload(&mut renderer,textures[0],textures[1],textures[2]),0);
+            check();
+            assert!(renderer.current.is_none()&&!renderer.retry_transfer&&!my_video_pending(&renderer));
+            glPixelStorei(0x0d05,1); // PACK_ALIGNMENT for exact readback
+            for (index,(side,code)) in [(16,72),(8,130),(8,180)].into_iter().enumerate() {
+                let mut pixels=vec![0u8;side*side];
+                glBindTexture(TARGET,textures[index]);
+                glGetTexImage(TARGET,0,0x1903,0x1401,pixels.as_mut_ptr().cast());
+                assert!(pixels.iter().all(|&v|v==code));
+            }
+            assert_eq!(glGetError(),0);
+            glBindBuffer(PBO,0);glDeleteBuffers(1,&pbo);glDeleteTextures(4,textures.as_ptr());
+            assert_eq!(glGetError(),0);
+            drop(renderer);
+            println!("CPU_UPLOAD_SECOND_PLANE_REAL_GL_ERROR_RECOVERY_PASS");
+        }
+    }
+    #[test]
+    fn failed_gl_allocation_retries_exact_frame_once_and_never_stale_epoch() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64,Ordering}};
+        let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
+        let mut renderer=PlaybackRenderer {
+            frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+            current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let mut info=PlaybackFrameInfo {
+            width:0,height:0,ten_bit:0,pts:0.0,context:std::ptr::null_mut(),
+            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
+        };
+        let enqueue=|epoch,pts| {
+            let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{
+                epoch,pts,frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
+            }),epoch);
+            assert!(retired.iter().all(Option::is_none));
+        };
+        enqueue(9,2.5);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        let exact=unsafe { renderer.current.as_ref().unwrap().frame.as_ptr() };
+        // y=0 is the failed Qt plane-allocation receipt: no GL call.
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        assert!(renderer.gl_retry_used&&renderer.retry_transfer&&renderer.cpu_upload.is_none());
+        assert_eq!(unsafe { renderer.current.as_ref().unwrap().frame.as_ptr() },exact);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert_eq!((info.epoch,info.pts),(9,2.5));
+        assert_eq!(unsafe { renderer.current.as_ref().unwrap().frame.as_ptr() },exact);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        assert!(renderer.current.is_none()&&!renderer.retry_transfer);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
+
+        // A fresh frame gets its own bounded admission; a seek between
+        // prepare and failure may never re-admit the old exact AVFrame.
+        enqueue(9,3.0);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert!(!renderer.gl_retry_used);
+        renderer.present_revision.store(10,Ordering::Release);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        assert!(renderer.current.is_none()&&!renderer.retry_transfer);
+        enqueue(10,4.0);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        renderer.present_revision.store(11,Ordering::Release);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
+        assert!(renderer.current.is_none()&&!renderer.retry_transfer);
+    }
     #[test]
     fn render_busy_queue_preserves_frame_and_retries_without_waiting() {
         use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}};
@@ -1034,7 +1250,7 @@ mod render_queue_tests {
             bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
-            cpu_upload:None,retry_transfer:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
         let mut info=PlaybackFrameInfo {

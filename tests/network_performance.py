@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-from performance import ROOT, SCRATCH, isolated_environment, installed_player_active, terminate
+from performance import ROOT, SCRATCH, isolated_environment, installed_player_active, terminate, upload_route_issues
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -75,7 +75,7 @@ def main():
             result=next(json.loads(line.removeprefix("MYVID_PERF_JSON ")) for line in text.splitlines() if line.startswith("MYVID_PERF_JSON "))
             print(json.dumps({"metrics":result,"requests":requests},indent=2))
             assert process.returncode==0 and result["eof"] and result["backend"]=="cuda",text
-            assert result["gpu_decoded"]>=475 and result["zero_copy_presented"]>=475,result
+            assert not upload_route_issues(result, "cuda", 475),result
             assert result["dropped"]<=5 and result["audio"]>=365000,result
             assert requests[0][:2]==("GET","movie.m3u8") and not any(r[0]=="HEAD" for r in requests),requests
         finally:

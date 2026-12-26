@@ -410,31 +410,55 @@ public:
   shader.setUniformValue("pixelLayout",int(info.layout));
   shader.setUniformValue("sourceTenBit",int(info.ten_bit!=0));
  }
- void preparePlanes(QOpenGLExtraFunctions* gl,const NativeFrameInfo& next){
-  if(planes[0]&&next.width==info.width&&next.height==info.height&&next.ten_bit==info.ten_bit&&next.layout==info.layout&&next.dma_buf==info.dma_buf)return;
+ void discardPlanes(QOpenGLExtraFunctions* gl){
+  // Retire exact native registrations/import pins before deleting GL names.
   my_video_release_textures(renderer);
-  if(planes[0])gl->glDeleteTextures(3,planes);
+  if(planes[0]||planes[1]||planes[2])gl->glDeleteTextures(3,planes);
   planes[0]=planes[1]=planes[2]=0;
-  gl->glGenTextures(next.layout+1,planes);
-  GLint unpackBuffer=0;gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpackBuffer);
+ }
+ bool preparePlanes(QOpenGLExtraFunctions* gl,const NativeFrameInfo& next){
+  if(next.layout>2||!next.width||!next.height)return false;
+  const bool complete=planes[0]&&(!next.layout||planes[1])&&(next.layout<2||planes[2]);
+  if(complete&&next.width==info.width&&next.height==info.height&&next.ten_bit==info.ten_bit&&next.layout==info.layout&&next.dma_buf==info.dma_buf)return true;
+  discardPlanes(gl);
+  // paintGL owns this context. A failed GL operation is not a valid
+  // allocation receipt: never publish a subset of the new texture names.
+  if(gl->glGetError()!=GL_NO_ERROR)return false;
+  GLint maximum=0,unpackBuffer=0,boundTexture=0;
+  gl->glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maximum);
+  gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpackBuffer);
+  gl->glGetIntegerv(GL_TEXTURE_BINDING_2D,&boundTexture);
+  if(gl->glGetError()!=GL_NO_ERROR||maximum<=0||next.width>unsigned(maximum)||next.height>unsigned(maximum))return false;
+  GLuint fresh[3]{};
+  gl->glGenTextures(next.layout+1,fresh);
+  bool okay=gl->glGetError()==GL_NO_ERROR&&fresh[0]&&(!next.layout||fresh[1])&&(next.layout<2||fresh[2]);
   gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+  if(gl->glGetError()!=GL_NO_ERROR)okay=false;
   uint64_t bytes=0;
-  for(unsigned i=0;i<=next.layout;i++){
+  for(unsigned i=0;okay&&i<=next.layout;i++){
    const bool rgb=!next.layout;
    const bool paired=next.layout==1&&i==1;
    const int width=i?(next.width+1)/2:next.width,height=i?(next.height+1)/2:next.height;
-   gl->glBindTexture(GL_TEXTURE_2D,planes[i]);
+   gl->glBindTexture(GL_TEXTURE_2D,fresh[i]);
+   if(gl->glGetError()!=GL_NO_ERROR){okay=false;break;}
    if(!next.dma_buf)gl->glTexImage2D(GL_TEXTURE_2D,0,rgb?GL_RGBA8:paired?(next.ten_bit?GL_RG16:GL_RG8):(next.ten_bit?GL_R16:GL_R8),
        width,height,0,rgb?GL_RGBA:paired?GL_RG:GL_RED,next.ten_bit?GL_UNSIGNED_SHORT:GL_UNSIGNED_BYTE,nullptr);
+   if(gl->glGetError()!=GL_NO_ERROR){okay=false;break;}
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
    gl->glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+   okay=gl->glGetError()==GL_NO_ERROR;
    if(!next.dma_buf)bytes+=uint64_t(width)*height*(rgb?4:paired?2:1)*(next.ten_bit?2:1);
   }
   gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER,GLuint(unpackBuffer));
+  gl->glBindTexture(GL_TEXTURE_2D,GLuint(boundTexture));
+  if(gl->glGetError()!=GL_NO_ERROR)okay=false;
+  if(!okay){gl->glDeleteTextures(3,fresh);return false;}
+  for(unsigned i=0;i<3;i++)planes[i]=fresh[i];
   if(profileMemory)fprintf(stderr,"MYVID_MEMORY video_texture_nominal=%llu width=%u height=%u layout=%u bit_depth=%u cpu_upload=%u\n",
       static_cast<unsigned long long>(bytes),next.width,next.height,next.layout,next.ten_bit?10u:8u,next.software);
+  return true;
  }
  void clearSubtitle(QOpenGLExtraFunctions* gl,bool pressure){
   subtitleId=0;
@@ -497,16 +521,17 @@ public:
    if(newEpoch)resetEffectAdmission();
    // Keep the existing native plane allocation/registration for seeks
    // on the same live decoder. Only the small visual history is reset.
-   preparePlanes(gl,next);info=next;
-   int status=my_video_upload(renderer,planes[0],planes[1],planes[2]);
+   const bool allocated=preparePlanes(gl,next);info=next;
+   int status=allocated?my_video_upload(renderer,planes[0],planes[1],planes[2]):my_video_upload(renderer,0,0,0);
    if(next.dma_buf&&status==1){
     NativeFrameInfo fallback{};
     if(my_video_next(renderer,&fallback)==1&&!fallback.dma_buf&&fallback.epoch==next.epoch){
-     preparePlanes(gl,fallback);info=fallback;
-     status=my_video_upload(renderer,planes[0],planes[1],planes[2]);
+     const bool allocatedFallback=preparePlanes(gl,fallback);info=fallback;
+     status=allocatedFallback?my_video_upload(renderer,planes[0],planes[1],planes[2]):my_video_upload(renderer,0,0,0);
     }
    }
    haveFrame=status==0;
+   if(!haveFrame)discardPlanes(gl);
    if(haveFrame){
     ++uploads;
     // Reduced storage carries native normalized components. Never blend
@@ -678,8 +703,11 @@ class Video:public QOpenGLWidget{
  idle_reclaim::Gate idleGate; unsigned idleReclaims=0;
  double pendingSwapPts=0,lastSwapPts=0;
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
- unsigned pendingSwapDma=0,lastSwapDma=0;
- uint64_t vaapiDmaSwaps=0;
+ // This describes only the successfully uploaded decoder-to-GL route.
+ // A Qt frameSwapped signal is not proof of Wayland direct scanout.
+ enum class UploadRoute { Cpu, CudaCopy, VaapiImport };
+ UploadRoute pendingSwapRoute=UploadRoute::Cpu;
+ uint64_t cpuUploadSwaps=0,cudaCopySwaps=0,vaapiDmaSwaps=0;
  qint64 lastSwapSteadyNs=0;
  GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
  int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;
@@ -688,7 +716,7 @@ class Video:public QOpenGLWidget{
  int activeAdjustments=0;
  QOpenGLVertexArrayObject presentationVao; QHash<QByteArray,int> adjustments;
  QMetaObject::Connection aboutToDestroy;
- uint64_t uniquePaints=0,uniqueSwaps=0,zeroCopyPaints=0,pendingSwapEpoch=0; qint64 firstPaintNs=0,uniqueSwapGapNs=0,lastUniqueSwapNs=0;
+ uint64_t uniquePaints=0,uniqueSwaps=0,hardwareSurfacePaints=0,pendingSwapEpoch=0; qint64 firstPaintNs=0,uniqueSwapGapNs=0,lastUniqueSwapNs=0;
  const bool profile=qEnvironmentVariableIsSet("MYVID_PERF_TEST");
  const bool testBlankStorage=qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1&&qEnvironmentVariableIntValue("MYVID_ISOLATED_TEST")==1;
  quint64 testBlankPaintCount=0;
@@ -767,6 +795,9 @@ class Video:public QOpenGLWidget{
   }
  }
  void releaseGl(){
+  // A destroyed GL backing target cannot earn a later composition swap
+  // receipt, even if the replacement context presents the same epoch.
+  pendingSwapEpoch=0;pendingSwapPts=0;pendingSwapRoute=UploadRoute::Cpu;
   videoTick.stop();importRetry.stop();
   lastReportedFbo=0;lastReportedTarget={};lastReportedTargetBits=0;lastReportedTargetSamples=0;lastReportedTargetBytes=0;
   if(!context()||(!renderer.renderer&&!presentation))return;
@@ -792,8 +823,12 @@ public:
      ++uniqueSwaps;
      const auto stamp=myvidPerfMonotonicNs();
      if(lastSwapEpoch!=epoch)uniqueSwapGapNs=0;else if(lastUniqueSwapNs)uniqueSwapGapNs=qMax(uniqueSwapGapNs,stamp-lastUniqueSwapNs);
-     lastUniqueSwapNs=stamp;lastSwapEpoch=epoch;lastSwapPts=pendingSwapPts;lastSwapDma=pendingSwapDma;
-     if(lastSwapDma==1)++vaapiDmaSwaps;
+     lastUniqueSwapNs=stamp;lastSwapEpoch=epoch;lastSwapPts=pendingSwapPts;
+     switch(pendingSwapRoute){
+      case UploadRoute::Cpu: ++cpuUploadSwaps;break;
+      case UploadRoute::CudaCopy: ++cudaCopySwaps;break;
+      case UploadRoute::VaapiImport: ++vaapiDmaSwaps;break;
+     }
      lastSwapSteadyNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
          std::chrono::steady_clock::now().time_since_epoch()).count();
     }else if(seekDemand){++rejectedSeekSwaps;}
@@ -1088,9 +1123,11 @@ public:
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
    if(advanced){
-    pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;pendingSwapDma=renderer.info.dma_buf;
+    pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;
+    pendingSwapRoute=renderer.info.software?UploadRoute::Cpu:
+        renderer.info.dma_buf?UploadRoute::VaapiImport:UploadRoute::CudaCopy;
     ++uniquePaints;
-    if(!renderer.info.software)++zeroCopyPaints;
+    if(!renderer.info.software)++hardwareSurfacePaints;
     if(!firstPaintNs)firstPaintNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
    }
@@ -1140,6 +1177,7 @@ public:
   return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
       {"stack_builds",0},{"stack_bytes",0},{"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},
       {"phase_grid_builds",0},{"phase_grid_paints",0},{"phase_grid_bytes",0},{"compact_effect_bytes",qint64(renderer.effectBytes())},{"total_effect_bytes",qint64(renderer.totalEffectBytes())},
+      {"cpu_upload_swaps",qint64(cpuUploadSwaps)},{"cuda_copy_swaps",qint64(cudaCopySwaps)},
       {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
       {"prepare",renderer.prepareCost.json()},{"upload",renderer.uploadCost.json()},
       {"paint",paintCost.json()},{"swap_cadence",swapCadence.json()}};
@@ -1178,7 +1216,7 @@ public:
  uint64_t presentedFrames()const{return uniquePaints;}
  uint64_t actualSwaps()const{return uniqueSwaps;}
  double maximumUniqueSwapGapMs()const{return double(uniqueSwapGapNs)/1000000.0;}
- uint64_t zeroCopyPresentedFrames()const{return zeroCopyPaints;}
+ uint64_t hardwareSurfacePaintedFrames()const{return hardwareSurfacePaints;}
  qint64 firstPresentedSteadyNs()const{return firstPaintNs;}
  bool testPresentation(){
   if(!presentation||!renderer.renderer)return false;
@@ -2784,7 +2822,7 @@ public:
     {"dropped",count("dropped-video-frames")},
     {"gpu_decoded",count("gpu-decoded-video-frames")},
     {"presented",qint64(video->presentedFrames())},{"actual_swaps",qint64(video->actualSwaps())},{"max_unique_swap_gap_ms",video->maximumUniqueSwapGapMs()},
-    {"zero_copy_presented",qint64(video->zeroCopyPresentedFrames())},
+    {"hardware_surface_paints",qint64(video->hardwareSurfacePaintedFrames())},
     {"audio",count("played-audio-frames")},
     {"backend",get("hwdec-current")},
     {"width",get("video-params/w").toInt()},
