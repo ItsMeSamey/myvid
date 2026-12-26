@@ -4297,11 +4297,48 @@ public:
   });check->start(100);
  }
 };
+// Launcher-only acceptance: never start the backend, window, DBus or GL.
+static int launcherAssetSelftest(const QString& root){
+ if(!QDir::isAbsolutePath(root)||QGuiApplication::platformName()!="offscreen")return 88;
+ const auto canonical=QDir(root).filePath("hicolor/scalable/apps/myvid.svg");
+ const auto alias=QDir(root).filePath("hicolor/scalable/apps/myvid-player.svg");
+ const QFileInfo aliasInfo(alias),canonicalInfo(canonical);
+ if(!aliasInfo.isSymLink()||!canonicalInfo.isFile()||canonicalInfo.isSymLink()||
+    aliasInfo.canonicalFilePath()!=canonicalInfo.canonicalFilePath())return 89;
+ QFile embedded(":/myvid.svg"),package(canonical),aliasFile(alias);
+ if(!embedded.open(QIODevice::ReadOnly)||!package.open(QIODevice::ReadOnly)||!aliasFile.open(QIODevice::ReadOnly))return 90;
+ const auto bytes=embedded.readAll();
+ if(bytes.isEmpty()||bytes!=package.readAll()||bytes!=aliasFile.readAll())return 91;
+ QIcon::setThemeSearchPaths({root});QIcon::setFallbackSearchPaths({});
+ QIcon::setFallbackThemeName("hicolor");QIcon::setThemeName("hicolor");
+ const QIcon resource(":/myvid.svg"),canonicalIcon(canonical),menu=QIcon::fromTheme("myvid-player");
+ if(menu.isNull()||!QIcon::hasThemeIcon("myvid-player"))return 92;
+ for(int n:{16,32,64}){
+  const QSize size(n,n);
+  auto image=[&](const QIcon& icon){return icon.pixmap(size).toImage().convertToFormat(QImage::Format_ARGB32);};
+  const auto reference=image(resource),named=image(menu),file=image(canonicalIcon);
+  if(reference.size()!=size||named!=reference||file!=reference)return 93;
+  bool glyph=false,tile=false,cutout=false;
+  for(int y=0;y<n;++y)for(int x=0;x<n;++x){
+   const auto px=reference.pixelColor(x,y);
+   glyph|=px.alpha()==255&&px.red()>=230&&px.green()>=230&&px.blue()>=230;
+   tile|=px.alpha()==255&&px.red()==14&&px.green()==14&&px.blue()==14;
+   cutout|=px.alpha()==0;
+  }
+  if(!glyph||!tile||!cutout)return 94;
+ }
+ std::puts("MYVID_LAUNCHER_ASSET_PASS 16 32 64 canonical alias embedded");
+ return 0;
+}
 int main(int argc,char** argv){
  if(argc==2&&std::strcmp(argv[1],"--version")==0){
   std::puts("myvid " MYVID_BUILD_VERSION);return 0;
  }
+ const bool iconTest=argc==3&&QByteArray(argv[1])=="--self-test-icon";
+ if(iconTest&&(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="offscreen"))return 88;
+ const auto iconRoot=iconTest?QString::fromLocal8Bit(argv[2]):QString();
  qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&(qEnvironmentVariable("MYVID_PREFS_TEST")=="write"||qEnvironmentVariable("MYVID_PREFS_TEST")=="read"||qEnvironmentVariable("MYVID_SUBTITLE_OUTLINE_PREFS_TEST")=="1"))qunsetenv("MYVID_TEST_NO_PREFS");else qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
+ if(iconTest)return launcherAssetSelftest(iconRoot);
  const auto arguments=app.arguments().mid(1);
  if(!arguments.isEmpty()&&std::all_of(arguments.begin(),arguments.end(),[](const QString& v){auto scheme=QUrl(v).scheme();return scheme=="http"||scheme=="https";})){
   auto bus=QDBusConnection::sessionBus();
