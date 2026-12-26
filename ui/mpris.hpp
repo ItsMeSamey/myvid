@@ -10,12 +10,13 @@ public:
  std::function<QVariantMap()> diagnostics,memoryDiagnostics;
  QDBusConnection bus=QDBusConnection::sessionBus();
  QString service="org.mpris.MediaPlayer2.myvid.instance"+QString::number(QCoreApplication::applicationPid());
- bool ownsQueue=false;
+ bool ownsQueue=false,ownsMpris=false;
+ bool canPublishArtwork()const{return ownsMpris&&bus.isConnected();}
  std::function<void(const QStringList&)> enqueue;
  QVariantMap previous;
  std::array<QString,9> publishedInputs;bool published=false;
  MediaBus(Read r,Command c,std::function<void()> a,std::function<void()> q,QObject* parent):QDBusVirtualObject(parent),read(r),command(c),raise(a),quit(q){
-  bus.registerVirtualObject("/org/mpris/MediaPlayer2",this);bus.registerService(service);ownsQueue=bus.registerService("org.myvid.Queue");
+  const bool objectRegistered=bus.registerVirtualObject("/org/mpris/MediaPlayer2",this);const bool serviceRegistered=bus.registerService(service);ownsMpris=objectRegistered&&serviceRegistered;ownsQueue=bus.registerService("org.myvid.Queue");
  }
  ~MediaBus(){if(ownsQueue)bus.unregisterService("org.myvid.Queue");bus.unregisterService(service);bus.unregisterObject("/org/mpris/MediaPlayer2");}
  QString introspect(const QString&)const override{return QStringLiteral(R"(

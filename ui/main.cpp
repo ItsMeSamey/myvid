@@ -42,6 +42,7 @@
 #include "scroll_style.hpp"
 #include "subtitle_label.hpp"
 #include "mpris.hpp"
+#include "mpris_artwork.hpp"
 #ifndef MYVID_BUILD_VERSION
 #define MYVID_BUILD_VERSION "dev"
 #endif
@@ -1398,7 +1399,7 @@ class Window:public QMainWindow{
  uint64_t seekNow()const{return uint64_t(myvidPerfMonotonicNs());}
 
  MediaBus* mediaBus=nullptr;
- bool movingTrack=false;uint64_t movingTrackRevision=~uint64_t{}; QString artPath,artSource; quint64 artGeneration=0; QTemporaryDir artworkDir;
+ bool movingTrack=false;uint64_t movingTrackRevision=~uint64_t{}; QString artPath,artSource; quint64 artGeneration=0; MprisArtwork artwork;
  void refreshMedia(){
   auto path=get("path");if(path.isEmpty()||tracksSnapshot.isEmpty())return;
   if(movingTrackRevision!=tracksRevision){movingTrackRevision=tracksRevision;movingTrack=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("type")=="video"&&!o.value("albumart").toBool()&&!o.value("image").toBool()){movingTrack=true;break;}}}
@@ -1408,23 +1409,23 @@ class Window:public QMainWindow{
    if(qAbs(get("volume").toDouble()-backendVolume(prefs.volume))>.01)cmd("set","volume",QString::number(backendVolume(prefs.volume)));
   }
   if(!loadedSerial()||(artSource==path&&artGeneration==loadedSerial()))return;
-  artSource=path;artGeneration=loadedSerial();artPath.clear();artworkDeferred=false;
-  if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||!artworkDir.isValid())return;
-  const auto fallback=artworkDir.filePath("fallback.png");
-  if(!QFile::exists(fallback))QIcon(":/myvid.svg").pixmap(128,128).save(fallback);
-  artPath=QUrl::fromLocalFile(fallback).toString();
-  if(!video||get("vid")=="no")return;
+  // A bus which never registered the MPRIS object has no art reader.
+  // Do not mark this generation until the asynchronous bus setup succeeds.
+  if(qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||!mediaBus||!mediaBus->canPublishArtwork())return;
+  artSource=path;artGeneration=loadedSerial();artworkDeferred=false;
+  artPath=artwork.fallback();
+  if(!artwork.canPreview()||!video||get("vid")=="no")return;
   if(!visualExposed){artworkDeferred=true;return;}
   // Use already-presented pixels, never spawn FFmpeg or reopen a stream.
   QTimer::singleShot(1200,this,[this,path,generation=loadedSerial()]{
-   if(artSource!=path||loadedSerial()!=generation||!video)return;
+   if(artSource!=path||loadedSerial()!=generation||!video||!mediaBus||
+      !mediaBus->canPublishArtwork()||!artwork.canPreview())return;
    if(!visualExposed){artworkDeferred=true;return;}
    if(!video->presentedFrames())return;
    const auto frame=video->artworkImage();
    if(frame.isNull()||loadedSerial()!=generation)return;
-   const auto output=artworkDir.filePath(QString::number(generation)+".jpg");
-   if(frame.save(output))
-    artPath=QUrl::fromLocalFile(output).toString();
+   const auto output=artwork.preview(generation,frame);
+   if(!output.isEmpty())artPath=output;
   });
  }
 
@@ -4330,15 +4331,87 @@ static int launcherAssetSelftest(const QString& root){
  std::puts("MYVID_LAUNCHER_ASSET_PASS 16 32 64 canonical alias embedded");
  return 0;
 }
+// Isolated artwork acceptance; generated colors only, no backend, bus or GL.
+static int artworkStorageSelftest(const QString& runtime){
+ if(QGuiApplication::platformName()!="offscreen"||!MprisArtwork::isVolatileRuntime(runtime))return 95;
+ QTemporaryDir fixture(QDir(runtime).filePath("myvid-art-test-XXXXXX"));
+ if(!fixture.isValid()||!MprisArtwork::isVolatileRuntime(fixture.path()))return 96;
+ QDir root(fixture.path());
+ const auto entries=[&](const QString& path){return QDir(path).entryList(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::Hidden|QDir::System,QDir::Name);};
+ const auto bytes=[](const QString& path){QFile f(path);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray();};
+ const auto local=[](const QString& url){return QUrl(url).toLocalFile();};
+ const auto installed=root.filePath("installed.svg");
+ {QFile f(installed);const auto svg=bytes(":/myvid.svg");if(svg.isEmpty()||!f.open(QIODevice::WriteOnly)||f.write(svg)!=svg.size())return 97;}
+ const auto fallbackUrl=QUrl::fromLocalFile(installed).toString();
+ const auto original=entries(root.absolutePath());
+ QImage red(16,16,QImage::Format_ARGB32),green(16,16,QImage::Format_ARGB32),blue(16,16,QImage::Format_ARGB32);
+ red.fill(Qt::red);green.fill(Qt::green);blue.fill(Qt::blue);
+ {MprisArtwork idle(root.absolutePath(),installed);if(idle.canPreview()||entries(root.absolutePath())!=original)return 98;}
+ if(entries(root.absolutePath())!=original)return 98;
+ for(const auto& missing:{root.filePath("missing"),QString()}){
+  MprisArtwork invalid(missing,installed),noIcon(missing,root.filePath("absent.svg"));
+  if(invalid.fallback()!=fallbackUrl||invalid.canPreview()||!invalid.preview(1,red).isEmpty()||
+     !noIcon.fallback().isEmpty()||entries(root.absolutePath())!=original)return 99;
+ }
+ if(!root.mkdir("insecure")||!QFile::setPermissions(root.filePath("insecure"),QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner|QFileDevice::ReadGroup|QFileDevice::ExeGroup)||
+    !QFile::link(root.absolutePath(),root.filePath("alias")))return 100;
+ for(const auto& invalid:{root.filePath("insecure"),root.filePath("alias")}){
+  const auto before=entries(root.absolutePath());
+  MprisArtwork art(invalid,installed);
+  if(art.fallback()!=fallbackUrl||art.canPreview()||!art.preview(1,red).isEmpty()||entries(root.absolutePath())!=before)return 101;
+ }
+ if(!QFile::remove(root.filePath("alias"))||!root.rmdir("insecure"))return 102;
+ QString cacheDir;
+ {
+  MprisArtwork art(root.absolutePath(),installed);
+  const auto fallback=local(art.fallback());cacheDir=QFileInfo(fallback).absolutePath();
+  const auto fallbackBytes=bytes(fallback);
+  if(fallbackBytes.isEmpty()||QImage(fallback).size()!=QSize(128,128)||!art.canPreview()||
+     !MprisArtwork::isVolatileRuntime(cacheDir)||QFileInfo(cacheDir).absolutePath()!=root.absolutePath()||
+     local(art.fallback())!=fallback||bytes(fallback)!=fallbackBytes)return 103;
+  const auto one=local(art.preview(1,red));const auto oneBytes=bytes(one);
+  if(oneBytes.isEmpty()||QImage(one).size()!=red.size()||
+     local(art.preview(1,blue))!=one||bytes(one)!=oneBytes)return 104;
+  const auto two=local(art.preview(2,green));
+  if(two.isEmpty()||bytes(two).isEmpty()||!QFile::exists(one))return 105;
+  const auto three=local(art.preview(3,blue));
+  if(three.isEmpty()||bytes(three).isEmpty()||QFile::exists(one)||!QFile::exists(two)||
+     entries(cacheDir)!=QStringList({"2.jpg","3.jpg","fallback.png"}))return 106;
+  // A failed/obstructed publication cannot delete the retained latest
+  // image, leave a partial URL, or turn a per-row cache into an unbounded one.
+  QDir cache(cacheDir);
+  if(!cache.mkdir("4.jpg")||!art.preview(4,red).isEmpty()||!QFile::exists(two)||!QFile::exists(three)||
+     !cache.rmdir("4.jpg")||entries(cacheDir)!=QStringList({"2.jpg","3.jpg","fallback.png"}))return 107;
+ }
+ if(QFileInfo::exists(cacheDir)||entries(root.absolutePath())!=original)return 108;
+ // Directory identity fence: never write to, or remove, a replacement of
+ // our own originally-created private name.
+ QString replaced,saved,marker;
+ {
+  MprisArtwork art(root.absolutePath(),installed);
+  replaced=QFileInfo(local(art.fallback())).absolutePath();saved=replaced+".retired";
+  if(replaced.isEmpty()||!art.canPreview()||!QDir().rename(replaced,saved)||!QDir().mkdir(replaced)||
+     !QFile::setPermissions(replaced,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner))return 109;
+  marker=QDir(replaced).filePath("sentinel");
+  {QFile f(marker);if(!f.open(QIODevice::WriteOnly)||f.write("keep")!=4)return 110;}
+  if(art.canPreview()||!art.preview(4,red).isEmpty()||art.fallback()!=fallbackUrl||
+     entries(replaced)!=QStringList({"sentinel"}))return 111;
+ }
+ if(bytes(marker)!="keep"||!QFile::exists(QDir(saved).filePath("fallback.png")))return 112;
+ std::puts("MYVID_ARTWORK_STORAGE_PASS lazy RAM-only fallback atomic bounded previews identity");
+ return 0;
+}
 int main(int argc,char** argv){
  if(argc==2&&std::strcmp(argv[1],"--version")==0){
   std::puts("myvid " MYVID_BUILD_VERSION);return 0;
  }
  const bool iconTest=argc==3&&QByteArray(argv[1])=="--self-test-icon";
- if(iconTest&&(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="offscreen"))return 88;
- const auto iconRoot=iconTest?QString::fromLocal8Bit(argv[2]):QString();
+ const bool artworkTest=argc==3&&QByteArray(argv[1])=="--self-test-artwork";
+ if((iconTest||artworkTest)&&(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="offscreen"))return 88;
+ const auto testRoot=(iconTest||artworkTest)?QString::fromLocal8Bit(argv[2]):QString();
  qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&(qEnvironmentVariable("MYVID_PREFS_TEST")=="write"||qEnvironmentVariable("MYVID_PREFS_TEST")=="read"||qEnvironmentVariable("MYVID_SUBTITLE_OUTLINE_PREFS_TEST")=="1"))qunsetenv("MYVID_TEST_NO_PREFS");else qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
- if(iconTest)return launcherAssetSelftest(iconRoot);
+ if(iconTest)return launcherAssetSelftest(testRoot);
+ if(artworkTest)return artworkStorageSelftest(testRoot);
  const auto arguments=app.arguments().mid(1);
  if(!arguments.isEmpty()&&std::all_of(arguments.begin(),arguments.end(),[](const QString& v){auto scheme=QUrl(v).scheme();return scheme=="http"||scheme=="https";})){
   auto bus=QDBusConnection::sessionBus();
