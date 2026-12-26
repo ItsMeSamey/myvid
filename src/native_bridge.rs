@@ -186,6 +186,18 @@ fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
     Some((kr, kb, sws as i32))
 }
 
+/// Decoder-owned full-range RGB RGBA is already the layout-0 GL input.
+/// Reject ambiguous range/matrix or unsafe storage; leave the old converter
+/// authoritative for every other format and metadata combination.
+fn direct_full_rgba(source: &ffmpeg::frame::Video) -> Option<cpu_planes::Upload> {
+    if source.format() != ffmpeg::format::Pixel::RGBA
+        || source.color_space() != ffmpeg::color::Space::RGB
+        || source.color_range() != ffmpeg::color::Range::JPEG {
+        return None;
+    }
+    cpu_planes::Upload::rgba(source)
+}
+
 pub struct PlaybackRenderer {
     frames: crate::playback::Frames,
     present_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -308,11 +320,25 @@ fn retire_rgba_cache(
 }
 fn settle_native_rgba_cache(
     success: bool,
+    retry_owner: bool,
     rgba: &mut ffmpeg::frame::Video,
     scale: &mut Option<ffmpeg::software::scaling::Context>,
     scale_color: &mut Option<(i32,i32)>,
 ) {
-    if success { retire_rgba_cache(rgba,scale,scale_color); }
+    // Native success doesn't need the CPU conversion; a failed native
+    // operation may keep it only for an exact current same-frame retry.
+    if success || !retry_owner { retire_rgba_cache(rgba,scale,scale_color); }
+}
+fn settle_discarded_cpu_rgba(
+    published: bool,
+    conversion_or_retry: bool,
+    rgba: &mut ffmpeg::frame::Video,
+    scale: &mut Option<ffmpeg::software::scaling::Context>,
+    scale_color: &mut Option<(i32,i32)>,
+) {
+    // A successfully published CPU conversion is reusable. A discarded
+    // RGB upload/retry has no owner even if no later frame arrives.
+    if !published && conversion_or_retry { retire_rgba_cache(rgba,scale,scale_color); }
 }
 fn rgba_scratch_pitched_bytes(rgba: &ffmpeg::frame::Video) -> u64 {
     // Actual positive row magnitude × visible rows, not allocator/driver
@@ -376,8 +402,13 @@ impl PlaybackRenderer {
         } else {
             current
         };
-        let yuv = frame_matrix(source).zip(cpu_planes::Upload::yuv(source, self.norm16));
-        let (upload, kr, kb) = if let Some(((kr, kb, _), upload)) = yuv {
+        let (upload, kr, kb) = if let Some(upload) = direct_full_rgba(source) {
+            // The current/native transfer owner pins these exact bytes
+            // through synchronous GL upload. No converter or second frame.
+            retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
+            (upload, 0.0, 0.0)
+        } else if let Some(((kr, kb, _), upload)) =
+            frame_matrix(source).zip(cpu_planes::Upload::yuv(source, self.norm16)) {
             // Common software/transfer formats never own a second CPU frame.
             // Release cached RGB fallback backing when switching away from it.
             retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
@@ -783,14 +814,12 @@ pub unsafe extern "C" fn my_video_upload(
         return -1;
     };
     let cpu = r.cpu_upload.take();
+    let conversion_or_retry = cpu.as_ref().is_some_and(|upload|upload.layout==0) || r.gl_retry_used;
     let epoch = frame.epoch;
     if epoch != r.present_revision.load(std::sync::atomic::Ordering::Acquire) {
         r.clear_transfer();
-        // A superseded bounded GL retry has no subsequent owner. Ordinary
-        // successful software conversion reuse remains unchanged.
-        if r.gl_retry_used {
-            retire_rgba_cache(&mut r.rgba,&mut r.scale,&mut r.scale_color);
-        }
+        // Includes the first prepared RGB conversion, not only its retry.
+        settle_discarded_cpu_rgba(false,conversion_or_retry,&mut r.rgba,&mut r.scale,&mut r.scale_color);
         return -1;
     }
     if y == 0 {
@@ -807,7 +836,9 @@ pub unsafe extern "C" fn my_video_upload(
             r.retry_gl_upload(frame);
             return -1;
         }
-        return if epoch == r.present_revision.load(std::sync::atomic::Ordering::Acquire) { 0 } else { -1 };
+        let current=epoch == r.present_revision.load(std::sync::atomic::Ordering::Acquire);
+        settle_discarded_cpu_rgba(current,conversion_or_retry,&mut r.rgba,&mut r.scale,&mut r.scale_color);
+        return if current { 0 } else { -1 };
     }
     let import_kind = std::mem::take(&mut r.importing);
     if import_kind == 1 {
@@ -831,7 +862,7 @@ pub unsafe extern "C" fn my_video_upload(
         let current = epoch
             == r.present_revision
                 .load(std::sync::atomic::Ordering::Acquire);
-        settle_native_rgba_cache(okay,&mut r.rgba,&mut r.scale,&mut r.scale_color);
+        settle_native_rgba_cache(okay,current,&mut r.rgba,&mut r.scale,&mut r.scale_color);
         if !okay {
             eprintln!("MYVID_DMABUF rejected=vaapi_import; software copy fallback");
             r.vaapi_rejected = Some((frame.frame.width(), frame.frame.height(), ten));
@@ -845,6 +876,8 @@ pub unsafe extern "C" fn my_video_upload(
         return if current { 0 } else { -1 };
     }
     let Some(planes) = CudaPlanes::from_frame(&frame.frame) else {
+        // Terminal native preparation failure: no exact retry is retained.
+        retire_rgba_cache(&mut r.rgba,&mut r.scale,&mut r.scale_color);
         return -1;
     };
     let result = (|| -> Result<(), i32> {
@@ -860,7 +893,7 @@ pub unsafe extern "C" fn my_video_upload(
     let current = epoch
         == r.present_revision
             .load(std::sync::atomic::Ordering::Acquire);
-    settle_native_rgba_cache(result.is_ok(),&mut r.rgba,&mut r.scale,&mut r.scale_color);
+    settle_native_rgba_cache(result.is_ok(),current,&mut r.rgba,&mut r.scale,&mut r.scale_color);
     if let Err(error) = result {
         r.registered = None;
         r.rgba_fallback
@@ -1028,6 +1061,99 @@ mod rgba_retirement_tests {
     use ffmpeg::{format::Pixel, software::scaling::{Context,Flags}};
 
     #[test]
+    fn explicit_full_rgb_rgba_upload_retains_exact_decoder_bytes_without_conversion() {
+        use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64}};
+        let (w,h)=(17u32,9u32);
+        let mut frame=ffmpeg::frame::Video::new(Pixel::RGBA,w,h);
+        frame.set_color_space(ffmpeg::color::Space::RGB);
+        frame.set_color_range(ffmpeg::color::Range::JPEG);
+        let stride=frame.stride(0);
+        assert!(stride>=w as usize*4);
+        frame.data_mut(0).fill(0xa5);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let offset=y*stride+x*4;
+                frame.data_mut(0)[offset..offset+4].copy_from_slice(
+                    &[(x*13+y) as u8,(y*23+x) as u8,(x*7+y*9) as u8,((x+y*3)*5) as u8]);
+            }
+        }
+        let data=frame.data(0).as_ptr();
+        let upload=direct_full_rgba(&frame).unwrap();
+        let plane=upload.planes[0].unwrap();
+        assert_eq!((upload.layout,upload.ten_bit,upload.shift,upload.jpeg_range),(0,false,0,true));
+        assert_eq!((plane.data,plane.width,plane.height,plane.row_pixels),(data,w as i32,h as i32,(stride/4) as i32));
+        // The old same-format converter is the byte/alpha reference.
+        let mut rgba=ffmpeg::frame::Video::empty();
+        let mut scale=None;let mut color=None;
+        PlaybackRenderer::prepare_rgba(&frame,&mut rgba,&mut scale,&mut color).unwrap();
+        assert!(rgba_scratch_pitched_bytes(&rgba)>=u64::from(w*h*4)&&scale.is_some());
+        assert_ne!(rgba.data(0).as_ptr(),data);
+        let reference_stride=rgba.stride(0);
+        for y in 0..h as usize {
+            let row=w as usize*4;
+            assert_eq!(&frame.data(0)[y*stride..y*stride+row],
+                       &rgba.data(0)[y*reference_stride..y*reference_stride+row]);
+        }
+        // Ambiguous or non-identity metadata and unsafe pitch still go
+        // through the original path, never through a direct upload.
+        for range in [ffmpeg::color::Range::MPEG,ffmpeg::color::Range::Unspecified] {
+            frame.set_color_range(range);assert!(direct_full_rgba(&frame).is_none());
+        }
+        frame.set_color_range(ffmpeg::color::Range::JPEG);
+        frame.set_color_space(ffmpeg::color::Space::Unspecified);assert!(direct_full_rgba(&frame).is_none());
+        frame.set_color_space(ffmpeg::color::Space::RGB);
+        unsafe{(*frame.as_mut_ptr()).linesize[0]=-(stride as i32);}
+        assert!(direct_full_rgba(&frame).is_none());
+        unsafe{(*frame.as_mut_ptr()).linesize[0]=stride as i32;}
+        let frame_ptr=unsafe{frame.as_ptr()};
+        let mut renderer=PlaybackRenderer {
+            frames:Arc::new(Mutex::new(Default::default())),present_revision:Arc::new(AtomicU64::new(7)),
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+            current:Some(crate::playback::PresentedFrame{epoch:7,pts:3.25,sample_aspect:1.5,frame}),
+            transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,
+            registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let info=renderer.prepare_cpu().unwrap();
+        assert_eq!((info.epoch,info.width,info.height,info.layout,info.software,info.full_range),(7,w,h,0,1,1));
+        assert_eq!((info.pts,info.sample_aspect),(3.25,1.5));
+        assert_eq!(unsafe{renderer.current.as_ref().unwrap().frame.as_ptr()},frame_ptr);
+        assert_eq!(renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap().data,data);
+        assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+        assert!(renderer.scale.is_none()&&renderer.scale_color.is_none());
+        renderer.cpu_upload.take();
+    }
+
+    #[test]
+    fn discarded_cpu_and_native_outcomes_retire_only_unowned_rgba_scratch() {
+        let allocate=||(
+            ffmpeg::frame::Video::new(Pixel::RGBA,65,33),
+            Some(Context::get(Pixel::RGB24,65,33,Pixel::RGBA,65,33,Flags::BILINEAR).unwrap()),
+            Some((ffmpeg::ffi::SWS_CS_ITU709 as i32,0))
+        );
+        let (mut rgba,mut scale,mut color)=allocate();
+        let bytes=rgba_scratch_pitched_bytes(&rgba);let ptr=unsafe{(*rgba.as_ptr()).data[0]};
+        assert!(bytes>=65*33*4&&scale.is_some()&&color.is_some());
+        // Current successful CPU upload preserves its reusable allocation.
+        settle_discarded_cpu_rgba(true,true,&mut rgba,&mut scale,&mut color);
+        assert_eq!(unsafe{(*rgba.as_ptr()).data[0]},ptr);
+        // A terminal stale native request which never owned this scratch
+        // must not evict a previously successful CPU cache at early admission.
+        settle_discarded_cpu_rgba(false,false,&mut rgba,&mut scale,&mut color);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),bytes);
+        // A completed but superseded CPU conversion cannot publish.
+        settle_discarded_cpu_rgba(false,true,&mut rgba,&mut scale,&mut color);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);assert!(scale.is_none()&&color.is_none());
+        (rgba,scale,color)=allocate();
+        settle_native_rgba_cache(false,true,&mut rgba,&mut scale,&mut color);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),bytes);assert!(scale.is_some()&&color.is_some());
+        // A native interop failure after epoch supersession has no retry.
+        settle_native_rgba_cache(false,false,&mut rgba,&mut scale,&mut color);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);assert!(scale.is_none()&&color.is_none());
+    }
+
+    #[test]
     fn successful_native_upload_retires_cpu_conversion_without_preempting_retry() {
         fn allocated(w:u32,h:u32) -> (ffmpeg::frame::Video, Option<Context>, Option<(i32,i32)>) {
             (ffmpeg::frame::Video::new(Pixel::RGBA,w,h),
@@ -1040,15 +1166,15 @@ mod rgba_retirement_tests {
         assert!(before>=65*33*4);
         let ptr=unsafe{(*rgba.as_ptr()).data[0]};
         // Unsuccessful native interop retains reusable same-frame fallback.
-        settle_native_rgba_cache(false,&mut rgba,&mut scale,&mut color);
+        settle_native_rgba_cache(false,true,&mut rgba,&mut scale,&mut color);
         assert_eq!(unsafe{(*rgba.as_ptr()).data[0]},ptr);
         assert_eq!(rgba_scratch_pitched_bytes(&rgba),before);
         assert!(scale.is_some()&&color.is_some());
-        settle_native_rgba_cache(true,&mut rgba,&mut scale,&mut color);
+        settle_native_rgba_cache(true,false,&mut rgba,&mut scale,&mut color);
         assert!(unsafe{rgba.is_empty()} && scale.is_none() && color.is_none());
         assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);
         // Further native frames do no allocation or frame unref.
-        settle_native_rgba_cache(true,&mut rgba,&mut scale,&mut color);
+        settle_native_rgba_cache(true,false,&mut rgba,&mut scale,&mut color);
         assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);
         // A later software source may allocate fresh, differently sized
         // backing. The common CPU-YUV/hide/idle retirement is identical.
@@ -1263,6 +1389,41 @@ mod render_queue_tests {
         renderer.present_revision.store(11,Ordering::Release);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
         assert!(renderer.current.is_none()&&!renderer.retry_transfer);
+    }
+    #[test]
+    fn superseded_first_rgba_prepare_retires_scratch_before_any_gl_upload() {
+        use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
+        let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
+        let mut renderer=PlaybackRenderer {
+            frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+            current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let mut info=PlaybackFrameInfo {
+            width:0,height:0,ten_bit:0,pts:0.0,context:std::ptr::null_mut(),
+            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,sample_aspect:0.0,
+        };
+        let mut frame=ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB24,32,16);
+        frame.data_mut(0).fill(0x52);
+        let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{
+            epoch:9,pts:2.5,sample_aspect:1.0,frame
+        }),9);
+        assert!(retired.iter().all(Option::is_none));
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        assert_eq!((info.layout,info.software,info.epoch),(0,1,9));
+        assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>=32*16*4&&renderer.scale.is_some());
+        assert!(!renderer.gl_retry_used&&!renderer.retry_transfer);
+        // No valid GL texture or GL context is needed: the epoch fence
+        // rejects before allocation/upload on the very first prepared frame.
+        renderer.present_revision.store(10,Ordering::Release);
+        assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
+        assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+        assert!(renderer.scale.is_none()&&renderer.scale_color.is_none()&&renderer.current.is_none()
+            &&renderer.cpu_upload.is_none()&&!renderer.retry_transfer);
+        assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
     }
     #[test]
     fn exhausted_or_superseded_rgba_retry_retires_conversion_scratch() {
