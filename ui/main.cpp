@@ -1013,7 +1013,20 @@ public:
  uint64_t staleSeekPaints()const{return rejectedSeekSwaps;}
 
  bool colorAdjustmentsUnavailable()const{return activeAdjustments&&presentationNeutral&&adjustedAttempted&&!adjustedPresentation;}
- void resetAmbient(){seekEffectResume.clear();renderer.resetEffectAdmission();requestPaint();}
+ void resetAmbient(){
+  // The queue serial can arrive after the first paints of the new epoch.
+  // updateTextures already reset admission on that transition. Preserve
+  // the new detector history even when no more paused frames will arrive.
+  if(!renderer.haveFrame||renderer.clearFrame||!renderer.renderer||
+     !my_video_surface_current(renderer.renderer,renderer.info.epoch)){
+   seekEffectResume.clear();
+   renderer.resetEffectAdmission();
+  }
+  requestPaint();
+ }
+ bool hasCurrentSwap()const{
+  return lastSwapEpoch&&renderer.renderer&&my_video_surface_current(renderer.renderer,lastSwapEpoch);
+ }
  void clearVideo(){seekEffectResume.clear();renderer.resetEffectAdmission();pendingSwapEpoch=0;renderer.clearFrame=true;requestPaint();}
  void setAdjustment(const QByteArray& key,int value){
   const int old=adjustments.value(key);
@@ -2609,7 +2622,7 @@ public:
   seek->installEventFilter(this);
   connect(seek,&QSlider::sliderPressed,this,[this]{
    if(!loadedSerial()||get("duration").toDouble()<=0)return;
-   my_ui_seek_begin(seekModel,loadedSerial(),video&&video->presentedEpoch()?video->presentedPts():get("time-pos").toDouble());
+   my_ui_seek_begin(seekModel,loadedSerial(),video&&video->hasCurrentSwap()?video->presentedPts():get("time-pos").toDouble());
   });
   connect(seek,&QSlider::sliderMoved,this,[this](int position){moveScrub(position);});
   connect(seek,&QSlider::sliderReleased,this,[this]{
