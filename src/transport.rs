@@ -1783,6 +1783,47 @@ mod tests {
     }
 
     #[test]
+    fn fast_failed_speculative_refill_does_not_reject_warm_bytes() {
+        use std::{io::Read,net::{TcpListener,TcpStream},time::Duration};
+        // Force a cold and two warm consumers to see the completed failure
+        // first. The origin rejects the range; it never supplies new bytes.
+        for (warm,end) in [(false,1027),(true,1027),(true,1031)] {
+            let (url,origin)=loopback(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let entity=SeekEntity{url:CString::new(url).unwrap(),validator:RangeValidator::Tag("\"fixed\"".into()),length:4096};
+            let cache=ByteCache::new();
+            let stop=AtomicBool::new(false);
+            let generation=AtomicU64::new(1);
+            let unsupported=AtomicBool::new(false);
+            let transfer=(Mutex::new(Transfer::default()),std::sync::Condvar::new());
+            let start=1024;
+            cache.begin_read(1,start);
+            if warm {assert!(cache.write_sequential(start,b"good",&stop));}
+            let missing=cache.contiguous_end(start);
+            assert_eq!(missing,if warm{1028}else{1024});
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut stream,_)=listener.accept().unwrap();
+            RANGE_TEST_CONSUMER_AFTER_ORIGIN.store(cache.id(),Ordering::Release);
+            let header=format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",end-start+1);
+            assert!(matches!(relay_random_range(&entity,start,missing,end,&mut stream,&header,&stop,&generation,1,&unsupported,&cache,&transfer),RandomRead::Finished));
+            drop(stream);origin.join().unwrap();
+            assert_eq!(RANGE_TEST_CONSUMER_AFTER_ORIGIN.load(Ordering::Acquire),0);
+            let mut output=String::new();client.read_to_string(&mut output).unwrap();
+            if warm {
+                assert_eq!(output,format!("{header}good"),"retain exact prefix even when the requested suffix is unavailable");
+                assert_eq!(cache.contiguous_end(start),1028);
+            } else {
+                assert!(output.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+                assert!(output.ends_with("\r\n\r\n"));
+                assert_eq!(cache.contiguous_end(start),start);
+            }
+            assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Failed));
+            assert!(!unsupported.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
     #[ignore="run with MYVID_COMPRESSED_CACHE_MIB=16 and one test thread"]
     fn warm_sparse_reader_replenishes_ahead_before_miss(){
         use std::{io::Read,net::TcpListener,time::{Duration,Instant}};
@@ -3606,6 +3647,11 @@ enum RandomRead {
     Finished,
 }
 
+// Focused regression fence: observe the final origin failure before the
+// warm/cold consumer first inspects admission. Never compiled into release.
+#[cfg(test)]
+static RANGE_TEST_CONSUMER_AFTER_ORIGIN: AtomicU64 = AtomicU64::new(0);
+
 /// Relay a far seek directly from the byte-addressable origin. It never
 /// modifies the disk spool or its contiguous position. Before committing
 /// HTTP headers downstream, establish that this exact original resource
@@ -3952,6 +3998,18 @@ fn relay_random_range(
         let mut consumer_complete=false;
         let mut consume = || {
             let mut p = pipe.0.lock().unwrap();
+            #[cfg(test)]
+            if RANGE_TEST_CONSUMER_AFTER_ORIGIN
+                .compare_exchange(cache.id(),0,Ordering::AcqRel,Ordering::Acquire).is_ok()
+            {
+                p=pipe.1.wait_timeout_while(p,Duration::from_secs(5),|p|!p.done).unwrap().0;
+                if !p.done {
+                    cancelled.store(true,Ordering::Release);
+                    drop(p);
+                    pipe.1.notify_all();cache.wake_waiters();
+                    panic!("fixture origin did not finish before admission");
+                }
+            }
             while current() && p.admission == Admission::Pending && origin_start==start {
                 p = pipe
                     .1
@@ -3967,9 +4025,12 @@ fn relay_random_range(
                     known_unsupported.store(true, Ordering::Release);
                     return RandomRead::Sequential;
                 }
-                Admission::Pending if origin_start>start => {
-                    // Bytes already in the validated cache are immediately
-                    // readable while the next origin range is being admitted.
+                Admission::Pending | Admission::Failed if origin_start>start => {
+                    // A speculative refill is not admission of the cached
+                    // prefix. A fast origin failure must not turn an otherwise
+                    // warm read into 502 (or lose already retained bytes).
+                    // The frontier is the first missing byte; a failed refill
+                    // can never extend it or fabricate a complete response.
                 }
                 Admission::Failed | Admission::Pending => {
                     drop(p);
