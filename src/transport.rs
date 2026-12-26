@@ -2393,6 +2393,11 @@ mod tests {
 #[link(name = "curl")]
 extern "C" {
     fn curl_global_init(flags: std::ffi::c_long) -> i32;
+    fn curl_url() -> *mut c_void;
+    fn curl_url_set(handle: *mut c_void, part: i32, value: *const c_char, flags: u32) -> i32;
+    fn curl_url_get(handle: *mut c_void, part: i32, value: *mut *mut c_char, flags: u32) -> i32;
+    fn curl_url_cleanup(handle: *mut c_void);
+    fn curl_free(value: *mut c_void);
     fn curl_easy_init() -> *mut c_void;
     fn curl_easy_setopt(h: *mut c_void, option: i32, ...) -> i32;
     fn curl_easy_perform(h: *mut c_void) -> i32;
@@ -2413,6 +2418,29 @@ extern "C" {
     fn curl_slist_append(list: *mut c_void, value: *const c_char) -> *mut c_void;
     fn curl_slist_free_all(list: *mut c_void);
 }
+fn curl_ready() -> bool {
+    static INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *INIT.get_or_init(|| unsafe { curl_global_init(3) }) == 0
+}
+/// Structural validation through the very same linked HTTP transport's URL
+/// parser. No transfer, lookup or normalized URL is returned to the caller.
+pub(crate) fn valid_http_source(url: &std::ffi::CStr) -> bool {
+    if !curl_ready() { return false; }
+    // CURLUPART_URL=0, CURLUPART_HOST=5 (curl/urlapi.h).
+    const URL: i32 = 0;
+    const HOST: i32 = 5;
+    unsafe {
+        let parser = curl_url();
+        if parser.is_null() { return false; }
+        let mut host = std::ptr::null_mut();
+        let valid = curl_url_set(parser, URL, url.as_ptr(), 0) == 0
+            && curl_url_get(parser, HOST, &mut host, 0) == 0
+            && !host.is_null() && *host != 0;
+        if !host.is_null() { curl_free(host.cast()); }
+        curl_url_cleanup(parser);
+        valid
+    }
+}
 struct CurlHeaders(*mut c_void);
 impl Drop for CurlHeaders {
     fn drop(&mut self) {
@@ -2430,8 +2458,7 @@ impl Drop for Curl {
 }
 impl Curl {
     fn new(url: &str) -> Result<Self, String> {
-        static INIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-        if *INIT.get_or_init(|| unsafe { curl_global_init(3) }) != 0 {
+        if !curl_ready() {
             return Err("curl initialization failed".into());
         }
         let h = Self(unsafe { curl_easy_init() });

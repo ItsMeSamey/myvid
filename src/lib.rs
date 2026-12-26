@@ -99,8 +99,8 @@ struct Player {
     cache_view: cache_view::CacheView,
 }
 enum Work {
-    Open(String, bool, u64),
-    Enqueue(String, bool, u64),
+    Open(Vec<String>, bool, u64),
+    Enqueue(Vec<String>, bool, u64),
     Restart{epoch:u64,serial:u64,target:f64},
     Command(String, String, String, Option<u64>),
     Loaded(u64),
@@ -241,12 +241,12 @@ pub extern "C" fn my_new() -> *mut c_void {
             let changed = match work {
                 Ok(Work::Open(raw, forward, epoch)) => {
                     p.engine.set_epoch(epoch);
-                    open_player(&mut p, &raw, forward);
+                    open_player(&mut p, raw, forward);
                     true
                 }
                 Ok(Work::Enqueue(raw, forward, epoch)) => {
                     if p.engine.source_epoch() == epoch && p.engine.source_current() {
-                        enqueue_player(&mut p, &raw, forward);
+                        enqueue_player(&mut p, raw, forward);
                     }
                     true
                 }
@@ -678,28 +678,83 @@ fn normalize(s: &str) -> String {
         s.to_owned()
     }
 }
-#[no_mangle]
-pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
-    if let Some(p) = frontend(p) {
-        p.present_revision.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut bitmap) = p.bitmaps.lock() {
-            bitmap.take();
-        }
-        let epoch = p.revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let _ = p.tx.send(Work::Open(input(raw), forward, epoch));
-    }
+fn legacy_sources(raw: *const c_char) -> Vec<String> {
+    input(raw).lines().map(normalize).filter(|s| !s.is_empty()).collect()
 }
-#[no_mangle]
-pub extern "C" fn my_enqueue(p: *mut c_void, raw: *const c_char, forward: bool) -> c_int {
+/// Exact in-process UI list. Convert the complete pointer array before the
+/// source revision or any player state changes. Local paths are absolute
+/// and can contain newlines, quotes, spaces and other legal Linux names.
+/// # Safety
+/// The caller must keep a readable array of count pointers and every
+/// non-null, NUL-terminated string alive through this synchronous call.
+unsafe fn source_list(items: *const *const c_char, count: usize) -> Option<Vec<String>> {
+    if items.is_null() || !items.is_aligned() || count == 0
+        || count > isize::MAX as usize / std::mem::size_of::<*const c_char>() {
+        return None;
+    }
+    let mut sources = Vec::new();
+    sources.try_reserve_exact(count).ok()?;
+    for &item in std::slice::from_raw_parts(items, count) {
+        if item.is_null() { return None; }
+        let wire=CStr::from_ptr(item);
+        let value = wire.to_str().ok()?;
+        if !value.starts_with('/') {
+            let authority = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://"))?
+                .split(['/', '?', '#']).next()?;
+            if authority.is_empty() || value.bytes().any(|b| b.is_ascii_control() || b == b' ')
+                || !transport::valid_http_source(wire) {
+                return None;
+            }
+        }
+        sources.push(value.to_owned());
+    }
+    Some(sources)
+}
+fn dispatch_open(p: *mut c_void, sources: Vec<String>, forward: bool) -> c_int {
     let Some(p) = frontend(p) else { return -1; };
+    if sources.is_empty() { return -1; }
+    p.present_revision.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut bitmap) = p.bitmaps.lock() { bitmap.take(); }
+    let epoch = p.revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    // Publish cancellation before the actor can receive Open. If the
+    // actor's receiver is disconnected, keep the monotonic cancellation
+    // (rolling back across another command could revive a stale epoch).
+    p.tx.send(Work::Open(sources, forward, epoch)).map_or(-2, |_| 0)
+}
+fn dispatch_enqueue(p: *mut c_void, sources: Vec<String>, forward: bool) -> c_int {
+    let Some(p) = frontend(p) else { return -1; };
+    if sources.is_empty() { return -1; }
     // Appending is not a source discontinuity. In particular, preserve
     // outstanding seeks, the current presentation and its compressed cache.
     let epoch=p.revision.load(Ordering::Acquire);
     if epoch==0&&p.revision.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-        return p.tx.send(Work::Open(input(raw),forward,1)).map_or(-1,|_|0);
+        return p.tx.send(Work::Open(sources,forward,1)).map_or(-2,|_|0);
     }
     let epoch=p.revision.load(Ordering::Acquire);
-    p.tx.send(Work::Enqueue(input(raw), forward, epoch)).map_or(-1, |_| 0)
+    p.tx.send(Work::Enqueue(sources, forward, epoch)).map_or(-2, |_| 0)
+}
+/// # Safety
+/// A live player and readable aligned pointer array with valid NUL-terminated
+/// UTF-8 strings are required through the call (see source_list).
+#[no_mangle]
+pub unsafe extern "C" fn my_open_sources(p: *mut c_void, items: *const *const c_char, count: usize, forward: bool) -> c_int {
+    source_list(items,count).map_or(-1,|s|dispatch_open(p,s,forward))
+}
+/// # Safety
+/// Same synchronous player/array/string lifetime contract as my_open_sources.
+#[no_mangle]
+pub unsafe extern "C" fn my_enqueue_sources(p: *mut c_void, items: *const *const c_char, count: usize, forward: bool) -> c_int {
+    source_list(items,count).map_or(-1,|s|dispatch_enqueue(p,s,forward))
+}
+// Legacy raw-text entry points for existing non-GUI ABI callers. The actual
+// Qt file/URI/clipboard paths exclusively use the exact list above.
+#[no_mangle]
+pub extern "C" fn my_open(p: *mut c_void, raw: *const c_char, forward: bool) {
+    let _ = dispatch_open(p,legacy_sources(raw),forward);
+}
+#[no_mangle]
+pub extern "C" fn my_enqueue(p: *mut c_void, raw: *const c_char, forward: bool) -> c_int {
+    dispatch_enqueue(p,legacy_sources(raw),forward)
 }
 #[no_mangle]
 pub extern "C" fn my_restart(p:*mut c_void)->c_int{
@@ -873,7 +928,7 @@ fn retire_adapter(p: &mut Player) {
     }
 }
 
-fn open_player(p: &mut Player, raw: &str, _forward: bool) {
+fn open_player(p: &mut Player, sources: Vec<String>, _forward: bool) {
     p.engine.save_positions();
     p.engine.stop();
     retire_adapter(p);
@@ -884,16 +939,16 @@ fn open_player(p: &mut Player, raw: &str, _forward: bool) {
     p.loaded_subs.clear();
     p.loaded_path.clear();
     p.status.clear();
-    submit_urls(p, raw, true);
+    submit_urls(p, sources, true);
 }
 
-fn enqueue_player(p: &mut Player, raw: &str, forward: bool) {
+fn enqueue_player(p: &mut Player, sources: Vec<String>, forward: bool) {
     if !p.engine.has_media() && !p.engine.requires_explicit_restart() && p.adapter.as_ref().is_none_or(Adapter::can_park)
         && !(p.lazy_mode && p.adapter.is_some()) {
         // Idle or explicitly stopped: the first new URL starts playback.
-        open_player(p, raw, forward);
+        open_player(p, sources, forward);
     } else {
-        submit_urls(p, raw, false);
+        submit_urls(p, sources, false);
     }
 }
 
@@ -1118,8 +1173,8 @@ fn poll_lazy_resolution(p: &mut Player) {
     if subtitles_changed { attach_subs(p); }
 }
 
-fn submit_urls(p: &mut Player, raw: &str, replace: bool) {
-    let urls: Vec<_> = raw.lines().map(normalize).filter(|s| !s.is_empty()).filter(|s|p.queued_sources.insert(bookmarks::canonical_source(s))).collect();
+fn submit_urls(p: &mut Player, sources: Vec<String>, replace: bool) {
+    let urls: Vec<_> = sources.into_iter().filter(|s|p.queued_sources.insert(bookmarks::canonical_source(s))).collect();
     if urls.is_empty() { return; }
     if p.lazy_mode {
         submit_lazy_urls(p, urls, replace);
@@ -1477,6 +1532,72 @@ mod tests {
                 ("/media-second".into(), "/subtitle-last".into()),
             ]
         );
+    }
+    #[test]
+    fn typed_ui_sources_preserve_exact_paths_and_invalid_generations() {
+        let (tx,rx)=mpsc::channel();
+        let front=Frontend {
+            frames:Default::default(),bitmaps:Default::default(),
+            present_revision:Arc::new(AtomicU64::new(11)),
+            presented_revision:Arc::new(AtomicU64::new(11)),
+            visible_renderer:Arc::new(AtomicBool::new(false)),
+            revision:Arc::new(AtomicU64::new(7)),
+            shutdown:Arc::new(AtomicBool::new(false)),seeks:Default::default(),
+            force_rgba:Arc::new(AtomicBool::new(false)),tx,
+            snapshot:Arc::new(Mutex::new(Snapshot::default())),
+            worker:None,display_events:None,idle_ui_events:None,
+        };
+        let p=(&front as *const Frontend).cast_mut().cast::<c_void>();
+        let path=CString::new("/tmp/ leading\nline\rquote'\".mkv ").unwrap();
+        let url=CString::new("https://example.invalid/A%2fB?sig=%2F%20%25").unwrap();
+        let invalid=CString::new("ordinary prose").unwrap();
+        let empty_host=CString::new("https://").unwrap();
+        let hostless_port=CString::new("https://:443/a").unwrap();
+        let bad_port=CString::new("https://example.invalid:bad/a").unwrap();
+        let bad_utf8=CString::new(vec![0xff]).unwrap();
+        let valid=[path.as_ptr(),url.as_ptr()];
+        let mixed=[path.as_ptr(),invalid.as_ptr()];
+        let malformed=[url.as_ptr(),empty_host.as_ptr()];
+        let hostless=[path.as_ptr(),hostless_port.as_ptr()];
+        let invalid_port=[path.as_ptr(),bad_port.as_ptr()];
+        let null=[path.as_ptr(),std::ptr::null()];
+        let utf8=[path.as_ptr(),bad_utf8.as_ptr()];
+        unsafe {
+            for items in [mixed,malformed,hostless,invalid_port,null,utf8] {
+                assert_eq!(my_open_sources(p,items.as_ptr(),items.len(),false),-1);
+                assert_eq!(my_enqueue_sources(p,items.as_ptr(),items.len(),false),-1);
+            }
+            assert_eq!(my_open_sources(p,std::ptr::null(),0,false),-1);
+            assert_eq!(my_enqueue_sources(p,valid.as_ptr(),0,false),-1);
+            let misaligned=valid.as_ptr().cast::<u8>().wrapping_add(1).cast::<*const c_char>();
+            assert_eq!(my_open_sources(p,misaligned,1,false),-1);
+            assert_eq!(my_enqueue_sources(p,misaligned,1,false),-1);
+            assert_eq!(front.revision.load(Ordering::Acquire),7);
+            assert_eq!(front.present_revision.load(Ordering::Acquire),11);
+            assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+            assert_eq!(my_enqueue_sources(p,valid.as_ptr(),valid.len(),false),0);
+            match rx.recv().unwrap() {
+                Work::Enqueue(s,false,7)=>assert_eq!(s,vec![path.to_str().unwrap(),url.to_str().unwrap()]),
+                _=>panic!("unexpected enqueue receipt"),
+            }
+            assert_eq!(front.present_revision.load(Ordering::Acquire),11);
+            assert_eq!(my_open_sources(p,valid.as_ptr(),valid.len(),false),0);
+            match rx.recv().unwrap() {
+                Work::Open(s,false,8)=>assert_eq!(s,vec![path.to_str().unwrap(),url.to_str().unwrap()]),
+                _=>panic!("unexpected open receipt"),
+            }
+            assert_eq!(front.present_revision.load(Ordering::Acquire),12);
+            assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+            drop(rx);
+            assert_eq!(my_enqueue_sources(p,valid.as_ptr(),valid.len(),false),-2);
+            assert_eq!(front.revision.load(Ordering::Acquire),8);
+            assert_eq!(front.present_revision.load(Ordering::Acquire),12);
+            // A dead backend is not invalid input; a failed Open still
+            // cancels stale visual generations, never rolls them backward.
+            assert_eq!(my_open_sources(p,valid.as_ptr(),valid.len(),false),-2);
+            assert_eq!(front.revision.load(Ordering::Acquire),9);
+            assert_eq!(front.present_revision.load(Ordering::Acquire),13);
+        }
     }
     #[test]
     fn urls() {

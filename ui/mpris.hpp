@@ -12,7 +12,8 @@ public:
  QString service="org.mpris.MediaPlayer2.myvid.instance"+QString::number(QCoreApplication::applicationPid());
  bool ownsQueue=false,ownsMpris=false;
  bool canPublishArtwork()const{return ownsMpris&&bus.isConnected();}
- std::function<void(const QStringList&)> enqueue;
+ std::function<int(const QStringList&)> enqueue;
+ std::function<int(const QString&)> openUri;
  QVariantMap previous;
  std::array<QString,9> publishedInputs;bool published=false;
  MediaBus(Read r,Command c,std::function<void()> a,std::function<void()> q,QObject* parent):QDBusVirtualObject(parent),read(r),command(c),raise(a),quit(q){
@@ -52,7 +53,14 @@ public:
   auto now=values("org.mpris.MediaPlayer2.Player");now.remove("Position");QVariantMap changed;for(auto i=now.begin();i!=now.end();++i)if(previous.value(i.key())!=i.value())changed.insert(i.key(),i.value());if(changed.isEmpty())return;previous=now;auto signal=QDBusMessage::createSignal("/org/mpris/MediaPlayer2","org.freedesktop.DBus.Properties","PropertiesChanged");signal<<QString("org.mpris.MediaPlayer2.Player")<<changed<<QStringList{};bus.send(signal);}
  bool handleMessage(const QDBusMessage& m,const QDBusConnection& c)override{
   auto a=m.arguments();auto method=m.member();auto iface=m.interface();
-  if(iface=="org.myvid.Queue"&&method=="Enqueue"&&a.size()==1&&enqueue){enqueue(qdbus_cast<QStringList>(a[0]));c.send(m.createReply());return true;}
+  auto admitted=[&](int result){
+   if(result==0)c.send(m.createReply());
+   else if(result==-1)c.send(m.createErrorReply(QDBusError::InvalidArgs,"No valid media URLs"));
+   else c.send(m.createErrorReply(QDBusError::Failed,"Player unavailable"));
+   return true;
+  };
+  if(iface=="org.myvid.Queue"&&method=="Enqueue"&&a.size()==1&&enqueue)return admitted(enqueue(qdbus_cast<QStringList>(a[0])));
+  if(iface=="org.mpris.MediaPlayer2.Player"&&method=="OpenUri")return admitted(a.size()==1&&a[0].metaType()==QMetaType::fromType<QString>()&&openUri?openUri(a[0].toString()):-1);
   if(iface=="org.myvid.Diagnostics"&&method=="GetPlaybackStats"&&a.isEmpty()&&diagnostics){c.send(m.createReply(QVariant::fromValue(diagnostics())));return true;}
   if(iface=="org.myvid.Diagnostics"&&method=="GetVideoMemoryStats"&&a.isEmpty()&&memoryDiagnostics){c.send(m.createReply(QVariant::fromValue(memoryDiagnostics())));return true;}
   if(iface=="org.freedesktop.DBus.Properties"){
@@ -61,7 +69,7 @@ public:
    if(method=="Set"&&a.size()==3&&a[0].toString()=="org.mpris.MediaPlayer2.Player"){auto key=a[1].toString();auto n=qvariant_cast<QDBusVariant>(a[2]).variant().toDouble();if(key=="Rate"||key=="Volume"){command("set",key=="Rate"?"speed":"volume",QString::number(key=="Rate"?qBound(0.1,n,10.0):qBound(0.0,n*100,200.0)));c.send(m.createReply());return true;}}
   }else if(iface=="org.mpris.MediaPlayer2"){if(method=="Raise")raise();else if(method=="Quit")quit();else return false;c.send(m.createReply());return true;}
   else if(iface=="org.mpris.MediaPlayer2.Player"){
-   if(method=="Play")command("set","pause","no");else if(method=="Pause")command("set","pause","yes");else if(method=="PlayPause")command("cycle","pause",{});else if(method=="Stop")command("stop",{},{});else if(method=="Next")command("playlist-next","force",{});else if(method=="Previous")command("playlist-prev","force",{});else if(method=="Seek"&&a.size()==1)command("seek",QString::number(a[0].toLongLong()/1000000.0),"relative");else if(method=="SetPosition"&&a.size()==2)command("seek",QString::number(a[1].toLongLong()/1000000.0),"absolute");else if(method=="OpenUri"&&a.size()==1)command("open",a[0].toString(),{});else return false;c.send(m.createReply());return true;
+   if(method=="Play")command("set","pause","no");else if(method=="Pause")command("set","pause","yes");else if(method=="PlayPause")command("cycle","pause",{});else if(method=="Stop")command("stop",{},{});else if(method=="Next")command("playlist-next","force",{});else if(method=="Previous")command("playlist-prev","force",{});else if(method=="Seek"&&a.size()==1)command("seek",QString::number(a[0].toLongLong()/1000000.0),"relative");else if(method=="SetPosition"&&a.size()==2)command("seek",QString::number(a[1].toLongLong()/1000000.0),"absolute");else return false;c.send(m.createReply());return true;
   }
   c.send(m.createErrorReply(QDBusError::UnknownMethod,"Unsupported operation"));return true;
  }

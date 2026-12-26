@@ -80,5 +80,14 @@ int main(){
  assert(resume.settle(eligible)&&checks==5);
  assert(!resume.settle(eligible)&&checks==5);
  std::puts("EFFECT_SEEK_RESUME_PASS");
+ // Only the exact current encoded-state strip is non-recreatable. A
+ // replaced frame, changed geometry, external margin, blank/disabled
+ // surface, failed or absent texture cannot reuse its detector proof.
+ for(unsigned mask=0;mask<64;++mask){
+  const bool a=mask&1,b=mask&2,c=mask&4,d=mask&8,e=mask&16,f=mask&32;
+  for(int axis:{0,1,2})
+   assert(effect_retry::holdEncodedProof(a,b,c,axis,d,e,f)==(mask==63&&axis==0));
+ }
+ std::puts("EFFECT_HIDDEN_PROOF_PASS");
  std::puts("EFFECT_RETRY_ADMISSION_PASS");
 }

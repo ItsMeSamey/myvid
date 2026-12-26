@@ -42,7 +42,13 @@ uniform vec2 targetPixels;
 uniform float overlayRadiusPx;
 uniform float outputQuantization;
 uniform vec4 sourceRect;
+// Production compiles only the requested pass. References without this
+// define retain the complete uniform-selected shader and all equations.
+#ifdef MYVID_RENDER_PASS
+const int historyPass=MYVID_RENDER_PASS;
+#else
 uniform int historyPass; // 0 presentation, 1 history, 2 phase, 3 prefilter, 4 composite tile, 5 Gaussian axis, 6 ambient diffusion atlas
+#endif
 uniform ivec2 framePixels;
 uniform ivec2 prefilterPixels;
 uniform int prefilterEnabled;
@@ -64,7 +70,14 @@ uniform int embeddedEnabled,embeddedPreviousValid,externalEdgeAxis,externalEdgeR
 uniform float edgeHistoryAlpha,edgeHistoryFastAlpha;
 uniform float overlayStrength;
 // Compact production effects. Legacy area/ambient tests leave mode 0.
-uniform int compactMode,compactPacked,compactOverlay,compactAmbientScene;
+#if defined(MYVID_RENDER_PASS) && MYVID_RENDER_PASS == 3
+// NativeSurface::updateHistory admits this prefilter only with
+// compactUniforms; noncompact area paths remain reference-only.
+const int compactMode=1;
+#else
+uniform int compactMode;
+#endif
+uniform int compactPacked,compactOverlay,compactAmbientScene;
 uniform ivec2 compactGrid,compactOrigin,compactSize;
 uniform sampler2D compactScene;
 // Native normalized Y/UV (or RGB) storage preserves component
@@ -545,6 +558,11 @@ vec3 softRaw(vec2 p) {
     return c;
 }
 vec3 softLinear(vec2 p) {
+#if defined(MYVID_RENDER_PASS) && MYVID_RENDER_PASS == 0
+    // Presentation's overlayStrength is positive only with the valid
+    // compact history; legacy noncompact blur cannot be sampled here.
+    return compactSample(backdrop,p,1.);
+#else
     if(compactMode!=0)return compactSample(backdrop,p,1.);
     // The reference convolution is bilinear between successive half-texel
     // boundaries. A 2x grid with a one-texel halo on each side represents
@@ -555,6 +573,7 @@ vec3 softLinear(vec2 p) {
         return texture(backdrop,grid).rgb;
     }
     return softRaw(p);
+#endif
 }
 vec3 softSample(vec2 p){return adjusted(softLinear(p));}
 // Unlike clamping every outward ray to the same edge texel, move the
@@ -656,8 +675,10 @@ vec3 diffuseAtlas(vec2 p,vec2 edge){
 }
 #endif
 vec3 diffuseAmbient(vec2 p,vec2 edge){
+#if !defined(MYVID_RENDER_PASS) || MYVID_RENDER_PASS != 0
     if(ambientHistoryMissing==0&&ambientGridEnabled!=0)
         return adjusted(texture(ambientGrid,videoRect.xy+p*videoRect.zw).rgb);
+#endif
     bool vertical=abs(p.y-edge.y)>abs(p.x-edge.x);
     vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.));
     float d=length((p-edge)*fitted);
@@ -666,6 +687,13 @@ vec3 diffuseAmbient(vec2 p,vec2 edge){
         int row=vertical?(p.y<.5?0:1):(p.x<.5?2:3);
         return adjusted(radialEdgeStrip(vertical,row,along,normal,d,fitted,externalMarginPx(vertical)));
     }
+#if defined(MYVID_RENDER_PASS) && MYVID_RENDER_PASS == 0
+    // Native presentation always couples ambientHistoryMissing to
+    // compactMode: no history => missing, else compact. Thus the
+    // legacy noncompact diffusion branch is unreachable; keep the
+    // same radial source fallback after the retained edge route.
+    return adjusted(radialSourceLine(vertical,along,normal,d,fitted));
+#else
     bool reduced=ambientHistoryMissing==0;
     if(!reduced||compactMode!=0)return adjusted(radialSourceLine(vertical,along,normal,d,fitted));
     float factor=compactAmbientScene!=0?2.:1.;
@@ -689,6 +717,7 @@ vec3 diffuseAmbient(vec2 p,vec2 edge){
     float nearBand=min(8.,(vertical?fitted.x:fitted.y)/n*.25);
     if(d<nearBand)diffuse=mix(radialSourceLine(vertical,along,vertical?edge.y:edge.x,d,fitted),diffuse,smoothstep(0.,nearBand,d));
     return adjusted(diffuse);
+#endif
 }
 // The Qt panel has an 8 logical-pixel radius. Match it in physical
 // framebuffer pixels, including fractional DPR and subpixel edge coverage.
@@ -728,13 +757,18 @@ void main() {
     if(historyPass==6){vec2 p=(uv-videoRect.xy)/videoRect.zw;vec2 edge=clamp(p,0.,1.);color=vec4(diffuseAtlas(p,edge),1.);return;}
 #endif
 #ifndef MYVID_AMBIENT_ATLAS_PROGRAM
+#if !defined(MYVID_RENDER_PASS) || MYVID_RENDER_PASS == 8
     if(historyPass==8){color=embeddedStrip(ivec2(gl_FragCoord.xy));return;}
+#endif
+#if !defined(MYVID_RENDER_PASS) || MYVID_RENDER_PASS == 2
     if(historyPass==2){
         // Pixel centers correspond to raw-history coordinates -1,-.5,...,
         // width+1. Include the clamped halo so interpolation stays exact.
         vec2 p=((gl_FragCoord.xy-0.5)*0.5-1.0)*backdropTexel;
         color=vec4(softRaw(p),1.0);return;
     }
+#endif
+#if !defined(MYVID_RENDER_PASS) || MYVID_RENDER_PASS == 3
     if(historyPass==3){
         // Rectangular source bins. Exact small/reference bins, bounded spatial
         // approximation for large compact bins. Partition integer source
@@ -770,6 +804,8 @@ void main() {
         // Preserve area weights through the second bilinear stage.
         color=vec4(acc/norm,float(span.x*span.y)/norm);return;
     }
+#endif
+#if !defined(MYVID_RENDER_PASS) || MYVID_RENDER_PASS == 1
     if(historyPass==1&&compactMode!=0){
         ivec2 local=ivec2(gl_FragCoord.xy),cell=local+compactOrigin;
         vec3 sum=vec3(0);float total=0.;
@@ -820,6 +856,8 @@ void main() {
         }
         color=vec4(result,historyAlpha);return;
     }
+#endif
+#if !defined(MYVID_RENDER_PASS) || MYVID_RENDER_PASS == 0
     vec2 p=(uv-videoRect.xy)/videoRect.zw;
     vec2 edge=clamp(p,0.0,1.0);
     bool inside=all(equal(p,edge));
@@ -854,7 +892,9 @@ void main() {
                 }
             }else{
                 c=ambientColor(p,edge);
+#ifndef MYVID_RENDER_PASS
                 if(preserveMargins!=0)c=max(c,texture(rgbFrame,uv).rgb);
+#endif
             }
         if(coverage>0.)c=mix(c,soft,coverage);
     }
@@ -881,5 +921,6 @@ void main() {
     float amplitude=mix(inside?0.75:1.5,1.5/0.42,coverage);
     float blackGate=smoothstep(0.0,4.0*q,max(max(c.r,c.g),c.b));
     color=vec4(clamp(c+noise*amplitude*q*blackGate,0.0,1.0),1.0);
+#endif
 #endif
 }

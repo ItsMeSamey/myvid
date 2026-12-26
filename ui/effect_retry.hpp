@@ -36,6 +36,15 @@ struct SeekResume {
         return pending && eligible();
     }
 };
+// The hidden edge strip is non-recreatable evidence only while its exact
+// authoritative still survives. No additional detector votes are earned by
+// exposure, geometry changes, or a superseding upload.
+constexpr bool holdEncodedProof(bool authoritativeStill, bool ambient, bool ready,
+                                int knownAxis, bool sameFrame, bool sameGeometry,
+                                bool texturePresent) {
+    return authoritativeStill && ambient && ready && knownAxis == 0 &&
+           sameFrame && sameGeometry && texturePresent;
+}
 // The direct external-margin fallback is independent of encoded-bar
 // classification. A source may first present with its previous aspect and
 // only later receive the new metadata. Exhausting either GL route must not

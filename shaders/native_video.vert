@@ -4,7 +4,12 @@ out vec2 uv;
 precision highp sampler2D;
 #endif
 uniform sampler2D embeddedState;
-uniform int embeddedEnabled,historyPass;
+uniform int embeddedEnabled;
+#ifdef MYVID_RENDER_PASS
+const int historyPass=MYVID_RENDER_PASS;
+#else
+uniform int historyPass;
+#endif
 // Same integer on every vertex of the single fullscreen triangle.
 // No state texture reads in ordinary full-resolution fragments.
 flat out ivec3 embeddedBar;

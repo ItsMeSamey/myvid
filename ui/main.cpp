@@ -42,6 +42,7 @@
 #include "scroll_style.hpp"
 #include "subtitle_label.hpp"
 #include "mpris.hpp"
+#include "media_sources.hpp"
 #include "mpris_artwork.hpp"
 #ifndef MYVID_BUILD_VERSION
 #define MYVID_BUILD_VERSION "dev"
@@ -69,7 +70,7 @@ struct NativeSubtitleInfo { uint64_t id; unsigned width,height; float x,y,w,h; c
 int my_video_subtitle(void*,NativeSubtitleInfo*);
 int my_cmd(void*,const char*,const char*,const char*);
 char* my_prop(void*,const char*); void my_free(char*);
-void my_open(void*,const char*,bool); int my_enqueue(void*,const char*,bool); int my_restart(void*); void my_loaded(void*);
+int my_open_sources(void*,const char* const*,size_t,bool); int my_enqueue_sources(void*,const char* const*,size_t,bool); int my_restart(void*); void my_loaded(void*);
 char* my_sub_defaults(const char*,const char*,bool);
 char* my_sub_hash(const char*);
 char* my_sub_search(const char*,const char*,const char*,const char*,const char*,bool,uint32_t);
@@ -81,35 +82,19 @@ static qint64 myvidPerfMonotonicNs(){
   std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 static QString take(char* p){QString s=QString::fromUtf8(p);my_free(p);return s;}
-// Clipboard URLs are syntax-checked locally, never probed on the GUI thread.
-static QStringList clipboardSources(const QMimeData* mime){
- QStringList out;QSet<QString> seen;
- if(!mime)return out;
- auto add=[&](const QUrl& url,bool local,const QString& original={}){
-  if(!url.isValid())return;
-  QString value;
-  if(local&&url.isLocalFile())value=url.toLocalFile();
-  else if((url.scheme()=="http"||url.scheme()=="https")&&!url.host().isEmpty())value=original.isEmpty()?QString::fromUtf8(url.toEncoded()):original;
-  if(!value.isEmpty()&&!value.contains(QChar::Null)&&!value.contains('\n')&&!value.contains('\r')&&!seen.contains(value)){seen.insert(value);out.append(value);}
- };
- // Prefer the original syntax of text URLs (including signatures/queries).
- // MIME file selections also support paths containing spaces.
- if(mime->hasUrls()){
-  for(const auto& url:mime->urls())add(url,true);
+// Typed source list: never rejoin a local path as newline-delimited text.
+static QStringList clipboardSources(const QMimeData* mime){return media_sources::fromMime(mime,false).values;}
+static int dispatchSources(void* player,const QStringList& sources,bool forward,bool append){
+ if(sources.isEmpty())return -1;
+ QList<QByteArray> data;QList<const char*> pointers;data.reserve(sources.size());pointers.reserve(sources.size());
+ for(const auto& source:sources){
+  if(source.isEmpty()||source.contains(QChar::Null))return -1;
+  const auto wire=source.toUtf8();if(QString::fromUtf8(wire)!=source)return -1;
+  data.append(wire);
  }
- if(!out.isEmpty())return out;
- const auto words=mime->text().split(QRegularExpression(QStringLiteral("\\s+")),Qt::SkipEmptyParts);
- for(auto token:words){
-  // Only remove paired wrappers, never trim meaningful URL punctuation.
-  if(token.size()>2&&((token.front()=='<'&&token.back()=='>')||(token.front()=='"'&&token.back()=='"')||(token.front()=='\''&&token.back()=='\'')))token=token.mid(1,token.size()-2);
-  if(token.startsWith("www.",Qt::CaseInsensitive))token.prepend("https://");
-  const auto schemeEnd=token.indexOf("://");
-  if(schemeEnd<0)continue;
-  token=token.left(schemeEnd).toLower()+token.mid(schemeEnd);
-  if(!token.startsWith("http://")&&!token.startsWith("https://"))continue;
-  add(QUrl(token,QUrl::StrictMode),false,token);
- }
- return out;
+ for(const auto& value:data)pointers.append(value.constData());
+ return append?my_enqueue_sources(player,pointers.constData(),size_t(pointers.size()),forward):
+               my_open_sources(player,pointers.constData(),size_t(pointers.size()),forward);
 }
 // MyWM intentionally scales wheel v120 for ordinary scrolling apps.
 // For media volume use its physical detent count. Other compositors and
@@ -259,15 +244,19 @@ public:
   return factor;
  }
 };
-static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false){
+enum class RenderPass { Presentation=0, Reduce=1, Prefilter=3, Edge=8 };
+static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false,RenderPass pass=RenderPass::Presentation){
  auto program=std::make_unique<QOpenGLShaderProgram>();
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
- auto frag=source(":/native_video.frag");
+ auto vert=source(":/native_video.vert"),frag=source(":/native_video.frag");
+ const auto selection=QByteArray("#define MYVID_RENDER_PASS ")+QByteArray::number(int(pass))+"\n";
+ if(!vert.isEmpty())vert.insert(vert.indexOf('\n')+1,selection);
  if(!frag.isEmpty()){
+  frag.insert(frag.indexOf('\n')+1,selection);
   frag.insert(frag.indexOf('\n')+1,"#define MYVID_PRESENTATION_ONLY 1\n");
   if(neutral)frag.insert(frag.indexOf('\n')+1,"#define MYVID_NEUTRAL_COLOR 1\n");
  }
- if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,source(":/native_video.vert"))||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!program->link()){qWarning()<<program->log();return {};}
+ if(!program->addShaderFromSourceCode(QOpenGLShader::Vertex,vert)||!program->addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!program->link()){qWarning()<<program->log();return {};}
  if(!program->bind())return {};
  // These uniforms never change for this linked presentation program.
  program->setUniformValue("rgbFrame",0);program->setUniformValue("planeY",0);
@@ -277,6 +266,18 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bo
  program->setUniformValue("preserveMargins",0);program->release();
  return program;
 }
+// The optional passes are linked once, only at actual demand. A failing
+// program cannot start a per-frame compile retry. GL context retirement
+// destroys these slots with the presentation program, not media changes.
+struct EffectProgram {
+ std::unique_ptr<QOpenGLShaderProgram> value;
+ bool attempted=false;
+ QOpenGLShaderProgram* ensure(QOpenGLContext* context,RenderPass pass){
+  if(!attempted){attempted=true;value=fusedProgram(context,true,pass);}
+  return value.get();
+ }
+ void reset(){value.reset();attempted=false;}
+};
 struct MeasuredStage {
  quint64 count=0, nanos=0, longest=0, overFrame=0;
  void add(quint64 n){++count;nanos+=n;longest=qMax(longest,n);overFrame+=n>16666667;}
@@ -314,11 +315,19 @@ public:
  unsigned embeddedRead=0;quint64 embeddedEpoch=0,embeddedUpload=0;
  int edgeMode=0;QElapsedTimer edgeClock;
  QSize embeddedSize,edgeTarget;QVector4D embeddedRect;
- bool embeddedReady=false,edgePacked=true;
+ bool embeddedReady=false,edgePacked=true,heldEncodedProof=false;
  effect_retry::EdgeGate edgeRetry;effect_retry::Gate compactRetry;
  bool testFailEdge=false;
  void invalidateEmbedded(){embeddedReady=false;embeddedEpoch=0;embeddedUpload=0;edgeClock.invalidate();}
- void clearEmbedded(){embedded[0].reset();embedded[1].reset();invalidateEmbedded();}
+ void clearEmbedded(){embedded[0].reset();embedded[1].reset();heldEncodedProof=false;invalidateEmbedded();}
+ bool currentEncodedProof(bool exactGeometry=true)const{
+  return effect_retry::holdEncodedProof(haveFrame&&!clearFrame&&planes[0],ambient,embeddedReady,edgeMode,
+      embeddedEpoch!=0&&embeddedEpoch==info.epoch&&embeddedUpload==uploads&&embeddedSize==QSize(info.width,info.height),
+      exactGeometry,bool(embedded[embeddedRead]));
+ }
+ bool onlyHeldEncodedProof()const{
+  return heldEncodedProof&&currentEncodedProof()&&!embedded[1-embeddedRead];
+ }
  // A source/representation boundary retires temporal state and the failure
  // admission, not the valid GL allocations or known 4-byte format fallback.
  void resetEffectAdmission(){edgeRetry.reset();compactRetry.reset();invalidateEmbedded();resetHistory=true;}
@@ -330,8 +339,14 @@ public:
    if(i==0)qWarning()<<"MyVid: prior GL error before"<<pass<<quint32(error);}
   return false;
  }
- bool updateEmbedded(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool enabled,QVector4D rect,int knownAxis,QSize physicalTarget){
+ template<class Programs>
+ bool updateEmbedded(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool enabled,QVector4D rect,int knownAxis,QSize physicalTarget){
   if(!enabled){clearEmbedded();return false;}
+  // A single retained strip is valid only for its identical source upload
+  // and presentation geometry. On any other route, start ordinary two-strip
+  // history fresh; the retained detector must not vote for a new frame.
+  if(heldEncodedProof&&(!currentEncodedProof(knownAxis==0&&embeddedRect==rect&&edgeTarget==physicalTarget)||
+      !renderer||!my_video_surface_current(renderer,info.epoch)))clearEmbedded();
   auto& retry=edgeRetry.select(knownAxis);
   const QSize dims(info.width,info.height);
   if(embeddedReady&&(embeddedEpoch!=info.epoch||embeddedSize!=dims||embeddedRect!=rect||edgeMode!=knownAxis||edgeTarget!=physicalTarget))invalidateEmbedded();
@@ -339,6 +354,8 @@ public:
   if(embeddedReady&&embeddedUpload==uploads)return true;
   auto fail=[&]{clearEmbedded();retry.fail(uploads);return false;};
   if(std::exchange(testFailEdge,false))return fail();
+  auto* program=programs(RenderPass::Edge);if(!program)return fail();
+  auto& effect=*program;
   if(!embedded[0]||!embedded[1]){
    if(!prepareEffectAllocation(gl,"edge strip"))return fail();
    auto allocate=[&](GLenum format){
@@ -368,7 +385,7 @@ public:
   gl->glViewport(0,0,82,4);gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
   gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
   gl->glActiveTexture(GL_TEXTURE9);gl->glBindSampler(9,0);gl->glBindTexture(GL_TEXTURE_2D,embeddedReady?embedded[embeddedRead]->texture():0);
-  bindVideo(effect,gl);effect.setUniformValue("historyPass",8);effect.setUniformValue("embeddedEnabled",0);effect.setUniformValue("embeddedPreviousValid",embeddedReady?1:0);
+  bindVideo(effect,gl);effect.setUniformValue("embeddedEnabled",0);effect.setUniformValue("embeddedPreviousValid",embeddedReady?1:0);
   effect.setUniformValue("externalEdgeAxis",knownAxis);effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(physicalTarget.width(),physicalTarget.height()));
   const bool continueHistory=embeddedReady&&edgeClock.isValid();
   const auto rates=ambient_temporal::rates(continueHistory?edgeClock.restart()/1000.:0.,continueHistory);
@@ -564,7 +581,14 @@ public:
    if(planes[0])gl->glDeleteTextures(3,planes);
    planes[0]=planes[1]=planes[2]=0;haveFrame=false;
   }
-  clearSubtitle(gl,true);clearEffects();resetHistory=true;
+  clearSubtitle(gl,true);clearReduced();resetHistory=true;
+  // Without a parked replacement, the exact last video texture is retained.
+  // Its encoded-border proof also cannot be recreated from a single paused
+  // frame. Keep just the latest 82x4 strip (1312 nominal bytes); discard the
+  // spare, all other effects, and the elapsed hidden temporal interval.
+  if(keep&&currentEncodedProof()){
+   embedded[1-embeddedRead].reset();heldEncodedProof=true;edgeClock.invalidate();
+  }else clearEmbedded();
   // Actual visibility retirement is a new allocation opportunity. The
   // next exposure (including a retained paused still) gets one bounded
   // attempt; no timer, per-paint or resize retry is introduced.
@@ -614,7 +638,8 @@ public:
   gl->glUniform2i(effect.uniformLocation("prefilterPixels"),compactGrid.width()*2,compactGrid.height()*2);
   effect.setUniformValue("backdropTexel",QVector2D(1.f/compactGrid.width(),1.f/compactGrid.height()));
  }
- void updateHistory(QOpenGLExtraFunctions* gl,QOpenGLShaderProgram& effect,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
+ template<class Programs>
+ void updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
   if(!overlayVisible||fitted.isEmpty()){if(history||prefilter)clearReduced();return;}
   if(!compactRetry.admits(uploads))return;
   QSize grid=compact_effects::grid(QSize(info.width,info.height),physicalFit,embeddedCandidate?compact_effects::embeddedBytes:0);
@@ -641,6 +666,9 @@ public:
    if(!historyFailureReported){qWarning()<<"MyVid: compact effects unavailable; direct ambient/tint fallback:"<<reason;historyFailureReported=true;}
    clearReduced();compactRetry.fail(uploads);
   };
+  auto* sceneProgram=programs(RenderPass::Prefilter);if(!sceneProgram){unavailable("scene shader");return;}
+  auto* resultProgram=programs(RenderPass::Reduce);if(!resultProgram){unavailable("result shader");return;}
+  auto& sceneEffect=*sceneProgram;auto& resultEffect=*resultProgram;
   auto bind=[&](int unit,GLuint texture){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,texture);};
   auto configure=[&](std::unique_ptr<QOpenGLFramebufferObject>& f,QSize size,GLenum format){
    QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(format);
@@ -675,23 +703,23 @@ public:
    for(const auto& r:coverage){auto local=r.translated(-crop.topLeft());gl->glScissor(local.x()*factor,local.y()*factor,local.width()*factor,local.height()*factor);gl->glDrawArrays(GL_TRIANGLES,0,3);}
    gl->glDisable(GL_SCISSOR_TEST);vao.release();
   };
-  if(!prefilter->bind()||!effect.bind()){unavailable("scene bind");return;}
+  if(!prefilter->bind()||!sceneEffect.bind()){unavailable("scene bind");return;}
   states();gl->glViewport(0,0,crop.width()*2,crop.height()*2);
   // No texture may sample the attachment it currently writes.
-  bind(7,0);bind(3,0);bindVideo(effect,gl);compactUniforms(effect,gl);
-  effect.setUniformValue("historyPass",3);effect.setUniformValue("embeddedEnabled",0);
-  drawRegions(2);effect.release();
+  bind(7,0);bind(3,0);bindVideo(sceneEffect,gl);compactUniforms(sceneEffect,gl);
+  sceneEffect.setUniformValue("embeddedEnabled",0);
+  drawRegions(2);sceneEffect.release();
   if(validate&&gl->glGetError()!=GL_NO_ERROR){unavailable("scene draw");return;}
-  if(!history->bind()||!effect.bind()){unavailable("result bind");return;}
+  if(!history->bind()||!resultEffect.bind()){unavailable("result bind");return;}
   states();gl->glViewport(0,0,crop.width(),crop.height());bind(7,prefilter->texture());bind(3,0);
-  compactUniforms(effect,gl);effect.setUniformValue("historyPass",1);
+  bindVideo(resultEffect,gl);compactUniforms(resultEffect,gl);resultEffect.setUniformValue("embeddedEnabled",0);
   if(validate)ambientClock.invalidate();
   float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(.001,ambientClock.restart()/1000.,1.)/.20)):1.f;
   if(!ambientClock.isValid())ambientClock.start();
   if(validate||overlayVisible)alpha=1.f;
   if(alpha<1.f){gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
-  effect.setUniformValue("historyAlpha",alpha);
-  drawRegions(1);effect.release();gl->glDisable(GL_BLEND);
+  resultEffect.setUniformValue("historyAlpha",alpha);
+  drawRegions(1);resultEffect.release();gl->glDisable(GL_BLEND);
   if(validate&&gl->glGetError()!=GL_NO_ERROR){unavailable("result draw");return;}
   historySampled=info.dma_buf!=0;compactRetry.success();historyReady=true;historyFailureReported=false;historyEpoch=info.epoch;
   historyUpload=uploads;++historyUpdates;
@@ -720,6 +748,15 @@ class Video:public QOpenGLWidget{
  GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
  int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;
  std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
+ EffectProgram edgeProgram,prefilterProgram,reduceProgram;
+ QOpenGLShaderProgram* effectProgram(RenderPass pass){
+  switch(pass){
+   case RenderPass::Edge:return edgeProgram.ensure(context(),pass);
+   case RenderPass::Prefilter:return prefilterProgram.ensure(context(),pass);
+   case RenderPass::Reduce:return reduceProgram.ensure(context(),pass);
+   default:return nullptr;
+  }
+ }
  bool presentationNeutral=false,adjustedAttempted=false,adjustmentsDirty=true;
  int activeAdjustments=0;
  QOpenGLVertexArrayObject presentationVao; QHash<QByteArray,int> adjustments;
@@ -820,7 +857,7 @@ class Video:public QOpenGLWidget{
   }
   hiddenStillRetained=false;
   makeCurrent();renderer.cleanup(context()->extraFunctions());
-  presentationVao.destroy();adjustedPresentation.reset();presentation.reset();
+  presentationVao.destroy();edgeProgram.reset();prefilterProgram.reset();reduceProgram.reset();adjustedPresentation.reset();presentation.reset();
   presentationNeutral=false;adjustedAttempted=false;adjustmentsDirty=true;doneCurrent();
  }
 public:
@@ -904,7 +941,11 @@ public:
  bool hasVisualPlanes()const{return renderer.haveFrame||renderer.planes[0]||renderer.planes[1]||renderer.planes[2]||renderer.subtitleTexture||renderer.history||renderer.prefilter||renderer.embedded[0]||renderer.embedded[1];}
  bool hiddenReleaseDeferred()const{return hiddenReleasePending;}
  bool hiddenAuthoritativeStill()const{return hiddenStillRetained&&renderer.haveFrame;}
- bool hasHiddenRecreatableStorage()const{return renderer.subtitleTexture||renderer.history||renderer.prefilter||renderer.embedded[0]||renderer.embedded[1];}
+ bool hasHiddenRecreatableStorage()const{
+  const bool edgeStorage=renderer.embedded[0]||renderer.embedded[1];
+  return renderer.subtitleTexture||renderer.history||renderer.prefilter||
+      (edgeStorage&&!(hiddenStillRetained&&renderer.onlyHeldEncodedProof()));
+ }
  void retireHiddenStillIfReady(){
   if(demandVisible||!hiddenStillRetained||!renderer.renderer)return;
   if(!my_video_surface_current(renderer.renderer,renderer.info.epoch)||my_video_parked_frame(renderer.renderer))releaseHiddenVisual();
@@ -978,6 +1019,14 @@ public:
   double margin=0;
  };
  quint64 testEdgeUploads()const{return renderer.uploads;}
+ bool testHeldEncodedProof()const{return renderer.heldEncodedProof;}
+ bool testOnlyHeldEncodedProof()const{return renderer.onlyHeldEncodedProof();}
+ GLuint testEdgeTexture()const{return renderer.embeddedTexture();}
+ quint64 testEdgeStateUpload()const{return renderer.embeddedUpload;}
+ bool testHoldableEncodedStill()const{
+  return qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&renderer.renderer&&renderer.currentEncodedProof()&&
+     my_video_surface_current(renderer.renderer,renderer.info.epoch)&&!nativePending()&&!my_video_parked_frame(renderer.renderer);
+ }
  quint64 testBlankPaints()const{return testBlankPaintCount;}
  TestEdgeProbe testEdgeProbe(bool external,bool blank=false){
   TestEdgeProbe out;
@@ -1099,11 +1148,12 @@ public:
    gl->glDisable(GL_DITHER);
    const int knownEdgeAxis=marginVisible?(fittedH<height()?1:2):0;
    const bool embeddedCandidate=seekEffectResume.painted(renderer.ambient,seekDemand,knownEdgeAxis);
-   if(!embeddedCandidate&&renderer.embedded[0])renderer.clearEmbedded(); // retire before expanding compact budget
-   renderer.updateHistory(gl,*presentation,presentationVao,advanced,overlayVisible,embeddedCandidate,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())));
+   if(!embeddedCandidate&&(renderer.embedded[0]||renderer.embedded[1]))renderer.clearEmbedded(); // retire before expanding compact budget
+   auto programs=[this](RenderPass pass){return effectProgram(pass);};
+   renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())));
    // Same tiny edge storage for known external margins or conservatively
    // detected encoded borders. Popup visibility never changes the strip.
-   const bool edgeReady=renderer.updateEmbedded(gl,*presentation,presentationVao,embeddedCandidate,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   const bool edgeReady=renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
    const bool embeddedReady=edgeReady&&knownEdgeAxis==0;
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
@@ -1119,7 +1169,7 @@ public:
    auto* drawProgram=activeAdjustments&&adjustedPresentation?adjustedPresentation.get():presentation.get();
    const bool drawsAdjustments=!presentationNeutral||drawProgram==adjustedPresentation.get();
    drawProgram->bind();renderer.bindVideo(*drawProgram,gl);
-   drawProgram->setUniformValue("historyPass",0);drawProgram->setUniformValue("embeddedEnabled",embeddedReady?1:0);drawProgram->setUniformValue("externalEdgeReady",edgeReady&&knownEdgeAxis!=0?1:0);drawProgram->setUniformValue("backdropPhase",0);drawProgram->setUniformValue("ambientGridEnabled",0);drawProgram->setUniformValue("videoRect",rect);
+   drawProgram->setUniformValue("embeddedEnabled",embeddedReady?1:0);drawProgram->setUniformValue("externalEdgeReady",edgeReady&&knownEdgeAxis!=0?1:0);drawProgram->setUniformValue("backdropPhase",0);drawProgram->setUniformValue("ambientGridEnabled",0);drawProgram->setUniformValue("videoRect",rect);
    drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
    if(renderer.subtitleId){
     bind(4,renderer.subtitleTexture);
@@ -1221,15 +1271,16 @@ public:
   // Do not exceed the 4K effects budget with even explicit artwork.
   // If all available scratch is in use, keep the existing fallback icon.
   if(!compact_effects::fitsBudget(renderer.effectBytes(),renderer.embeddedBytesLive(),video_memory::image(tiny.width(),tiny.height(),4))){doneCurrent();return {};}
+  auto* artwork=effectProgram(RenderPass::Reduce);if(!artwork){doneCurrent();return {};}
   {
    QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGBA8);
    QOpenGLFramebufferObject sample(tiny,fmt);
-   if(sample.isValid()&&sample.bind()&&presentation->bind()){
+   if(sample.isValid()&&sample.bind()&&artwork->bind()){
     gl->glViewport(0,0,tiny.width(),tiny.height());gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);gl->glDisable(GL_DEPTH_TEST);
-    renderer.bindVideo(*presentation,gl);presentation->setUniformValue("compactMode",0);presentation->setUniformValue("embeddedEnabled",0);
-    presentation->setUniformValue("historyPass",1);presentation->setUniformValue("prefilterEnabled",0);
-    presentation->setUniformValue("historyAlpha",1.f);presentation->setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
-    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();presentation->release();
+    renderer.bindVideo(*artwork,gl);artwork->setUniformValue("compactMode",0);artwork->setUniformValue("embeddedEnabled",0);
+    artwork->setUniformValue("prefilterEnabled",0);
+    artwork->setUniformValue("historyAlpha",1.f);artwork->setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
+    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();artwork->release();
     if(gl->glGetError()==GL_NO_ERROR)image=sample.toImage();
     if(renderer.info.dma_buf)my_video_sampled(renderer.renderer);
    }
@@ -1909,7 +1960,7 @@ class Window:public QMainWindow{
   dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setFileMode(QFileDialog::ExistingFiles);dialog->setAcceptMode(QFileDialog::AcceptOpen);dialog->setWindowModality(Qt::WindowModal);
   if(kind==1)dialog->setNameFilter("Audio files (*.aac *.flac *.m4a *.mp3 *.ogg *.opus *.wav);;All files (*)");
   if(kind==2)dialog->setNameFilter("Subtitle files (*.srt *.ass *.ssa *.vtt *.sub *.sup);;All files (*)");
-  connect(dialog,&QFileDialog::filesSelected,this,[this,kind,dialog](const QStringList& selected){if(selected.isEmpty())return;QSettings("myvid","myvid").setValue("lastDirectory",dialog->directory().absolutePath());if(!kind)open(selected.join("\n"));else for(int i=0;i<selected.size();++i)cmd(kind==1?"audio-add":"sub-add",selected[i],i==0?"select":"auto");});
+  connect(dialog,&QFileDialog::filesSelected,this,[this,kind,dialog](const QStringList& selected){if(selected.isEmpty())return;QSettings("myvid","myvid").setValue("lastDirectory",dialog->directory().absolutePath());if(!kind)openSources(media_sources::arguments(selected).values);else for(int i=0;i<selected.size();++i)cmd(kind==1?"audio-add":"sub-add",selected[i],i==0?"select":"auto");});
   dialog->open();
   if(qEnvironmentVariableIsSet("MYVID_TEST_FILE_PANEL"))QTimer::singleShot(200,dialog,[this,dialog]{if(!dialog->isWindow()||!dialog->isVisible()){QCoreApplication::exit(10);return;}dialog->grab().save(qEnvironmentVariable("MYVID_TEST_FILE_PANEL"));dialog->reject();});
  }
@@ -2179,6 +2230,13 @@ class Window:public QMainWindow{
    }
    return QMainWindow::eventFilter(o,e);
   }
+  if(o==videoHost||o==preparedVideo){
+   const auto type=e->type();
+   if(type==QEvent::DragEnter||type==QEvent::DragMove||type==QEvent::Drop){
+    mediaDrop(static_cast<QDropEvent*>(e),type);return true;
+   }
+   if(type==QEvent::DragLeave){forgetMediaDrag();e->accept();return true;}
+  }
   if(e->type()==QEvent::Paint&&o->property("myvidPopupPolished").toBool()){
    if(auto panel=qobject_cast<QWidget*>(o)){
     // Draw just the rounded panel. A generic QWidget style background can
@@ -2308,7 +2366,7 @@ class Window:public QMainWindow{
   preparedVideo=new Video(p,videoHost);
   preparedVideo->setSurfaceExposed(false);
   preparedVideo->setAmbient(ambient);
-  preparedVideo->setMouseTracking(true);
+  preparedVideo->setMouseTracking(true);preparedVideo->setAcceptDrops(true);
   preparedVideo->installEventFilter(this);
   preparedVideo->hide();
   videoHost->layout()->addWidget(preparedVideo);
@@ -2319,31 +2377,34 @@ class Window:public QMainWindow{
   video=preparedVideo;
   if(video)video->setSurfaceExposed(visualExposed);
  }
- void open(const QString& s,bool forward=false){
-  if(s.trimmed().isEmpty())return;
+ bool openSources(const QStringList& sources,bool forward=false){
+  if(sources.isEmpty())return false;
+  // First idle video may need demand before the actor receives Open.
+  // Otherwise the existing surface owns its own exposure/demand state.
+  const bool headless=qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST");
+  const bool arm=!headless&&!video;
+  if(arm)my_video_expect(p,visualExposed&&videoHost->isVisible());
+  if(dispatchSources(p,sources,forward,false)!=0){if(arm)my_video_expect(p,false);return false;}
+  // Only a successful admission can discard the current UI transaction.
   discardSubtitleSearch();
   physicalWheel.cancelDeferred();setStatus(tr("Opening…"));
   my_ui_seek_stop_state(seekModel,0);
   stopScrub(false);
   my_ui_seek_requested(seekModel,0,0,0);if(video)video->endSeekFrame();
-  // Demux/audio own their own worker and must not depend on a surface
-  // becoming exposed (or prevent audio when the renderer is unavailable).
-  const bool headless=qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST");
-  my_video_expect(p,!headless&&visualExposed&&videoHost->isVisible());
-  my_open(p,s.toUtf8().constData(),forward);
-  if(headless)return;
+  if(headless)return true;
   activateVideo();
-  if(!video){my_video_expect(p,false);return;}
+  if(!video){my_video_expect(p,false);return true;}
   video->setAmbient(ambient);
-  video->setNoVideo(false);video->clearVideo();video->show();reveal();positionBar();bar->raise();video->setFocus();
+  video->setNoVideo(false);video->clearVideo();video->show();reveal();positionBar();bar->raise();video->setFocus();return true;
  }
- void enqueue(const QString& s,bool forward=false){
-  if(s.trimmed().isEmpty())return;
+ void open(const QString& s,bool forward=false){openSources(media_sources::arguments({s}).values,forward);}
+ bool enqueueSources(const QStringList& sources,bool forward=false){
+  if(sources.isEmpty())return false;
   const bool headless=qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST");
   if(!headless&&!video)my_video_expect(p,visualExposed&&videoHost->isVisible());
-  if(my_enqueue(p,s.toUtf8().constData(),forward)!=0){
+  if(dispatchSources(p,sources,forward,true)!=0){
    if(!headless&&!video)my_video_expect(p,false);
-   return;
+   return false;
   }
   my_ui_seek_stop_state(seekModel,0);
   // Never clear, remap, reset a seek, or recreate the current renderer.
@@ -2354,8 +2415,9 @@ class Window:public QMainWindow{
    else my_video_expect(p,false);
   }
   if(video)video->setFocus();
-  reveal();
+  reveal();return true;
  }
+ void enqueue(const QString& s,bool forward=false){enqueueSources(media_sources::arguments({s}).values,forward);}
  // Headless private compositor fixtures do not provide a native clipboard
  // seat. The guarded queue regression supplies an in-memory MIME source
  // only for the duration of its actual shortcut dispatch.
@@ -2364,10 +2426,10 @@ class Window:public QMainWindow{
  void pasteClipboard(){
   const auto sources=clipboardSources(clipboardData());
   if(sources.isEmpty()){showOsd(tr("No media URLs in clipboard"));return;}
-  enqueue(sources.join("\n"));
+  enqueueSources(sources);
  }
  void paste(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto* mime=clipboardData();const auto sources=clipboardSources(mime);auto text=new QPlainTextEdit(sources.isEmpty()?(mime?mime->text():QString{}):sources.join("\n"));text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{auto urls=text->toPlainText();bool f=forward->isChecked();closeInline();enqueue(urls,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
+  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto* mime=clipboardData();const auto sources=media_sources::fromMime(mime,false);auto text=new QPlainTextEdit(sources.empty()?(mime&&!mime->hasFormat(QStringLiteral("text/uri-list"))?mime->text():QString{}):sources.editorText());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{const auto sources=media_sources::editor(text->toPlainText());if(sources.empty()){showOsd(tr("No valid media URLs"));return;}bool f=forward->isChecked();closeInline();enqueueSources(sources.values,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
  }
  void refreshQueue(){
   if(!queueList)return;
@@ -2721,15 +2783,23 @@ public:
   {const auto prefs=controlModel.prefs();QSignalBlocker b(volume);volume->setValue(prefs.volume);volume->setToolTip(tr("Volume: %1%").arg(prefs.volume));speedButton->setText(QString::number(prefs.speed/10.0,'f',1)+"×");
    // Command FIFO initializes the desired global controls before any open.
    cmd("set","volume",QString::number(backendVolume(prefs.volume)));cmd("set","speed",QString::number(prefs.speed/10.0,'f',1));}
-  cmd("set","sub-scale",QString::number(presentationModel.scale()));setupMenus();videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
+  cmd("set","sub-scale",QString::number(presentationModel.scale()));setupMenus();videoHost->setAcceptDrops(true);videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
   speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{const auto action=controlModel.retry(get("speed").toDouble());if(action){cmd("set","speed",QString::number(controlModel.speed()/10.0,'f',1));if(action==2)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","sub-bitmap-active","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.set(QString::fromLatin1(k),{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});
   if(const auto fd=my_idle_ui_fd(p);fd>=0){
    idleUiEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
    connect(idleUiEvents,&QSocketNotifier::activated,this,[this]{my_idle_ui_drain(this->p);tick();});
   }
   timer.start(50);videoHost->setFocus();
-  if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return !visualExposed&&qstrcmp(k,"time-pos")==0?take(my_prop(this->p,k)):get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="open"){initial({b});return;}if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
-   mediaBus->enqueue=[this](const QStringList& urls){enqueue(urls.join("\n"));};
+  if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return !visualExposed&&qstrcmp(k,"time-pos")==0?take(my_prop(this->p,k)):get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
+   mediaBus->enqueue=[this](const QStringList& urls){
+    const auto sources=media_sources::remoteArguments(urls);
+    return sources.empty()?-1:enqueueSources(sources.values)?0:-2;
+   };
+   mediaBus->openUri=[this](const QString& raw){
+    media_sources::Sources source;
+    if(!media_sources::uri(source,raw,true))return -1;
+    return openSources(source.values)?0:-2;
+   };
    mediaBus->diagnostics=[this]{QVariantMap out;
     if(qEnvironmentVariableIsSet("MYVID_TEST_FIRST_PASTE")&&qEnvironmentVariableIsSet("MYVID_ISOLATED_TEST")){
      out.insert("first-paste-prepared-idle",!preparedVideo&&!video&&!videoHost->windowHandle());
@@ -2794,15 +2864,26 @@ public:
    };});
  }
  ~Window()override{if(subtitlePrefsTimer.isActive())persistSubtitlePrefs();if(exposureWindow)exposureWindow->removeEventFilter(this);persistControlPrefs();timer.stop();if(idleUiEvents)idleUiEvents->setEnabled(false);if(hints){hints->hideTip();delete hints;hints=nullptr;}if(preparedVideo)preparedVideo->retire();my_ui_seek_drop(seekModel);properties.invalidateView();my_ui_snapshot_drop(snapshotReader);}
- void dragEnterEvent(QDragEnterEvent* e)override{if(e->mimeData()->hasUrls()||e->mimeData()->hasText())e->acceptProposedAction();}
- void dropEvent(QDropEvent* e)override{
-  QStringList s;for(auto u:e->mimeData()->urls())s<<(u.isLocalFile()?u.toLocalFile():u.toString());
-  const auto raw=s.isEmpty()?e->mimeData()->text():s.join("\n");
-  const auto lines=raw.split('\n',Qt::SkipEmptyParts);
-  const bool remote=!lines.isEmpty()&&std::all_of(lines.begin(),lines.end(),[](const QString& v){auto scheme=QUrl(v.trimmed()).scheme();return scheme=="http"||scheme=="https";});
-  if(remote)enqueue(raw);else open(raw);e->acceptProposedAction();
+ const QMimeData* dragMime=nullptr;bool dragValid=false;
+ void forgetMediaDrag(){dragMime=nullptr;dragValid=false;}
+ void mediaDrop(QDropEvent* e,QEvent::Type phase){
+  if(phase==QEvent::Drop){
+   forgetMediaDrag();
+   if(!media_sources::copyPossible(*e)){e->ignore();return;}
+   const auto sources=media_sources::fromMime(e->mimeData(),true);
+   const bool accepted=!sources.empty()&&(sources.local?openSources(sources.values):enqueueSources(sources.values));
+   media_sources::copyReceipt(*e,accepted);return;
+  }
+  if(phase==QEvent::DragEnter||dragMime!=e->mimeData()){
+   dragMime=e->mimeData();dragValid=!media_sources::fromMime(dragMime,true).empty();
+  }
+  media_sources::copyReceipt(*e,dragValid);
  }
- void initial(const QStringList& s){QStringList paths;for(const auto& arg:s){QUrl url(arg);paths<< (url.isLocalFile()?url.toLocalFile():arg);}open(paths.join("\n"));}
+ void dragEnterEvent(QDragEnterEvent* e)override{mediaDrop(e,QEvent::DragEnter);}
+ void dragMoveEvent(QDragMoveEvent* e)override{mediaDrop(e,QEvent::DragMove);}
+ void dragLeaveEvent(QDragLeaveEvent* e)override{forgetMediaDrag();e->accept();}
+ void dropEvent(QDropEvent* e)override{mediaDrop(e,QEvent::Drop);}
+ void initial(const QStringList& s){openSources(media_sources::arguments(s).values);}
  void testKey(int k){QKeyEvent press(QEvent::KeyPress,k,Qt::NoModifier);eventFilter(video?static_cast<QWidget*>(video):videoHost,&press);}
  void performanceSelftest(const QString& file,qint64 processStartedNs){
   // The harness positively verifies its private, muted PipeWire sink.
@@ -3434,6 +3515,32 @@ public:
      QApplication::sendEvent(video,&invalidPaste);
     }
     if(inlinePopup){finish(false);return;}
+    // Rejected admissions must not alter the current UI transaction.
+    const auto oldStatus=status->text();const auto oldTicket=seekView().requestedTicket;
+    auto invalidUtf16=QStringLiteral("/tmp/");invalidUtf16.append(QChar(0xd800));
+    if(openSources(QStringList{"ordinary prose"})||openSources(QStringList{invalidUtf16})||
+       status->text()!=oldStatus||seekView().requestedTicket!=oldTicket||
+       !mediaBus->openUri||mediaBus->openUri("ordinary prose")!=-1||
+       mediaBus->openUri("file://remote/tmp/never-open")!=-1||
+       !mediaBus->enqueue||mediaBus->enqueue({url,"not a URL"})!=-1){finish(false);return;}
+    {
+     QMimeData malformed;malformed.setData("text/uri-list","file://remote/tmp/never-open");
+     malformed.setText(url);
+     QScopedValueRollback<const QMimeData*> source(selftestClipboard,&malformed);
+     paste();
+     const auto* field=inlinePopup?inlinePopup->findChild<QPlainTextEdit*>():nullptr;
+     if(!field||!field->toPlainText().isEmpty()){finish(false);return;}
+     closeInline();
+    }
+    // Reject arbitrary/mixed text and Move-only local input at the actual
+    // native video receiver. A rejected drop must not replace this queue.
+    QMimeData mixed;mixed.setText(url+" ordinary prose");
+    for(const auto* invalidDrop:{&invalid,&mixed}){
+     QDropEvent bad(QPointF(10,10),Qt::CopyAction,invalidDrop,Qt::LeftButton,Qt::NoModifier);
+     QApplication::sendEvent(video,&bad);if(bad.isAccepted()){finish(false);return;}
+    }
+    QDropEvent moveOnly(QPointF(10,10),Qt::MoveAction,&local,Qt::LeftButton,Qt::ShiftModifier);
+    QApplication::sendEvent(videoHost,&moveOnly);if(moveOnly.isAccepted()){finish(false);return;}
     QMimeData multiple;multiple.setText(url+"\n"+url+" "+url+"?second=1");
     if(clipboardSources(&multiple)!=QStringList{url,url+"?second=1"}){finish(false);return;}
     {
@@ -3442,6 +3549,14 @@ public:
      QApplication::sendEvent(video,&pasteKey);
     }
     if(inlinePopup){finish(false);return;}
+    // A duplicate remote drop is non-destructive and reports Copy even
+    // if Shift proposes Move; the actor deduplicates this exact source.
+    QMimeData remoteDrop;remoteDrop.setUrls({QUrl(url)});
+    QDragEnterEvent enter(QPoint(10,10),Qt::CopyAction|Qt::MoveAction,&remoteDrop,Qt::LeftButton,Qt::ShiftModifier);
+    QApplication::sendEvent(videoHost,&enter);
+    QDropEvent drop(QPointF(10,10),Qt::CopyAction|Qt::MoveAction,&remoteDrop,Qt::LeftButton,Qt::ShiftModifier);
+    QApplication::sendEvent(videoHost,&drop);
+    if(!enter.isAccepted()||enter.dropAction()!=Qt::CopyAction||!drop.isAccepted()||drop.dropAction()!=Qt::CopyAction){finish(false);return;}
     step=1;return;
    }
    if(loadedSerial()!=original||video!=surface||get("path")!=file||get("pause")=="yes"||!isVisible()){finish(false);return;}
@@ -4125,6 +4240,146 @@ public:
    if(first&&loadedSerial()!=first&&get("playlist-pos")=="1"){finish(true);return;}
   });check->start(25);
  }
+ void ambientHiddenQueueSelftest(const QString& first){
+  const auto root=qEnvironmentVariable("MYVID_HIDDEN_QUEUE_ROOT");
+  const auto second=qEnvironmentVariable("MYVID_HIDDEN_QUEUE_EXTERNAL");
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("MYVID_PRIVATE_HIDDEN_QUEUE")!="1"||
+     qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||!qEnvironmentVariableIsSet("WAYLAND_DISPLAY")||
+     QFileInfo::exists("/home/a")||root!="/fixture/work/media"||
+     first!=QDir(root).filePath("encoded-red.mkv")||second!=QDir(root).filePath("external-blue.mkv")||
+     !QFileInfo(first).isFile()||!QFileInfo(second).isFile()){QCoreApplication::exit(98);return;}
+  ambient=true;resize(640,360);showFullScreen();
+  if(!openSources({first})){QCoreApplication::exit(98);return;}
+  auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+  auto actualQtSwaps=std::make_shared<quint64>(0);
+  auto check=new QTimer(this);
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,actualQtSwaps,first,second,step=0,surface=QPointer<Video>(),
+      before=Video::TestEdgeProbe{},stamp=qint64(0),stable=qint64(0),lastProbe=qint64(-250),
+      uploads=quint64{},frames=quint64{},swaps=quint64{},hiddenQt=quint64{},revealQt=quint64{},
+      epoch=quint64{},serial=quint64{},seeks=quint64{},edgeUpload=quint64{},history=quint64{},
+      texture=GLuint{},reclaims=0u,queueProbe=Video::TestEdgeProbe{}]()mutable{
+   const auto now=elapsed->elapsed();
+   auto finish=[&](bool ok,const char* reason){
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE %s step=%d reason=%s elapsed=%lld\n",ok?"PASS":"FAIL",step,reason,static_cast<long long>(now));
+    if(!ok&&step==5&&video){
+     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_SWITCH_STATE serial=%llu/%llu epoch=%llu/%llu swaps=%llu/%llu path_match=%d row=%s pause=%s video=%sx%s edge_ready=%d held=%d probe_geometry=%d read=%d state=%d margin=%.3f rgb=%d,%d,%d depth=%d,%d confidence=%d,%d status=%s\n",
+        static_cast<unsigned long long>(loadedSerial()),static_cast<unsigned long long>(serial),
+        static_cast<unsigned long long>(video->presentedEpoch()),static_cast<unsigned long long>(epoch),
+        static_cast<unsigned long long>(video->actualSwaps()),static_cast<unsigned long long>(swaps),
+        get("path")==second,qPrintable(get("playlist-pos")),qPrintable(get("pause")),qPrintable(get("video-params/w")),qPrintable(get("video-params/h")),
+        video->testEdgeReady(),video->testHeldEncodedProof(),queueProbe.geometry,queueProbe.read,queueProbe.state,queueProbe.margin,
+        queueProbe.red,queueProbe.green,queueProbe.blue,queueProbe.depth[0],queueProbe.depth[1],queueProbe.confidence[0],queueProbe.confidence[1],qPrintable(get("status")));
+    }
+    check->stop();QCoreApplication::exit(ok?0:98);
+   };
+   auto advance=[&](int next){step=next;stamp=now;lastProbe=-250;};
+   auto ready=[&](const char* action){fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_READY %s\n",action);fflush(stderr);};
+   auto mem=[&](const char* key){return video->memoryMetrics().value(QString::fromLatin1(key)).toULongLong();};
+   auto stableFrame=[&]{return video->testEdgeUploads()==uploads&&video->presentedFrames()==frames&&video->actualSwaps()==swaps;};
+   auto sameMedia=[&]{return loadedSerial()==serial&&get("path")==first&&get("pause")=="yes"&&
+       video->presentedEpoch()==epoch&&get("seek-count").toULongLong()==seeks&&stableFrame();};
+   auto sample=[&](bool external,Video::TestEdgeProbe& out){
+    if(now-lastProbe<250)return false;lastProbe=now;out=video->testEdgeProbe(external);
+    return out.geometry&&out.read&&out.state;
+   };
+   auto red=[&](const Video::TestEdgeProbe& p){return p.glow&&p.red>p.green+12&&p.red>p.blue+12;};
+   auto blue=[&](const Video::TestEdgeProbe& p){return p.glow&&p.blue>p.red+12&&p.blue>p.green+12;};
+   if(now>60000||now-stamp>18000){finish(false,"timeout");return;}
+   if(!video||!loadedSerial())return;
+   if(step>0&&(!surface||video!=surface)){finish(false,"renderer recreated");return;}
+   if(step==0){
+    if(!visualExposed||get("path")!=first||video->presentedFrames()<24||video->actualSwaps()<24||video->testEdgeUploads()<24)return;
+    Video::TestEdgeProbe probe;
+    if(!sample(false,probe)||!red(probe)||probe.confidence[0]!=24||probe.depth[0]<=0||probe.confidence[1]!=0||probe.depth[1]!=0)return;
+    if(!video->testEdgeReady()||mem("embedded_detection_nominal_bytes")!=2624||video->testHeldEncodedProof()){finish(false,"ordinary two-strip evidence");return;}
+    surface=video;
+    connect(video,&QOpenGLWidget::frameSwapped,this,[actualQtSwaps]{++*actualQtSwaps;});
+    if(!enqueueSources({second})){finish(false,"queue admission");return;}
+    cmd("set","pause","yes");advance(1);return;
+   }
+   if(step==1){
+    if(get("playlist-count")!="2"||get("pause")!="yes"||get("ui-dormant")!="yes"||seekView().requestedTicket||video->seekingFrame()||!video->testHoldableEncodedStill())return;
+    if(!stableFrame()){uploads=video->testEdgeUploads();frames=video->presentedFrames();swaps=video->actualSwaps();stable=now;return;}
+    if(now-stable<250)return;
+    Video::TestEdgeProbe probe;
+    if(!sample(false,probe)||!red(probe)||probe.confidence[0]!=24||probe.depth[0]<=0||probe.confidence[1]!=0||probe.depth[1]!=0)return;
+    if(mem("embedded_detection_nominal_bytes")!=2624||!video->testEdgeTexture()||video->testHeldEncodedProof()||
+       video->testEdgeStateUpload()!=uploads){finish(false,"authoritative paused setup");return;}
+    before=probe;epoch=video->presentedEpoch();serial=loadedSerial();seeks=get("seek-count").toULongLong();
+    edgeUpload=video->testEdgeStateUpload();texture=video->testEdgeTexture();history=video->effectHistoryUpdates();reclaims=video->hiddenVisualReclaims();
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_SOURCE epoch=%llu serial=%llu uploads=%llu frames=%llu swaps=%llu edge=%u depth=%d confidence=%d target=%dx%d rgb=%d,%d,%d\n",
+        static_cast<unsigned long long>(epoch),static_cast<unsigned long long>(serial),static_cast<unsigned long long>(uploads),
+        static_cast<unsigned long long>(frames),static_cast<unsigned long long>(swaps),texture,before.depth[0],before.confidence[0],before.width,before.height,before.red,before.green,before.blue);
+    advance(2);ready("hide");return;
+   }
+   if(step==2){
+    if(visualExposed||video->presentationDemand()||video->hiddenReleaseDeferred())return;
+    if(!sameMedia()||!video->hiddenAuthoritativeStill()||!video->testHeldEncodedProof()||!video->testOnlyHeldEncodedProof()||
+       video->hiddenVisualReclaims()<=reclaims||video->hasHiddenRecreatableStorage()||
+       mem("embedded_detection_nominal_bytes")!=1312||mem("total_effect_nominal_bytes")!=1312||
+       mem("history_nominal_bytes")||mem("prefilter_nominal_bytes")||mem("subtitle_nominal_bytes")||
+       !mem("current_frame_valid")||video->testEdgeTexture()!=texture||video->testEdgeStateUpload()!=edgeUpload){
+      finish(false,"hidden exact one strip");return;
+    }
+    if(video->effectHistoryUpdates()!=history){finish(false,"hidden effect work");return;}
+    hiddenQt=*actualQtSwaps;advance(3);return;
+   }
+   if(step==3){
+    if(now-stamp<500)return;
+    if(visualExposed||video->presentationDemand()||!sameMedia()||*actualQtSwaps!=hiddenQt||
+       !video->testHeldEncodedProof()||!video->testOnlyHeldEncodedProof()||video->testEdgeTexture()!=texture||video->testEdgeStateUpload()!=edgeUpload||
+       mem("embedded_detection_nominal_bytes")!=1312||mem("total_effect_nominal_bytes")!=1312||
+       video->effectHistoryUpdates()!=history){finish(false,"hidden work or evidence changed");return;}
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_HIDDEN_PASS bytes=1312 texture=%u uploads=%llu\n",texture,static_cast<unsigned long long>(uploads));
+    revealQt=*actualQtSwaps;advance(4);ready("show");return;
+   }
+   if(step==4){
+    if(!visualExposed||!video->presentationDemand()||*actualQtSwaps<=revealQt)return;
+    if(!sameMedia()||!video->testHeldEncodedProof()||!video->testOnlyHeldEncodedProof()||video->testEdgeTexture()!=texture||
+       video->testEdgeStateUpload()!=edgeUpload||mem("embedded_detection_nominal_bytes")!=1312){
+      finish(false,"reveal lost exact still or voted again");return;
+    }
+    Video::TestEdgeProbe probe;if(!sample(false,probe))return;
+    const bool exact=red(probe)&&probe.width==before.width&&probe.height==before.height&&probe.x==before.x&&probe.y==before.y&&
+       qAbs(probe.margin-before.margin)<.001&&probe.depth[0]==before.depth[0]&&probe.depth[1]==before.depth[1]&&
+       probe.confidence[0]==before.confidence[0]&&probe.confidence[1]==before.confidence[1]&&
+       qMax(qAbs(probe.red-before.red),qMax(qAbs(probe.green-before.green),qAbs(probe.blue-before.blue)))<=2;
+    if(!exact){finish(false,"reveal pixel/geometry/evidence changed");return;}
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_REVEAL_PASS texture=%u bytes=1312 uploads=%llu qt_swaps=%llu rgb=%d,%d,%d\n",
+       texture,static_cast<unsigned long long>(uploads),static_cast<unsigned long long>(*actualQtSwaps-revealQt),probe.red,probe.green,probe.blue);
+    // A lazy queue row's filename is its exact current click token, not
+    // the source title or eventual resolved path. Match queue()'s item
+    // activation contract so the production stale-row fence stays intact.
+    if(playlistSnapshot.size()!=2){finish(false,"queued snapshot missing");return;}
+    const auto row=playlistSnapshot[1].toObject();
+    const auto token=row.value("filename").toString();
+    const auto prefix=QStringLiteral("myvid-pending:");
+    bool tokenOk=false;
+    const auto rowId=token.startsWith(prefix)?token.mid(prefix.size()).toULongLong(&tokenOk):0;
+    if(row.value("title").toString()!=second||!tokenOk||!rowId||token!=prefix+QString::number(rowId)||row.value("provisional").toBool()){
+     finish(false,"queued source/token mismatch");return;
+    }
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_SWITCH_SELECT row=1 pending_token=%s source_match=1\n",qPrintable(token));
+    cmd("playlist-play-index","1",token);advance(5);return;
+   }
+   if(step==5){
+    if(loadedSerial()==serial||video->presentedEpoch()==epoch||video->actualSwaps()<=swaps||get("path")!=second||get("playlist-pos")!="1")return;
+    if(video->testHeldEncodedProof()){finish(false,"old encoded proof survived new source");return;}
+    // Observe the existing bounded sample only; no added GL readback.
+    if(!sample(true,queueProbe)||!blue(queueProbe))return;
+    const auto& probe=queueProbe;
+    if(probe.margin<4.||probe.depth[0]!=0||probe.depth[1]!=0||probe.confidence[0]!=0||probe.confidence[1]!=0||
+       !video->testEdgeReady()||video->testEdgeStateUpload()!=video->testEdgeUploads()||mem("embedded_detection_nominal_bytes")!=2624||
+       mem("frame_raster_width")!=320||mem("frame_raster_height")!=128||
+       probe.red>=probe.blue||get("playlist-count")!="2"){
+      finish(false,"new external geometry or stale classification");return;
+    }
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_SWITCH_PASS serial=%llu epoch=%llu margin=%.3f rgb=%d,%d,%d\n",
+       static_cast<unsigned long long>(loadedSerial()),static_cast<unsigned long long>(video->presentedEpoch()),probe.margin,probe.red,probe.green,probe.blue);
+    finish(true,"same renderer, exact paused proof, external blue queue");return;
+   }
+  });check->start(25);
+ }
  void ambientQueueSelftest(const QString& first){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(97);return;}
   const auto second=qEnvironmentVariable("MYVID_AMBIENT_QUEUE_SECOND"),external=qEnvironmentVariable("MYVID_AMBIENT_QUEUE_EXTERNAL");
@@ -4165,7 +4420,7 @@ public:
       probe.state,probe.depth[0],probe.depth[1],probe.confidence[0],probe.confidence[1]);
    }
    auto glow=[&]{return sampled&&video->testEdgeReady()&&probe.glow;};
-   if(step==0){if(!glow())return;surface=video;enqueue(second+"\n"+external);video->testFailNextEdge();advance(1);return;}
+   if(step==0){if(!glow())return;surface=video;enqueueSources(media_sources::arguments({second,external}).values);video->testFailNextEdge();advance(1);return;}
    if(step==1){if(video->testEdgeFailures()!=1)return;advance(2);return;}
    if(step==2){if(!glow())return;std::puts("AMBIENT_QUEUE_SINGLE_FAILURE_RECOVERED");video->testFailNextEdge();advance(3);return;}
    if(step==3){if(video->testEdgeFailures()!=1)return;video->testFailNextEdge();advance(4);return;}
@@ -4228,6 +4483,7 @@ public:
  }
  void selftest(const QString& file,qint64 processStartedNs){
   if(qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1){blankStorageSelftest(file);return;}
+  if(qEnvironmentVariable("MYVID_HIDDEN_QUEUE_TEST")=="1"){ambientHiddenQueueSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_AMBIENT_QUEUE_TEST")=="1"){ambientQueueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
@@ -4469,8 +4725,8 @@ int main(int argc,char** argv){
  qint64 perfStarted=0;if(argc==3&&QByteArray(argv[1])=="--self-test"){if(qEnvironmentVariableIsSet("MYVID_PERF_TEST"))perfStarted=myvidPerfMonotonicNs();qputenv("MYVID_QUIET_TEST","1");if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&(qEnvironmentVariable("MYVID_PREFS_TEST")=="write"||qEnvironmentVariable("MYVID_PREFS_TEST")=="read"||qEnvironmentVariable("MYVID_SUBTITLE_OUTLINE_PREFS_TEST")=="1"))qunsetenv("MYVID_TEST_NO_PREFS");else qputenv("MYVID_TEST_NO_PREFS","1");}QElapsedTimer startup;startup.start();QApplication app(argc,argv);
  if(iconTest)return launcherAssetSelftest(testRoot);
  if(artworkTest)return artworkStorageSelftest(testRoot);
- const auto arguments=app.arguments().mid(1);
- if(!arguments.isEmpty()&&std::all_of(arguments.begin(),arguments.end(),[](const QString& v){auto scheme=QUrl(v).scheme();return scheme=="http"||scheme=="https";})){
+ const auto arguments=media_sources::remoteArguments(app.arguments().mid(1)).values;
+ if(!arguments.isEmpty()){
   auto bus=QDBusConnection::sessionBus();
   auto* iface=bus.interface();
   if(iface&&iface->isServiceRegistered("org.myvid.Queue").value()){
