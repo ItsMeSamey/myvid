@@ -44,20 +44,20 @@ int main(){
  assert(!edge.select(0).admits(105)&&edge.select(0).admits(106));
  edge.reset();
  assert(edge.select(0).admits(106)&&edge.select(1).admits(106));
- // Only an actual encoded-border paint suppressed by seeking owes a
- // final retained-frame update. External margins still draw during seek;
- // off, idle and visible non-seek paints owe nothing.
+ // Every actual seeking paint suppresses independent encoded evidence;
+ // external margins still draw ordinary colors, and settle owes one
+ // coalesced retained-frame update. Off/idle/non-seek owe nothing.
  effect_retry::SeekResume resume;
  unsigned checks=0;
  auto eligible=[&]{++checks;return true;};
  assert(!resume.settle(eligible)&&checks==0);
- for(auto axis:{1,2}){assert(resume.painted(true,true,axis));assert(!resume.settle(eligible));}
+ for(auto axis:{1,2}){assert(resume.painted(true,true,axis));assert(resume.settle(eligible));assert(!resume.settle(eligible));}
  assert(!resume.painted(false,true,0));assert(!resume.settle(eligible));
- assert(resume.painted(true,false,0));assert(!resume.settle(eligible)&&checks==0);
+ assert(resume.painted(true,false,0));assert(!resume.settle(eligible)&&checks==2);
  assert(!resume.painted(true,true,0));
  assert(!resume.painted(true,true,0));
- assert(resume.settle(eligible)&&checks==1);
- assert(!resume.settle(eligible)&&checks==1); // explicit + timeout cannot repeat
+ assert(resume.settle(eligible)&&checks==3);
+ assert(!resume.settle(eligible)&&checks==3); // explicit + timeout cannot repeat
  // Eligibility is checked only for an obligation; hidden, stale/blank
  // and ambient disabled settlements consume it without requesting work.
  for(unsigned reason=0;reason<3;++reason){
@@ -67,27 +67,34 @@ int main(){
   assert(!resume.settle(unavailable));
   assert(!resume.settle(eligible));
  }
- assert(checks==4);
- // A later non-encoded paint, blank/exposure retirement or fresh seek
- // clears the previous obligation. The fresh paint may owe its own one.
+ assert(checks==6);
+ // Crossing an external geometry during seek cannot erase the current
+ // independent detector obligation. A later non-seek/disabled paint,
+ // blank/exposure retirement or a fresh seek clears the previous one.
  resume.painted(true,true,0);resume.painted(true,true,1);
- assert(!resume.settle(eligible)&&checks==4);
+ assert(resume.settle(eligible)&&checks==7);
+ resume.painted(true,true,2);resume.painted(true,false,2);
+ assert(!resume.settle(eligible)&&checks==7);
  for(unsigned boundary=0;boundary<3;++boundary){
   resume.painted(true,true,0);resume.clear();
   assert(!resume.settle(eligible));
  }
  resume.painted(true,true,0);resume.clear();resume.painted(true,true,0);
- assert(resume.settle(eligible)&&checks==5);
- assert(!resume.settle(eligible)&&checks==5);
+ assert(resume.settle(eligible)&&checks==8);
+ assert(!resume.settle(eligible)&&checks==8);
  std::puts("EFFECT_SEEK_RESUME_PASS");
- // Only the exact current encoded-state strip is non-recreatable. A
- // replaced frame, changed geometry, external margin, blank/disabled
- // surface, failed or absent texture cannot reuse its detector proof.
+ // Source evidence can exist in either external mode. Hidden retention
+ // requires the exact current still, unsuppressed state and valid texture.
  for(unsigned mask=0;mask<64;++mask){
   const bool a=mask&1,b=mask&2,c=mask&4,d=mask&8,e=mask&16,f=mask&32;
-  for(int axis:{0,1,2})
-   assert(effect_retry::holdEncodedProof(a,b,c,axis,d,e,f)==(mask==63&&axis==0));
+  for(bool suppressed:{false,true})
+   assert(effect_retry::holdEncodedProof(a,b,c,suppressed,d,e,f)==(mask==63&&!suppressed));
  }
  std::puts("EFFECT_HIDDEN_PROOF_PASS");
+ for(unsigned mask=0;mask<16;++mask)
+  assert(effect_retry::sameDetectorStream(mask&1,mask&2,mask&4,mask&8)==(mask==15));
+ for(unsigned mask=0;mask<8;++mask)
+  assert(effect_retry::reprojectEncoded(mask&1,mask&2,mask&4)==(mask==7));
+ std::puts("EFFECT_MIXED_STATE_STREAM_REPROJECT_PASS");
  std::puts("EFFECT_RETRY_ADMISSION_PASS");
 }

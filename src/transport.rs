@@ -1578,6 +1578,115 @@ mod tests {
     }
 
     #[test]
+    fn progressive_preadmission_retry_accepts_only_transient_network_failures() {
+        for code in [6,7,16,18,28,52,55,56,92] {
+            assert!(transient_media_network_error(code,false));
+        }
+        assert!(transient_media_network_error(42,true));
+        assert!(!transient_media_network_error(42,false));
+        // Success, protocol/header/write, TLS/certificate and authentication
+        // errors are never promoted into a retry of an unadmitted request.
+        for code in [0,1,3,8,22,23,35,51,60,67] {
+            assert!(!transient_media_network_error(code,false));
+        }
+        for status in [0,100,102,103,200,301,302,303,307,308] {
+            assert!(preadmission_retry_status(status));
+        }
+        for status in [101,204,206,304,400,401,403,404,408,416,429,500,503] {
+            assert!(!preadmission_retry_status(status));
+        }
+    }
+
+    #[test]
+    fn progressive_preadmission_reconnect_is_bounded_and_never_replays_admitted_headers() {
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        // Direct primary producer only; a separate downstream range worker
+        // must not rescue the first failed GET or conceal accidental replay.
+        for case in 0..7 {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/initial",listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let origin=std::thread::spawn(move||{
+                let responses:&[&[u8]]=match case {
+                    // Socket closes before headers, then a fresh valid entity.
+                    0=>&[b"",b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD"],
+                    // Partial final headers never published a length/identity.
+                    1=>&[b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nETag: \"old\"\r\n",
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD"],
+                    // Three no-progress GETs are the entire initial budget.
+                    2=>&[b"",b"",b""],
+                    // A complete but unvalidated 200 is already admitted.
+                    3=>&[b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"],
+                    // An explicitly invalid partial Content-Range is not a
+                    // safe unadmitted operation to replay.
+                    4=>&[b"HTTP/1.1 200 OK\r\nContent-Range: bytes invalid\r\n"],
+                    5=>&[b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],
+                    // Cancellation of the retained initial backoff.
+                    _=>&[b""],
+                };
+                for body in responses {
+                    let (mut socket,request)=reconnect_fixture_request(&listener);
+                    assert!(request.starts_with("get /initial "));
+                    assert!(!request.contains("\r\nrange:")&&!request.contains("\r\nif-range:"));
+                    if !body.is_empty(){socket.write_all(body).unwrap();}
+                    drop(socket);
+                }
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until {
+                    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected extra initial GET case={case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let cache=progressive_ram(url).unwrap();
+            let endpoint=cache.endpoint.clone();
+            {
+                let mut s=endpoint.state.0.lock().unwrap();
+                endpoint.admit(&mut s,true);
+            }
+            if case==6 {
+                let deadline=Instant::now()+Duration::from_secs(2);
+                loop {
+                    let s=endpoint.state.0.lock().unwrap();
+                    assert!(!s.done,"producer finished instead of entering initial backoff");
+                    if s.retrying {break;}
+                    drop(s);
+                    assert!(Instant::now()<deadline,"initial transient backoff never became visible");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(cache); // wakes the same cancellation-aware wait
+            } else {
+                let s=endpoint.state.0.lock().unwrap();
+                let(s,timeout)=endpoint.state.1.wait_timeout_while(s,Duration::from_secs(3),|s|!s.done).unwrap();
+                assert!(!timeout.timed_out()&&s.done&&!s.retrying,"case={case}");
+                let mut bytes=[0;4];
+                if case<=1 {
+                    assert!(!s.failed&&!s.identity_refused);
+                    assert_eq!(s.length,Some(4));
+                    assert_eq!(s.frontier,4);
+                    assert_eq!(endpoint.cache.read(0,&mut bytes),4);
+                    assert_eq!(&bytes,b"ABCD");
+                } else {
+                    assert!(s.failed);
+                    assert_eq!(s.frontier,0);
+                    assert_eq!(endpoint.cache.read(0,&mut bytes),0);
+                    assert_eq!(s.length,if case==3{Some(4)}else{None});
+                }
+                assert!(endpoint.seek_entity.get().is_none());
+                drop(s);
+                drop(cache);
+            }
+            origin.join().unwrap();
+            let s=endpoint.state.0.lock().unwrap();
+            let(s,timeout)=endpoint.state.1.wait_timeout_while(s,Duration::from_secs(2),|s|!s.done).unwrap();
+            assert!(!timeout.timed_out()&&s.done&&!s.retrying,"case={case} terminal");
+            if case==6 {
+                assert!(endpoint.stop.load(Ordering::Acquire)&&s.failed&&s.frontier==0&&s.length.is_none());
+                assert!(endpoint.seek_entity.get().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn progressive_zero_body_resume_requires_exact_entity_and_bounded_progress(){
         use std::{net::TcpListener,time::{Duration,Instant}};
         // Exercise the primary producer directly; no independent downstream
@@ -1712,6 +1821,121 @@ mod tests {
         assert_eq!(progressive_response_end(Some((3,4,10)),None,3,10),None);
         assert_eq!(progressive_response_end(Some((u64::MAX-1,u64::MAX-1,u64::MAX)),Some(1),u64::MAX-1,u64::MAX),Some(u64::MAX));
         assert_eq!(progressive_body_end(u64::MAX,1,None),None);
+    }
+
+    #[test]
+    fn finite_range_capped_response_fences_requested_and_admitted_end() {
+        let expected=(100,109,1000);
+        assert_eq!(finite_range_response_end(Some((100,102,1000)),Some(3),expected),Some(103));
+        assert_eq!(finite_range_response_end(Some((100,109,1000)),Some(10),expected),Some(110));
+        for (range,length) in [
+            ((101,102,1000),2),
+            ((100,102,1001),3),
+            ((100,110,1000),11),
+            ((100,102,1000),4),
+            ((100,99,1000),0),
+        ] {
+            assert_eq!(finite_range_response_end(Some(range),Some(length),expected),None);
+        }
+        let limit=finite_range_response_end(Some((100,102,1000)),Some(3),expected);
+        assert_eq!(progressive_body_end(100,3,limit),Some(103));
+        assert_eq!(progressive_body_end(100,4,limit),None);
+        assert_eq!(progressive_body_end(103,1,limit),None);
+        assert_eq!(finite_range_response_end(Some((u64::MAX-1,u64::MAX-1,u64::MAX)),Some(1),(u64::MAX-1,u64::MAX-1,u64::MAX)),Some(u64::MAX));
+    }
+
+    #[test]
+    fn finite_range_capped_responses_continue_from_exact_committed_frontier() {
+        use std::{io::Read,net::{TcpListener,TcpStream},time::{Duration,Instant}};
+        // Exercise the genuine scoped relay, not the separate primary
+        // progressive producer. Small exact bytes avoid any media or
+        // cache pressure; the downstream response is shorter than the
+        // origin's requested read-ahead.
+        for case in 0..8 {
+            let start=4080u64;
+            let end=4087u64;
+            let cache=ByteCache::new();
+            let stop=AtomicBool::new(false);
+            let generation=AtomicU64::new(1);
+            let unsupported=AtomicBool::new(false);
+            let transfer=(Mutex::new(Transfer::default()),std::sync::Condvar::new());
+            cache.begin_read(1,start);
+            if case==1 {assert!(cache.write_sequential(start,b"AB",&stop));}
+            let missing=cache.contiguous_end(start);
+            assert_eq!(missing,if case==1{4082}else{4080});
+            let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let entity=SeekEntity{url:CString::new(format!("http://{}/capped-seek",peer.local_addr().unwrap())).unwrap(),validator:RangeValidator::Tag("\"fixed\"".into()),length:4096};
+            let origin=std::thread::spawn(move||{
+                // requested start, response start/end/total, declared
+                // length, identity, actual payload. The valid case includes
+                // a complete capped segment and a truncated capped segment.
+                let mut responses:Vec<(u64,u64,u64,u64,u64,&str,&str)>=match case{
+                    0|1=>vec![
+                        (4082,4082,4084,4096,3,"fixed","C"),
+                        (4083,4083,4085,4096,3,"fixed","DEF"),
+                        (4086,4086,4089,4096,4,"fixed","GHIJ"),
+                        (4090,4090,4095,4096,6,"fixed","KLMNOP"),
+                    ],
+                    2=>vec![(4080,4081,4082,4096,2,"fixed","BC")],
+                    3=>vec![(4080,4080,4081,4097,2,"fixed","AB")],
+                    4=>vec![(4080,4080,4081,4096,2,"changed","AB")],
+                    5=>vec![(4080,4080,4081,4096,3,"fixed","ABC")],
+                    6=>vec![(4080,4080,4081,4096,2,"fixed","AB"),(4082,4082,4083,4096,2,"changed","CD")],
+                    _=>vec![(4080,4080,4081,4096,2,"fixed","");3],
+                };
+                if case==0 {responses.insert(0,(4080,4080,4081,4096,2,"fixed","AB"));}
+                for (requested,first,last,total,length,tag,body) in responses {
+                    let (mut socket,request)=reconnect_fixture_request(&peer);
+                    assert!(request.starts_with("get /capped-seek "));
+                    assert!(request.contains(&format!("\r\nrange: bytes={requested}-4095\r\n")),"wrong missing frontier");
+                    assert!(request.contains("\r\nif-range: \"fixed\"\r\n"));
+                    let _=write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {first}-{last}/{total}\r\nETag: \"{tag}\"\r\nConnection: close\r\n\r\n{body}");
+                }
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until {
+                    assert!(matches!(peer.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected extra GET case={case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut stream,_)=listener.accept().unwrap();
+            let header=format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",end-start+1);
+            assert!(matches!(relay_random_range(&entity,start,missing,end,&mut stream,&header,&stop,&generation,1,&unsupported,&cache,&transfer),RandomRead::Finished));
+            drop(stream);origin.join().unwrap();
+            let mut output=String::new();client.read_to_string(&mut output).unwrap();
+            let mut bytes=[0;16];
+            if case<=1 {
+                assert_eq!(output,format!("{header}ABCDEFGH"));
+                assert_eq!(cache.contiguous_end(start),4096);
+                assert_eq!(cache.read(start,&mut bytes),16);
+                assert_eq!(&bytes,b"ABCDEFGHIJKLMNOP");
+                assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Ready));
+            } else if case==6 {
+                assert_eq!(output,format!("{header}AB"));
+                assert_eq!(cache.contiguous_end(start),4082);
+                assert_eq!(cache.read(start,&mut bytes),2);
+                assert_eq!(&bytes[..2],b"AB");
+                assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Failed));
+            } else if case==7 {
+                // Valid headers may commit the downstream response, but
+                // three bodyless attempts cannot renew the retry budget.
+                assert_eq!(output,header);
+                assert_eq!(cache.contiguous_end(start),start);
+                assert_eq!(cache.read(start,&mut bytes),0);
+                assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Failed));
+            } else {
+                assert!(output.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+                assert!(output.ends_with("\r\n\r\n"));
+                assert_eq!(cache.contiguous_end(start),start);
+                assert_eq!(cache.read(start,&mut bytes),0);
+                assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Failed));
+            }
+            assert!(!unsupported.load(Ordering::Acquire));
+            assert_eq!(generation.load(Ordering::Acquire),1);
+        }
     }
 
     #[test]
@@ -3792,6 +4016,17 @@ fn progressive_response_end(
     (length == Some(end - first)).then_some(end)
 }
 
+// The range relay may likewise receive a capped contiguous 206, but
+// unlike the primary open-ended transfer it has a finite requested end.
+fn finite_range_response_end(
+    range: Option<(u64, u64, u64)>,
+    length: Option<u64>,
+    expected: (u64, u64, u64),
+) -> Option<u64> {
+    let end = progressive_response_end(range, length, expected.0, expected.2)?;
+    (end <= expected.1.checked_add(1)?).then_some(end)
+}
+
 fn progressive_body_end(frontier: u64, len: u64, response_end: Option<u64>) -> Option<u64> {
     let end = frontier.checked_add(len)?;
     response_end.is_none_or(|limit| end <= limit).then_some(end)
@@ -3807,10 +4042,10 @@ enum RandomRead {
 #[cfg(test)]
 static RANGE_TEST_CONSUMER_AFTER_ORIGIN: AtomicU64 = AtomicU64::new(0);
 
-/// Relay a far seek directly from the byte-addressable origin. It never
-/// modifies the disk spool or its contiguous position. Before committing
-/// HTTP headers downstream, establish that this exact original resource
-/// granted the entire requested interval without representation change.
+/// Relay a far seek directly from the byte-addressable origin without
+/// advancing the primary sequential frontier. Admit the first missing
+/// segment of the exact identified representation before sending cold
+/// response headers; verify each subsequent capped segment independently.
 fn relay_random_range(
     entity: &SeekEntity,
     start: u64,
@@ -3852,6 +4087,7 @@ fn relay_random_range(
         generation: u64,
         client_start:u64,
         expected: (u64, u64, u64),
+        response_end: Option<u64>,
         remaining: u64,
         status: u16,
         length: Option<u64>,
@@ -3902,10 +4138,10 @@ fn relay_random_range(
             if (100..200).contains(&relay.status) || relay.committed {
                 return len;
             }
+            let response_end = finite_range_response_end(relay.range, relay.length, relay.expected);
             if relay.status != 206
                 || relay.invalid
-                || relay.length != Some(relay.remaining)
-                || relay.range != Some(relay.expected)
+                || response_end.is_none()
                 || relay.validators.strong().as_ref() != Some(&relay.entity.validator)
             {
                 // A matching full response can only mean Range was ignored;
@@ -3920,6 +4156,9 @@ fn relay_random_range(
             if !relay.current(){return 0;}
             let first=relay.pipe.0.lock().unwrap().admission==Admission::Pending;
             if first&&!relay.cache.range_verified(relay.generation,relay.client_start){return 0;}
+            let end=response_end.unwrap();
+            relay.response_end=Some(end);
+            relay.remaining=end-relay.expected.0;
             relay.committed=true;
             update_range_health(relay.transfer, || relay.current(), |s| {
                 s.range_health=RangeHealth::Active;
@@ -3954,9 +4193,10 @@ fn relay_random_range(
         if !relay.current() || !relay.committed || len as u64 > relay.remaining {
             return 0;
         }
-        let start = relay.expected.1 + 1 - relay.remaining;
+        let Some(limit)=relay.response_end else{return 0;};
+        let Some(start)=limit.checked_sub(relay.remaining) else{return 0;};
+        let Some(end)=progressive_body_end(start,len as u64,Some(limit)) else{return 0;};
         let bytes = std::slice::from_raw_parts(data, len);
-        let end = start + len as u64;
         let mut pipe = relay.pipe.0.lock().unwrap();
         while end > pipe.delivered.saturating_add(relay.read_ahead) {
             if !relay.current() {
@@ -4019,7 +4259,8 @@ fn relay_random_range(
         generation,
         client_start:start,
         expected: (next, origin_end, entity.length),
-        remaining: origin_end - next + 1,
+        response_end: None,
+        remaining: 0,
         status: 0,
         length: None,
         range: None,
@@ -4091,11 +4332,13 @@ fn relay_random_range(
             curl_multi_remove_handle(multi, curl.0);
             curl_multi_cleanup(multi);
         }
-        // Only a validated complete response is success. A truncated
-        // validated response is retried from the committed exclusive frontier;
-        // changed validators, refused ranges and invalid 206s are terminal.
+        // A complete capped 206 continues at its admitted exclusive end.
+        // A truncated validated response retries only at the committed
+        // frontier; changed validators, refused ranges and invalid 206s
+        // remain terminal.
         if relay.committed {
-            (Admission::Accepted,relay.remaining!=0&&relay.current())
+            let capped=relay.response_end.is_some_and(|end|end<=relay.expected.1);
+            (Admission::Accepted,(relay.remaining!=0||capped)&&relay.current())
         } else if relay.refused_range {
             (Admission::Refused,false)
         } else {
@@ -4124,8 +4367,15 @@ fn relay_random_range(
                     let (outcome,retry)=run(next,curl,&headers_list,&mut relay);admission=outcome;
                     if outcome==Admission::Refused&&current(){known_unsupported.store(true,Ordering::Release);}
                     if !retry{break;}
-                    if pipe.0.lock().unwrap().frontier>next{
+                    let frontier=pipe.0.lock().unwrap().frontier;
+                    if frontier>next{
                         consecutive_no_progress=0;
+                        // Only fully committed, advancing capped segments
+                        // avoid a failure backoff. The next request retains
+                        // the original end, entity and reader generation.
+                        if relay.committed&&relay.remaining==0&&relay.response_end==Some(frontier){
+                            continue;
+                        }
                     }else{
                         consecutive_no_progress+=1;
                         if consecutive_no_progress>=3{break;}
@@ -4328,6 +4578,18 @@ pub fn progressive(source: String, _legacy_spool_path: PathBuf) -> Result<Progre
 
 pub(crate) fn progressive_ram(source: String) -> Result<Progressive, String> {
     progressive_with_admission(source, Admission::Playback)
+}
+
+// The existing resumable network failures do not include TLS/authentication
+// errors, rejected response headers, or an explicit caller cancellation.
+fn transient_media_network_error(result:i32,stalled:bool)->bool {
+    matches!(result,6|7|16|18|28|52|55|56|92)||result==42&&stalled
+}
+
+fn preadmission_retry_status(status:u16)->bool {
+    // No final media response, an incomplete ordinary 200, or an
+    // informational/followed redirect response before media admission.
+    matches!(status,0|100|102|103|200|301|302|303|307|308)
 }
 
 fn progressive_with_admission(source: String, admission: Admission) -> Result<Progressive, String> {
@@ -4646,28 +4908,42 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 {
                     return Ok(());
                 }
-                // No blind replay: only the same identified representation
-                // may continue, after a complete capped segment or a
-                // resumable network failure at the committed frontier.
-                let Some(total) = state.length else {
-                    break;
-                };
                 let offset = state.frontier;
+                let transient=transient_media_network_error(result,writer.stalled);
+                // A failed connection before *any* admitted final headers
+                // or representation bytes may retry the original GET.
+                // No decoder-visible length, cache frontier or seek
+                // identity has been published. This cannot authorize a
+                // replay of admitted (even bodyless/unvalidated) headers.
+                let initial_retry=transient
+                    && preadmission_retry_status(writer.status)
+                    && !writer.started && !writer.ready
+                    && !writer.bad_headers && !writer.encoded && writer.content_range.is_none()
+                    && writer.resume_from.is_none()
+                    && writer.original_validator.is_none() && writer.original_url.is_none()
+                    && writer.seek_entity.get().is_none()
+                    && state.length.is_none() && offset==0 && attempt_frontier==0;
                 let completed_segment = result == 0
                     && writer.ready
                     && writer.resume_from.is_some()
                     && writer.response_end == Some(offset)
                     && offset > attempt_frontier;
-                if !(completed_segment||matches!(result,6|7|16|18|28|52|55|56|92)||result==42&&writer.stalled||writer.resume_from.is_some()&&(500..600).contains(&writer.status))
-                    || (!writer.ready&&writer.resume_from.is_none())
-                    || state.identity_refused
-                    || writer.cache.reclaimed()
-                    || writer.original_validator.is_none()
-                    // A complete, strongly identified 200 header can authorize an
-                    // exact Range from zero when the network failed before body bytes.
-                    || offset>=total
-                {
+                if state.identity_refused || writer.cache.reclaimed() || writer.stop.load(Ordering::Acquire) {
                     break;
+                }
+                if !initial_retry {
+                    // Once admitted, only the same identified representation
+                    // may continue from the committed frontier.
+                    let Some(total)=state.length else{break;};
+                    if !(completed_segment||transient||writer.resume_from.is_some()&&(500..600).contains(&writer.status))
+                        || (!writer.ready&&writer.resume_from.is_none())
+                        || writer.original_validator.is_none()
+                        // A complete, strongly identified 200 header can authorize an
+                        // exact Range from zero when the network failed before body bytes.
+                        || offset>=total
+                    {
+                        break;
+                    }
                 }
                 // Bound consecutive unsuccessful attempts, not the total
                 // number of network interruptions in an hours-long stream.
@@ -4682,7 +4958,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     }
                 }
                 drop(state);
-                writer.resume_from = Some(offset);
+                if !initial_retry { writer.resume_from = Some(offset); }
                 // A complete, advancing response is not a transport error.
                 // Reuse this handle/session immediately for the next segment
                 // (no backoff or transient retrying indicator).

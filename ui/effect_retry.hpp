@@ -25,8 +25,8 @@ struct Gate {
 struct SeekResume {
     bool suppressed = false;
     constexpr bool painted(bool ambient, bool seeking, int knownAxis) {
-        suppressed = ambient && seeking && knownAxis == 0;
-        return ambient && !suppressed;
+        suppressed = ambient && seeking;
+        return ambient && (!suppressed || knownAxis != 0);
     }
     constexpr void clear() { suppressed = false; }
     template<class Eligible>
@@ -40,10 +40,19 @@ struct SeekResume {
 // authoritative still survives. No additional detector votes are earned by
 // exposure, geometry changes, or a superseding upload.
 constexpr bool holdEncodedProof(bool authoritativeStill, bool ambient, bool ready,
-                                int knownAxis, bool sameFrame, bool sameGeometry,
+                                bool sourceSuppressed, bool sameFrame, bool sameGeometry,
                                 bool texturePresent) {
-    return authoritativeStill && ambient && ready && knownAxis == 0 &&
+    return authoritativeStill && ambient && ready && !sourceSuppressed &&
            sameFrame && sameGeometry && texturePresent;
+}
+// Independent detector evidence belongs to a raster stream, not viewport
+// geometry. Same upload reprojection requires current authoritative surface;
+// real later uploads carry prior evidence but must rebuild geometry colors.
+constexpr bool sameDetectorStream(bool ready, bool sameEpochRaster, bool sameSuppression, bool texturePresent) {
+    return ready && sameEpochRaster && sameSuppression && texturePresent;
+}
+constexpr bool reprojectEncoded(bool exactUpload, bool geometryChanged, bool currentSurface) {
+    return exactUpload && geometryChanged && currentSurface;
 }
 // The direct external-margin fallback is independent of encoded-bar
 // classification. A source may first present with its previous aspect and

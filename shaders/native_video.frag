@@ -67,6 +67,7 @@ uniform int ambientHistoryMissing; // default 0; direct margin fallback only
 // for vertical/horizontal candidates. Never read back on the CPU.
 uniform sampler2D embeddedState;
 uniform int embeddedEnabled,embeddedPreviousValid,externalEdgeAxis,externalEdgeReady;
+uniform int embeddedReproject,embeddedSuppress; // same upload: no vote; seeking: no proof
 uniform float edgeHistoryAlpha,edgeHistoryFastAlpha;
 uniform float overlayStrength;
 // Compact production effects. Legacy area/ambient tests leave mode 0.
@@ -98,6 +99,7 @@ vec3 compactSample(sampler2D image,vec2 p,float factor){
 }
 in vec2 uv;
 flat in ivec3 embeddedBar;
+flat in int edgeColorDescriptor; // prior detector profile used for strip colors, 0 for ordinary external
 out vec4 color;
 
 vec3 adjusted(vec3 c) {
@@ -171,20 +173,24 @@ vec2 radialPair(float i,float center,float sigma){
 vec2 tangentAt(bool vertical,float tangent,float normal){
     return vertical?vec2(tangent,normal):vec2(normal,tangent);
 }
-vec3 radialSourceLine(bool vertical,float along,float normal,float d,vec2 fitted){
+vec3 radialContentLine(bool vertical,float along,float normal,float d,vec2 fitted,int crop){
     vec2 samples=max(vec2(textureSize(planeY,0)),vec2(1.));
-    float n=vertical?samples.x:samples.y;
+    float full=vertical?samples.x:samples.y;
+    float n=max(1.,full-2.*float(crop));
     float normalN=vertical?samples.y:samples.x;
-    float sigma=radialSigma(d,(vertical?fitted.x:fitted.y)/n);
+    float sigma=radialSigma(d,(vertical?fitted.x:fitted.y)/full);
     float z=along*n-.5;
     normal=clamp(normal,.5/normalN,1.-.5/normalN);
     vec3 sum=vec3(0.);float total=0.;
     for(int k=-12;k<=12;k+=2){
         vec2 pair=radialPair(floor(z)+float(k),z,sigma);
-        sum+=sourceComponents(tangentAt(vertical,clamp(pair.x,.5,n-.5)/n,normal))*pair.y;
+        sum+=sourceComponents(tangentAt(vertical,(float(crop)+clamp(pair.x,.5,n-.5))/full,normal))*pair.y;
         total+=pair.y;
     }
     return compactDecode(sum/max(total,.00001));
+}
+vec3 radialSourceLine(bool vertical,float along,float normal,float d,vec2 fitted){
+    return radialContentLine(vertical,along,normal,d,fitted,0);
 }
 // Exact line bins at a decoder row/column center; a one-pixel impulse
 // cannot vanish between sparse spatial downsample taps. Adjacent luma/RGB
@@ -201,18 +207,23 @@ float externalMarginPx(bool vertical){
     vec2 margin=max(videoRect.xy,1.-videoRect.xy-videoRect.zw)*targetPixels;
     return vertical?margin.y:margin.x;
 }
-int stripCells(bool vertical,vec2 fitted,float extent){
-    int tangentN=vertical?textureSize(planeY,0).x:textureSize(planeY,0).y;
+int stripCells(bool vertical,vec2 fitted,float extent,int crop){
+    int full=vertical?textureSize(planeY,0).x:textureSize(planeY,0).y;
+    int tangentN=max(1,full-2*crop);
     float tangentPx=vertical?fitted.x:fitted.y;
+    if(crop!=0)tangentPx*=float(tangentN)/float(max(1,full));
     // Capped contiguous support still spans the physical margin at the
     // broadest distance; small displays do not cap sigma prematurely.
     int adaptive=int(clamp(floor(6.*tangentPx/max(extent,1.)+.0001),1.,80.));
     return max(1,min(tangentN,adaptive));
 }
-vec3 radialEdgeStrip(bool vertical,int row,float along,float normal,float d,vec2 fitted,float extent){
-    int n=stripCells(vertical,fitted,extent);
+vec3 radialContentStrip(bool vertical,int row,float along,float normal,float d,vec2 fitted,float extent,int crop){
+    int n=stripCells(vertical,fitted,extent,crop);
+    int full=vertical?textureSize(planeY,0).x:textureSize(planeY,0).y;
+    float tangentPx=vertical?fitted.x:fitted.y;
+    if(crop!=0)tangentPx*=float(max(1,full-2*crop))/float(max(1,full));
     float z=along*float(n)-.5;
-    float sigma=radialSigma(d,(vertical?fitted.x:fitted.y)/float(n));
+    float sigma=radialSigma(d,tangentPx/float(n));
     vec3 sum=vec3(0.);float total=0.;
     for(int k=-12;k<=12;k+=2){
         vec2 pair=radialPair(floor(z)+float(k),z,sigma);
@@ -221,12 +232,16 @@ vec3 radialEdgeStrip(bool vertical,int row,float along,float normal,float d,vec2
         sum+=texture(embeddedState,q).rgb*pair.y;total+=pair.y;
     }
     vec3 diffuse=compactDecode(sum/max(total,.00001));
-    float nearBand=min(8.,(vertical?fitted.x:fitted.y)/float(n)*.25);
+    float nearBand=min(8.,tangentPx/float(n)*.25);
     if(d<nearBand)
-        diffuse=mix(radialSourceLine(vertical,along,normal,d,fitted),diffuse,smoothstep(0.,nearBand,d));
+        diffuse=mix(radialContentLine(vertical,along,normal,d,fitted,crop),diffuse,smoothstep(0.,nearBand,d));
     return diffuse;
 }
 
+
+vec3 radialEdgeStrip(bool vertical,int row,float along,float normal,float d,vec2 fitted,float extent){
+    return radialContentStrip(vertical,row,along,normal,d,fitted,extent,0);
+}
 
 #ifndef MYVID_AMBIENT_ATLAS_PROGRAM
 // Only exact decoded digital black is eligible for replacement, before
@@ -296,6 +311,10 @@ ivec2 unpackEmbedded(vec4 v){
     return ivec2(bytes.r+256*bytes.g,bytes.b);
 }
 vec4 nextEmbedded(int axis){
+    if(embeddedSuppress!=0)return vec4(0.);
+    // Same source upload, changed target: preserve evidence, never vote twice.
+    if(embeddedReproject!=0)
+        return embeddedPreviousValid!=0?texelFetch(embeddedState,ivec2(axis,0),0):vec4(0.);
     bool chromaOnly=false;
     int depth=embeddedDepth(axis,chromaOnly);
     if(depth==0)return vec4(0);
@@ -307,44 +326,71 @@ vec4 nextEmbedded(int axis){
     // RGB keeps the existing byte-round-trip depth/confidence contract.
     return vec4(vec3(float(depth%256),float(depth/256),float(confidence))/255.,chromaOnly?1.:0.);
 }
+// Row zero is current source evidence, independent of viewport margins.
+// Row one is the unique PRIOR source profile used for every color row.
+// A new proof can only consume those colors if both exact receipts match.
+bool embeddedEligible(vec4 state,int threshold){
+    ivec2 v=unpackEmbedded(state);
+    return v.x>0&&v.y>=threshold;
+}
+ivec3 previousProfile(out vec4 descriptor){
+    descriptor=vec4(0.);
+    if(embeddedPreviousValid==0||embeddedSuppress!=0)return ivec3(0);
+    vec4 y=texelFetch(embeddedState,ivec2(0,0),0),x=texelFetch(embeddedState,ivec2(1,0),0);
+    int threshold=embeddedReproject!=0?24:23;
+    bool ybar=embeddedEligible(y,threshold),xbar=embeddedEligible(x,threshold);
+    if(ybar==xbar)return ivec3(0);
+    descriptor=ybar?y:x;
+    return ivec3(ybar?1:2,unpackEmbedded(descriptor).x,descriptor.a>.5?1:0);
+}
+int colorDepth(ivec3 profile){
+    if(profile.x==0)return 0;
+    return profile.z!=0?min(profile.y+2,barAxisSize(profile.x-1)/4):profile.y;
+}
+int tangentCrop(int axis,ivec3 profile){
+    return profile.x!=0&&profile.x!=axis+1?colorDepth(profile):0;
+}
+float edgeExtent(int axis,int depth,vec2 fitted){
+    bool vertical=axis==0;
+    return (externalEdgeAxis==axis+1?externalMarginPx(vertical):0.)+
+           float(depth)/float(max(1,barAxisSize(axis)))*(vertical?fitted.y:fitted.x);
+}
 vec4 embeddedStrip(ivec2 cell){
-    bool isExternal=externalEdgeAxis!=0;
-    if(cell.x<2)return !isExternal&&cell.y==0?nextEmbedded(cell.x):vec4(0.);
+    if(cell.x<2&&cell.y==0)return nextEmbedded(cell.x);
+    vec4 descriptor;ivec3 profile=previousProfile(descriptor);
+    if(cell.x<2)return cell.y==1&&profile.x==cell.x+1?descriptor:vec4(0.);
     int axis=cell.y/2;
-    if(isExternal&&externalEdgeAxis!=axis+1)return vec4(0.);
-    int depth=0;
-    bool persist=isExternal,chromaOnly=false;
-    if(!isExternal){
-        if(embeddedPreviousValid==0)return vec4(0.);
-        vec4 prior=texelFetch(embeddedState,ivec2(axis,0),0);
-        ivec2 old=unpackEmbedded(prior);
-        chromaOnly=prior.a>.5;
-        if(old.y<23||old.x<=0)return vec4(0.);
-        depth=old.x;
-        // A newly admitted embedded strip starts fresh. A contradictory
-        // frame's new detector state immediately suppresses presentation,
-        // so previous-depth color can never leak into newly admitted bars.
-        persist=old.y>=24;
+    bool baked=profile.x==axis+1,outerMargin=externalEdgeAxis==axis+1;
+    if(!baked&&!outerMargin)return vec4(0.);
+    int depth=baked?profile.y:0;
+    bool persist=false;
+    if(embeddedPreviousValid!=0&&embeddedReproject==0){
+        vec4 oy=texelFetch(embeddedState,ivec2(0,1),0),ox=texelFetch(embeddedState,ivec2(1,1),0);
+        if(profile.x==0)persist=!embeddedEligible(oy,23)&&!embeddedEligible(ox,23);
+        else {
+            vec4 old=profile.x==1?oy:ox,other=profile.x==1?ox:oy;
+            persist=embeddedEligible(old,23)&&!embeddedEligible(other,23)&&
+                unpackEmbedded(old).x==profile.y&&((old.a>.5)==(profile.z!=0));
+        }
     }
     bool vertical=axis==0;
     int normalN=barAxisSize(axis),tangentN=barAxisSize(1-axis);
+    int crop=tangentCrop(axis,profile),contentN=tangentN-2*crop;
+    if(normalN<2*depth+1||contentN<1)return vec4(0.);
     vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.));
-    float extent=isExternal?externalMarginPx(vertical):float(depth)/float(normalN)*(vertical?fitted.y:fitted.x);
-    int n=stripCells(vertical,fitted,extent),i=cell.x-2;
-    if(i>=n||normalN<2*depth+1)return vec4(0.);
-    // A centered 4:2:0 chroma tent can make a black-luma row immediately
-    // outside the picture appear nonblack. Sample the same contrasting
-    // interior row already verified by embeddedDepth, not that transition.
-    // Keep the detected depth for classification, coverage and falloff.
-    int colorDepth=chromaOnly?min(depth+2,normalN/4):depth;
-    float normal=(float(colorDepth)+.5)/float(normalN);
+    float extent=edgeExtent(axis,depth,fitted);
+    int n=stripCells(vertical,fitted,extent,crop),i=cell.x-2;
+    if(i>=n)return vec4(0.);
+    // Sample the contrasting interior row for a chroma-transition border;
+    // the tangent crop likewise excludes that transition in orthogonal rows.
+    float normal=(float(baked?colorDepth(profile):0)+.5)/float(normalN);
     if((cell.y&1)!=0)normal=1.-normal;
-    int lo=i*tangentN/n,hi=(i+1)*tangentN/n;
+    int lo=crop+i*contentN/n,hi=crop+(i+1)*contentN/n;
     vec3 v=clamp(edgeBin(vertical,lo,hi,tangentN,normal),0.,1.);
     // Stable geometry and decoder epoch allow the same temporal mixture
     // whether or not a popup is visible. Embedded classification retains
     // its immediate rejection and does not blend from a mismatched depth.
-    if(persist&&embeddedPreviousValid!=0&&edgeHistoryAlpha<1.){
+    if(persist&&edgeHistoryAlpha<1.){
         vec3 prior=texelFetch(embeddedState,cell,0).rgb;
         vec3 delta=abs(v-prior);
         float change=max(max(delta.r,delta.g),delta.b);
@@ -360,25 +406,38 @@ vec4 embeddedStrip(ivec2 cell){
     return vec4(v,1.);
 }
 
-// For the first, narrow embedded-bar mode, only fill when the full
-// original video raster already fits the destination (no outer margin).
-// Original picture mapping and external subtitles are never changed.
-bool embeddedColor(vec2 p,out vec3 c){
-    if(embeddedBar.x==0)return false; // neither or conflicting two-axis result
-    vec2 depth=embeddedBar.x==1?vec2(0.,float(embeddedBar.y)/float(barAxisSize(0))):vec2(float(embeddedBar.y)/float(barAxisSize(1)),0.);
-    vec2 edge=clamp(p,depth,1.-depth);
-    if(all(equal(edge,p))||!exactBlack(p))return false;
-    bool vertical=embeddedBar.x==1;
+// Content geometry is distinct from the fitted raster. Only a unique current
+// 24-vote source profile whose exact prior descriptor supplied the strip
+// can extend the real edges. Inside the raster, retain every nonblack pixel.
+vec2 contentDepth(){
+    return embeddedBar.x==1?vec2(0.,float(embeddedBar.y)/float(max(1,barAxisSize(0)))):
+                            vec2(float(embeddedBar.y)/float(max(1,barAxisSize(1))),0.);
+}
+vec3 contentAmbient(vec2 p,int axis){
+    vec2 depth=contentDepth(),edge=clamp(p,depth,1.-depth);
     vec2 scale=max(videoRect.zw*targetPixels,vec2(1.));
-    float d=length((p-edge)*scale),extent=max(depth.x*scale.x,depth.y*scale.y);
+    vec2 delta=abs(p-edge)*scale;
+    vec2 extents=depth*scale;
+    if(externalEdgeAxis==1)extents.y+=externalMarginPx(true);
+    if(externalEdgeAxis==2)extents.x+=externalMarginPx(false);
+    float extent=max(delta.x>0.?extents.x:0.,delta.y>0.?extents.y:0.);
+    float t=clamp(max(delta.x/max(extents.x,.0001),delta.y/max(extents.y,.0001)),0.,1.);
+    bool vertical=axis==0,baked=embeddedBar.x==axis+1;
     int row=vertical?(p.y<.5?0:1):(p.x<.5?2:3);
-    float along=vertical?p.x:p.y;
-    int normalN=barAxisSize(vertical?0:1);
-    int colorDepth=embeddedBar.z!=0?min(embeddedBar.y+2,normalN/4):embeddedBar.y;
-    float normal=(float(colorDepth)+.5)/float(normalN);
+    float tangent=vertical?edge.x:edge.y,tangentDepth=vertical?depth.x:depth.y;
+    float along=clamp((tangent-tangentDepth)/max(1.-2.*tangentDepth,.0001),0.,1.);
+    int normalN=barAxisSize(axis),crop=tangentCrop(axis,embeddedBar);
+    float normal=(float(baked?colorDepth(embeddedBar):0)+.5)/float(max(1,normalN));
     if(row==1||row==3)normal=1.-normal;
-    float gain=ambientPerceptualFalloff(clamp(d/max(extent,.0001),0.,1.),extent,.8);
-    c=perceptualAmbientGain(adjusted(radialEdgeStrip(vertical,row,along,normal,d,scale,extent)),gain);
+    float stripExtent=edgeExtent(axis,baked?embeddedBar.y:0,scale);
+    float gain=ambientPerceptualFalloff(t,extent,.8);
+    return perceptualAmbientGain(adjusted(radialContentStrip(vertical,row,along,normal,length(delta),scale,stripExtent,crop)),gain);
+}
+bool embeddedColor(vec2 p,out vec3 c){
+    if(embeddedBar.x==0)return false;
+    vec2 depth=contentDepth(),edge=clamp(p,depth,1.-depth);
+    if(all(equal(edge,p))||!exactBlack(p))return false;
+    c=contentAmbient(p,embeddedBar.x-1);
     return true;
 }
 #endif
@@ -683,7 +742,9 @@ vec3 diffuseAmbient(vec2 p,vec2 edge){
     vec2 fitted=max(videoRect.zw*targetPixels,vec2(1.));
     float d=length((p-edge)*fitted);
     float along=vertical?edge.x:edge.y,normal=vertical?edge.y:edge.x;
-    if(externalEdgeReady!=0){
+    // A prior mixed descriptor without matching current evidence cannot
+    // supply ordinary raster-edge colors after a contradictory upload.
+    if(externalEdgeReady!=0&&edgeColorDescriptor==0){
         int row=vertical?(p.y<.5?0:1):(p.x<.5?2:3);
         return adjusted(radialEdgeStrip(vertical,row,along,normal,d,fitted,externalMarginPx(vertical)));
     }
@@ -740,6 +801,10 @@ float rectangularCoverage(vec4 rect,float radius){return coverageAt(uv,rect,radi
 // The source feather is outside the fitted image only.
 vec3 ambientColor(vec2 p,vec2 edge) {
     if(ambientStrength<=0.0)return vec3(0);
+#ifndef MYVID_AMBIENT_ATLAS_PROGRAM
+    if(externalEdgeReady!=0&&externalEdgeAxis!=0&&embeddedBar.x!=0)
+        return contentAmbient(p,externalEdgeAxis-1);
+#endif
     vec2 margin=max(mix(videoRect.xy,1.0-videoRect.xy-videoRect.zw,step(vec2(.5),p)),vec2(.00001));
     vec2 delta=abs(p-edge)*videoRect.zw;
     float t=clamp(max(delta.x/margin.x,delta.y/margin.y),0.0,1.0);

@@ -273,13 +273,18 @@ impl Writer {
                     s.requested = false;
                     drop(s);
                     if !changes.is_empty() {
-                        let result = write_changes(&path, &changes);
-                        write_failed.store(result.is_err(), Ordering::Release);
-                        if result.is_err() && !stop {
-                            let mut s = lock.lock().unwrap();
-                            for (key, value) in changes {
-                                s.changes.entry(key).or_insert(value);
+                        match write_changes(&path, &changes) {
+                            Ok(()) => write_failed.store(false, Ordering::Release),
+                            Err(_) if !stop => {
+                                let mut s = lock.lock().unwrap();
+                                for (key, value) in changes {
+                                    s.changes.entry(key).or_insert(value);
+                                }
+                                // Publish failure only after the retained changes are
+                                // available under the same lock as an explicit retry.
+                                write_failed.store(true, Ordering::Release);
                             }
+                            Err(_) => write_failed.store(true, Ordering::Release),
                         }
                     }
                     if stop {
@@ -302,6 +307,17 @@ impl Writer {
         }
         s.requested = true;
         wake.notify_one();
+    }
+    fn retry_pending(&self) {
+        let (lock, wake) = &*self.state;
+        let mut s = lock.lock().unwrap();
+        // An explicit checkpoint may have no new local dirty value even
+        // when the failed writer owns pending work. Never wake an idle
+        // writer without retained changes or duplicate a scheduled retry.
+        if self.failed.load(Ordering::Acquire) && !s.changes.is_empty() && !s.requested {
+            s.requested = true;
+            wake.notify_one();
+        }
     }
 }
 impl Drop for Writer {
@@ -374,6 +390,9 @@ impl Bookmarks {
     }
     pub fn flush(&mut self) {
         if self.dirty.is_empty() {
+            if let Some(writer) = &self.writer {
+                writer.retry_pending();
+            }
             return;
         }
         let Some(path) = self.path.as_ref() else {
@@ -397,6 +416,67 @@ impl Drop for Bookmarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_same_position_flush_retries_retained_failed_write() {
+        use std::time::{Duration, Instant};
+        fn wait_until(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready() {
+                assert!(Instant::now() < deadline, "bookmark worker did not settle");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".tmp")
+            .join(format!("myvid-positions-retry-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("positions.bin");
+        let key = [7; 32];
+        let mut bookmarks = Bookmarks::at(Some(path.clone()));
+        bookmarks.flush();
+        assert!(bookmarks.writer.is_none());
+        bookmarks.record(Some(key), 12.345678);
+        bookmarks.flush();
+        wait_until(|| bookmarks.failed());
+        assert!(bookmarks.dirty.is_empty());
+        {
+            let writer = bookmarks.writer.as_ref().unwrap();
+            let pending = writer.state.0.lock().unwrap();
+            assert!(!pending.requested);
+            assert_eq!(pending.changes.get(&key).unwrap().unwrap().micros, 12_345_678);
+        }
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        // The worker must remain idle until the caller explicitly flushes.
+        {
+            let writer = bookmarks.writer.as_ref().unwrap();
+            let pending = writer.state.0.lock().unwrap();
+            assert!(!pending.requested);
+            assert!(!path.exists());
+        }
+        bookmarks.record(Some(key), 12.345678);
+        assert!(bookmarks.dirty.is_empty());
+        bookmarks.flush();
+        wait_until(|| !bookmarks.failed());
+        assert_eq!(read(&path).get(&key).unwrap().micros, 12_345_678);
+        let original = fs::read(&path).unwrap();
+        assert_eq!(original.len(), 8 + RECORD);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        bookmarks.flush();
+        {
+            let writer = bookmarks.writer.as_ref().unwrap();
+            let pending = writer.state.0.lock().unwrap();
+            assert!(pending.changes.is_empty());
+            assert!(!pending.requested);
+        }
+        drop(bookmarks);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn stable_private_atomic_and_no_idle_rewrite() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
