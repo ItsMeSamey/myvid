@@ -20,8 +20,60 @@ use std::{
 pub struct PresentedFrame {
     pub epoch: u64,
     pub pts: f64,
+    pub sample_aspect: f64,
     pub frame: ffmpeg::frame::Video,
 }
+impl PresentedFrame {
+    // Geometry belongs to this exact queued frame, not to the later UI
+    // status snapshot. A valid frame SAR wins; older decoders/containers
+    // may only report SAR on the decoder context.
+    fn from_decoder(epoch: u64, pts: f64, frame: ffmpeg::frame::Video, decoder_sar: ffmpeg::Rational) -> Self {
+        // Reject both malformed signs and unknown zero denominators before
+        // division. Individual i32-positive operands fit exactly in f64;
+        // even their largest ratio times a u32 raster remains finite.
+        let positive = |sar: ffmpeg::Rational| {
+            (sar.numerator() > 0 && sar.denominator() > 0)
+                .then(|| f64::from(sar.numerator()) / f64::from(sar.denominator()))
+        };
+        let sample_aspect = positive(frame.aspect_ratio())
+            .or_else(|| positive(decoder_sar))
+            .unwrap_or(1.0);
+        Self { epoch, pts, sample_aspect, frame }
+    }
+}
+#[cfg(test)]
+#[test]
+fn queued_presentation_sample_aspect_is_frame_owned() {
+    let make = || {
+        let mut f = ffmpeg::frame::Video::empty();
+        f.set_width(640); f.set_height(360);
+        f
+    };
+    let old = PresentedFrame::from_decoder(7, 0.0, make(), ffmpeg::Rational(2, 1));
+    let replacement = PresentedFrame::from_decoder(8, 0.0, make(), ffmpeg::Rational(1, 2));
+    let mut queue = FrameQueue::default();
+    queue.submit(old);
+    let _retired = queue.park_latest(Some(replacement), 8);
+    let next = queue.take().unwrap();
+    assert_eq!((next.epoch, next.frame.width(), next.frame.height(), next.sample_aspect), (8, 640, 360, 0.5));
+    let mut frame = make();
+    unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = ffmpeg::ffi::AVRational { num: 4, den: 3 }; }
+    let explicit = PresentedFrame::from_decoder(9, 0.0, frame, ffmpeg::Rational(2, 1));
+    assert_eq!(explicit.sample_aspect, 4.0 / 3.0);
+    for (num, den) in [(0, 1), (1, 0), (-2, 1), (2, -1), (-2, -1)] {
+        let mut frame = make();
+        unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = ffmpeg::ffi::AVRational { num, den }; }
+        let f = PresentedFrame::from_decoder(10, 0.0, frame, ffmpeg::Rational(num, den));
+        assert_eq!(f.sample_aspect, 1.0);
+        let mut frame = make();
+        unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = ffmpeg::ffi::AVRational { num, den }; }
+        let f = PresentedFrame::from_decoder(11, 0.0, frame, ffmpeg::Rational(5, 4));
+        assert_eq!(f.sample_aspect, 1.25);
+    }
+    let extreme = PresentedFrame::from_decoder(12, 0.0, make(), ffmpeg::Rational(i32::MAX, 1));
+    assert_eq!(extreme.sample_aspect, f64::from(i32::MAX));
+}
+
 /// Two due frames at most: allow brief render jitter without allowing
 /// unbounded decoded-video latency or an unbounded hardware surface pool.
 #[derive(Default)]
@@ -3230,7 +3282,7 @@ impl Playback {
                             if let Ok(mut out) = self.frames.lock() {
                                 let (frame, pts) = v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                let candidate=PresentedFrame{epoch:self.present_epoch,pts,frame};
+                                let candidate=PresentedFrame::from_decoder(self.present_epoch,pts,frame,v.decoder.aspect_ratio());
                                 if !self.visibility_seen||self.visible_renderer.load(Ordering::Acquire){
                                     let evicted=out.submit(candidate);
                                     drop(out);
@@ -3281,7 +3333,7 @@ impl Playback {
                             if self.visibility_seen&&!self.visible_renderer.load(Ordering::Acquire){
                                 let (frame,pts)=v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                let retired=out.park_latest(Some(PresentedFrame{epoch:self.present_epoch,pts,frame}),self.present_epoch);
+                                let retired=out.park_latest(Some(PresentedFrame::from_decoder(self.present_epoch,pts,frame,v.decoder.aspect_ratio())),self.present_epoch);
                                 drop(out);drop(retired);
                                 activity=true;
                             }else if position-pts>=0.160{
@@ -3297,11 +3349,9 @@ impl Playback {
                             if !out.full() || late {
                                 let (frame, pts) = v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                let evicted=out.submit(PresentedFrame {
-                                    epoch: self.present_epoch,
-                                    pts,
-                                    frame,
-                                });
+                                let evicted=out.submit(PresentedFrame::from_decoder(
+                                    self.present_epoch,pts,frame,v.decoder.aspect_ratio(),
+                                ));
                                 drop(out);
                                 if let Some(evicted)=evicted {
                                     self.overwritten_frames.at(evicted.pts);
@@ -4528,7 +4578,7 @@ mod presentation_preroll_tests {
             let before = p.present_epoch;
             let target = p.position();
             p.frames.lock().unwrap().submit(PresentedFrame {
-                epoch: before, pts: target, frame: ffmpeg::frame::Video::empty(),
+                epoch: before, pts: target, sample_aspect: 1.0, frame: ffmpeg::frame::Video::empty(),
             });
             p.command("set", "vid", "no").unwrap();
             assert_eq!(p.paused, paused);
@@ -4724,7 +4774,7 @@ mod nonref_timestamp_tests {
 #[cfg(test)]
 #[test]
 fn hidden_frame_slot_keeps_latest_epoch_without_visible_drop_receipts(){
-    let frame=|epoch,pts|PresentedFrame{epoch,pts,frame:ffmpeg::frame::Video::empty()};
+    let frame=|epoch,pts|PresentedFrame{epoch,pts,sample_aspect:1.0,frame:ffmpeg::frame::Video::empty()};
     let mut queue=FrameQueue::default();
     assert!(queue.submit(frame(1,1.0)).is_none());
     assert!(queue.submit(frame(1,2.0)).is_none());
@@ -4750,7 +4800,7 @@ fn hidden_frame_slot_keeps_latest_epoch_without_visible_drop_receipts(){
 #[cfg(test)]
 #[test]
 fn hidden_parking_returns_all_stale_surfaces_to_unlocked_owner(){
-    let frame=|epoch,pts|PresentedFrame{epoch,pts,frame:ffmpeg::frame::Video::empty()};
+    let frame=|epoch,pts|PresentedFrame{epoch,pts,sample_aspect:1.0,frame:ffmpeg::frame::Video::empty()};
     let frames=Mutex::new(FrameQueue::default());
     let mut q=frames.lock().unwrap();
     assert!(q.submit(frame(1,1.0)).is_none());assert!(q.submit(frame(1,2.0)).is_none());
@@ -4762,7 +4812,7 @@ fn hidden_parking_returns_all_stale_surfaces_to_unlocked_owner(){
     assert_eq!(retired.iter().flatten().map(|f|(f.epoch,f.pts)).collect::<Vec<_>>(),[(2,3.0),(1,1.0),(1,2.0)]);
     drop(retired);
     // Equal PTS preserves the latest queued entry, not the renderer input.
-    let marked=|marker|{let mut f=ffmpeg::frame::Video::empty();f.set_pts(Some(marker));PresentedFrame{epoch:4,pts:8.0,frame:f}};
+    let marked=|marker|{let mut f=ffmpeg::frame::Video::empty();f.set_pts(Some(marker));PresentedFrame{epoch:4,pts:8.0,sample_aspect:1.0,frame:f}};
     let mut q=frames.lock().unwrap();
     assert!(q.submit(marked(1)).is_none());assert!(q.submit(marked(2)).is_none());
     let retired=q.park_latest(Some(marked(3)),4);
@@ -4821,7 +4871,7 @@ mod authored_ass_projection_tests {
 #[cfg(test)]
 #[test]
 fn queue_eviction_and_invalidation_transfer_exact_surfaces() {
-    let frame=|epoch,pts|PresentedFrame{epoch,pts,frame:ffmpeg::frame::Video::empty()};
+    let frame=|epoch,pts|PresentedFrame{epoch,pts,sample_aspect:1.0,frame:ffmpeg::frame::Video::empty()};
     let mut queue=FrameQueue::default();
     assert!(queue.submit(frame(1,1.0)).is_none());
     assert!(queue.submit(frame(1,2.0)).is_none());

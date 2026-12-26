@@ -54,7 +54,8 @@ int my_display_fd(void*); void my_display_drain(void*);
 int my_idle_ui_fd(void*); void my_idle_ui_drain(void*);
 bool my_video_memory_stats(void*,video_memory::CoreMemory*,size_t);
 uint64_t my_video_cpu_rgba_scratch_pitched_bytes(const void*);
-struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift,dma_buf; };
+struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift,dma_buf; double sample_aspect; };
+static_assert(sizeof(NativeFrameInfo)==80&&offsetof(NativeFrameInfo,sample_aspect)==72,"NativeFrameInfo ABI");
 void* my_video_renderer_new(void*,bool);
 int my_video_next(void*,NativeFrameInfo*);
 bool my_video_pending(void*);
@@ -700,7 +701,7 @@ public:
 };
 class Video:public QOpenGLWidget{
  void* player; NativeSurface renderer;
- QTimer videoTick,idleReclaim,importRetry; QSocketNotifier* displayEvents=nullptr; QSize source; double aspect=0;
+ QTimer videoTick,idleReclaim,importRetry; QSocketNotifier* displayEvents=nullptr;
  QElapsedTimer seekFrameDeadline;
  bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
  bool surfaceExposed=true,demandVisible=false,hiddenReleasePending=false,hiddenStillRetained=false,restoringHidden=false;
@@ -968,7 +969,7 @@ public:
   // Synthetic private test only. Never force paintGL/grabFramebuffer: that
   // can consume real queued frames without a corresponding native swap.
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||(blank?(!testBlankStorage||renderer.haveFrame):!renderer.haveFrame)||!context()||!context()->isValid()||width()<1||height()<1)return out;
-  const double ar=aspect>0?aspect:double(renderer.info.width)/renderer.info.height;
+  const double ar=frameAspect();
   const double fit=qMin(double(height()),width()/ar),margin=(height()-fit)/2.;
   out.margin=margin;out.geometry=blank?true:(external?margin>=4.:margin*devicePixelRatioF()<=.5);
   const auto target=QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
@@ -1017,7 +1018,13 @@ public:
  }
 
 
- void videoSize(QSize s,double a){if(source!=s||aspect!=a){source=s;aspect=a;requestPaint();}}
+ double frameAspect()const{
+  const auto& info=renderer.info;
+  const double sar=std::isfinite(info.sample_aspect)&&info.sample_aspect>0?info.sample_aspect:1.;
+  if(!info.width||!info.height)return 1.;
+  const double ratio=double(info.width)/info.height*sar;
+  return std::isfinite(ratio)&&ratio>0?ratio:double(info.width)/info.height;
+ }
  void blurPopups(const std::array<QRect,4>& regions){if(renderer.popupRegions!=regions){renderer.popupRegions=regions;requestPaint();}}
  void blurTooltip(QRect r){if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;requestPaint();}}
  void blurOsd(QRect r){if(renderer.osdRegion!=r){renderer.osdRegion=r;requestPaint();}}
@@ -1062,7 +1069,7 @@ public:
   if(!renderer.haveFrame||!presentation){gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
-   double ar=aspect>0?aspect:double(w)/h;
+   const double ar=frameAspect();
    double fittedW=qMin(double(width()),height()*ar),fittedH=qMin(double(height()),width()/ar);
    QVector4D rect(float((width()-fittedW)/2/width()),float((height()-fittedH)/2/height()),float(fittedW/width()),float(fittedH/height()));
    auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
@@ -2548,7 +2555,6 @@ class Window:public QMainWindow{
   }
   refreshMedia();
   if(video){
-   video->videoSize(QSize(get("video-out-params/w").toInt(),get("video-out-params/h").toInt()),get("video-out-params/aspect").toDouble());
    video->setPlaybackDemand(get("idle-active")!="yes"&&get("pause")!="yes"&&get("video-params/w").toInt()>0);
    video->setNoVideo((seekView().explicitStop&&get("idle-active")=="yes")||
        (!get("path").isEmpty()&&get("vid")=="no"&&get("video-params/w").toInt()==0));

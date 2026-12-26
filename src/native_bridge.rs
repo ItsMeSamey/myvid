@@ -165,6 +165,7 @@ pub struct PlaybackFrameInfo {
     pub layout: u32,
     pub shift: u32,
     pub dma_buf: u32,
+    pub sample_aspect: f64,
 }
 
 fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
@@ -406,6 +407,7 @@ impl PlaybackRenderer {
             layout: upload.layout,
             shift: upload.shift,
             dma_buf: 0,
+            sample_aspect: native.sample_aspect,
         };
         self.cpu_upload = Some(upload);
         Ok(info)
@@ -622,6 +624,7 @@ pub unsafe extern "C" fn my_video_next(
                 layout: 1,
                 shift: if ten { 6 } else { 0 },
                 dma_buf: 1,
+                sample_aspect: current.sample_aspect,
             };
             return 1;
         }
@@ -650,6 +653,7 @@ pub unsafe extern "C" fn my_video_next(
                     layout: 1,
                     shift: if p.ten_bit { 6 } else { 0 },
                     dma_buf: 0,
+                    sample_aspect: current.sample_aspect,
                 };
                 return 1;
             }
@@ -1128,11 +1132,11 @@ mod render_queue_tests {
             for (plane,code) in [72,130,180].into_iter().enumerate() {
                 frame.data_mut(plane).fill(code);
             }
-            let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{epoch:9,pts:2.5,frame}),9);
+            let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{epoch:9,pts:2.5,sample_aspect:1.0,frame}),9);
             assert!(retired.iter().all(Option::is_none));
             let mut info=PlaybackFrameInfo {
                 width:0,height:0,ten_bit:0,pts:0.0,context:null_mut(),
-                software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
+                software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,sample_aspect:0.0,
             };
             assert_eq!(my_video_next(&mut renderer,&mut info),1);
             assert_eq!((info.software,info.layout,info.width,info.height),(1,2,16,16));
@@ -1192,6 +1196,8 @@ mod render_queue_tests {
     }
     #[test]
     fn failed_gl_allocation_retries_exact_frame_once_and_never_stale_epoch() {
+        assert_eq!(std::mem::size_of::<PlaybackFrameInfo>(),80);
+        assert_eq!(std::mem::offset_of!(PlaybackFrameInfo,sample_aspect),72);
         use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64,Ordering}};
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
@@ -1204,11 +1210,11 @@ mod render_queue_tests {
         };
         let mut info=PlaybackFrameInfo {
             width:0,height:0,ten_bit:0,pts:0.0,context:std::ptr::null_mut(),
-            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
+            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,sample_aspect:0.0,
         };
         let enqueue=|epoch,pts| {
             let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{
-                epoch,pts,frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
+                epoch,pts,sample_aspect:if epoch==9{1.5}else{0.5},frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
             }),epoch);
             assert!(retired.iter().all(Option::is_none));
         };
@@ -1220,7 +1226,7 @@ mod render_queue_tests {
         assert!(renderer.gl_retry_used&&renderer.retry_transfer&&renderer.cpu_upload.is_none());
         assert_eq!(unsafe { renderer.current.as_ref().unwrap().frame.as_ptr() },exact);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
-        assert_eq!((info.epoch,info.pts),(9,2.5));
+        assert_eq!((info.epoch,info.pts,info.sample_aspect),(9,2.5,1.5));
         assert_eq!(unsafe { renderer.current.as_ref().unwrap().frame.as_ptr() },exact);
         assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
         assert!(renderer.current.is_none()&&!renderer.retry_transfer);
@@ -1236,6 +1242,9 @@ mod render_queue_tests {
         assert!(renderer.current.is_none()&&!renderer.retry_transfer);
         enqueue(10,4.0);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
+        // First replacement raster is identical, but its own geometry is
+        // already available before any separately delivered UI snapshot.
+        assert_eq!((info.epoch,info.width,info.height,info.sample_aspect),(10,16,16,0.5));
         assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
         renderer.present_revision.store(11,Ordering::Release);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
@@ -1255,11 +1264,11 @@ mod render_queue_tests {
         };
         let mut info=PlaybackFrameInfo {
             width:0,height:0,ten_bit:0,pts:0.0,context:std::ptr::null_mut(),
-            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,
+            software:0,full_range:0,kr:0.0,kb:0.0,epoch:0,layout:0,shift:0,dma_buf:0,sample_aspect:0.0,
         };
         let mut held=frames.lock().unwrap();
         let retired=held.park_latest(Some(crate::playback::PresentedFrame{
-            epoch:9,pts:2.5,frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
+            epoch:9,pts:2.5,sample_aspect:1.0,frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16)
         }),9);
         assert!(retired.iter().all(Option::is_none));
         // Same-thread ownership deterministically exercises WouldBlock;
