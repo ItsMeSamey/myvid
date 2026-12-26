@@ -2,23 +2,39 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=83
+pkgrel=84
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
 license=('MIT' 'WTFPL')
 depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base' 'libglvnd' 'libpulse' 'libarchive' 'ffmpeg' 'libass' 'curl' 'hicolor-icon-theme')
-makedepends=('rust' 'gcc' 'make' 'pkgconf' 'clang' 'binutils')
+makedepends=('rust' 'gcc' 'make' 'pkgconf' 'clang' 'binutils' 'python')
 checkdepends=('python' 'pipewire' 'pipewire-pulse' 'wireplumber' 'dbus')
 optdepends=('mesa: OpenGL acceleration' 'nvidia-utils: NVIDIA hardware decoding')
 options=(!debug !strip)
+# Read exactly two validated data lines. Never source/evaluate ui.lock.
+_ui_lock="${startdir:-$PWD}/ui.lock"
+[[ -f "$_ui_lock" && ! -L "$_ui_lock" && $(stat -c %s "$_ui_lock") == 128 ]] || return 1
+mapfile -t _ui_lock_lines < "$_ui_lock" || return 1
+[[ ${#_ui_lock_lines[@]} == 2 && ${_ui_lock_lines[0]} =~ ^_ui_commit=([a-f0-9]{40})$ ]] || return 1
+_ui_commit="${BASH_REMATCH[1]}"
+[[ ${_ui_lock_lines[1]} =~ ^_ui_sha256=([a-f0-9]{64})$ ]] || return 1
+_ui_sha256="${BASH_REMATCH[1]}"
+printf '_ui_commit=%s\n_ui_sha256=%s\n' "$_ui_commit" "$_ui_sha256" | cmp -s - "$_ui_lock" || return 1
+unset _ui_lock _ui_lock_lines
+_ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
+source=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit")
+noextract=("$_ui_archive")
+sha256sums=("$_ui_sha256")
 build() {
   cd "$startdir"
   rm -f build/main.o build/qrc_myvid.o
-  MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
+  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache" MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
 }
 check() {
   cd "$startdir"
+  export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache"
+  python3 -B tests/stage_ui.py
   mkdir -p "$startdir/.tmp"
   TMPDIR="$startdir/.tmp" cargo test --locked
   tests/subtitle_credentials.sh

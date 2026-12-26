@@ -1,4 +1,5 @@
-#include "../ui/subtitle_label.hpp"
+#include <smallthingz/myvid/subtitle_label.hpp>
+using smallthingz::myvid::SubtitleLabel;
 #include <QApplication>
 #include <QImage>
 #include <cstdio>

@@ -4,6 +4,13 @@ The ffmpeg-sys-next crate declares WTFPL in its package metadata; the
 ffmpeg-next WTFPL text is included below. Runtime system libraries (including
 FFmpeg, libass and Qt) retain the licenses of the independently installed packages.
 
+Shared SmallThingz/ui MyVid chrome and desktop Qt widget headers are MIT,
+Copyright (c) 2026 ItsMeSamey, under the same MIT license included with MyVid.
+The exact source pin is in ui.lock. The scripts/stage_ui.py bootstrap is adapted from the reviewed selective
+SmallThingz UI staging helper for MyVid’s exact header closure. It is used
+during builds only, under Apache-2.0; original license text is included in
+scripts/SmallThingz-ui-APACHE-2.0.txt.
+
 ===== bitflags 2.13.2 =====
 Copyright (c) 2014 The Rust Project Developers
 

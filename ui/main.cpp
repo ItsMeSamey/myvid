@@ -37,10 +37,26 @@
 #include "effect_retry.hpp"
 #include "video_memory.hpp"
 #include "idle_reclaim.hpp"
-#include "theme.hpp"
+#include <smallthingz/desktop_theme.hpp>
 #include "wheel_peer.hpp"
-#include "scroll_style.hpp"
-#include "subtitle_label.hpp"
+#include <smallthingz/thin_scroll_style.hpp>
+#include <smallthingz/myvid/subtitle_label.hpp>
+#include <smallthingz/myvid/frost_chrome.hpp>
+#include <smallthingz/myvid/application_styles.hpp>
+#include <smallthingz/myvid/player_chrome.hpp>
+#include <smallthingz/myvid/queue_effects.hpp>
+#include <smallthingz/myvid/settings_panels.hpp>
+#include <smallthingz/myvid/menu_panels.hpp>
+#include <smallthingz/myvid/subtitle_search_panel.hpp>
+#include <smallthingz/myvid/subtitle_appearance_panel.hpp>
+using smallthingz::myvid::SubtitleLabel;
+using smallthingz::myvid::frostPalette;
+using smallthingz::myvid::frostTint;
+using smallthingz::myvid::frostPanel;
+using smallthingz::myvid::FrostBar;
+using smallthingz::myvid::FrostOverlay;
+using smallthingz::myvid::MenuRow;
+using smallthingz::myvid::FrostHints;
 #include "mpris.hpp"
 #include "media_sources.hpp"
 #include "mpris_artwork.hpp"
@@ -1307,48 +1323,6 @@ public:
   return colored>10&&bounded;
  }
 };
-static QPalette frostPalette(){return qApp->palette();}
-static QColor frostTint(const QPalette& p){auto c=p.color(QPalette::Window);c.setAlpha(148);return c;}
-static QColor frostStroke(const QPalette& p){auto c=p.color(QPalette::Mid);c.setAlpha(100);return c;}
-static void frostPanel(QPainter& painter,const QRect& rect,const QPalette& palette,const QRegion& tintOnly={}){
- painter.setRenderHint(QPainter::Antialiasing);painter.setBrush(frostTint(palette));painter.setPen(frostStroke(palette));painter.drawRoundedRect(QRectF(rect).adjusted(.5,.5,-.5,-.5),8,8);
- if(!tintOnly.isEmpty()){painter.save();painter.setClipRegion(tintOnly,Qt::IntersectClip);auto tint=palette.color(QPalette::Window);tint.setAlpha(255);painter.setBrush(tint);painter.setPen(frostStroke(palette));painter.drawRoundedRect(QRectF(rect).adjusted(.5,.5,-.5,-.5),8,8);painter.restore();}
-}
-class FrostBar:public QWidget{public:using QWidget::QWidget;protected:void paintEvent(QPaintEvent*)override{QPainter p(this);const auto material=frostPalette();p.fillRect(rect(),frostTint(material));p.fillRect(QRectF(0,0,width(),1),frostStroke(material));}};
-class FrostOverlay final:public QWidget{
-public:using QWidget::QWidget;
-protected:void paintEvent(QPaintEvent*)override{QPainter p(this);frostPanel(p,rect(),frostPalette());}
-};
-class FrostLabel:public QLabel {
-public: explicit FrostLabel(QWidget* parent):QLabel(parent){setAutoFillBackground(false);setForegroundRole(QPalette::WindowText);setContentsMargins(9,5,9,5);}
-protected: void paintEvent(QPaintEvent* e)override{{QPainter p(this);frostPanel(p,rect(),frostPalette(),property("myvidTintOverlap").value<QRegion>());}QLabel::paintEvent(e);}
-};
-class MenuRow final:public QPushButton {
- bool marked=false,sub=false;int symbol=0;
-public:
- MenuRow(const QIcon& icon,const QString& label,bool checked=false,bool submenu=false,int glyph=0):QPushButton(icon,label),marked(checked),sub(submenu),symbol(glyph){setFlat(true);setAutoDefault(false);setDefault(false);setMouseTracking(true);}
- QSize sizeHint()const override{return QSize(qMax(112,fontMetrics().horizontalAdvance(text())+68),qMax(32,fontMetrics().height()+12));}
- QSize minimumSizeHint()const override{return QSize(100,sizeHint().height());}
-protected:
- void paintEvent(QPaintEvent*)override{
-  QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
-  const bool keyboard=property("myvidKeyboardCurrent").toBool();
-  if(isEnabled()&&(underMouse()||isDown()||keyboard||property("myvidCascadeOpen").toBool())){auto c=palette().color(QPalette::Highlight);c.setAlpha(isDown()?95:56);p.setPen(Qt::NoPen);p.setBrush(c);p.drawRoundedRect(rect().adjusted(2,1,-2,-1),6,6);}
-  const auto group=isEnabled()?QPalette::Active:QPalette::Disabled;
-  if(symbol){
-   p.save();p.translate(9,(height()-18)/2);p.setPen(QPen(palette().color(group,QPalette::WindowText),1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-   if(symbol==1){p.drawEllipse(QRectF(2,2,14,14));p.drawEllipse(QRectF(6,2,6,14));p.drawLine(QPointF(2.4,9),QPointF(15.6,9));}
-   else{p.drawLine(QPointF(9,3),QPointF(9,15));p.drawLine(QPointF(3,9),QPointF(15,9));}
-   p.restore();
-  }else icon().paint(&p,QRect(9,(height()-18)/2,18,18),Qt::AlignCenter,isEnabled()?QIcon::Normal:QIcon::Disabled);
-  p.setPen(palette().color(group,QPalette::WindowText));
-  QRect label=rect().adjusted(36,0,-28,0);
-  p.drawText(label,Qt::AlignLeft|Qt::AlignVCenter,fontMetrics().elidedText(text(),Qt::ElideRight,label.width()));
-  if(marked||sub)p.drawText(QRect(width()-26,0,22,height()),Qt::AlignCenter,sub?(property("myvidCascadeLeft").toBool()?QStringLiteral("‹"):QStringLiteral("›")):QStringLiteral("✓"));
- }
-};
-// Reuse the video's existing tiny blurred history; a single child widget
-// handles all in-player hints rather than Qt's separate yellow tooltip window.
 // Snapshot updates reuse the property table and its stable keys. The UI
 // receives a complete property object; stale conditional keys are removed.
 class PropertyCache {
@@ -1417,52 +1391,6 @@ public:
   }
  }
  quint64 inserts()const{return insertions;}quint64 modified()const{return changes;}
-};
-class FrostHints final : public QObject {
- QPointer<QWidget> host,owner; QPointer<QLabel> label; QTimer expiry;QString hintText;QSize hintHost;QFont hintFont;bool presentationEnabled=true;
- std::function<void(QRect)> blur;
-public:
- FrostHints(QWidget* h,QObject* parent,std::function<void(QRect)> cb):QObject(parent),host(h),blur(std::move(cb)) {
-  expiry.setSingleShot(true);connect(&expiry,&QTimer::timeout,this,[this]{hideTip();});qApp->installEventFilter(this);
- }
- ~FrostHints() override {qApp->removeEventFilter(this);}
- void setPresentationEnabled(bool enabled){presentationEnabled=enabled;if(!enabled)hideTip();}
- void hideTip(){expiry.stop();if(!label||label->isHidden())return;label->hide();owner.clear();blur({});}
- void raiseTip(){if(label&&!label->isHidden())label->raise();}
- QRect visibleRect()const{return label&&!label->isHidden()?label->geometry():QRect();}
- void setTintOverlap(const QRegion& lower){if(!label||label->isHidden())return;const auto rect=label->geometry();const auto overlap=(lower&QRegion(rect)).translated(-rect.topLeft());if(label->property("myvidTintOverlap").value<QRegion>()!=overlap){label->setProperty("myvidTintOverlap",QVariant::fromValue(overlap));label->update();}}
- void showTip(QWidget* anchor,QPoint global,const QString& text){
-  if(!presentationEnabled||text.isEmpty()||!anchor||!anchor->isVisible()||!host||!host->isVisible()){hideTip();return;}
-  if(!label){label=new FrostLabel(host);label->setObjectName("myvidHint");label->setTextFormat(Qt::PlainText);label->setWordWrap(false);label->setAttribute(Qt::WA_TransparentForMouseEvents);label->setFocusPolicy(Qt::NoFocus);}
-  const bool wasVisible=!label->isHidden(),ownerChanged=owner!=anchor;owner=anchor;
-  const int maxW=qMin(340,host->width()-12);if(maxW<=20||host->height()<30){hideTip();return;}
-  if(hintText!=text||hintHost!=host->size()||hintFont!=label->font()){
-   hintText=text;hintHost=host->size();hintFont=label->font();
-   const auto metrics=label->fontMetrics();QStringList rows;int contentW=0;
-   for(const auto& part:text.left(512).split('\n')){
-    const auto line=part.simplified();if(line.isEmpty())continue;if(rows.size()>=3)break;
-    auto fitted=metrics.elidedText(line,Qt::ElideRight,qMax(1,maxW-20));contentW=qMax(contentW,metrics.horizontalAdvance(fitted));rows.append(fitted);
-   }
-   if(rows.isEmpty()){hintText.clear();hideTip();return;}
-   const auto clean=rows.join('\n');const int w=qBound(20,contentW+20,maxW),h=qMin(host->height()-12,int(rows.size())*metrics.lineSpacing()+12);
-   if(label->text()!=clean)label->setText(clean);if(label->size()!=QSize(w,h))label->setFixedSize(w,h);
-  }
-  const auto pos=host->mapFromGlobal(global),top=anchor->mapTo(host,QPoint());int x=pos.x()-label->width()/2,y=top.y()-label->height()-5;
-  if(y<6)y=top.y()+anchor->height()+5;
-  x=qBound(6,x,qMax(6,host->width()-label->width()-6));y=qBound(6,y,qMax(6,host->height()-label->height()-6));
-  QRect rect(QPoint(x,y),label->size());const bool moved=rect!=label->geometry();if(moved)label->setGeometry(rect);if(!wasVisible)label->show();if(!wasVisible||ownerChanged)label->raise();if(moved||!wasVisible)blur(rect);expiry.start(anchor->toolTipDuration()>0?anchor->toolTipDuration():6000);
- }
-protected:
- bool eventFilter(QObject* obj,QEvent* e) override {
-  auto w=qobject_cast<QWidget*>(obj);if(!w||!host)return false;auto type=e->type();
-  if(type==QEvent::ToolTip&&host->isAncestorOf(w)){
-   auto help=static_cast<QHelpEvent*>(e);QString text=w->toolTip();
-   if(auto view=qobject_cast<QAbstractItemView*>(w->parentWidget());view&&view->viewport()==w){auto v=view->indexAt(help->pos()).data(Qt::ToolTipRole);if(v.isValid())text=v.toString();}
-   if(text.isEmpty()){hideTip();return false;}showTip(w,help->globalPos(),text);e->accept();return true;
-  }
-  if(label&&!label->isHidden()&&(type==QEvent::MouseButtonPress||type==QEvent::KeyPress||type==QEvent::Wheel||type==QEvent::WindowDeactivate||(type==QEvent::Leave&&w==owner.data())||(type==QEvent::Hide&&(w==host.data()||w==owner.data()||(owner&&w->isAncestorOf(owner.data()))))||(type==QEvent::Resize&&w==host.data())||(type==QEvent::Destroy&&w==owner.data())))hideTip();
-  return false;
- }
 };
 class Window:public QMainWindow{
  FrostHints* hints=nullptr;bool ambient=true;PhysicalWheelScale physicalWheel;bool wheelTesting=false;qint64 testWheelAngle=0;UiControlsModel controlModel;QMenuBar* detailed=nullptr;
@@ -1589,32 +1517,15 @@ class Window:public QMainWindow{
   // The transport is an overlay, so its child minimum widths do not
   // constrain the top-level window. Reflow the same buttons before a
   // small Wayland tile can clip them, without changing height on status.
-  const int groups=leftControls->sizeHint().width()+audioControls->sizeHint().width()+auxControls->sizeHint().width()+3;
-  const bool compact=videoHost->width()<groups+40;const bool reflow=compact!=compactTransport;
-  if(reflow){
-   compactTransport=compact;
-   if(compact){
-    controlRow->removeWidget(rightControls);rightGroup->removeWidget(auxControls);
-    controlRow->addWidget(auxControls);extraRow->addWidget(rightControls);
-    extraHost->show();rightControls->show();auxControls->show();
-   }else{
-    controlRow->removeWidget(auxControls);extraRow->removeWidget(rightControls);
-    rightGroup->addWidget(auxControls);controlRow->addWidget(rightControls);
-    extraHost->hide();rightControls->show();auxControls->show();
-   }
-   bar->layout()->setContentsMargins(compact?8:16,8,compact?8:16,10);
-  }
-  const bool wide=!compact&&videoHost->width()>=groups+224;const bool titleMoved=wide!=wideTitle;
-  if(titleMoved){wideTitle=wide;if(wide){metaRow->removeWidget(titleLabel);delete controlRow->takeAt(1);controlRow->insertWidget(1,titleLabel,1);}else{controlRow->removeWidget(titleLabel);controlRow->insertStretch(1,1);metaRow->insertWidget(0,titleLabel,1);}}
-  const bool showMeta=!wide;if(metaHost->isHidden()==showMeta)metaHost->setVisible(showMeta);
-  if(reflow||titleMoved){bar->layout()->invalidate();bar->layout()->activate();}
+  smallthingz::myvid::reflowTransport(videoHost,{bar,metaHost,leftControls,rightControls,audioControls,auxControls,extraHost,
+      titleLabel,metaRow,controlRow,rightGroup,extraRow},wideTitle,compactTransport);
   auto title=get("media-title");if(title.isEmpty())title=tr("Ready to play");
   const int width=qMax(1,titleLabel->width()-12);const auto f=titleLabel->font();
   if(titleSource!=title||titleWidth!=width||titleFont!=f){titleSource=title;titleWidth=width;titleFont=f;const auto label=titleLabel->fontMetrics().elidedText(title,Qt::ElideRight,width).replace("&","&&");if(titleLabel->text()!=label)titleLabel->setText(label);if(titleLabel->toolTip()!=title)titleLabel->setToolTip(title);}
  }
  void mediaInfo(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);
-  auto add=[&](const QString& label,const QString& value){if(value.isEmpty())return;auto text=new QLabel(value);text->setTextFormat(Qt::PlainText);text->setWordWrap(true);text->setTextInteractionFlags(Qt::TextSelectableByMouse);text->setMaximumWidth(420);form->addRow(label,text);};
+  const auto panel=smallthingz::myvid::makeMediaInfoPanel(videoHost);auto pop=panel.popup;
+  auto add=[&](const QString& label,const QString& value){smallthingz::myvid::appendMediaInfo(panel,label,value);};
   add(tr("Title"),get("media-title"));add(tr("Duration"),timelineStamp(get("duration").toDouble(),get("duration").toDouble()));
   if(get("video-params/w").toInt()>0)add(tr("Resolution"),get("video-out-params/w")+" × "+get("video-out-params/h"));
   if(get("video-fps").toDouble()>0)add(tr("Frame rate"),QString::number(get("video-fps").toDouble(),'f',2)+" fps");
@@ -1643,11 +1554,9 @@ class Window:public QMainWindow{
   cmd("set","speed",QString::number(rate/10.0,'f',1));showOsd(tr("Speed: %1×").arg(rate/10.0,0,'f',1));
  }
  void speedSettings(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);
-  auto box=new QDoubleSpinBox;box->setRange(.3,4);box->setDecimals(1);box->setSingleStep(.1);box->setSuffix("×");box->setValue(controlModel.speed()/10.0);
-  auto hint=new QLabel;auto explain=[=]{hint->setText(tr("1 minute plays in %1 seconds").arg(60/box->value(),0,'f',1));};explain();
-  form->addRow(tr("Playback speed"),box);form->addRow("",hint);connect(box,&QDoubleSpinBox::valueChanged,pop,[=,this](double rate){setSpeed(qRound(rate*10));explain();});
-  placePopup(pop,controlAnchor(speedButton));
+  const auto panel=smallthingz::myvid::makeSpeedSettingsPanel(videoHost,controlModel.speed()/10.0,tr("Playback speed"),tr("1 minute plays in %1 seconds"));
+  connect(panel.rate,&QDoubleSpinBox::valueChanged,panel.popup,[=,this](double rate){setSpeed(qRound(rate*10));smallthingz::myvid::updateSpeedHint(panel,tr("1 minute plays in %1 seconds"));});
+  placePopup(panel.popup,controlAnchor(speedButton));
  }
  void togglePause(){reveal();const bool paused=controlModel.toggle(UiControlsModel::Pause,properties.get(QLatin1StringView("pause"))=="yes",seekNow());play->icon(paused?"play":"pause");cmd("set","pause",paused?"yes":"no");}
  void changeVolume(int n){physicalWheel.cancelDeferred();const int old=controlModel.prefs().volume;n=controlModel.setVolume(n,seekNow());{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(tr("Volume: %1%").arg(n));if(old==n)return;scheduleControlPrefs();cmd("set","volume",QString::number(backendVolume(n)));showOsd(tr("Volume: %1%").arg(n));}
@@ -1781,41 +1690,27 @@ class Window:public QMainWindow{
  }
  void subtitleStyleChanged(){applySubtitleStyle(sampleSubtitle);applySubtitleStyle(liveSubtitle);updateSample(false);refreshPopupBlur();if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")&&!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))subtitlePrefsTimer.start(250);}
  void subtitleSettings(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("subtitleSettings",true);
-  auto outer=new QVBoxLayout(pop);outer->setContentsMargins(8,8,8,8);outer->setSpacing(0);
-  auto scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);scroll->viewport()->setObjectName("popupViewport");
-  auto content=new QWidget;content->setObjectName("popupRows");auto form=new QFormLayout(content);
-  form->setContentsMargins(4,4,4,4);form->setHorizontalSpacing(12);form->setVerticalSpacing(6);
-  form->setLabelAlignment(Qt::AlignLeft|Qt::AlignVCenter);form->setFormAlignment(Qt::AlignLeft|Qt::AlignTop);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-  scroll->setWidget(content);outer->addWidget(scroll);
   const auto prefsView=presentationModel.prefs();
-  auto size=new QSpinBox;size->setRange(25,400);size->setSuffix("%");size->setSingleStep(10);size->setValue(qRound(prefsView.scale*100));
-  auto pos=new QSlider(Qt::Horizontal);pos->setRange(0,100);pos->setValue(prefsView.position);pos->setMinimumHeight(24);pos->setMinimumWidth(90);
-  auto visual=new QWidget;auto row=new QHBoxLayout(visual);row->setContentsMargins(0,0,0,0);row->addWidget(new QLabel(tr("Top")));row->addWidget(pos,1);row->addWidget(new QLabel(tr("Bottom")));
-  auto fonts=new QPushButton(subtitleFamily.isEmpty()?QApplication::font().family():subtitleFamily);fonts->setObjectName("subtitleFontPicker");fonts->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);fonts->setMinimumWidth(80);
-  auto bold=new QCheckBox(tr("Bold"));bold->setChecked(subtitleBold);auto italic=new QCheckBox(tr("Italic"));italic->setChecked(subtitleItalic);
-  auto emphasis=new QWidget;auto emph=new QHBoxLayout(emphasis);emph->setContentsMargins(0,0,0,0);emph->addWidget(bold);emph->addWidget(italic);emph->addStretch();
-  auto fg=new QPushButton(subtitleForeground.name()),bg=new QPushButton(subtitleBackground.name()),outlineColor=new QPushButton(subtitleOutlineColor.name());auto outline=new QDoubleSpinBox;outline->setObjectName("subtitleOutlineWidth");outline->setRange(0.,5.);outline->setDecimals(1);outline->setSingleStep(.5);outline->setSuffix(tr(" px"));outline->setSpecialValueText(tr("Off"));outline->setValue(subtitleOutlineWidth);auto opacity=new QSlider(Qt::Horizontal);opacity->setRange(0,255);opacity->setValue(subtitleBgAlpha);
+  const auto panel=smallthingz::myvid::makeSubtitleAppearancePanel(videoHost,
+      {qRound(prefsView.scale*100),prefsView.position,subtitleFamily.isEmpty()?QApplication::font().family():subtitleFamily,
+       subtitleBold,subtitleItalic,subtitleForeground,subtitleBackground,subtitleOutlineColor,subtitleOutlineWidth,subtitleBgAlpha,get("sub-ass-override")=="force"},
+      {tr("Top"),tr("Bottom"),tr("Bold"),tr("Italic"),tr(" px"),tr("Off"),tr("Font"),tr("Text size"),tr("Position"),
+       tr("Text style"),tr("Text color"),tr("Outline width"),tr("Outline color"),tr("Background color"),tr("Background opacity"),
+       tr("Use player styling for ASS (plain text)"),tr("Off: preserve authored ASS styles and positions; Text size scales ordinary dialogue. Explicitly positioned artwork retains its authored size. On: use the player font, colors and position; embedded drawings and layout are omitted."),tr("Reset appearance")});
+  auto pop=panel.popup;auto size=panel.size;auto pos=panel.position,opacity=panel.opacity;
+  auto fonts=panel.fonts,fg=panel.foreground,bg=panel.background,outlineColor=panel.outlineColor,reset=panel.reset;
+  auto bold=panel.bold,italic=panel.italic,style=panel.style;auto outline=panel.outline;
   auto color=[this](QPushButton* btn,QColor* value){connect(btn,&QPushButton::clicked,btn,[this,btn,value]{
-   auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);
-   auto hex=new QLineEdit(value->name());form->addRow(tr("Color (hex)"),hex);
-   auto swatch=new QLabel;swatch->setMinimumHeight(26);form->addRow(tr("Preview"),swatch);
-   auto red=new QSlider(Qt::Horizontal),green=new QSlider(Qt::Horizontal),blue=new QSlider(Qt::Horizontal);
-   for(auto slider:{red,green,blue}){slider->setRange(0,255);slider->setMinimumWidth(160);}
-   form->addRow(tr("Red"),red);form->addRow(tr("Green"),green);form->addRow(tr("Blue"),blue);
-   auto sync=[=](const QColor& c){if(!c.isValid())return;QSignalBlocker r(red),g(green),b(blue);red->setValue(c.red());green->setValue(c.green());blue->setValue(c.blue());swatch->setStyleSheet("background:"+c.name()+";border-radius:5px;");};
-   sync(*value);connect(hex,&QLineEdit::textEdited,pop,[=](const QString& t){sync(QColor(t));});
-   for(auto slider:{red,green,blue})connect(slider,&QSlider::valueChanged,pop,[=]{QColor c(red->value(),green->value(),blue->value());hex->setText(c.name());sync(c);});
-   auto buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);form->addRow(buttons);
+   const auto picker=smallthingz::myvid::makeSubtitleColorPanel(videoHost,*value,
+       {tr("Color (hex)"),tr("Preview"),tr("Red"),tr("Green"),tr("Blue")});
+   auto pop=picker.popup;auto hex=picker.hex;auto buttons=picker.buttons;
    connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeTopPopup();});connect(buttons,&QDialogButtonBox::accepted,pop,[this,btn,value,hex]{QColor c(hex->text());if(!c.isValid()){hex->setFocus();return;}*value=c;btn->setText(c.name());subtitleStyleChanged();closeTopPopup();});
    placePopup(pop,btn->mapToGlobal(QPoint(btn->width()/2,0)),true);
   });};
   color(fg,&subtitleForeground);color(bg,&subtitleBackground);color(outlineColor,&subtitleOutlineColor);
   connect(fonts,&QPushButton::clicked,pop,[this,fonts]{
-   auto panel=new QWidget(videoHost,Qt::Widget);panel->setAttribute(Qt::WA_DeleteOnClose);panel->setProperty("subtitleFontPanel",true);auto layout=new QVBoxLayout(panel);
-   auto search=new QLineEdit;search->setPlaceholderText(tr("Find font…"));layout->addWidget(search);auto view=new QListView;view->setMinimumSize(260,180);view->setMaximumHeight(260);layout->addWidget(view);
-   auto model=new QStringListModel(QFontDatabase::families(),panel);auto proxy=new QSortFilterProxyModel(panel);proxy->setSourceModel(model);proxy->setFilterCaseSensitivity(Qt::CaseInsensitive);view->setModel(proxy);
-   connect(search,&QLineEdit::textChanged,proxy,&QSortFilterProxyModel::setFilterFixedString);
+   const auto picker=smallthingz::myvid::makeSubtitleFontPanel(videoHost,tr("Find font…"));
+   auto panel=picker.popup;auto search=picker.search;auto view=picker.view;
    auto select=[this,fonts,panel](const QModelIndex& index){if(inlinePopup!=panel||!index.isValid())return;subtitleFamily=index.data().toString();fonts->setText(subtitleFamily);subtitleStyleChanged();closeTopPopup();};
    connect(view,&QListView::clicked,panel,select);connect(view,&QListView::activated,panel,select);connect(search,&QLineEdit::returnPressed,panel,[view,select]{if(view->model()->rowCount())select(view->model()->index(0,0));});
    placePopup(panel,fonts->mapToGlobal(QPoint(fonts->width()/2,0)),true);search->setFocus();
@@ -1824,19 +1719,11 @@ class Window:public QMainWindow{
   connect(italic,&QCheckBox::toggled,pop,[this](bool on){subtitleItalic=on;subtitleStyleChanged();});
   connect(opacity,&QSlider::valueChanged,pop,[this](int n){subtitleBgAlpha=n;subtitleStyleChanged();});
   connect(outline,&QDoubleSpinBox::valueChanged,pop,[this](double n){subtitleOutlineWidth=n;subtitleStyleChanged();});
-  form->addRow(tr("Font"),fonts);form->addRow(tr("Text size"),size);form->addRow(tr("Position"),visual);
-  form->addRow(tr("Text style"),emphasis);form->addRow(tr("Text color"),fg);form->addRow(tr("Outline width"),outline);form->addRow(tr("Outline color"),outlineColor);form->addRow(tr("Background color"),bg);form->addRow(tr("Background opacity"),opacity);
-  auto style=new QCheckBox(tr("Use player styling for ASS (plain text)"));style->setToolTip(tr("Off: preserve authored ASS styles and positions; Text size scales ordinary dialogue. Explicitly positioned artwork retains its authored size. On: use the player font, colors and position; embedded drawings and layout are omitted."));style->setChecked(get("sub-ass-override")=="force");form->addRow(style);
-  auto reset=new QPushButton(tr("Reset appearance"));form->addRow(reset);
   connect(size,&QSpinBox::valueChanged,pop,[=,this](int n){setSubtitleScale(n/100.0);});
   connect(pos,&QSlider::valueChanged,pop,[=,this](int n){setSubtitlePosition(n);});
   connect(style,&QCheckBox::toggled,pop,[this](bool on){cmd("set","sub-ass-override",on?"force":"scale");});
   connect(reset,&QPushButton::clicked,pop,[=,this]{size->setValue(85);pos->setValue(100);style->setChecked(false);subtitleFamily.clear();fonts->setText(QApplication::font().family());bold->setChecked(true);italic->setChecked(false);opacity->setValue(0);outline->setValue(1.5);subtitleForeground=Qt::white;subtitleBackground=Qt::black;subtitleOutlineColor=Qt::black;fg->setText(subtitleForeground.name());bg->setText(subtitleBackground.name());outlineColor->setText(subtitleOutlineColor.name());subtitleStyleChanged();});
-  preparePopup(pop);form->invalidate();form->activate();
-  const auto natural=form->sizeHint();const int above=videoHost->height()-(bar->isVisible()?bar->height():0);
-  const int available=qMax(72,(above>=104?above:videoHost->height())-24);
-  const int width=qMin(qMax(180,videoHost->width()-24),qMax(300,natural.width()+18));
-  scroll->setFixedSize(width,qMin(natural.height()+2,available));
+  preparePopup(pop);smallthingz::myvid::fitSubtitleAppearancePanel(panel,videoHost,bar);
   placePopup(pop,controlAnchor(subButton));
   if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{auto preview=sampleSubtitle->isVisible()?sampleSubtitle:liveSubtitle;if(!preview->isVisible()){QCoreApplication::exit(9);return;}pos->setValue(100);int before=preview->y();size->setValue(150);pos->setValue(65);if(preview->y()>=before){QCoreApplication::exit(9);return;}preview->grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));style->setChecked(true);closeInline();showMenuPanel(subtitleMenu(),controlAnchor(subButton));if(!subtitleDelayControl){QCoreApplication::exit(9);return;}subtitleDelayControl->setValue(.2);closeInline();});
  }
@@ -1968,7 +1855,12 @@ class Window:public QMainWindow{
  void addTracks(bool audio){filePanel(audio?1:2);}
  void addSub(){addTracks(false);}
  void setAudioDelay(int ms){presentationModel.setAudioDelay(ms);cmd("set","audio-delay",QString::number(presentationModel.audioDelay()/1000.0,'f',3));}
- void audioSettings(){auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);auto delay=new QDoubleSpinBox;delay->setRange(-3600,3600);delay->setDecimals(3);delay->setSingleStep(0.1);delay->setSuffix(" s");delay->setValue(presentationModel.audioDelay()/1000.0);form->addRow("Audio delay (positive = later)",delay);auto timing=new QLabel;auto explain=[=]{timing->setText(delay->value()==0?"In sync":QString("%1 ms %2 than video").arg(qAbs(qRound(delay->value()*1000))).arg(delay->value()<0?"earlier":"later"));};explain();form->addRow("",timing);auto reset=new QPushButton("Reset");form->addRow(reset);connect(delay,&QDoubleSpinBox::valueChanged,pop,[=,this](double n){setAudioDelay(qRound(n*1000));explain();});connect(reset,&QPushButton::clicked,delay,[delay]{delay->setValue(0);});placePopup(pop,QCursor::pos());}
+ void audioSettings(){
+  const auto panel=smallthingz::myvid::makeAudioSettingsPanel(videoHost,presentationModel.audioDelay()/1000.0);
+  connect(panel.delay,&QDoubleSpinBox::valueChanged,panel.popup,[=,this](double n){setAudioDelay(qRound(n*1000));smallthingz::myvid::updateAudioTimingHint(panel);});
+  auto delay=panel.delay;connect(panel.reset,&QPushButton::clicked,delay,[delay]{delay->setValue(0);});
+  placePopup(panel.popup,QCursor::pos());
+ }
  std::array<QRect,2> visibleSubtitleFootprint()const{
   return {liveSubtitle&&liveSubtitle->isVisible()?liveSubtitle->geometry():QRect{},
           sampleSubtitle&&sampleSubtitle->isVisible()?sampleSubtitle->geometry():QRect{}};
@@ -2038,17 +1930,7 @@ class Window:public QMainWindow{
   if(pop->property("myvidPopupPolished").toBool())return;
   if(pop->parentWidget()!=videoHost||pop->isWindow())pop->setParent(videoHost,Qt::Widget);
   pop->setObjectName("frostPopup");pop->setAutoFillBackground(false);
-  pop->setStyleSheet(
-   "QWidget#frostPopup{background:transparent;border:0;}"
-   "QWidget#frostPopup QFrame,QWidget#frostPopup QScrollArea,QWidget#frostPopup QAbstractItemView,QWidget#frostPopup QLineEdit,QWidget#frostPopup QAbstractSpinBox,QWidget#frostPopup QPlainTextEdit,QWidget#popupViewport,QWidget#popupRows{background:transparent;border:0;}"
-   "QWidget#frostPopup QPushButton{background:transparent;border:1px solid transparent;padding:5px 9px;border-radius:4px;}"
-   "QWidget#frostPopup QPushButton[myvidMenuRow=true]{text-align:left;}"
-   "QWidget#frostPopup QPushButton:focus:enabled{border:1px solid transparent;}"
-   "QWidget#frostPopup QPushButton:hover:enabled,QWidget#frostPopup QAbstractItemView::item:hover:enabled,"
-   "QWidget#frostPopup QPushButton:pressed:enabled,QWidget#frostPopup QAbstractItemView::item:selected{background:palette(highlight);color:palette(highlighted-text);}"
-   "QWidget#frostPopup QLineEdit,QWidget#frostPopup QAbstractSpinBox{border:1px solid palette(mid);border-radius:4px;padding:3px 6px;}"
-   "QWidget#frostPopup QLineEdit:focus,QWidget#frostPopup QAbstractSpinBox:focus,QWidget#frostPopup QPlainTextEdit:focus{background:palette(base);}"
-   );
+  pop->setStyleSheet(smallthingz::myvid::frostPopupStyleSheet());
   pop->ensurePolished();
   pop->setAttribute(Qt::WA_StyledBackground,false);pop->setAttribute(Qt::WA_NoSystemBackground);
   pop->installEventFilter(this);
@@ -2139,32 +2021,23 @@ class Window:public QMainWindow{
   }
  }
  QWidget* subtitleTimingRow(QWidget* parent){
-  auto row=new QWidget(parent);auto layout=new QHBoxLayout(row);layout->setContentsMargins(6,2,6,2);layout->setSpacing(6);
-  auto label=new QLabel(tr("Delay"));auto delay=new QDoubleSpinBox;delay->setObjectName("subtitleDelayControl");delay->setRange(-3600,3600);delay->setDecimals(3);delay->setSingleStep(.1);delay->setSuffix(tr(" s"));delay->setValue(presentationModel.subDelay()/1000.0);
-  delay->setAccessibleName(tr("Subtitle delay in seconds"));delay->setToolTip(tr("Positive delays subtitles; negative shows them earlier"));label->setBuddy(delay);
-  auto reset=new QPushButton(tr("Reset"));reset->setObjectName("subtitleDelayReset");reset->setAccessibleName(tr("Reset subtitle delay"));reset->setToolTip(tr("Reset subtitle delay to zero"));
-  layout->addWidget(label);layout->addWidget(delay,1);layout->addWidget(reset);
+  const auto visual=smallthingz::myvid::makeSubtitleTimingRow(parent,presentationModel.subDelay()/1000.0,
+      {tr("Delay"),tr(" s"),tr("Subtitle delay in seconds"),tr("Positive delays subtitles; negative shows them earlier"),
+       tr("Reset"),tr("Reset subtitle delay"),tr("Reset subtitle delay to zero")});
+  auto row=visual.row;auto delay=visual.delay;
   connect(delay,&QDoubleSpinBox::valueChanged,row,[this](double value){setSubtitleDelay(qRound(value*1000),true);});
-  connect(reset,&QPushButton::clicked,row,[this,delay]{if(delay->value()!=0)delay->setValue(0);else setSubtitleDelay(0,true);});
+  connect(visual.reset,&QPushButton::clicked,row,[this,delay]{if(delay->value()!=0)delay->setValue(0);else setSubtitleDelay(0,true);});
   return row;
  }
  void showMenuPanel(QMenu* menu,QPoint anchor,QMenu* root=nullptr,QWidget* parentPanel=nullptr,QPushButton* source=nullptr){
   if(!root)root=menu;
   const bool nested=menu!=root;
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("myvidMenuPanel",true);
-  auto layout=new QVBoxLayout(pop);layout->setContentsMargins(6,6,6,6);layout->setSpacing(2);
-  QList<QPushButton*> choices;
-  auto scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  scroll->viewport()->setObjectName("popupViewport");scroll->viewport()->setAutoFillBackground(false);
-  auto content=new QWidget;content->setObjectName("popupRows");content->setAutoFillBackground(false);auto rows=new QVBoxLayout(content);rows->setContentsMargins(0,0,0,0);rows->setSpacing(2);
-  bool cascades=nested;
+  auto panel=smallthingz::myvid::makeMenuPanel(videoHost,nested);auto pop=panel.popup;
   for(auto action:menu->actions()){
-   if(action->isSeparator()){auto line=new QFrame;line->setFrameShape(QFrame::HLine);rows->addWidget(line);continue;}
-   auto button=new MenuRow(action->icon(),action->text(),action->isCheckable()&&action->isChecked(),action->menu()!=nullptr,action->property("myvidSymbol").toInt());
-   button->setEnabled(action->isEnabled());button->setProperty("myvidMenuRow",true);button->setProperty("myvidSubmenu",action->menu()!=nullptr);button->setFocusPolicy(Qt::StrongFocus);button->setCursor(Qt::PointingHandCursor);button->setAccessibleName(action->text());button->installEventFilter(this);
-   if(action->isCheckable())button->setAccessibleDescription(action->isChecked()?tr("Selected"):tr("Not selected"));
-   if(button->isEnabled())choices.append(button);
-   rows->addWidget(button);cascades|=action->menu()!=nullptr;
+   if(action->isSeparator()){smallthingz::myvid::appendMenuSeparator(panel);continue;}
+   auto button=smallthingz::myvid::createMenuRow({action->icon(),action->text(),action->isCheckable()&&action->isChecked(),action->menu()!=nullptr,action->isEnabled(),action->property("myvidSymbol").toInt()});
+   button->installEventFilter(this);
+   smallthingz::myvid::appendMenuRow(panel,button,action->isCheckable(),action->isCheckable()?(action->isChecked()?tr("Selected"):tr("Not selected")):QString{});
    connect(button,&QPushButton::clicked,pop,[=,this]{
     if(!popupStack.contains(pop))return;
     if(action->menu()){
@@ -2176,27 +2049,14 @@ class Window:public QMainWindow{
     closeInline();action->trigger();
    });
   }
-  scroll->setWidget(content);layout->addWidget(scroll);
+  smallthingz::myvid::attachMenuScroll(panel);
   QWidget* timing=nullptr;
-  if(menu->property("myvidSubtitleMenu").toBool()){timing=subtitleTimingRow(pop);layout->addWidget(timing);}
-  preparePopup(pop);rows->invalidate();rows->activate();
-  const auto natural=rows->sizeHint();
-  const int lost=layout->contentsMargins().top()+layout->contentsMargins().bottom()+(timing?timing->sizeHint().height()+layout->spacing():0);
-  const int above=videoHost->height()-(bar->isVisible()?bar->height():0);
-  const int available=qMax(32,(above>=104?above:videoHost->height())-8-lost);
-  const bool overflow=natural.height()>available;
-  scroll->setVerticalScrollBarPolicy(overflow?Qt::ScrollBarAlwaysOn:Qt::ScrollBarAlwaysOff);
-  const int scrollbar=overflow?scroll->verticalScrollBar()->sizeHint().width():0;
-  // Leave room for a true lateral child even on a narrow window. Menu
-  // labels remain accessible in full and are elided only in their paint.
-  const int maxWidth=cascades?qMax(108,(videoHost->width()-4)/2-12):qMax(120,videoHost->width()-28);
-  const int wanted=qMax(218,qMax(natural.width()+scrollbar,timing?timing->sizeHint().width():0));
-  scroll->setFixedSize(qMin(maxWidth,wanted),qMax(32,qMin(natural.height(),available)));
-  for(auto row:choices)if(row->sizeHint().width()>scroll->width()-scrollbar)row->setToolTip(row->text());
+  if(menu->property("myvidSubtitleMenu").toBool()){timing=subtitleTimingRow(pop);panel.layout->addWidget(timing);}
+  preparePopup(pop);smallthingz::myvid::fitMenuPanel(panel,timing,videoHost->width(),videoHost->height(),bar->isVisible()?bar->height():0);
   if(!nested){root->setParent(pop,Qt::Widget);root->hide();}
   placePopup(pop,anchor,nested,parentPanel,source);
   if(timing)subtitleDelayControl=timing->findChild<QDoubleSpinBox*>("subtitleDelayControl");
-  if(!choices.isEmpty())choices.first()->setFocus(Qt::PopupFocusReason);
+  if(!panel.choices.isEmpty())panel.choices.first()->setFocus(Qt::PopupFocusReason);
  }
  QMenu* subtitleMenu(){
   auto menu=new QMenu(this);menu->setProperty("myvidSubtitleMenu",true);tracks(menu,"sub","sid");menu->addSeparator();
@@ -2429,38 +2289,33 @@ class Window:public QMainWindow{
   enqueueSources(sources);
  }
  void paste(){
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);auto l=new QVBoxLayout(pop);l->addWidget(new QLabel("Add URLs to queue"));auto* mime=clipboardData();const auto sources=media_sources::fromMime(mime,false);auto text=new QPlainTextEdit(sources.empty()?(mime&&!mime->hasFormat(QStringLiteral("text/uri-list"))?mime->text():QString{}):sources.editorText());text->setPlaceholderText("One URL per line");text->setMinimumSize(360,120);l->addWidget(text);auto forward=new QCheckBox("Force forward-only mode (normally auto-detected)");l->addWidget(forward);auto buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);auto add=buttons->addButton("Add",QDialogButtonBox::AcceptRole);add->setDefault(true);l->addWidget(buttons);connect(buttons,&QDialogButtonBox::accepted,pop,[=,this]{const auto sources=media_sources::editor(text->toPlainText());if(sources.empty()){showOsd(tr("No valid media URLs"));return;}bool f=forward->isChecked();closeInline();enqueueSources(sources.values,f);});connect(buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
+  auto* mime=clipboardData();const auto sources=media_sources::fromMime(mime,false);
+  const auto panel=smallthingz::myvid::makePasteQueuePanel(videoHost,sources.empty()?(mime&&!mime->hasFormat(QStringLiteral("text/uri-list"))?mime->text():QString{}):sources.editorText());
+  auto pop=panel.popup;auto text=panel.text;auto forward=panel.forward;
+  connect(panel.buttons,&QDialogButtonBox::accepted,pop,[=,this]{const auto sources=media_sources::editor(text->toPlainText());if(sources.empty()){showOsd(tr("No valid media URLs"));return;}bool f=forward->isChecked();closeInline();enqueueSources(sources.values,f);});
+  connect(panel.buttons,&QDialogButtonBox::rejected,pop,[this]{closeInline();});placePopup(pop,controlAnchor(moreButton));text->setFocus();
  }
  void refreshQueue(){
   if(!queueList)return;
-  queueList->clear();
-  for(const auto& entry:playlistSnapshot){
-   const auto obj=entry.toObject();
-   const auto path=obj.value("filename").toString();
-   auto title=obj.value("title").toString();
-   if(title.isEmpty())title=path;
-   if(obj.value("provisional").toBool())title+=tr(" (ZIP CRC pending)");
-   auto* row=new QListWidgetItem(title,queueList);
-   row->setData(Qt::UserRole,path);
-  }
+  smallthingz::myvid::populateQueue(queueList,playlistSnapshot.size(),tr(" (ZIP CRC pending)"),[this](qsizetype i){
+   const auto obj=playlistSnapshot.at(i).toObject();
+   return smallthingz::myvid::QueueVisualRow{obj.value("title").toString(),obj.value("filename").toString(),obj.value("provisional").toBool()};
+  });
   queueList->setCurrentRow(get("playlist-pos").toInt());
  }
  void queue(){
   if(inlinePopup&&inlinePopup->property("queue").toBool()){closeInline();return;}
-  auto pop=new QWidget(videoHost,Qt::Widget);pop->setAttribute(Qt::WA_DeleteOnClose);pop->setProperty("queue",true);auto layout=new QVBoxLayout(pop);layout->addWidget(new QLabel("Queue"));auto list=new QListWidget;list->setMinimumSize(340,180);layout->addWidget(list);
+  const auto panel=smallthingz::myvid::makeQueuePanel(videoHost);auto pop=panel.popup;auto list=panel.list;
   queueList=list;refreshQueue();
   connect(list,&QListWidget::itemClicked,pop,[this,list](QListWidgetItem* item){cmd("playlist-play-index",QString::number(list->row(item)),item->data(Qt::UserRole).toString());closeInline();});placePopup(pop,controlAnchor(queueButton));
  }
  void adjustments(){
   if(effectPopup){closeInline();return;}
-  auto pop=new QWidget(videoHost,Qt::Widget);effectPopup=pop;pop->setAttribute(Qt::WA_DeleteOnClose);auto form=new QFormLayout(pop);form->setContentsMargins(12,12,12,12);
+  const auto panel=smallthingz::myvid::makeEffectsPanel(videoHost);auto pop=panel.popup;effectPopup=pop;
   for(uint8_t i=0;i<5;++i){const auto k=effectKeys[i];
-   auto slider=new QSlider(Qt::Horizontal);slider->setRange(-100,100);slider->setMinimumWidth(180);slider->setValue(presentationModel.effect(i,get(k).toInt()));
-   auto value=new QLabel(QString::number(slider->value()));value->setFixedWidth(36);auto reset=new QPushButton("Reset");
-   auto row=new QWidget;auto h=new QHBoxLayout(row);h->setContentsMargins(0,0,0,0);h->addWidget(slider);h->addWidget(value);h->addWidget(reset);
-   connect(slider,&QSlider::valueChanged,pop,[this,i,value](int n){value->setText(QString::number(n));if(presentationModel.setEffect(i,n))effectTimer.start();});
-   connect(reset,&QPushButton::clicked,slider,[slider]{slider->setValue(0);});
-   auto label=QString(k);label[0]=label[0].toUpper();form->addRow(label,row);
+   auto label=QString(k);label[0]=label[0].toUpper();
+   const auto row=smallthingz::myvid::addEffectRow(panel,label,presentationModel.effect(i,get(k).toInt()));
+   connect(row.slider,&QSlider::valueChanged,pop,[this,i](int n){if(presentationModel.setEffect(i,n))effectTimer.start();});
   }
   placePopup(pop,controlAnchor(moreButton));
  }
@@ -2477,22 +2332,20 @@ class Window:public QMainWindow{
   if(subtitleSearchPanel){if(inlinePopup!=subtitleSearchPanel)placePopup(subtitleSearchPanel,controlAnchor(subButton));return;}
   const auto source=get("subtitle-source"),display=get("media-title");
   const auto defaults=QJsonDocument::fromJson(take(my_sub_defaults(source.toUtf8().constData(),display.toUtf8().constData(),get("media-title-is-metadata")=="yes")).toUtf8()).object();
-  auto pop=new QWidget(videoHost,Qt::Widget);subtitleSearchPanel=pop;subtitleSearchSerial=sourceSerial;subtitleSearchPath=original;
+  const auto panel=smallthingz::myvid::makeSubtitleSearchPanel(videoHost,
+      {defaults.value("title").toString(),defaults.value("season").isDouble()?QString::number(defaults.value("season").toInt()):QString(),
+       defaults.value("episode").isDouble()?QString::number(defaults.value("episode").toInt()):QString()},
+      {tr("Download subtitles"),tr("Movie or episode title"),tr("Hearing-impaired only"),tr("Include movie hash"),
+       tr("Hash unavailable for streamed media"),tr("en, fr, pt-br (blank: all)"),
+       tr("Title"),tr("Movie hash"),tr("Languages"),tr("Season"),tr("Episode"),tr("Search"),tr("Download selected"),tr("Optional Sign In"),tr("Previous"),tr("Next"),tr("Page 1")});
+  auto pop=panel.popup;subtitleSearchPanel=pop;subtitleSearchSerial=sourceSerial;subtitleSearchPath=original;
   // Closing this panel hides one session, including its explicitly searched
   // results. Source changes destroy it and any stale response cannot attach.
-  auto l=new QVBoxLayout(pop);auto form=new QFormLayout;form->setRowWrapPolicy(QFormLayout::WrapLongRows);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);l->addWidget(new QLabel(tr("Download subtitles")));l->addLayout(form);
-  auto query=new QLineEdit(defaults.value("title").toString());query->setObjectName("subtitleQuery");query->setPlaceholderText(tr("Movie or episode title"));query->setMaxLength(512);
-  auto lang=new QLineEdit("en"),season=new QLineEdit,episode=new QLineEdit;
-  if(defaults.value("season").isDouble())season->setText(QString::number(defaults.value("season").toInt()));
-  if(defaults.value("episode").isDouble())episode->setText(QString::number(defaults.value("episode").toInt()));
-  auto hi=new QCheckBox(tr("Hearing-impaired only")),includeHash=new QCheckBox(tr("Include movie hash"));includeHash->setObjectName("subtitleIncludeHash");includeHash->setEnabled(false);
-  auto hash=new QLineEdit;hash->setObjectName("subtitleMovieHash");hash->setReadOnly(true);hash->setPlaceholderText(tr("Hash unavailable for streamed media"));
-  lang->setPlaceholderText(tr("en, fr, pt-br (blank: all)"));form->addRow(tr("Title"),query);form->addRow(tr("Movie hash"),hash);form->addRow(includeHash);form->addRow(tr("Languages"),lang);form->addRow(tr("Season"),season);form->addRow(tr("Episode"),episode);form->addRow(hi);
-  auto search=new QPushButton(tr("Search")),download=new QPushButton(tr("Download selected")),account=new QPushButton(tr("Optional Sign In"));search->setObjectName("subtitleSearchButton");download->setObjectName("subtitleDownloadButton");
-  auto results=new QListWidget;results->setObjectName("subtitleResults");results->setMinimumSize(160,180);auto message=new QLabel;message->setWordWrap(true);auto actions=new QHBoxLayout;actions->addWidget(search);actions->addWidget(account);l->addLayout(actions);l->addWidget(results);
-  auto pages=new QHBoxLayout;auto previous=new QPushButton(tr("Previous")),next=new QPushButton(tr("Next"));auto pageLabel=new QLabel(tr("Page 1"));pages->addWidget(previous);pages->addWidget(pageLabel,1,Qt::AlignCenter);pages->addWidget(next);l->addLayout(pages);l->addWidget(download);l->addWidget(message);
+  auto query=panel.query,lang=panel.lang,season=panel.season,episode=panel.episode,hash=panel.hash;
+  auto hi=panel.hi,includeHash=panel.includeHash;
+  auto search=panel.search,download=panel.download,account=panel.account,previous=panel.previous,next=panel.next;
+  auto results=panel.results;auto message=panel.message,pageLabel=panel.pageLabel;
   auto watcher=new QFutureWatcher<QString>(pop),down=new QFutureWatcher<QString>(pop);
-  download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);
   const std::shared_ptr<void> session(my_ui_sub_new(original.toUtf8().constData(),sourceSerial),my_ui_sub_drop);
   auto current=[this,sourceSerial,original]{return loadedSerial()==sourceSerial&&get("path")==original;};
   auto canSearch=[=]{return current()&&(!query->text().trimmed().isEmpty()||(includeHash->isChecked()&&!hash->text().isEmpty()));};
@@ -2720,33 +2573,30 @@ public:
   // for the transparent hole and darkens all frosted controls. The full
   // videoHost paints opaque black at idle; this is not a translucent UI.
   setAttribute(Qt::WA_TranslucentBackground);
-  setWindowTitle("myvid");resize(960,600);auto root=new QWidget;auto layout=new QVBoxLayout(root);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);ambient=QSettings("myvid","myvid").value("ambient",true).toBool();cmd("set","sub-use-margins",ambient?"no":"yes");videoHost=new QWidget;videoHost->setObjectName("videoHost");videoHost->setStyleSheet("QWidget#videoHost{background:black}");auto videoLayout=new QVBoxLayout(videoHost);videoLayout->setContentsMargins(0,0,0,0);videoHost->setMinimumSize(320,180);videoHost->setFocusPolicy(Qt::StrongFocus);layout->addWidget(videoHost,1);sampleSubtitle=new SubtitleLabel(videoHost);sampleSubtitle->setText(tr("Sample subtitle"));sampleSubtitle->hide();liveSubtitle=new SubtitleLabel(videoHost);liveSubtitle->hide();bar=new FrostBar(videoHost);bar->setObjectName("transport");auto controls=new QVBoxLayout(bar);controls->setContentsMargins(16,8,16,10);controls->setSpacing(3);
-  metaHost=new QWidget(bar);metaRow=new QHBoxLayout(metaHost);metaRow->setContentsMargins(0,0,0,0);metaRow->setSpacing(4);
-  titleLabel=new TransportTextButton(tr("Ready to play"));titleLabel->setObjectName("mediaTitle");titleLabel->setMinimumWidth(0);titleLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);titleLabel->setCursor(Qt::PointingHandCursor);titleLabel->setFlat(true);connect(titleLabel,&QPushButton::clicked,this,[this]{mediaInfo();});metaRow->addWidget(titleLabel,1);
-  osdHost=new FrostOverlay(videoHost);osdHost->setObjectName("statusOverlay");auto osdLayout=new QVBoxLayout(osdHost);osdLayout->setContentsMargins(10,5,10,5);osdLayout->setSpacing(4);
-  auto statusRow=new QWidget(osdHost);auto statusLayout=new QHBoxLayout(statusRow);statusLayout->setContentsMargins(0,0,0,0);statusLayout->setSpacing(6);
-  status=new QLabel(statusRow);status->setObjectName("status");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);status->hide();statusLayout->addWidget(status);
-  restartButton=new QPushButton(QIcon::fromTheme("view-refresh"),tr("Restart stream"),statusRow);restartButton->hide();restartButton->setToolTip(tr("Download the stream again from the beginning to the current media position"));statusLayout->addWidget(restartButton);
+  setWindowTitle("myvid");resize(960,600);auto root=new QWidget;auto layout=new QVBoxLayout(root);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);ambient=QSettings("myvid","myvid").value("ambient",true).toBool();cmd("set","sub-use-margins",ambient?"no":"yes");videoHost=new QWidget;videoHost->setObjectName("videoHost");videoHost->setStyleSheet("QWidget#videoHost{background:black}");auto videoLayout=new QVBoxLayout(videoHost);videoLayout->setContentsMargins(0,0,0,0);videoHost->setMinimumSize(320,180);videoHost->setFocusPolicy(Qt::StrongFocus);layout->addWidget(videoHost,1);sampleSubtitle=new SubtitleLabel(videoHost);sampleSubtitle->setText(tr("Sample subtitle"));sampleSubtitle->hide();liveSubtitle=new SubtitleLabel(videoHost);liveSubtitle->hide();seek=new Timeline;
+  const auto chrome=smallthingz::myvid::makeTransportChrome(videoHost,seek,{tr("Ready to play"),tr("Toggle total / remaining time"),tr("Playback speed")});
+  bar=chrome.layout.bar;metaHost=chrome.layout.metaHost;metaRow=chrome.layout.metaRow;titleLabel=chrome.layout.titleLabel;
+  leftControls=chrome.layout.leftControls;rightControls=chrome.layout.rightControls;audioControls=chrome.layout.audioControls;auxControls=chrome.layout.auxControls;
+  extraHost=chrome.layout.extraHost;controlRow=chrome.layout.controlRow;rightGroup=chrome.layout.rightGroup;extraRow=chrome.layout.extraRow;
+  time=chrome.time;endTime=chrome.endTime;speedButton=chrome.speedButton;play=chrome.playButton;mute=chrome.muteButton;volume=chrome.volume;
+  queueButton=chrome.queueButton;subButton=chrome.subtitleButton;fullButton=chrome.fullscreenButton;moreButton=chrome.moreButton;
+  connect(titleLabel,&QPushButton::clicked,this,[this]{mediaInfo();});
+  const auto overlay=smallthingz::myvid::makeStatusOverlayChrome(videoHost,tr("Restart stream"),tr("Download the stream again from the beginning to the current media position"));
+  osdHost=overlay.host;status=overlay.status;restartButton=overlay.restart;osdLabel=overlay.osd;
   connect(restartButton,&QPushButton::clicked,this,[this]{if(my_restart(this->p)==0){restartButton->hide();setStatus(tr("Restarting stream…"));}});
-  osdLayout->addWidget(statusRow);osdLabel=new QLabel(osdHost);osdLabel->setTextFormat(Qt::PlainText);osdLabel->setAlignment(Qt::AlignCenter);osdLabel->setWordWrap(true);osdLabel->hide();osdLayout->addWidget(osdLabel);osdHost->hide();
-  controls->addWidget(metaHost);
-  auto timeline=new QHBoxLayout;timeline->setSpacing(6);
-  time=new QLabel("0:00");time->setObjectName("time");time->setAlignment(Qt::AlignRight|Qt::AlignVCenter);time->setContentsMargins(6,0,6,0);time->setTextFormat(Qt::PlainText);timeline->addWidget(time);
-  seek=new Timeline;timeline->addWidget(seek,1);
-  auto* clockEnd=new TransportTextButton("0:00");clockEnd->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);endTime=clockEnd;endTime->setObjectName("timeEnd");endTime->setFlat(true);endTime->setCursor(Qt::PointingHandCursor);endTime->setToolTip(tr("Toggle total / remaining time"));connect(endTime,&QPushButton::clicked,this,[this]{presentationModel.setRemaining(!presentationModel.remaining());updateTimes(seek->displayedSeconds(),get("duration").toDouble());if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue("remainingTime",presentationModel.remaining());});timeline->addWidget(endTime);
-  updateTimes(0.,0.);controls->addLayout(timeline);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);refreshPopupBlur();});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};
-  controlRow=new QHBoxLayout;controlRow->setSpacing(4);controls->addLayout(controlRow);
-  leftControls=new QWidget(bar);rightControls=new QWidget(bar);audioControls=new QWidget(rightControls);auxControls=new QWidget(rightControls);extraHost=new QWidget(bar);
-  auto left=new QHBoxLayout(leftControls);auto audio=new QHBoxLayout(audioControls);auto aux=new QHBoxLayout(auxControls);rightGroup=new QHBoxLayout(rightControls);extraRow=new QHBoxLayout(extraHost);
-  for(auto g:{left,audio,aux,rightGroup,extraRow}){g->setContentsMargins(0,0,0,0);g->setSpacing(3);}
-  rightGroup->addWidget(audioControls);rightGroup->addWidget(auxControls);extraRow->setAlignment(Qt::AlignRight);
-  controls->addWidget(extraHost);extraHost->hide();
-  controlRow->addWidget(leftControls);controlRow->addStretch(1);controlRow->addWidget(rightControls);
-  auto button=[&](QHBoxLayout* group,QString icon,QString tip,std::function<void()> f){auto b=new IconButton(icon,tip);group->addWidget(b);connect(b,&QAbstractButton::clicked,this,f);return b;};
-  button(left,"open","Open files",[this]{files();});button(left,"prev","Previous",[this]{cmd("playlist-prev","force");});play=button(left,"play","Play / pause (Space)",[this]{togglePause();});button(left,"next","Next",[this]{cmd("playlist-next","force");});
-  speedButton=new TransportTextButton("1.0×");speedButton->setObjectName("speedControl");speedButton->setFlat(true);speedButton->setCursor(Qt::PointingHandCursor);speedButton->setFocusPolicy(Qt::StrongFocus);speedButton->setToolTip(tr("Playback speed"));connect(speedButton,&QPushButton::clicked,this,[this]{speedMenu();});audio->addWidget(speedButton);
-  mute=button(audio,"volume","Mute / unmute (M)",[this]{toggleMute();});volume=new QSlider(Qt::Horizontal);volume->setRange(0,200);volume->setValue(100);volume->setToolTip("Volume: 100%");volume->installEventFilter(this);bar->installEventFilter(this);volume->setFixedWidth(64);volume->setFocusPolicy(Qt::NoFocus);audio->addWidget(volume);
-  queueButton=button(aux,"queue","Queue",[this]{queue();});subButton=button(aux,"sub","Subtitles",[this]{showMenuPanel(subtitleMenu(),controlAnchor(subButton));});fullButton=button(aux,"full","Fullscreen (F)",[this]{fullscreen();});moreButton=button(aux,"more","More options",[this]{contextMenu(controlAnchor(moreButton));});
+  connect(endTime,&QPushButton::clicked,this,[this]{presentationModel.setRemaining(!presentationModel.remaining());updateTimes(seek->displayedSeconds(),get("duration").toDouble());if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS"))QSettings("myvid","myvid").setValue("remainingTime",presentationModel.remaining());});
+  updateTimes(0.,0.);hints=new FrostHints(videoHost,this,[this](QRect r){if(video)video->blurTooltip(r);refreshPopupBlur();});seek->hint=[this](QWidget* w,QPoint p,const QString& t){hints->showTip(w,p,t);};
+  connect(chrome.openButton,&QAbstractButton::clicked,this,[this]{files();});
+  connect(chrome.previousButton,&QAbstractButton::clicked,this,[this]{cmd("playlist-prev","force");});
+  connect(play,&QAbstractButton::clicked,this,[this]{togglePause();});
+  connect(chrome.nextButton,&QAbstractButton::clicked,this,[this]{cmd("playlist-next","force");});
+  connect(speedButton,&QPushButton::clicked,this,[this]{speedMenu();});
+  connect(mute,&QAbstractButton::clicked,this,[this]{toggleMute();});
+  volume->installEventFilter(this);bar->installEventFilter(this);
+  connect(queueButton,&QAbstractButton::clicked,this,[this]{queue();});
+  connect(subButton,&QAbstractButton::clicked,this,[this]{showMenuPanel(subtitleMenu(),controlAnchor(subButton));});
+  connect(fullButton,&QAbstractButton::clicked,this,[this]{fullscreen();});
+  connect(moreButton,&QAbstractButton::clicked,this,[this]{contextMenu(controlAnchor(moreButton));});
   cascadeTimer.setSingleShot(true);connect(&cascadeTimer,&QTimer::timeout,this,[this]{auto row=hoverCascade;hoverCascade=nullptr;if(row&&row->isVisible()&&row->underMouse()&&row!=activeCascade)row->click();});
   osdTimer.setSingleShot(true);connect(&osdTimer,&QTimer::timeout,this,[this]{clearOsd();});
   if(!qEnvironmentVariableIsSet("MYVID_TEST_NO_PREFS")){QSettings prefs("myvid","myvid");presentationModel.setRemaining(prefs.value("remainingTime",false).toBool());subtitleFamily=prefs.value("subtitleFamily").toString();subtitleForeground=QColor(prefs.value("subtitleForeground","#ffffff").toString());subtitleBackground=QColor(prefs.value("subtitleBackground","#000000").toString());subtitleBgAlpha=qBound(0,prefs.value("subtitleBgAlpha",0).toInt(),255);subtitleOutlineColor=QColor(prefs.value("subtitleOutlineColor","#000000").toString());bool outlineOk=false;const double outline=prefs.value("subtitleOutlineWidth",1.5).toDouble(&outlineOk);subtitleOutlineWidth=outlineOk&&std::isfinite(outline)?qBound(0.,outline,5.):1.5;subtitleBold=prefs.value("subtitleBold",true).toBool();subtitleItalic=prefs.value("subtitleItalic",false).toBool();}
@@ -3641,13 +3491,35 @@ public:
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(88);return;}
   const bool fallback=qEnvironmentVariable("MYVID_SYSTEM_THEME_TEST")=="fallback";
   const bool icons=qEnvironmentVariable("MYVID_TEST_SYSTEM_ICONS")=="1";
-  if(icons&&QIcon::themeName()!="breeze-dark"){fprintf(stderr,"SYSTEM_THEME initial icons mismatch: %s\n",qPrintable(QIcon::themeName()));QCoreApplication::exit(97);return;}
+  const auto nativeIcon=qApp->property("myvidTestNativeIconTheme");
+  if(icons&&(!nativeIcon.isValid()||QIcon::themeName()!="breeze-dark")){fprintf(stderr,"SYSTEM_THEME initial icons mismatch: %s\n",qPrintable(QIcon::themeName()));QCoreApplication::exit(97);return;}
   const QColor first(30,45,85),second(231,235,239),text(28,33,39);
   if((qApp->palette().color(QPalette::Window)==first)!=fallback){fprintf(stderr,"SYSTEM_THEME initial authority mismatch\n");QCoreApplication::exit(97);return;}
+  // This self-test observes actual asynchronous config delivery in its own
+  // fixture directory. Never make a single timer sample a false deadline.
+  const auto config=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+  const QString runtime=qEnvironmentVariable("XDG_RUNTIME_DIR");
+  if(runtime.isEmpty()||!QDir::cleanPath(config).startsWith(QFileInfo(runtime).absolutePath()+"/")){QCoreApplication::exit(97);return;}
+  const auto path=QDir(config).filePath("kdeglobals");
   changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
-  connect(check,&QTimer::timeout,this,[this,check,elapsed,fallback,icons,second,text,step=0,changedAt=qint64{},panel=QPointer<QWidget>{},oldBar=QImage{},oldPopup=QImage{}]()mutable{
+  auto observer=new QFileSystemWatcher(check);
+  if(!observer->addPath(config)||(QFileInfo(path).isFile()&&!observer->addPath(path))){check->deleteLater();QCoreApplication::exit(97);return;}
+  auto expected=std::make_shared<QByteArray>();auto receipts=std::make_shared<quint64>(0);
+  auto observed=[observer,path,expected,receipts,elapsed](const QString&){
+   QFile file(path);
+   if(!expected->isEmpty()&&file.open(QIODevice::ReadOnly)&&file.size()==expected->size()&&file.readAll()==*expected){
+    ++*receipts;fprintf(stderr,"SYSTEM_THEME_CONFIG_EVENT t=%lld receipts=%llu\n",static_cast<long long>(elapsed->elapsed()),static_cast<unsigned long long>(*receipts));
+   }
+   if(QFileInfo(path).isFile()&&!observer->files().contains(path))observer->addPath(path);
+  };
+  connect(observer,&QFileSystemWatcher::fileChanged,check,observed);connect(observer,&QFileSystemWatcher::directoryChanged,check,observed);
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,fallback,icons,nativeIcon,second,text,path,expected,receipts,step=0,changedAt=qint64{},observedBefore=quint64{},pendingLogged=false,barChanged=false,popupChanged=false,panel=QPointer<QWidget>{},oldBar=QImage{},oldPopup=QImage{}]()mutable{
    auto finish=[&](bool ok){fprintf(stderr,"SYSTEM_THEME %s mode=%s step=%d\n",ok?"PASS":"FAIL",fallback?"standalone":"native",step);check->stop();QCoreApplication::exit(ok?0:97);};
-   if(elapsed->elapsed()>10000){finish(false);return;}
+   auto report=[&](const char* event){
+    const auto tint=frostTint(qApp->palette());
+    fprintf(stderr,"SYSTEM_THEME %s step=%d elapsed=%lld palette=%s barText=%s popupText=%s tint=%s/%d icons=%s changed=%d/%d samePanel=%d configEvents=%llu\n",event,step,static_cast<long long>(elapsed->elapsed()-changedAt),qPrintable(qApp->palette().color(QPalette::Window).name()),qPrintable(bar->palette().color(QPalette::WindowText).name()),qPrintable(panel?panel->palette().color(QPalette::WindowText).name():QStringLiteral("none")),qPrintable(tint.name()),tint.alpha(),qPrintable(QIcon::themeName()),barChanged,popupChanged,int(panel&&inlinePopup==panel),static_cast<unsigned long long>(*receipts-observedBefore));
+   };
+   if(elapsed->elapsed()>10000){report("deadline");finish(false);return;}
    if(step==0){
     if(!loadedSerial()||!video||video->actualSwaps()<2)return;
     reveal();showMenuPanel(subtitleMenu(),controlAnchor(subButton));panel=inlinePopup;if(!panel){finish(false);return;}
@@ -3655,37 +3527,37 @@ public:
     // In a standalone session use the real atomic settings replacement.
     // In a native-platform session, a Qt palette notification must flow
     // through every already-open widget; stale KDE settings are ignored.
-    const auto config=QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
-    const QString runtime=qEnvironmentVariable("XDG_RUNTIME_DIR");
-    if(runtime.isEmpty()||!QDir::cleanPath(config).startsWith(QFileInfo(runtime).absolutePath()+"/")){finish(false);return;}
-    QSaveFile settings(QDir(config).filePath("kdeglobals"));
+    QSaveFile settings(path);
     QByteArray palette=fallback?
       "[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n":
       "[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n";
     if(icons)palette.append("[Icons]\nTheme=breeze\n");
+    *expected=palette;observedBefore=*receipts;
     if(!settings.open(QIODevice::WriteOnly)||settings.write(palette)!=palette.size()||!settings.commit()){finish(false);return;}
     if(!fallback){auto p=qApp->palette();p.setColor(QPalette::Window,second);p.setColor(QPalette::WindowText,text);p.setColor(QPalette::Highlight,QColor(78,112,148));qApp->setPalette(p);}
     step=1;changedAt=elapsed->elapsed();return;
    }
    if(elapsed->elapsed()-changedAt<400)return;
+   if(!panel||inlinePopup!=panel){report("lost-panel");finish(false);return;}
    const auto tint=frostTint(qApp->palette());
-   const bool barChanged=oldBar!=bar->grab().toImage(),popupChanged=panel&&oldPopup!=panel->grab().toImage();
    // Window is transparent on the actual frost widgets by design. Test
-   // the inherited text role and the opaque source palette/tint instead.
-   if(!panel||inlinePopup!=panel||qApp->palette().color(QPalette::Window)!=second||bar->palette().color(QPalette::WindowText)!=text||panel->palette().color(QPalette::WindowText)!=text||
-      tint.red()!=second.red()||tint.green()!=second.green()||tint.blue()!=second.blue()||tint.alpha()!=148||!barChanged||!popupChanged){
-    fprintf(stderr,"SYSTEM_THEME palette=%s barText=%s popupText=%s tint=%s/%d changed=%d/%d samePanel=%d\n",qPrintable(qApp->palette().color(QPalette::Window).name()),qPrintable(bar->palette().color(QPalette::WindowText).name()),qPrintable(panel?panel->palette().color(QPalette::WindowText).name():QStringLiteral("none")),qPrintable(tint.name()),tint.alpha(),barChanged,popupChanged,int(panel&&inlinePopup==panel));finish(false);return;}
-   if(icons&&step==1){
-    if(QIcon::themeName()!="breeze"){fprintf(stderr,"SYSTEM_THEME changed icons mismatch: %s\n",qPrintable(QIcon::themeName()));finish(false);return;}
-    const auto config=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
-    QSaveFile settings(QDir(config).filePath("kdeglobals"));
-    const QByteArray data=(fallback?QByteArray("[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n"):QByteArray("[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n"))+"[Icons]\nTheme=myvid-invalid-fixture-theme\n";
-    if(!settings.open(QIODevice::WriteOnly)||settings.write(data)!=data.size()||!settings.commit()){finish(false);return;}
-    step=2;changedAt=elapsed->elapsed();return;
+   // inherited roles and the opaque source palette/tint before pixel grabs.
+   const bool rolesReady=qApp->palette().color(QPalette::Window)==second&&bar->palette().color(QPalette::WindowText)==text&&panel->palette().color(QPalette::WindowText)==text&&
+      tint.red()==second.red()&&tint.green()==second.green()&&tint.blue()==second.blue()&&tint.alpha()==148;
+   const bool iconsReady=!icons||(step==1?QIcon::themeName()=="breeze":
+      QIcon::themeName()==nativeIcon.toString()&&QIcon::themeName()!="myvid-invalid-fixture-theme");
+   if(!rolesReady||!iconsReady||*receipts<=observedBefore){
+    if(!pendingLogged){report("pending");pendingLogged=true;}return;
    }
-   if(icons){
-    const auto resolved=QIcon::themeName();QIcon::setThemeName({});
-    if(resolved!=QIcon::themeName()||resolved=="myvid-invalid-fixture-theme"){finish(false);return;}
+   barChanged=oldBar!=bar->grab().toImage();popupChanged=oldPopup!=panel->grab().toImage();
+   if(!barChanged||!popupChanged){if(!pendingLogged){report("pending-pixels");pendingLogged=true;}return;}
+   report("ready");
+   if(icons&&step==1){
+    QSaveFile settings(path);
+    const QByteArray data=(fallback?QByteArray("[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n"):QByteArray("[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n"))+"[Icons]\nTheme=myvid-invalid-fixture-theme\n";
+    *expected=data;observedBefore=*receipts;
+    if(!settings.open(QIODevice::WriteOnly)||settings.write(data)!=data.size()||!settings.commit()){finish(false);return;}
+    step=2;changedAt=elapsed->elapsed();pendingLogged=false;return;
    }
    closeInline();auto menu=optionsMenu();const auto actions=menu->actions();const bool overridePresent=std::any_of(actions.begin(),actions.end(),[](QAction* a){return a->text()==tr("Theme");});delete menu;
    finish(!overridePresent&&video->testPresentation());
@@ -4740,20 +4612,4 @@ int main(int argc,char** argv){
   }
  }
 
-auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));installThinScrollStyle(app);DesktopTheme theme;mark("Theme");app.setStyleSheet(R"(
-QWidget#transport{background:transparent;border:0}
-QPushButton#mediaTitle,QPushButton#timeEnd,QPushButton#speedControl{border:1px solid transparent;background:transparent;color:palette(window-text);padding:2px 5px}
-QPushButton#mediaTitle{font-weight:600;text-align:center}
-QPushButton#mediaTitle:hover,QPushButton#mediaTitle:pressed,QPushButton#mediaTitle:default,QPushButton#speedControl:hover,QPushButton#speedControl:pressed,QPushButton#speedControl:default,QPushButton#timeEnd:hover,QPushButton#timeEnd:pressed,QPushButton#timeEnd:default{background:transparent;color:palette(window-text)}
-QPushButton#mediaTitle:focus,QPushButton#speedControl:focus,QPushButton#timeEnd:focus{border:1px solid palette(mid)}
-QLabel#status,QLabel#time{color:palette(window-text)}
-QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:5px;padding:7px 12px}
-QPushButton:hover{background:palette(midlight)} QPushButton:pressed,QPushButton:default{background:palette(highlight);color:palette(highlighted-text)}
-QLineEdit,QPlainTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:5px;padding:6px;selection-background-color:palette(highlight)}
-QToolTip{color:palette(window-text);background:palette(window);border:1px solid palette(mid);padding:5px;border-radius:6px;}
-QMenu{background:palette(window);color:palette(window-text);border:1px solid palette(mid);padding:5px}
-QMenu::item{padding:7px 28px 7px 12px;border-radius:4px} QMenu::item:selected{background:palette(highlight);color:palette(highlighted-text)} QMenu::separator{height:1px;background:palette(mid);margin:5px 8px}
-QSlider::groove:horizontal{height:4px;background:palette(mid);border-radius:2px}
-QSlider::sub-page:horizontal{background:palette(highlight);border-radius:2px}
-QSlider::handle:horizontal{background:palette(window-text);width:10px;margin:-3px 0;border-radius:5px}
-)");theme.trackStyles();void* p=my_new();mark("Backend");if(!p)return 1;int rc;{Window w(p);mark("Widgets");if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||qEnvironmentVariableIsSet("MYVID_TEST_MENU")||qEnvironmentVariableIsSet("MYVID_TEST_FILE_PANEL"))w.show();if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"Window show returned: %lld ms\n",static_cast<long long>(startup.elapsed()));auto launch=[&]{if(app.arguments().size()==3&&app.arguments()[1]=="--self-test")w.selftest(app.arguments()[2],perfStarted);else w.initial(app.arguments().mid(1));};if(app.arguments().size()==3&&app.arguments()[1]=="--self-test"&&qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY")==1)launch();else QTimer::singleShot(16,&w,launch);QTimer latency;QElapsedTimer latencyClock;qint64 worst=0,total=0;int samples=0;if(qEnvironmentVariableIsSet("MYVID_UI_PROFILE")){latency.setTimerType(Qt::PreciseTimer);latency.setInterval(10);latencyClock.start();QObject::connect(&latency,&QTimer::timeout,&w,[&]{auto delta=latencyClock.restart();auto late=qMax<qint64>(0,delta-10);worst=qMax(worst,late);total+=late;++samples;});latency.start();}rc=app.exec();if(samples)fprintf(stderr,"UI timer lateness: mean %.2f ms, max %lld ms, samples %d\n",double(total)/samples,static_cast<long long>(worst),samples);}my_drop(p);return rc;}
+auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));smallthingz::installThinScrollStyle(app);if(argc==3&&QByteArray(argv[1])=="--self-test"&&qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&qEnvironmentVariableIsSet("MYVID_SYSTEM_THEME_TEST")&&qEnvironmentVariable("MYVID_TEST_SYSTEM_ICONS")=="1")app.setProperty("myvidTestNativeIconTheme",QIcon::themeName());smallthingz::DesktopTheme theme({{QStringLiteral("frostPopup")},{QStringLiteral("mywm")}});mark("Theme");app.setStyleSheet(smallthingz::myvid::applicationStyleSheet());theme.trackStyles();void* p=my_new();mark("Backend");if(!p)return 1;int rc;{Window w(p);mark("Widgets");if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG")||qEnvironmentVariableIsSet("MYVID_TEST_MENU")||qEnvironmentVariableIsSet("MYVID_TEST_FILE_PANEL"))w.show();if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"Window show returned: %lld ms\n",static_cast<long long>(startup.elapsed()));auto launch=[&]{if(app.arguments().size()==3&&app.arguments()[1]=="--self-test")w.selftest(app.arguments()[2],perfStarted);else w.initial(app.arguments().mid(1));};if(app.arguments().size()==3&&app.arguments()[1]=="--self-test"&&qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY")==1)launch();else QTimer::singleShot(16,&w,launch);QTimer latency;QElapsedTimer latencyClock;qint64 worst=0,total=0;int samples=0;if(qEnvironmentVariableIsSet("MYVID_UI_PROFILE")){latency.setTimerType(Qt::PreciseTimer);latency.setInterval(10);latencyClock.start();QObject::connect(&latency,&QTimer::timeout,&w,[&]{auto delta=latencyClock.restart();auto late=qMax<qint64>(0,delta-10);worst=qMax(worst,late);total+=late;++samples;});latency.start();}rc=app.exec();if(samples)fprintf(stderr,"UI timer lateness: mean %.2f ms, max %lld ms, samples %d\n",double(total)/samples,static_cast<long long>(worst),samples);}my_drop(p);return rc;}

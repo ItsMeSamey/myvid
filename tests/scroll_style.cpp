@@ -1,4 +1,6 @@
-#include "../ui/scroll_style.hpp"
+#include <smallthingz/thin_scroll_style.hpp>
+using smallthingz::ThinScrollStyle;
+using smallthingz::installThinScrollStyle;
 #include <cstdio>
 #include <cstdlib>
 
