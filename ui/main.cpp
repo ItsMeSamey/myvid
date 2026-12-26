@@ -4377,10 +4377,17 @@ static int artworkStorageSelftest(const QString& runtime){
   const auto three=local(art.preview(3,blue));
   if(three.isEmpty()||bytes(three).isEmpty()||QFile::exists(one)||!QFile::exists(two)||
      entries(cacheDir)!=QStringList({"2.jpg","3.jpg","fallback.png"}))return 106;
-  // A failed/obstructed publication cannot delete the retained latest
-  // image, leave a partial URL, or turn a per-row cache into an unbounded one.
+  // Force a real post-encode, post-preflight atomic-rename failure.
+  // The previously advertised images must survive, and the temporary
+  // encoded payload must be removed. This is stronger than merely
+  // obstructing the destination before preflight.
   QDir cache(cacheDir);
-  if(!cache.mkdir("4.jpg")||!art.preview(4,red).isEmpty()||!QFile::exists(two)||!QFile::exists(three)||
+  struct Collision {QString directory;bool inserted=false;};
+  Collision collision{cacheDir};
+  auto collide=+[](void* data){auto* c=static_cast<Collision*>(data);c->inserted=QDir(c->directory).mkdir("4.jpg");};
+  const auto twoBytes=bytes(two),threeBytes=bytes(three);
+  if(!art.previewForTest(4,red,collide,&collision).isEmpty()||!collision.inserted||
+     bytes(two)!=twoBytes||bytes(three)!=threeBytes||
      !cache.rmdir("4.jpg")||entries(cacheDir)!=QStringList({"2.jpg","3.jpg","fallback.png"}))return 107;
  }
  if(QFileInfo::exists(cacheDir)||entries(root.absolutePath())!=original)return 108;
@@ -4390,15 +4397,27 @@ static int artworkStorageSelftest(const QString& runtime){
  {
   MprisArtwork art(root.absolutePath(),installed);
   replaced=QFileInfo(local(art.fallback())).absolutePath();saved=replaced+".retired";
-  if(replaced.isEmpty()||!art.canPreview()||!QDir().rename(replaced,saved)||!QDir().mkdir(replaced)||
-     !QFile::setPermissions(replaced,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner))return 109;
+  if(replaced.isEmpty()||!art.canPreview())return 109;
   marker=QDir(replaced).filePath("sentinel");
-  {QFile f(marker);if(!f.open(QIODevice::WriteOnly)||f.write("keep")!=4)return 110;}
-  if(art.canPreview()||!art.preview(4,red).isEmpty()||art.fallback()!=fallbackUrl||
-     entries(replaced)!=QStringList({"sentinel"}))return 111;
+  // Rename the managed cache during publication, after the actual
+  // temporary image has been encoded into the original RAM directory.
+  // The final rename must be rejected; cleanup stays anchored to the
+  // original directory and never writes into/removes the replacement.
+  struct Replacement {QString path,saved,marker;bool done=false;};
+  Replacement replacement{replaced,saved,marker};
+  auto replace=+[](void* data){
+   auto* r=static_cast<Replacement*>(data);
+   if(!QDir().rename(r->path,r->saved)||!QDir().mkdir(r->path)||
+      !QFile::setPermissions(r->path,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner))return;
+   QFile f(r->marker);r->done=f.open(QIODevice::WriteOnly)&&f.write("keep")==4;
+  };
+  if(!art.previewForTest(4,red,replace,&replacement).isEmpty()||!replacement.done||
+     art.canPreview()||!art.preview(5,red).isEmpty()||art.fallback()!=fallbackUrl||
+     entries(replaced)!=QStringList({"sentinel"})||
+     entries(saved)!=QStringList({"fallback.png"}))return 111;
  }
- if(bytes(marker)!="keep"||!QFile::exists(QDir(saved).filePath("fallback.png")))return 112;
- std::puts("MYVID_ARTWORK_STORAGE_PASS lazy RAM-only fallback atomic bounded previews identity");
+ if(bytes(marker)!="keep"||!entries(saved).isEmpty()||entries(replaced)!=QStringList({"sentinel"}))return 112;
+ std::puts("MYVID_ARTWORK_STORAGE_PASS lazy RAM-only fallback anchored atomic bounded previews failures identity");
  return 0;
 }
 int main(int argc,char** argv){
