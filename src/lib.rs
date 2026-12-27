@@ -15,6 +15,7 @@ mod native;
 mod native_bridge;
 mod video_memory;
 mod playback;
+mod frame_publication;
 mod seek_control;
 mod snapshot;
 mod transport;
@@ -164,7 +165,9 @@ pub extern "C" fn my_new() -> *mut c_void {
     // This readiness belongs to Window, not to the optionally hidden Video.
     let (idle_ui_events, mut idle_ui_waker) = readiness_pair();
     let frames: Frames = Default::default();
-    if let Ok(mut queue)=frames.lock(){queue.set_waker(display_waker.as_ref().and_then(|w|w.try_clone().ok()));}
+    // Same single duplicate as before, but the sole frame producer now
+    // owns it and can notify only after releasing the shared queue mutex.
+    let frame_waker=display_waker.as_ref().and_then(|w|w.try_clone().ok());
     let bitmaps: Bitmaps = Default::default();
     let out_bitmaps = bitmaps.clone();
     let present_revision = Arc::new(AtomicU64::new(0));
@@ -214,6 +217,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             loaded_path: String::new(),
             cache_view: cache_view::CacheView::default(),
         };
+        p.engine.set_frame_waker(frame_waker);
         p.engine.use_seek_control(out_seeks.clone());
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
         let mut display_activity = p.engine.display_activity();

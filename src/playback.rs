@@ -82,10 +82,8 @@ pub struct FrameQueue {
     dequeued: u64,
     invalidated: u64,
     one_frame_probe: bool,
-    waker: Option<std::os::unix::net::UnixStream>,
 }
 impl FrameQueue {
-    pub(crate) fn set_waker(&mut self, writer: Option<std::os::unix::net::UnixStream>) { self.waker=writer; }
     pub fn take(&mut self) -> Option<PresentedFrame> {
         let frame = self.due.pop_front()?;
         self.dequeued = self.dequeued.saturating_add(1);
@@ -140,9 +138,6 @@ impl FrameQueue {
             None
         };
         self.due.push_back(frame);
-        // A demux read later in this pump may block. Notify the display at
-        // publication, not after unrelated network or audio work finishes.
-        if let Some(writer)=self.waker.as_mut(){crate::signal_readiness(writer);}
         dropped
     }
 }
@@ -1554,6 +1549,7 @@ pub struct Playback {
     bookmarks: crate::bookmarks::Bookmarks,
     last_bookmark: Instant,
     pub frames: Frames,
+    frame_waker: Option<std::os::unix::net::UnixStream>,
     bitmaps: Bitmaps,
     shown_bitmap: u64,
     present_revision: Arc<AtomicU64>,
@@ -1665,6 +1661,7 @@ impl Playback {
             bookmarks: crate::bookmarks::Bookmarks::new(),
             last_bookmark: Instant::now(),
             frames,
+            frame_waker: None,
             bitmaps,
             shown_bitmap: 0,
             present_revision,
@@ -2975,6 +2972,10 @@ impl Playback {
         if a=="set"&&b=="pause"&&c=="yes"{self.save_positions();}
         Ok(())
     }
+    pub(crate) fn set_frame_waker(&mut self, writer: Option<std::os::unix::net::UnixStream>) {
+        // Sole playback producer owns this existing readiness writer.
+        self.frame_waker=writer;
+    }
     pub fn use_seek_control(&mut self, seek_control: Arc<SeekControl>) {
         self.seek_control = seek_control;
     }
@@ -3284,8 +3285,12 @@ impl Playback {
                                 v.last_due_pts=Some(pts);
                                 let candidate=PresentedFrame::from_decoder(self.present_epoch,pts,frame,v.decoder.aspect_ratio());
                                 if !self.visibility_seen||self.visible_renderer.load(Ordering::Acquire){
-                                    let evicted=out.submit(candidate);
-                                    drop(out);
+                                    // Publish, unlock, then wake immediately, before
+                                    // releasing any evicted driver-backed frame.
+                                    let writer=&mut self.frame_waker;
+                                    let evicted=crate::frame_publication::publish_then_wake(out,
+                                        |queue|queue.submit(candidate),
+                                        ||{if let Some(waker)=writer.as_mut(){crate::signal_readiness(waker);}});
                                     if let Some(evicted)=evicted{self.overwritten_frames.at(evicted.pts);}
                                 }else{let retired=out.park_latest(Some(candidate),self.present_epoch);drop(out);drop(retired);}
                                 if let Some(preroll) = self.preroll.as_mut() {
@@ -3349,10 +3354,15 @@ impl Playback {
                             if !out.full() || late {
                                 let (frame, pts) = v.next.take().unwrap();
                                 v.last_due_pts=Some(pts);
-                                let evicted=out.submit(PresentedFrame::from_decoder(
+                                let candidate=PresentedFrame::from_decoder(
                                     self.present_epoch,pts,frame,v.decoder.aspect_ratio(),
-                                ));
-                                drop(out);
+                                );
+                                // Wake after the queue is available, before
+                                // a possible blocking demux or surface unref.
+                                let writer=&mut self.frame_waker;
+                                let evicted=crate::frame_publication::publish_then_wake(out,
+                                    |queue|queue.submit(candidate),
+                                    ||{if let Some(waker)=writer.as_mut(){crate::signal_readiness(waker);}});
                                 if let Some(evicted)=evicted {
                                     self.overwritten_frames.at(evicted.pts);
                                 }
@@ -4886,6 +4896,36 @@ fn queue_eviction_and_invalidation_transfer_exact_surfaces() {
     assert_eq!(queue.dequeued,0);
     assert!(queue.submit(frame(2,4.0)).is_none());
     assert_eq!(queue.take().unwrap().pts,4.0);
+}
+
+#[cfg(test)]
+#[test]
+fn visible_frame_notification_follows_unlock_and_hidden_parking_is_silent() {
+    use std::io::{Read,ErrorKind};
+    let frame=|pts|PresentedFrame{epoch:1,pts,sample_aspect:1.0,frame:ffmpeg::frame::Video::empty()};
+    let frames:Frames=Default::default();
+    let (reader,writer)=crate::readiness_pair();
+    let(mut reader,mut writer)=(reader.unwrap(),writer.unwrap());
+    let mut initial=frames.lock().unwrap();
+    assert!(initial.submit(frame(1.0)).is_none());
+    assert!(initial.submit(frame(2.0)).is_none());
+    let evicted=crate::frame_publication::publish_then_wake(initial,
+        |queue|queue.submit(frame(3.0)),||{
+            let queue=frames.try_lock().expect("notification must follow queue unlock");
+            assert_eq!(queue.due.iter().map(|f|f.pts).collect::<Vec<_>>(),vec![2.0,3.0]);
+            drop(queue);
+            crate::signal_readiness(&mut writer);
+        }).unwrap();
+    let mut byte=[0];
+    assert_eq!(reader.read(&mut byte).unwrap(),1);
+    assert_eq!(byte,[1]);
+    assert_eq!(evicted.pts,1.0);
+    drop(evicted);
+    let mut hidden=frames.lock().unwrap();
+    let retired=hidden.park_latest(Some(frame(4.0)),1);
+    drop(hidden);drop(retired);
+    assert_eq!(reader.read(&mut byte).unwrap_err().kind(),ErrorKind::WouldBlock);
+    assert_eq!(frames.lock().unwrap().take().unwrap().pts,4.0);
 }
 
 #[cfg(test)]
