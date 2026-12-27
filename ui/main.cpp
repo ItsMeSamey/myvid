@@ -333,7 +333,7 @@ public:
  int edgeMode=0;QElapsedTimer edgeClock;
  QSize embeddedSize,edgeTarget;QVector4D embeddedRect;
  bool embeddedReady=false,edgePacked=true,heldEncodedProof=false,edgeSuppressed=false;
- effect_retry::EdgeGate edgeRetry;effect_retry::Gate compactRetry;
+ effect_retry::EdgeGate edgeRetry;effect_retry::CompactGate compactRetry;
  bool testFailEdge=false;
  void invalidateEmbedded(){embeddedReady=false;embeddedEpoch=0;embeddedUpload=0;edgeSuppressed=false;edgeClock.invalidate();}
  void clearEmbedded(){embedded[0].reset();embedded[1].reset();heldEncodedProof=false;invalidateEmbedded();}
@@ -624,8 +624,8 @@ public:
   }else clearEmbedded();
   // Actual visibility retirement is a new allocation opportunity. The
   // next exposure (including a retained paused still) gets one bounded
-  // attempt; no timer, per-paint or resize retry is introduced.
-  edgeRetry.reset();
+  // attempt per demanded effect; no timer, per-paint or resize retry.
+  edgeRetry.reset();compactRetry.reset();
   return keep;
  }
  void reclaimBlank(QOpenGLExtraFunctions* gl){
@@ -673,8 +673,13 @@ public:
  }
  template<class Programs>
  void updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
-  if(!overlayVisible||fitted.isEmpty()){if(history||prefilter)clearReduced();return;}
-  if(!compactRetry.admits(uploads))return;
+  const bool geometryReady=overlayVisible&&!fitted.isEmpty();
+  if(!compactRetry.admits(geometryReady,uploads)){
+   // Clipped/invalid geometry may retire physical storage without
+   // releasing its logical owner or renewing that owner's retry budget.
+   if((!compactRetry.demanded()||!geometryReady)&&(history||prefilter))clearReduced();
+   return;
+  }
   QSize grid=compact_effects::grid(QSize(info.width,info.height),physicalFit,embeddedCandidate?compact_effects::embeddedBytes:0);
   QRegion coverage;
   auto add=[&](QRectF screen,int pad){
@@ -1146,11 +1151,25 @@ public:
   const double ratio=double(info.width)/info.height*sar;
   return std::isfinite(ratio)&&ratio>0?ratio:double(info.width)/info.height;
  }
- void blurPopups(const std::array<QRect,4>& regions){if(renderer.popupRegions!=regions){renderer.popupRegions=regions;requestPaint();}}
- void blurTooltip(QRect r){if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;requestPaint();}}
- void blurOsd(QRect r){if(renderer.osdRegion!=r){renderer.osdRegion=r;requestPaint();}}
+ void blurPopups(const std::array<QRect,4>& regions,bool demanded){
+  renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Popup,demanded);
+  if(renderer.popupRegions!=regions){renderer.popupRegions=regions;requestPaint();}
+ }
+ void blurTooltip(QRect r){
+  // FrostHints publishes a positive-sized show rectangle and a null
+  // rectangle only on actual hide, independent of viewport intersection.
+  renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Tooltip,!r.isNull());
+  if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;requestPaint();}
+ }
+ void blurOsd(QRect r,bool demanded){
+  renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Osd,demanded);
+  if(renderer.osdRegion!=r){renderer.osdRegion=r;requestPaint();}
+ }
  QRect tooltipBlurGeometry()const{return renderer.tooltipRegion;}
- void blurStrip(int h){if(renderer.strip!=h){renderer.strip=h;requestPaint();}}
+ void blurStrip(int h,bool demanded){
+  renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Strip,demanded);
+  if(renderer.strip!=h){renderer.strip=h;requestPaint();}
+ }
  void initializeGL()override{
   aboutToDestroy=connect(context(),&QOpenGLContext::aboutToBeDestroyed,this,[this]{releaseGl();},Qt::DirectConnection);
   presentation=fusedProgram(context(),true);
@@ -1498,13 +1517,13 @@ class Window:public QMainWindow{
   const bool hasStatus=!status->isHidden()||!restartButton->isHidden();status->parentWidget()->setVisible(hasStatus);
   const bool visible=!osdLabel->isHidden()||hasStatus;
   osdHost->setAttribute(Qt::WA_TransparentForMouseEvents,restartButton->isHidden());
-  if(!visible){if(!osdHost->isHidden())osdHost->hide();if(video)video->blurOsd({});refreshPopupBlur();return;}
+  if(!visible){if(!osdHost->isHidden())osdHost->hide();if(video)video->blurOsd({},false);refreshPopupBlur();return;}
   const int maxH=qMax(1,videoHost->height()-16);
   osdHost->setMaximumSize(qMax(1,videoHost->width()-8),maxH);
   osdLabel->setMaximumWidth(qMax(80,videoHost->width()-32));osdLabel->setMaximumHeight(qMax(1,maxH-14));
   status->setMaximumWidth(qMax(96,qMin(640,videoHost->width()-40-(!restartButton->isHidden()?restartButton->sizeHint().width()+8:0))));
   status->setMaximumHeight(qMax(1,maxH-14));
-  osdHost->adjustSize();osdHost->move(qMax(0,(videoHost->width()-osdHost->width())/2),qBound(0,12,qMax(0,videoHost->height()-osdHost->height())));osdHost->show();osdHost->raise();if(hints)hints->raiseTip();if(video)video->blurOsd(osdHost->geometry());refreshPopupBlur();
+  osdHost->adjustSize();osdHost->move(qMax(0,(videoHost->width()-osdHost->width())/2),qBound(0,12,qMax(0,videoHost->height()-osdHost->height())));osdHost->show();osdHost->raise();if(hints)hints->raiseTip();if(video)video->blurOsd(osdHost->geometry(),true);refreshPopupBlur();
  }
  void setStatus(const QString& text){
   if(!status)return;
@@ -1525,7 +1544,10 @@ class Window:public QMainWindow{
   }
   if(osdHost&&osdHost->isVisible())lower+=osdHost->geometry();
   if(hints)hints->setTintOverlap(lower);
-  if(video)video->blurPopups(regions);
+  // An actually visible popup still owns demand when its rectangle is
+  // temporarily empty or clipped outside the canvas.
+  const bool popupDemand=std::any_of(popupStack.begin(),popupStack.end(),[](const auto& popup){return popup&&popup->isVisible();});
+  if(video)video->blurPopups(regions,popupDemand);
  }
  void showOsd(const QString& message){if(!visualExposed||!osdLabel||message.isEmpty()||qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST")||get("path").isEmpty())return;osdLabel->setText(message.left(180));osdLabel->show();placeOsd();osdTimer.start(1500);}
  TimelineClockFormat clockFormat;
@@ -1768,7 +1790,7 @@ class Window:public QMainWindow{
   placePopup(pop,controlAnchor(subButton));
   if(qEnvironmentVariableIsSet("MYVID_TEST_SUB_DIALOG"))QTimer::singleShot(100,pop,[=,this]{auto preview=sampleSubtitle->isVisible()?sampleSubtitle:liveSubtitle;if(!preview->isVisible()){QCoreApplication::exit(9);return;}pos->setValue(100);int before=preview->y();size->setValue(150);pos->setValue(65);if(preview->y()>=before){QCoreApplication::exit(9);return;}preview->grab().save(qEnvironmentVariable("MYVID_TEST_SUB_DIALOG"));style->setChecked(true);closeInline();showMenuPanel(subtitleMenu(),controlAnchor(subButton));if(!subtitleDelayControl){QCoreApplication::exit(9);return;}subtitleDelayControl->setValue(.2);closeInline();});
  }
- void positionBar(){if(!bar||!visualExposed)return;updateTitle();bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(hints)hints->raiseTip();if(video)video->blurStrip(bar->isVisible()?bar->height():0);const int subPos=presentationModel.effectivePos(bar->isVisible(),bar->height(),videoHost->height());if(subPos>=0)cmd("set","sub-pos",QString::number(subPos));updateSample(false);placeOsd();refreshPopupBlur();}
+ void positionBar(){if(!bar||!visualExposed)return;updateTitle();bar->setGeometry(0,qMax(0,videoHost->height()-bar->sizeHint().height()),videoHost->width(),bar->sizeHint().height());bar->raise();for(auto popup:popupStack)if(popup)popup->raise();if(hints)hints->raiseTip();if(video)video->blurStrip(bar->isVisible()?bar->height():0,bar->isVisible());const int subPos=presentationModel.effectivePos(bar->isVisible(),bar->height(),videoHost->height());if(subPos>=0)cmd("set","sub-pos",QString::number(subPos));updateSample(false);placeOsd();refreshPopupBlur();}
  void resizeEvent(QResizeEvent* e)override{if(inlinePopup)closeInline();QMainWindow::resizeEvent(e);QTimer::singleShot(0,this,[this]{positionBar();});}
  void fullscreen(){bool enter=!isFullScreen();if(enter){setWindowState((windowState()&~Qt::WindowMinimized)|Qt::WindowFullScreen);showFullScreen();}else{setWindowState(windowState()&~Qt::WindowFullScreen);showNormal();}if(fullButton)fullButton->icon(enter?"restore":"full");reveal();positionBar();}
  void watchExposureWindow(){
@@ -1781,7 +1803,7 @@ class Window:public QMainWindow{
   if(native&&native->isExposed())exposureKnown=true;
  }
  void releaseOverlayGeometry(){
-  if(video){video->blurPopups({});video->blurTooltip({});video->blurOsd({});video->blurStrip(0);}
+  if(video){video->blurPopups({},false);video->blurTooltip({});video->blurOsd({},false);video->blurStrip(0,false);}
  }
  void syncExposure(){
   watchExposureWindow();

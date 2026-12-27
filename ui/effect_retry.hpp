@@ -19,6 +19,33 @@ struct Gate {
     constexpr void success() { reset(); }
     constexpr bool exhausted() const { return failures >= 2; }
 };
+// The compact blur allocation belongs to the aggregate of real overlay
+// owners, not their current rectangles. Losing the last owner admits a
+// future demand even when close/reopen coalesces before the next paint.
+// Geometry/viewport clipping must never replenish an exhausted retry.
+enum class OverlayOwner : std::uint8_t { Popup=1, Tooltip=2, Osd=4, Strip=8 };
+class CompactGate {
+    Gate retries;
+    std::uint8_t owners = 0;
+public:
+    constexpr void setOwner(OverlayOwner owner, bool visible) {
+        const auto bit = static_cast<std::uint8_t>(owner);
+        const auto previous = owners;
+        if (visible) owners |= bit;
+        else owners &= static_cast<std::uint8_t>(~bit);
+        if (previous && !owners) retries.reset();
+    }
+    constexpr bool demanded() const { return owners != 0; }
+    constexpr bool admits(bool geometryReady, std::uint64_t upload) const {
+        return demanded() && geometryReady && retries.admits(upload);
+    }
+    constexpr void fail(std::uint64_t upload) { retries.fail(upload); }
+    constexpr void success() { retries.success(); }
+    // Source/representation, explicit enable, or actual visual resource
+    // retirement resets retries but not the still-owned overlay demand.
+    constexpr void reset() { retries.reset(); }
+    constexpr bool exhausted() const { return retries.exhausted(); }
+};
 // A seek deliberately skips encoded-border classification for its actual
 // paints. A static retained frame needs one coalesced repaint when that
 // suppression ends, but only if a paint really skipped the encoded route.

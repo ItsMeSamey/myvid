@@ -2,7 +2,56 @@
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
-int main(){
+#include <string_view>
+static void compactDemandRetirement(){
+ using effect_retry::OverlayOwner;
+ effect_retry::CompactGate compact;
+ assert(!compact.demanded()&&!compact.admits(true,10));
+ compact.setOwner(OverlayOwner::Popup,true);
+ assert(compact.demanded()&&compact.admits(true,10));
+ compact.fail(10);
+ assert(!compact.admits(true,10)&&!compact.admits(true,11));
+ // A logically present but clipped/invalid popup is not a release.
+ assert(!compact.admits(false,12));
+ assert(compact.admits(true,12));
+ compact.fail(12);
+ assert(compact.exhausted());
+ for(auto upload:{12u,13u,1000000u}){
+  assert(compact.demanded()&&!compact.admits(false,upload));
+  assert(!compact.admits(true,upload));
+ }
+ // Overlapping owner replacement/partial closure keeps the same budget,
+ // even if all remaining rectangles happen to be currently clipped.
+ compact.setOwner(OverlayOwner::Tooltip,true);
+ compact.setOwner(OverlayOwner::Osd,true);
+ compact.setOwner(OverlayOwner::Strip,true);
+ compact.setOwner(OverlayOwner::Popup,false);
+ compact.setOwner(OverlayOwner::Tooltip,false);
+ compact.setOwner(OverlayOwner::Osd,false);
+ assert(compact.demanded()&&compact.exhausted()&&!compact.admits(false,12)&&!compact.admits(true,12));
+ // Actual last-owner retirement is recorded immediately. A release and
+ // subsequent reopen can coalesce without any intervening paint.
+ compact.setOwner(OverlayOwner::Strip,false);
+ assert(!compact.demanded());
+ compact.setOwner(OverlayOwner::Popup,true);
+ assert(!compact.admits(false,12)&&compact.admits(true,12));
+ compact.fail(12);
+ assert(!compact.admits(true,12)&&!compact.admits(true,13));
+ assert(compact.admits(true,14));
+ compact.fail(14);
+ assert(compact.exhausted()&&!compact.admits(true,14));
+ // Physical visibility retirement resets retries but preserves any
+ // still-owned demand; it is one bounded opportunity on re-exposure.
+ compact.reset();
+ assert(compact.demanded()&&compact.admits(true,14));
+ std::puts("EFFECT_COMPACT_DEMAND_RETIREMENT_PASS");
+}
+int main(int argc,char** argv){
+ if(argc==2&&std::string_view(argv[1])=="--compact-demand-only"){
+  compactDemandRetirement();
+  return 0;
+ }
+ compactDemandRetirement();
  effect_retry::Gate gate;
  assert(gate.admits(10));gate.fail(10);
  assert(!gate.admits(10)&&!gate.admits(11)&&gate.admits(12));
