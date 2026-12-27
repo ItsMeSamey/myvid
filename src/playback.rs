@@ -7,6 +7,7 @@ use crate::native::ass::{AssChange, AssFontSink, AssRenderer, MAX_EVENTS_BYTES, 
 use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
 mod dash_io;
+mod video_choice;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -2220,7 +2221,15 @@ impl Playback {
                 let choices = self.list[index].track_choices.clone();
                 for (key, choice) in ["vid", "aid", "sid"].into_iter().zip(choices) {
                     if let Some(choice) = choice {
-                        if self.controls.get(key) != Some(&choice) {
+                        let restore = if key == "vid" {
+                            // Numeric video choices were already attempted
+                            // during open, before allocating the decoder.
+                            video_choice::needs_post_open_restore(
+                                &choice, self.controls.get(key).map(String::as_str))
+                        } else {
+                            self.controls.get(key) != Some(&choice)
+                        };
+                        if restore {
                             if let Err(error) = self.select(key, &choice) {
                                 if key == "sid" && choice.parse::<usize>().ok()
                                     .is_some_and(|id| self.list[index].forget_failed_external_subtitle(id))
@@ -2289,10 +2298,6 @@ impl Playback {
         } else {
             start as f64 / 1_000_000.0
         };
-        let video = input
-            .streams()
-            .best(ffmpeg::media::Type::Video)
-            .and_then(|s| Video::new(s, &self.hw()).ok());
         let explicit_audio = entry.track_choices[1].as_deref();
         let audio = explicit_audio.and_then(|id| id.parse::<usize>().ok())
             .and_then(|n| n.checked_sub(1)).and_then(|n| input.stream(n))
@@ -2300,6 +2305,15 @@ impl Playback {
             .and_then(|s| Audio::new(s).ok())
             .or_else(|| preferred_track(&input, ffmpeg::media::Type::Audio).and_then(|s| Audio::new(s).ok()))
             .or_else(|| input.streams().best(ffmpeg::media::Type::Audio).and_then(|s| Audio::new(s).ok()));
+        let hw = self.hw();
+        let video = video_choice::open_initial_video(
+            entry.track_choices[0].as_deref(),
+            audio.is_some(),
+            |index| input.stream(index)
+                .is_some_and(|s| s.parameters().medium() == ffmpeg::media::Type::Video),
+            || input.streams().best(ffmpeg::media::Type::Video).map(|s| s.index()),
+            |index| input.stream(index).and_then(|s| Video::new(s, &hw).ok()),
+        );
         if video.is_none() && audio.is_none() {
             return Err(ffmpeg::Error::StreamNotFound);
         }
