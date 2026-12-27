@@ -4160,7 +4160,7 @@ public:
       before=Video::TestEdgeProbe{},stamp=qint64(0),stable=qint64(0),lastProbe=qint64(-250),
       uploads=quint64{},frames=quint64{},swaps=quint64{},hiddenQt=quint64{},revealQt=quint64{},
       epoch=quint64{},serial=quint64{},seeks=quint64{},edgeUpload=quint64{},history=quint64{},
-      texture=GLuint{},reclaims=0u,secondStarted=false,queueProbe=Video::TestEdgeProbe{}]()mutable{
+      texture=GLuint{},reclaims=0u,secondStarted=false,lateSerialPending=false,lateSerialQt=quint64{},queueProbe=Video::TestEdgeProbe{}]()mutable{
    const auto now=elapsed->elapsed();
    auto finish=[&](bool ok,const char* reason){
     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE %s step=%d reason=%s elapsed=%lld\n",ok?"PASS":"FAIL",step,reason,static_cast<long long>(now));
@@ -4223,6 +4223,29 @@ public:
     cmd("set","pause","yes");advance(1);return;
    }
    if(step==1){
+    if(lateSerialPending){
+     // Require a real Qt swap after the production observer's coalesced
+     // repaint, while the decoder-frame/epoch/upload receipts stay still.
+     if(!sameMedia()||!video->testEdgeReady()||video->testEdgeTexture()!=texture||
+        video->testEdgeStateUpload()!=edgeUpload||video->effectHistoryUpdates()!=history||
+        mem("embedded_detection_nominal_bytes")!=2624||video->testHeldEncodedProof()){
+      finish(false,"late serial erased current encoded proof");return;
+     }
+     if(*actualQtSwaps<=lateSerialQt)return;
+     Video::TestEdgeProbe probe;if(!sample(false,probe))return;
+     const bool exact=red(probe)&&proof(probe,20)&&probe.width==before.width&&probe.height==before.height&&
+        probe.x==before.x&&probe.y==before.y&&qAbs(probe.margin-before.margin)<.001&&
+        probe.depth[0]==before.depth[0]&&probe.depth[1]==before.depth[1]&&
+        probe.confidence[0]==before.confidence[0]&&probe.confidence[1]==before.confidence[1]&&
+        qMax(qAbs(probe.red-before.red),qMax(qAbs(probe.green-before.green),qAbs(probe.blue-before.blue)))<=2&&
+        (!mixed||qMax(qAbs(probe.outerRed-before.outerRed),
+           qMax(qAbs(probe.outerGreen-before.outerGreen),qAbs(probe.outerBlue-before.outerBlue)))<=2);
+     if(!exact){finish(false,"late serial changed pixels or proof");return;}
+     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_LATE_SERIAL_PROOF_PASS epoch=%llu uploads=%llu texture=%u confidence=%d qt_swaps=%llu bytes=2624\n",
+        static_cast<unsigned long long>(epoch),static_cast<unsigned long long>(uploads),texture,probe.confidence[0],
+        static_cast<unsigned long long>(*actualQtSwaps-lateSerialQt));
+     advance(2);ready("hide");return;
+    }
     if(get("playlist-count")!="2"||get("pause")!="yes"||get("ui-dormant")!="yes"||seekView().requestedTicket||video->seekingFrame()||!video->testHoldableEncodedStill())return;
     if(!stableFrame()){uploads=video->testEdgeUploads();frames=video->presentedFrames();swaps=video->actualSwaps();stable=now;return;}
     if(now-stable<250)return;
@@ -4235,7 +4258,11 @@ public:
     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_SOURCE epoch=%llu serial=%llu uploads=%llu frames=%llu swaps=%llu edge=%u depth=%d confidence=%d target=%dx%d rgb=%d,%d,%d\n",
         static_cast<unsigned long long>(epoch),static_cast<unsigned long long>(serial),static_cast<unsigned long long>(uploads),
         static_cast<unsigned long long>(frames),static_cast<unsigned long long>(swaps),texture,before.depth[0],before.confidence[0],before.width,before.height,before.red,before.green,before.blue);
-    advance(2);ready("hide");return;
+    // Model delayed UI serial observation after the actual paused native
+    // frame already earned its votes. This calls the same production
+    // resetAmbient() as tick(), not a test-only bypass or a decoder seek.
+    lateSerialPending=true;lateSerialQt=*actualQtSwaps;
+    video->resetAmbient();return;
    }
    if(step==2){
     if(visualExposed||video->presentationDemand()||video->hiddenReleaseDeferred())return;
