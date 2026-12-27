@@ -1172,6 +1172,13 @@ impl Subtitle {
     fn projected(&mut self, time: f64, viewport: (u32,u32,f64), scale: f64,
         override_style: bool, visible: bool, force: bool,
         input:&ffmpeg::format::context::Input) -> (String, Option<Arc<BitmapCue>>) {
+        if !visible {
+            // Keep decoded cue history for an exact visible/paused restore,
+            // not an authored raster or a projected text/bitmap while hidden.
+            // This also avoids scanning/concatenating cues on each audio pump.
+            self.clear_ass_picture();
+            return (String::new(), None);
+        }
         let current = |cue: &&Cue| cue.at <= time && time < cue.until;
         let native = self.has_ass() && !override_style;
         let mut mask = 0u128;
@@ -1183,12 +1190,6 @@ impl Subtitle {
                     animated |= cue.ass_animated;
                 }
             }
-        }
-        if native && !visible {
-            // The actor's existing visibility event reprojects on show,
-            // including a paused frame. Keep authored events, not a raster.
-            self.clear_ass_picture();
-            return (String::new(),None);
         }
         if native && mask!=0 {
             if self.ass_renderer.is_none() {
@@ -1597,7 +1598,7 @@ pub struct Playback {
     paused: bool,
     hidden_hold:bool,
     visibility_seen:bool,
-    ass_visible:bool,
+    subtitle_projection_visible:bool,
     ended: bool,
     anchor: (Instant, f64),
     rate_clock: RateClock,
@@ -1712,7 +1713,7 @@ impl Playback {
             paused: true,
             hidden_hold:false,
             visibility_seen:false,
-            ass_visible:true,
+            subtitle_projection_visible:true,
             ended: false,
             anchor: (Instant::now(), 0.0),
             rate_clock: RateClock::default(),
@@ -3026,15 +3027,13 @@ impl Playback {
             self.hidden_hold=hold;
             self.anchor=(Instant::now(),at);
         }
-        // The existing event-driven visibility transition also retires or
-        // refreshes authored ASS pixels, even when the pump is paused.
+        // The existing event-driven visibility transition retires or
+        // restores every selected subtitle projection, including paused
+        // ordinary text, forced-style ASS and decoded bitmap cues.
         let visible=!self.visibility_seen||self.visible_renderer.load(Ordering::Acquire);
-        if visible!=self.ass_visible {
-            self.ass_visible=visible;
-            if self.file.as_ref().and_then(|f| f.external_subtitle.as_ref().map(|s|&s.track).or(f.subtitle.as_ref()))
-                .is_some_and(Subtitle::has_ass) {
-                self.refresh_subtitle_projection(true);
-            }
+        if visible!=self.subtitle_projection_visible {
+            self.subtitle_projection_visible=visible;
+            self.refresh_subtitle_projection(true);
         }
     }
     fn refresh_subtitle_projection(&mut self, force:bool) {
@@ -3042,7 +3041,7 @@ impl Playback {
         let scale=self.num("sub-scale",1.0);
         let override_style=self.controls.get("sub-ass-override").is_some_and(|v|v=="force");
         let visible=self.controls.get("sub-visibility").is_none_or(|v|v!="no");
-        let render_visible=self.ass_visible;
+        let render_visible=self.subtitle_projection_visible;
         let (text,bitmap)=self.file.as_mut().map_or((String::new(),None),|f|{
             let viewport=subtitle_viewport(f);
             let track=if let Some(s)=f.external_subtitle.as_mut(){Some((&mut s.track,&s.input))}
@@ -3226,7 +3225,7 @@ impl Playback {
         let sub_position = position - self.num("sub-delay", 0.0);
         let sub_scale=self.num("sub-scale",1.0);
         let sub_override=self.controls.get("sub-ass-override").is_some_and(|v|v=="force");
-        let sub_render_visible=self.ass_visible;
+        let sub_render_visible=self.subtitle_projection_visible;
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -4881,6 +4880,10 @@ mod authored_ass_projection_tests {
         assert!(plain.is_empty());assert!(bitmap.unwrap().width>scaled.width*14/10);
         let (plain,bitmap)=track.projected(1.,viewport,1.5,true,true,true,&input);
         assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"explicit player style is plain text");
+        let (plain,bitmap)=track.projected(1.,viewport,1.5,true,false,true,&input);
+        assert!(plain.is_empty()&&bitmap.is_none(),"hidden forced-style ASS must not project plain text");
+        let (plain,bitmap)=track.projected(1.,viewport,1.5,true,true,true,&input);
+        assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"visible forced style restores exact text");
         let (plain,bitmap)=track.projected(1.,viewport,1.5,false,false,true,&input);
         assert!(plain.is_empty()&&bitmap.is_none(),"no hidden native raster");
         let (plain,bitmap)=track.projected(1.,viewport,1.5,false,true,true,&input);
@@ -4888,6 +4891,81 @@ mod authored_ass_projection_tests {
         track.reset();
         assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
         assert!(track.projected(1.,viewport,1.5,false,true,true,&input).1.is_none());
+    }
+
+    #[test]
+    fn paused_visibility_retires_and_restores_plain_text_and_bitmap_projection() {
+        ffmpeg::init().unwrap();
+        let path=std::env::temp_dir().join(format!("myvid-hidden-caption-{}.srt",std::process::id()));
+        struct Owned(std::path::PathBuf);
+        impl Drop for Owned {fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+        use std::io::Write;
+        let mut fixture=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let _owned=Owned(path.clone());
+        fixture.write_all(b"1\n00:00:00,000 --> 00:00:02,000\nFirst cue\n\n2\n00:00:02,000 --> 00:00:04,000\nSecond cue\n\n").unwrap();
+        drop(fixture);
+        let mut input=ffmpeg::format::input(&path).unwrap();
+        let mut track=Subtitle::new(input.streams().best(ffmpeg::media::Type::Subtitle).unwrap()).unwrap();
+        assert!(!track.has_ass());
+        for (_,packet) in input.packets(){track.feed(&packet,0.,(640,360)).unwrap();}
+        assert_eq!(track.cues.len(),2);
+        // A decoder-produced bitmap is represented by this same Arc in a
+        // cue irrespective of PGS/DVD codec. Inject tiny synthetic already
+        // decoded pictures to test projection ownership, not a decoder.
+        let picture=|value| Arc::new(BitmapCue {
+            id:BITMAP_ID.fetch_add(1,Ordering::Relaxed).wrapping_add(1),
+            width:1,height:1,rect:[0.25,0.25,0.1,0.1],rgba:vec![value,0,0,255],
+        });
+        let first=picture(42);let second=picture(99);
+        track.cues[0].bitmap=Some(first.clone());track.cues[1].bitmap=Some(second.clone());
+        track.bitmap_bytes=8;
+        let pane=Arc::new(AtomicBool::new(true));
+        let bitmaps:Bitmaps=Default::default();
+        let mut p=Playback::new(Default::default(),bitmaps.clone(),Default::default(),
+            Default::default(),Default::default(),Default::default(),pane.clone());
+        // A paused actor already owns the decoded subtitle track; no video,
+        // audio sink, clock advancement, demux or seek is needed in this test.
+        p.file=Some(File {
+            input,duration:4.,start:0.,regular_local:true,regular_local_mov:false,progressive_mov:false,
+            indexed_container:false,cache_observations:None,video:None,audio:None,subtitle:Some(track),
+            external_audio:None,external_subtitle:None,tracks:Default::default(),pending:None,
+            deferred_audio:VecDeque::new(),deferred_audio_bytes:0,hls_interleave:false,
+            deferred_video:VecDeque::new(),deferred_video_bytes:0,deferred_video_peak_bytes:0,
+            deferred_video_peak_packets:0,eof:false,title:String::new(),title_is_metadata:false,
+        });
+        p.paused=true;p.anchor=(Instant::now(),1.0);
+        p.refresh_subtitle_projection(true);
+        assert_eq!(p.subtitle,"First cue");
+        assert!(bitmaps.lock().unwrap().as_ref().is_some_and(|b|Arc::ptr_eq(b,&first)));
+        assert_eq!(Arc::strong_count(&first),3,"cue, fixture and visual publication");
+        let (epoch,present,serial,seeks)=(p.epoch,p.present_epoch,p.serial,p.seek_count);
+        // An actor with no actual visibility receipt (including headless
+        // clients) still projects even when the renderer flag is false.
+        pane.store(false,Ordering::Release);p.sync_visibility();
+        assert_eq!(p.subtitle,"First cue");assert_eq!(Arc::strong_count(&first),3);
+        p.note_visibility();p.sync_visibility();
+        assert!(p.subtitle.is_empty()&&bitmaps.lock().unwrap().is_none());
+        assert_eq!(p.shown_bitmap,0);
+        assert_eq!(Arc::strong_count(&first),2,"hidden publication released, cue preserved");
+        p.refresh_subtitle_projection(false);
+        assert!(p.subtitle.is_empty()&&bitmaps.lock().unwrap().is_none());
+        pane.store(true,Ordering::Release);p.sync_visibility();
+        assert_eq!(p.subtitle,"First cue");
+        assert!(bitmaps.lock().unwrap().as_ref().is_some_and(|b|Arc::ptr_eq(b,&first)));
+        assert_eq!(Arc::strong_count(&first),3);
+        pane.store(false,Ordering::Release);p.sync_visibility();
+        // A delay changed while paused/hidden must restore the cue at the
+        // new projected time, without consuming packets or changing epoch.
+        p.controls.insert("sub-delay".into(),"-2".into());p.refresh_subtitle_projection(true);
+        assert!(p.subtitle.is_empty()&&bitmaps.lock().unwrap().is_none());
+        pane.store(true,Ordering::Release);p.sync_visibility();
+        assert_eq!(p.subtitle,"Second cue");
+        assert!(bitmaps.lock().unwrap().as_ref().is_some_and(|b|Arc::ptr_eq(b,&second)));
+        assert_eq!(Arc::strong_count(&first),2);assert_eq!(Arc::strong_count(&second),3);
+        assert!(p.paused&&p.position()==1.0);
+        assert_eq!((p.epoch,p.present_epoch,p.serial,p.seek_count),(epoch,present,serial,seeks));
+        let retained=p.file.as_ref().unwrap().subtitle.as_ref().unwrap();
+        assert_eq!(retained.cues.len(),2);assert_eq!(retained.bitmap_bytes,8);
     }
 }
 

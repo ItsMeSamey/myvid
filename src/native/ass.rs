@@ -8,8 +8,8 @@ pub(crate) const MAX_EVENT_COUNT: usize = 256;
 const MAX_IMAGES: usize = 1024;
 const MAX_BLEND_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_RGBA_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RENDER_DIMENSION: f64 = 4096.0;
-const MAX_RENDER_AREA: f64 = 4096.0 * 2160.0;
+const MAX_RENDER_WIDTH: f64 = 4096.0;
+const MAX_RENDER_HEIGHT: f64 = 2160.0;
 
 #[repr(C)]
 struct AssImage {
@@ -38,6 +38,7 @@ extern "C" {
     fn ass_set_cache_limits(renderer: *mut c_void, glyphs: c_int, bitmap_mb: c_int);
     fn ass_set_storage_size(renderer: *mut c_void, w: c_int, h: c_int);
     fn ass_set_frame_size(renderer: *mut c_void, w: c_int, h: c_int);
+    fn ass_set_selective_style_override_enabled(renderer: *mut c_void, bits: c_int);
     fn ass_set_font_scale(renderer: *mut c_void, scale: f64);
     fn ass_new_track(library: *mut c_void) -> *mut c_void;
     fn ass_free_track(track: *mut c_void);
@@ -64,10 +65,11 @@ impl Geometry {
         // normalized video-relative placement. Storage size stays unsqueezed.
         let w = f64::from(width) * sar;
         let h = f64::from(height);
-        let factor = (MAX_RENDER_DIMENSION / w.max(h))
-            .min((MAX_RENDER_AREA / (w * h)).sqrt()).min(1.0);
-        let frame = ((w * factor).round().max(1.0) as i32,
-            (h * factor).round().max(1.0) as i32);
+        // Cap both axes with a common aspect-preserving scale. The two
+        // dimension bounds also imply the 4096-by-2160 area bound.
+        let factor = (MAX_RENDER_WIDTH / w).min(MAX_RENDER_HEIGHT / h).min(1.0);
+        let frame = ((w * factor).round().clamp(1.0, MAX_RENDER_WIDTH) as i32,
+            (h * factor).round().clamp(1.0, MAX_RENDER_HEIGHT) as i32);
         Some(Self { storage, frame })
     }
 }
@@ -166,6 +168,10 @@ impl AssRenderer {
             // Fontconfig/system fonts; no network/fonts file supplied by a script.
             ass_set_fonts(renderer.as_ptr(), std::ptr::null(), c"sans-serif".as_ptr(),
                 1, std::ptr::null(), 0);
+            // Explicit ASS_OVERRIDE_DEFAULT (0): apply font scale to all authored
+            // styles, including positioned events, without replacing script styles.
+            // libass defaults may otherwise limit scaling to dialogue events.
+            ass_set_selective_style_override_enabled(renderer.as_ptr(), 0);
             ass_set_cache_limits(renderer.as_ptr(), 2048, 16);
             ass_process_codec_private(track.as_ptr(), header.as_ptr().cast(), header.len() as c_int);
             Some(Self { library, renderer, track, geometry: None, scale: 1.0,
@@ -403,6 +409,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         assert_eq!(g.storage,(720,480));assert_eq!(g.frame,(1080,480));
         let hi=Geometry::new(7680,4320,1.).unwrap();
         assert!(hi.frame.0<=4096&&hi.frame.1<=2160);
+        assert_eq!(hi.storage,(7680,4320));assert_eq!(hi.frame,(3840,2160));
+        let portrait=Geometry::new(4320,7680,1.).unwrap();
+        assert_eq!(portrait.storage,(4320,7680));assert_eq!(portrait.frame,(1215,2160));
+        let wide=Geometry::new(7680,2160,2.).unwrap();
+        assert_eq!(wide.storage,(7680,2160));assert_eq!(wide.frame,(4096,576));
+        let narrow=Geometry::new(1,1_000_000,0.125).unwrap();
+        assert_eq!(narrow.storage,(1,1_000_000));assert_eq!(narrow.frame,(1,2160));
+        assert_eq!(Geometry::new(640,360,1.).unwrap().frame,(640,360));
         let mask=[255u8,0,17,128,255]; // stride=3, last row has only w=2 bytes.
         let image=AssImage{w:2,h:2,stride:3,bitmap:mask.as_ptr(),color:0xff000000,
             dst_x:1,dst_y:2,next:std::ptr::null(),image_type:0};
