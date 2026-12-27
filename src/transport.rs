@@ -385,12 +385,6 @@ fn extract_entries(
         }
         index += 1;
         let target = dir.join(format!("{index}.{ext}"));
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|e| e.to_string())?;
         // Keep the existing provisional ZIP CRC contract. RAR entries
         // are published only after extraction and integrity checks finish.
         let known_len = if depth == 0
@@ -404,7 +398,43 @@ fn extract_entries(
         } else {
             None
         };
-        let mut writer = match known_len.zip(preview.as_deref_mut().filter(|p| !p.used)) {
+        // A large nested ZIP/RAR may be named like a video. The normal
+        // extraction path recognizes its bytes after CRC; a provisional
+        // video endpoint would bypass that recursion completely. Probe only
+        // an otherwise eligible first preview, on this same member stream.
+        let preview_length = known_len.filter(|_| preview.as_ref().is_some_and(|p| !p.used));
+        let mut prefetched = 0;
+        if preview_length.is_some() {
+            while prefetched < ARCHIVE_PROBE_BYTES {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("Archive extraction cancelled".into());
+                }
+                let n = unsafe {
+                    archive_read_data(
+                        a.0,
+                        buffer[prefetched..ARCHIVE_PROBE_BYTES].as_mut_ptr().cast(),
+                        ARCHIVE_PROBE_BYTES - prefetched,
+                    )
+                };
+                if n < 0 {
+                    return Err("Archive extraction failed".into());
+                }
+                if n == 0 {
+                    // Eligible lengths exceed the read-ahead window. A short
+                    // entry cannot be a valid preview and was not announced.
+                    return Err("ZIP entry is shorter than declared".into());
+                }
+                prefetched += n as usize;
+            }
+        }
+        let preview_length = preview_length.filter(|_| !archive_signature(&buffer[..prefetched]));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| e.to_string())?;
+        let mut writer = match preview_length.zip(preview.as_deref_mut().filter(|p| !p.used)) {
             Some((length, preview)) => match PreviewWriter::new(&file, &name, length, preview) {
                 Ok(writer) => Some(writer),
                 Err(error) => {
@@ -418,7 +448,13 @@ fn extract_entries(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Archive extraction cancelled".into());
             }
-            let n = unsafe { archive_read_data(a.0, buffer.as_mut_ptr().cast(), buffer.len()) };
+            // The prefix was consumed from libarchive, not from a second
+            // stream. Feed it through the same budget/write/CRC path once.
+            let n = if prefetched != 0 {
+                std::mem::take(&mut prefetched) as isize
+            } else {
+                unsafe { archive_read_data(a.0, buffer.as_mut_ptr().cast(), buffer.len()) }
+            };
             if n == 0 {
                 if writer
                     .as_ref()
@@ -1057,6 +1093,63 @@ mod tests {
             assert_eq!(names, vec![("first.mkv".to_owned(), large.clone()), ("second.mp4".to_owned(), b"two".to_vec())]);
             peer.join().unwrap();
             std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn admitted_large_nested_archive_named_video_never_previews() {
+        use std::{net::TcpListener, time::Duration};
+        // Make the nested container exceed the real preview threshold without
+        // writing a second large playable member: the padding is an ignored
+        // archive entry. Both actual inner video members remain CRC-first.
+        let padding = vec![29u8; CACHE_READ_AHEAD as usize];
+        for (label, inner) in [
+            ("zip", stored_zip(&[("padding.bin", &padding), ("one.mkv", b"one"), ("two.mp4", b"two")])),
+            ("rar", stored_rar(&[("padding.bin", &padding), ("one.mkv", b"one"), ("two.mp4", b"two")])),
+        ] {
+            assert!(inner.len() as u64 > CACHE_READ_AHEAD);
+            let budget = inner.len() as u64 + 3 + 3 + 4;
+            let outer = stored_zip(&[("collection.mkv", &inner), ("last.mkv", b"last")]);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/collection.mkv", listener.local_addr().unwrap());
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0]; stream.read_exact(&mut byte).unwrap(); request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET /collection.mkv "));
+                assert!(!String::from_utf8_lossy(&request).to_ascii_lowercase().contains("\r\nrange:"));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", outer.len()).unwrap();
+                // Member signature can span individual upstream writes.
+                let first_data = 30 + "collection.mkv".len();
+                for byte in &outer[..first_data + ARCHIVE_PROBE_BYTES] {
+                    stream.write_all(&[*byte]).unwrap();
+                }
+                stream.write_all(&outer[first_data + ARCHIVE_PROBE_BYTES..]).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err(), "nested archive reopened origin");
+            });
+            let root = tmp_path(&format!("admitted-nested-{label}"));
+            let cancel = AtomicBool::new(false);
+            let SniffedRemote::Archive(archive) = sniff_remote(url, &cancel, budget).unwrap() else {
+                panic!("actual outer ZIP signature was ignored");
+            };
+            let mut published = Vec::new();
+            let result = archive.extract_with_preview(&root, &cancel, Arc::new(()), |name, path| {
+                published.push((name.to_owned(), std::fs::read(path).unwrap()));
+                Ok(())
+            }, |_| Err("nested archive must not create a provisional video endpoint".into()));
+            peer.join().unwrap();
+            let entries = result.unwrap();
+            assert_eq!(published, vec![("one.mkv".to_owned(), b"one".to_vec()),
+                ("two.mp4".to_owned(), b"two".to_vec()), ("last.mkv".to_owned(), b"last".to_vec())]);
+            assert_eq!(entries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+                ["one.mkv", "two.mp4", "last.mkv"]);
+            assert!(!root.join("1.mkv").exists(), "nested spool was retained");
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 

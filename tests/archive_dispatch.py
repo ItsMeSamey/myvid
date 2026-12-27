@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the actual Qt local-drop / URL-paste archive path with original silent fixtures."""
 import http.server
+import io
 import os
 from pathlib import Path
 import struct
@@ -47,18 +48,37 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as temp:
     data = clip.read_bytes()
     # File suffix is intentionally opposite to actual format or a normal
     # media suffix, and both remote objects advertise identical RAR metadata.
-    zip_path = tmp / "zip-as-mkv.mkv"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as archive:
+    archives = {}
+    if os.environ.get("MYVID_ARCHIVE_NESTED_PREVIEW_TEST") != "1":
+        zip_path = tmp / "zip-as-mkv.mkv"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr("first.mkv", data)
+            archive.writestr("second.mkv", data)
+        rar_path = tmp / "rar-as-zip.zip"
+        rar_path.write_bytes(stored_rar([(b"first.mkv", data), (b"second.mkv", data)]))
+        run(zip_path)
+        run(rar_path)
+        archives.update({
+            "/zip": zip_path.read_bytes(), "/rar": rar_path.read_bytes(),
+            "/opaque": rar_path.read_bytes(), "/movie.mkv": zip_path.read_bytes(),
+        })
+    # An otherwise preview-eligible video-named outer member is actually
+    # a nested container. Its ignored padding crosses the real 8 MiB read-
+    # ahead threshold without adding fake playable rows. The original GUI
+    # test requires exactly the two inner decodable videos in encounter order.
+    padding = bytes(8 << 20)
+    nested_zip = io.BytesIO()
+    with zipfile.ZipFile(nested_zip, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("padding.bin", padding)
         archive.writestr("first.mkv", data)
         archive.writestr("second.mkv", data)
-    rar_path = tmp / "rar-as-zip.zip"
-    rar_path.write_bytes(stored_rar([(b"first.mkv", data), (b"second.mkv", data)]))
-    run(zip_path)
-    run(rar_path)
-    archives = {
-        "/zip": zip_path.read_bytes(), "/rar": rar_path.read_bytes(),
-        "/opaque": rar_path.read_bytes(), "/movie.mkv": zip_path.read_bytes(),
-    }
+    nested_rar = stored_rar([(b"padding.bin", padding), (b"first.mkv", data), (b"second.mkv", data)])
+    for label, nested in (("zip", nested_zip.getvalue()), ("rar", nested_rar)):
+        assert len(nested) > 8 << 20
+        outer = io.BytesIO()
+        with zipfile.ZipFile(outer, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr("collection.mkv", nested)
+        archives[f"/nested-{label}.mkv"] = outer.getvalue()
     requests = []
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_): pass
