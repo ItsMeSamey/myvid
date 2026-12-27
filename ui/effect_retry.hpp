@@ -1,7 +1,25 @@
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <utility>
 
 namespace effect_retry {
+// The owning admission Gate already bounds failed effect attempts. Cache
+// only a successful program: a null factory result must remain retryable
+// on a later admitted call, never poison a context until its destruction.
+// Callers must check their Gate before ensure(); no timer or paint retry
+// happens here, and queue/representation changes retain the valid object.
+template<class Program>
+class ProgramSlot {
+    std::unique_ptr<Program> value;
+public:
+    template<class Factory>
+    Program* ensure(Factory&& factory) {
+        if (!value) value = std::forward<Factory>(factory)();
+        return value.get();
+    }
+    void reset() { value.reset(); }
+};
 // One delayed retry after an observed failure, then wait for a real source,
 // representation or explicit re-enable boundary. A paused/static paint never
 // retries the failed GL pass just because another paint was requested.

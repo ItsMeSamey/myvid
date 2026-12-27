@@ -283,18 +283,9 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bo
  program->setUniformValue("preserveMargins",0);program->release();
  return program;
 }
-// The optional passes are linked once, only at actual demand. A failing
-// program cannot start a per-frame compile retry. GL context retirement
-// destroys these slots with the presentation program, not media changes.
-struct EffectProgram {
- std::unique_ptr<QOpenGLShaderProgram> value;
- bool attempted=false;
- QOpenGLShaderProgram* ensure(QOpenGLContext* context,RenderPass pass){
-  if(!attempted){attempted=true;value=fusedProgram(context,true,pass);}
-  return value.get();
- }
- void reset(){value.reset();attempted=false;}
-};
+// Optional passes cache successful programs for this GL context. Their
+// effect owner's existing bounded admission gates every factory call.
+using EffectProgram=effect_retry::ProgramSlot<QOpenGLShaderProgram>;
 struct MeasuredStage {
  quint64 count=0, nanos=0, longest=0, overFrame=0;
  void add(quint64 n){++count;nanos+=n;longest=qMax(longest,n);overFrame+=n>16666667;}
@@ -787,11 +778,22 @@ class Video:public QOpenGLWidget{
  int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;
  std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
  EffectProgram edgeProgram,prefilterProgram,reduceProgram;
+ bool testFailEdgeFactory=false;
+ unsigned testEdgeFactoryAttempts=0;
  QOpenGLShaderProgram* effectProgram(RenderPass pass){
+  auto factory=[this,pass]{return fusedProgram(context(),true,pass);};
   switch(pass){
-   case RenderPass::Edge:return edgeProgram.ensure(context(),pass);
-   case RenderPass::Prefilter:return prefilterProgram.ensure(context(),pass);
-   case RenderPass::Reduce:return reduceProgram.ensure(context(),pass);
+   case RenderPass::Edge:
+    // Test-only: retire a previously valid slot with its GL context current,
+    // so the next admitted factory call can fail at the real cache boundary.
+    if(testFailEdgeFactory)edgeProgram.reset();
+    return edgeProgram.ensure([this,&factory]() -> std::unique_ptr<QOpenGLShaderProgram>{
+     if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testEdgeFactoryAttempts;
+     if(std::exchange(testFailEdgeFactory,false))return {};
+     return factory();
+    });
+   case RenderPass::Prefilter:return prefilterProgram.ensure(factory);
+   case RenderPass::Reduce:return reduceProgram.ensure(factory);
    default:return nullptr;
   }
  }
@@ -1061,6 +1063,8 @@ public:
  // Isolated self-test only: exercise the very same failure admission path
  // as a real edge bind/draw error without touching a user frame or driver.
  void testFailNextEdge(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;renderer.testFailEdge=true;renderer.invalidateEmbedded();requestPaint();}
+ void testFailNextEdgeProgram(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=true;renderer.invalidateEmbedded();requestPaint();}
+ unsigned testEdgeProgramAttempts()const{return testEdgeFactoryAttempts;}
  bool testEdgeReady()const{return renderer.embeddedReady&&renderer.embeddedEpoch==renderer.info.epoch&&renderer.haveFrame;}
  bool testEdgeExhausted()const{return renderer.edgeRetry.current().exhausted();}
  unsigned testEdgeFailures()const{return renderer.edgeRetry.current().failures;}
@@ -4411,7 +4415,7 @@ public:
   ambient=true;resize(640,360);open(first);
   auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto check=new QTimer(this);
   connect(check,&QTimer::timeout,this,[this,check,elapsed,second,external,step=0,surface=QPointer<Video>(),serial=quint64{},epoch=quint64{},swaps=quint64{},
-      stageStart=qint64{},stageFrame=qint64(-1),lastProbe=qint64(-250)]()mutable{
+      stageStart=qint64{},stageFrame=qint64(-1),lastProbe=qint64(-250),programAttempts=0u]()mutable{
    const auto now=elapsed->elapsed();
    auto finish=[&](bool ok){fprintf(stderr,"AMBIENT_QUEUE_RETRY %s step=%d failures=%u ready=%d\n",ok?"PASS":"FAIL",step,video?video->testEdgeFailures():0,video&&video->testEdgeReady());check->stop();QCoreApplication::exit(ok?0:97);};
    auto advance=[&](int next){fprintf(stderr,"AMBIENT_QUEUE_STAGE from=%d to=%d ms=%lld\n",step,next,static_cast<long long>(now));step=next;stageStart=now;stageFrame=-1;};
@@ -4442,12 +4446,12 @@ public:
       probe.state,probe.depth[0],probe.depth[1],probe.confidence[0],probe.confidence[1]);
    }
    auto glow=[&]{return sampled&&video->testEdgeReady()&&probe.glow;};
-   if(step==0){if(!glow())return;surface=video;enqueueSources(media_sources::arguments({second,external}).values);video->testFailNextEdge();advance(1);return;}
-   if(step==1){if(video->testEdgeFailures()!=1)return;advance(2);return;}
-   if(step==2){if(!glow())return;std::puts("AMBIENT_QUEUE_SINGLE_FAILURE_RECOVERED");video->testFailNextEdge();advance(3);return;}
+   if(step==0){if(!glow())return;surface=video;programAttempts=video->testEdgeProgramAttempts();if(!programAttempts){finish(false);return;}enqueueSources(media_sources::arguments({second,external}).values);video->testFailNextEdgeProgram();advance(1);return;}
+   if(step==1){if(video->testEdgeFailures()!=1)return;if(video->testEdgeProgramAttempts()!=programAttempts+1){finish(false);return;}advance(2);return;}
+   if(step==2){if(!glow())return;if(video->testEdgeProgramAttempts()!=programAttempts+2){finish(false);return;}std::puts("AMBIENT_QUEUE_PROGRAM_FACTORY_RECOVERED");std::puts("AMBIENT_QUEUE_SINGLE_FAILURE_RECOVERED");video->testFailNextEdge();advance(3);return;}
    if(step==3){if(video->testEdgeFailures()!=1)return;video->testFailNextEdge();advance(4);return;}
    if(step==4){if(!video->testEdgeExhausted()||get("playlist-count")!="3")return;select(1);advance(5);return;}
-   if(step==5){if(!switched||!glow())return;std::puts("AMBIENT_QUEUE_SAME_RASTER_REBOUND");video->testFailNextEdge();advance(6);return;}
+   if(step==5){if(!switched||!glow())return;if(video->testEdgeProgramAttempts()!=programAttempts+2){finish(false);return;}std::puts("AMBIENT_QUEUE_SAME_RASTER_REBOUND");video->testFailNextEdge();advance(6);return;}
    if(step==6){if(video->testEdgeFailures()!=1)return;video->testFailNextEdge();advance(7);return;}
    if(step==7){if(!video->testEdgeExhausted())return;video->setAmbient(false);advance(8);return;}
    if(step==8){if(video->testEdgeReady())return;video->setAmbient(true);advance(9);return;}

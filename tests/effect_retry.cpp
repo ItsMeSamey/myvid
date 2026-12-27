@@ -3,6 +3,66 @@
 #include <cstdio>
 #include <initializer_list>
 #include <string_view>
+static void programFactoryRetry(){
+ using effect_retry::ProgramSlot;
+ // This is the same cache helper used by the production GL program slots.
+ // The factory simulates the first shader link/bind failing, then succeeding.
+ ProgramSlot<int> slot;
+ effect_retry::Gate gate;
+ unsigned attempts=0;
+ auto factory=[&]() -> std::unique_ptr<int>{
+  if(++attempts==1)return {};
+  return std::make_unique<int>(42);
+ };
+ auto paint=[&](std::uint64_t upload){
+  if(!gate.admits(upload))return static_cast<int*>(nullptr);
+  auto* program=slot.ensure(factory);
+  if(program)gate.success();else gate.fail(upload);
+  return program;
+ };
+ assert(!paint(10)&&attempts==1);
+ for(auto upload:{10u,10u,11u,11u})assert(!paint(upload)&&attempts==1);
+ auto* program=paint(12);assert(program&&*program==42&&attempts==2);
+ for(auto upload:{12u,13u,1000u})assert(paint(upload)==program&&attempts==2);
+ // A queue/source reset renews the gate, not a known valid program.
+ gate.reset();assert(paint(1001)==program&&attempts==2);
+ // Permanent failure is bounded per owner/source; repeated paints do not
+ // compile forever, and a real new source gets a new bounded opportunity.
+ ProgramSlot<int> permanent;
+ effect_retry::Gate exhausted;
+ unsigned permanentAttempts=0;
+ auto failedPaint=[&](std::uint64_t upload){
+  if(exhausted.admits(upload)){
+   assert(!permanent.ensure([&]() -> std::unique_ptr<int>{++permanentAttempts;return {};}));
+   exhausted.fail(upload);
+  }
+ };
+ for(auto upload:{10u,10u,11u,12u,12u,13u,1000000u})failedPaint(upload);
+ assert(permanentAttempts==2&&exhausted.exhausted());
+ exhausted.reset();failedPaint(1000000);assert(permanentAttempts==3&&!exhausted.exhausted());
+ // Overlay prefilter may already be valid when the reduction factory
+ // fails. A retry must retain the successful first program and retry only
+ // the missing second program, not allocate both again.
+ ProgramSlot<int> scene,result;
+ effect_retry::CompactGate compact;
+ compact.setOwner(effect_retry::OverlayOwner::Popup,true);
+ unsigned sceneAttempts=0,resultAttempts=0;
+ auto overlay=[&](std::uint64_t upload){
+  if(!compact.admits(true,upload))return false;
+  assert(scene.ensure([&]{++sceneAttempts;return std::make_unique<int>(1);}));
+  auto* made=result.ensure([&]() -> std::unique_ptr<int>{if(++resultAttempts==1)return {};return std::make_unique<int>(2);});
+  if(!made){compact.fail(upload);return false;}
+  compact.success();return true;
+ };
+ assert(!overlay(20)&&sceneAttempts==1&&resultAttempts==1);
+ assert(!overlay(20)&&!overlay(21)&&sceneAttempts==1&&resultAttempts==1);
+ assert(overlay(22)&&sceneAttempts==1&&resultAttempts==2);
+ compact.setOwner(effect_retry::OverlayOwner::Popup,false);
+ compact.setOwner(effect_retry::OverlayOwner::Popup,true);
+ assert(overlay(22)&&sceneAttempts==1&&resultAttempts==2);
+ slot.reset();assert(paint(1002)&&attempts==3);
+ std::puts("EFFECT_OPTIONAL_PROGRAM_FACTORY_RETRY_PASS");
+}
 static void compactDemandRetirement(){
  using effect_retry::OverlayOwner;
  effect_retry::CompactGate compact;
@@ -52,6 +112,7 @@ int main(int argc,char** argv){
   return 0;
  }
  compactDemandRetirement();
+ programFactoryRetry();
  effect_retry::Gate gate;
  assert(gate.admits(10));gate.fail(10);
  assert(!gate.admits(10)&&!gate.admits(11)&&gate.admits(12));
