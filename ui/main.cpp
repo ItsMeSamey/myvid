@@ -255,11 +255,12 @@ public:
   // startup FIFO is never used once the compositor reply is known.
   if(queuedCount<queued.size())queued[queuedCount++]=angle;
  }
- int multiplier(const QWheelEvent* event)const{
-  if(event->phase()!=Qt::NoScrollPhase||event->angleDelta().isNull())return one;
-  if(const auto* device=event->pointingDevice();device&&device->type()==QInputDevice::DeviceType::TouchPad)return one;
-  return factor;
+ static bool physicalEvent(const QWheelEvent* event){
+  if(event->phase()!=Qt::NoScrollPhase||event->angleDelta().isNull())return false;
+  if(const auto* device=event->pointingDevice();device&&device->type()==QInputDevice::DeviceType::TouchPad)return false;
+  return true;
  }
+ int multiplier(const QWheelEvent* event)const{return physicalEvent(event)?factor:one;}
 };
 enum class RenderPass { Presentation=0, Reduce=1, Prefilter=3, Edge=8 };
 static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false,RenderPass pass=RenderPass::Presentation){
@@ -1626,7 +1627,7 @@ class Window:public QMainWindow{
   placePopup(panel.popup,controlAnchor(speedButton));
  }
  void togglePause(){reveal();const bool paused=controlModel.toggle(UiControlsModel::Pause,properties.get(QLatin1StringView("pause"))=="yes",seekNow());play->icon(paused?"play":"pause");cmd("set","pause",paused?"yes":"no");}
- void changeVolume(int n){physicalWheel.cancelDeferred();const int old=controlModel.prefs().volume;n=controlModel.setVolume(n,seekNow());{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(tr("Volume: %1%").arg(n));if(old==n)return;scheduleControlPrefs();cmd("set","volume",QString::number(backendVolume(n)));showOsd(tr("Volume: %1%").arg(n));}
+ void changeVolume(int n,bool fromWheel=false){physicalWheel.cancelDeferred();const int old=controlModel.prefs().volume;n=controlModel.setVolume(n,seekNow(),fromWheel);{QSignalBlocker b(volume);volume->setValue(n);}volume->setToolTip(tr("Volume: %1%").arg(n));if(old==n)return;scheduleControlPrefs();cmd("set","volume",QString::number(backendVolume(n)));showOsd(tr("Volume: %1%").arg(n));}
  void seekBy(int seconds){cmd("seek",QString::number(seconds),"relative");}
  void toggleMute(){const bool muted=controlModel.toggle(UiControlsModel::Mute,properties.get(QLatin1StringView("mute"))=="yes",seekNow());mute->icon(muted?"mute":"volume");cmd("set","mute",muted?"yes":"no");showOsd(muted?tr("Muted"):tr("Unmuted"));}
 
@@ -2223,6 +2224,7 @@ class Window:public QMainWindow{
    }else if(onControls&&type==QEvent::KeyPress)reveal();
   }
   if(o==this&&e->type()==QEvent::WindowDeactivate){controlPointerKnown=false;setControlsHovered(false);controlModel.alt(false,true,false);}
+  const bool volumeReceiver=o==video||o==videoHost||o==volume||o==bar||o==this;
   if(e->type()==QEvent::Wheel){
    auto* w=static_cast<QWheelEvent*>(e);
    if(nativeScrollProbe&&o==nativeScrollProbe.data())nativeScrollWire+=w->angleDelta().y();
@@ -2230,17 +2232,24 @@ class Window:public QMainWindow{
    // scrolling consume it first, but never let an unhandled panel wheel
    // bubble onto the video's physical volume accumulator.
    for(const auto& panel:popupStack)if(panel&&panel->isVisible()&&
-      (o==panel.data()||((o==video||o==videoHost||o==bar||o==this)&&panel->rect().contains(panel->mapFromGlobal(w->globalPosition().toPoint()))))){
+      (o==panel.data()||(volumeReceiver&&panel->rect().contains(panel->mapFromGlobal(w->globalPosition().toPoint()))))){
     w->accept();return true;
    }
   }
-  if(e->type()==QEvent::Wheel&&(o==video||o==videoHost||o==volume||o==bar||o==this)){
+  if(e->type()==QEvent::Wheel&&volumeReceiver){
    reveal();auto w=static_cast<QWheelEvent*>(e);
+   const bool physical=PhysicalWheelScale::physicalEvent(w);
    const int factor=physicalWheel.multiplier(w);
    if(wheelTesting)testWheelAngle+=w->angleDelta().y();
    if(!factor){physicalWheel.defer(w->angleDelta().y());w->accept();return true;}
-   const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull(),factor);
-   if(delta)changeVolume(volume->value()+delta);
+   // A new vertical smooth stream supersedes unresolved startup physical
+   // input even before its first whole percent. Horizontal/zero packets and
+   // events fenced above belong to no new volume transaction.
+   if(!physical&&(w->angleDelta().y()!=0||(w->angleDelta().isNull()&&w->pixelDelta().y()!=0)))physicalWheel.cancelDeferred();
+   if(w->phase()==Qt::ScrollBegin)controlModel.resetWheel();
+   const int delta=controlModel.wheel(w->angleDelta().y(),w->pixelDelta().y(),w->angleDelta().isNull(),factor,physical);
+   if(delta)changeVolume(volume->value()+delta,true);
+   if(w->phase()==Qt::ScrollEnd)controlModel.resetWheel();
    // Explicit accept prevents propagation/reprocessing by the parent.
    w->accept();return true;
   }
@@ -2690,7 +2699,7 @@ public:
   connect(seek,&QSlider::actionTriggered,this,[this](int action){
    if(!seekView().scrubbing&&action!=QAbstractSlider::SliderMove)cmd("seek",QString::number(seek->seekSecondsForSlider(seek->sliderPosition()),'f',9),"absolute+exact");
   });
-  physicalWheel.resolved=[this](int angle,int factor){const int delta=controlModel.wheel(angle,0,false,factor);if(delta)changeVolume(volume->value()+delta);};
+  physicalWheel.resolved=[this](int angle,int factor){const int delta=controlModel.wheel(angle,0,false,factor,true);if(delta)changeVolume(volume->value()+delta,true);};
   connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
   controlPrefsTimer.setSingleShot(true);connect(&controlPrefsTimer,&QTimer::timeout,this,[this]{persistControlPrefs();});
   if(controlPrefsEnabled()){
@@ -3328,30 +3337,43 @@ public:
  void wheelSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
   changeVolume(0);wheelTesting=true;
+  // The private headless seat reports its implicit primary as TouchPad.
+  // Model physical detents and smooth gestures with explicit test devices.
+  auto* mouse=new QPointingDevice(QStringLiteral("wheel selftest mouse"),4321,QInputDevice::DeviceType::Mouse,QPointingDevice::PointerType::Generic,QInputDevice::Capability::Position,1,3,QString(),QPointingDeviceUniqueId(),this);
+  auto* touchpad=new QPointingDevice(QStringLiteral("wheel selftest touchpad"),4322,QInputDevice::DeviceType::TouchPad,QPointingDevice::PointerType::Finger,QInputDevice::Capability::Position,2,0,QString(),QPointingDeviceUniqueId(),this);
   const bool native=qEnvironmentVariableIsSet("MYVID_WHEEL_TEST_NATIVE");
   const bool midpoint=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_MIDPOINT")==1;
   const auto expected=qEnvironmentVariableIntValue("MYVID_WHEEL_EXPECT_FACTOR");
   const bool early=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY")==1;
   const bool cancel=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY_CANCEL")==1;
+  const bool gesture=qEnvironmentVariableIntValue("MYVID_WHEEL_TEST_EARLY_GESTURE")==1;
   if(early){
-   QWheelEvent probe(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+   QWheelEvent probe(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized,mouse);
    if(physicalWheel.multiplier(&probe)!=0||expected!=2500000){fprintf(stderr,"WHEEL_EARLY prerequisite failed factor=%d expected=%d\n",physicalWheel.multiplier(&probe),expected);QTimer::singleShot(0,this,[]{QCoreApplication::exit(89);});return;}
    for(int i=0;i<20;++i){
-    QWheelEvent e(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,300),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+    QWheelEvent e(QPointF(10,10),QPointF(10,10),QPoint(),QPoint(0,300),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized,mouse);
     QApplication::sendEvent(bar,&e);
    }
+   // A horizontal-only smooth packet cannot cancel the 20 pending detents
+   // or fall back to a simultaneous pixel-Y estimate.
+   QWheelEvent horizontal(QPointF(10,10),QPointF(10,10),QPoint(0,99),QPoint(300,0),Qt::NoButton,Qt::NoModifier,Qt::ScrollUpdate,false,Qt::MouseEventNotSynthesized,touchpad);
+   QApplication::sendEvent(bar,&horizontal);
    if(cancel)changeVolume(17);
+   else if(gesture){
+    QWheelEvent smooth(QPointF(10,10),QPointF(10,10),QPoint(0,1),QPoint(),Qt::NoButton,Qt::NoModifier,Qt::ScrollUpdate,false,Qt::MouseEventNotSynthesized,touchpad);
+    QApplication::sendEvent(bar,&smooth); // nonzero vertical but <1%, supersedes pending physical stream
+   }
   }else open(file);
   auto check=new QTimer(this);auto clock=std::make_shared<QElapsedTimer>();clock->start();
-  connect(check,&QTimer::timeout,this,[this,check,clock,native,midpoint,expected,file,cancel,step=early?-1:0,phaseAt=qint64{},upMid=false,downMid=false]() mutable{
+  connect(check,&QTimer::timeout,this,[this,check,clock,native,midpoint,expected,file,cancel,gesture,mouse,touchpad,step=early?-1:0,phaseAt=qint64{},upMid=false,downMid=false]() mutable{
    auto finish=[&](bool ok){fprintf(stderr,"WHEEL_SELFTEST %s step=%d volume=%d angle=%lld\n",ok?"PASS":"FAIL",step,volume->value(),static_cast<long long>(testWheelAngle));check->stop();QCoreApplication::exit(ok?0:88);};
-   auto event=[&](int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){return QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,phase,false);};
+   auto event=[&](int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){return QWheelEvent(QPointF(10,10),QPointF(10,10),QPoint(0,pixel),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,phase,false,Qt::MouseEventNotSynthesized,phase==Qt::NoScrollPhase?mouse:touchpad);};
    auto send=[&](QWidget* target,int angle,int pixel,Qt::ScrollPhase phase=Qt::NoScrollPhase){auto e=event(angle,pixel,phase);e.ignore();QApplication::sendEvent(target,&e);};
    if(clock->elapsed()>20000){finish(false);return;}
    if(step==-1){
     auto probe=event(120,0);if(physicalWheel.multiplier(&probe)!=expected){if(clock->elapsed()>4000)finish(false);return;}
-    if(volume->value()!=(cancel?17:100)||testWheelAngle!=6000){finish(false);return;}
-    fprintf(stderr,"WHEEL_EARLY %s volume=%d angle=6000\n",cancel?"CANCEL":"REPLAY",volume->value());
+    if(volume->value()!=(cancel?17:gesture?0:100)||testWheelAngle!=6000){finish(false);return;}
+    fprintf(stderr,"WHEEL_EARLY %s volume=%d angle=6000\n",cancel?"CANCEL":gesture?"GESTURE_CANCEL":"REPLAY",volume->value());
     changeVolume(0);open(file);step=0;return;
    }
    if(step==0){
@@ -3366,6 +3388,55 @@ public:
     if(volume->value()!=100||testWheelAngle!=20*a){finish(false);return;}
     for(int i=0;i<20;++i)send(video,-a,-15);
     if(volume->value()!=0||testWheelAngle!=0){finish(false);return;}
+    // The source discriminator must be real Qt phase/device routing, not
+    // an assumption that all angle-bearing events are physical detents.
+    changeVolume(50);
+    send(video,0,-1,Qt::ScrollUpdate);send(volume,a,0);
+    if(volume->value()!=55){finish(false);return;}
+    send(video,0,1,Qt::ScrollUpdate);send(video,-a,0);
+    if(volume->value()!=50){finish(false);return;}
+    if(a>=10){
+     send(video,-a/10,0);changeVolume(51);send(video,a,0);
+     if(volume->value()!=56){finish(false);return;}
+    }
+    changeVolume(50);
+    // A gesture may mix angle and pixel packets. A horizontal angle vector
+    // must neither use pixel-Y fallback nor consume the vertical remainder.
+    send(video,12,0,Qt::ScrollUpdate);
+    QWheelEvent horizontal(QPointF(10,10),QPointF(10,10),QPoint(0,99),QPoint(120,0),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized,mouse);
+    horizontal.ignore();QApplication::sendEvent(video,&horizontal);
+    send(video,0,10,Qt::ScrollUpdate);
+    if(volume->value()!=51){finish(false);return;}
+    send(video,0,-19,Qt::ScrollUpdate);send(video,0,0,Qt::ScrollEnd);send(video,0,20,Qt::ScrollUpdate);
+    if(volume->value()!=52){finish(false);return;}
+    send(video,0,-19,Qt::ScrollUpdate);send(video,0,20,Qt::ScrollBegin);
+    if(volume->value()!=53){finish(false);return;}
+    fprintf(stderr,"WHEEL_STREAM_BOUNDARIES PASS physical, mixed, manual, horizontal, begin/end\n");
+    // A nested menu can occupy the bar's region in a constrained layout.
+    // Qt's fallback receiver may be the volume slider; its global hit must
+    // be fenced exactly like video, host and bar receivers.
+    contextMenu(controlAnchor(moreButton));
+    auto* cascade=inlinePopup?inlinePopup->findChild<QPushButton*>():nullptr;
+    if(inlinePopup){for(auto* row:inlinePopup->findChildren<QPushButton*>())if(row->property("myvidSubmenu").toBool()&&row->isEnabled()){cascade=row;break;}}
+    if(!cascade||!cascade->property("myvidSubmenu").toBool()){finish(false);return;}
+    cascade->click();
+    if(popupStack.size()!=2||!inlinePopup||!inlinePopup->property("myvidCascade").toBool()){finish(false);return;}
+    const auto local=volume->rect().center(),global=volume->mapToGlobal(local),hostPoint=videoHost->mapFromGlobal(global);
+    inlinePopup->move(qBound(0,hostPoint.x()-inlinePopup->width()/2,qMax(0,videoHost->width()-inlinePopup->width())),qBound(0,hostPoint.y()-inlinePopup->height()/2,qMax(0,videoHost->height()-inlinePopup->height())));
+    if(!inlinePopup->rect().contains(inlinePopup->mapFromGlobal(global))){finish(false);return;}
+    const auto before=volume->value();
+    QWheelEvent covered(local,global,QPoint(),QPoint(0,a),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized,mouse);
+    covered.ignore();QApplication::sendEvent(volume,&covered);
+    if(!covered.isAccepted()||volume->value()!=before){finish(false);return;}
+    auto* scroll=inlinePopup->findChild<QScrollArea*>();
+    if(!scroll){finish(false);return;}
+    auto* scrollBar=scroll->verticalScrollBar();auto* viewport=scroll->viewport();
+    auto boundary=[&](int angle){const auto at=viewport->rect().center();QWheelEvent e(at,viewport->mapToGlobal(at),QPoint(),QPoint(0,angle),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized,mouse);e.ignore();QApplication::sendEvent(viewport,&e);};
+    scrollBar->setValue(scrollBar->maximum());boundary(-a);
+    if(scrollBar->value()!=scrollBar->maximum()||volume->value()!=before){finish(false);return;}
+    scrollBar->setValue(scrollBar->minimum());boundary(a);
+    if(scrollBar->value()!=scrollBar->minimum()||volume->value()!=before){finish(false);return;}
+    closeInline();fprintf(stderr,"WHEEL_NESTED_FENCE PASS covered slider and both scroll bounds\n");
     step=3;return;
    }
    if(step==1){

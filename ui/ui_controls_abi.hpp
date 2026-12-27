@@ -14,13 +14,14 @@ extern "C" {
  uint8_t my_ui_controls_hover(void*,uint8_t);
  uint8_t my_ui_controls_pointer(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t);
  int32_t my_ui_controls_hide_ms();
- int32_t my_ui_controls_wheel(void*,int32_t,int32_t,uint8_t,int32_t);
+ int32_t my_ui_controls_wheel(void*,int32_t,int32_t,uint8_t,int32_t,uint8_t);
+ void my_ui_controls_reset_wheel(void*);
  uint8_t my_ui_controls_alt(void*,uint8_t,uint8_t,uint8_t);
  int32_t my_ui_controls_project(void*,uint8_t,int32_t,uint64_t);
  int32_t my_ui_controls_immediate(void*,uint8_t,int32_t,uint64_t);
  void my_ui_controls_snapshot(void*);
  int32_t my_ui_controls_toggle(void*,uint8_t,uint8_t,uint64_t);
- int32_t my_ui_controls_volume(void*,int32_t,uint64_t);
+ int32_t my_ui_controls_volume(void*,int32_t,uint64_t,uint8_t);
  void my_ui_controls_prefs_init(void*,int32_t,int32_t);
  ControlPrefs my_ui_controls_prefs(void*);
  void my_ui_controls_prefs_committed(void*,int32_t,int32_t,uint8_t);
@@ -48,13 +49,14 @@ public:
  bool hovered()const{return view().hovered;}
  static bool pointer(bool known,bool over,bool lower,bool moved,bool motion,bool activation){return my_ui_controls_pointer(known,over,lower,moved,motion,activation);}
  static int hideMs(){return my_ui_controls_hide_ms();}
- int wheel(int angle,int pixel,bool angleNull,int factor=1000000){return my_ui_controls_wheel(p,angle,pixel,angleNull,factor);}
+ int wheel(int angle,int pixel,bool angleNull,int factor,bool physical){return my_ui_controls_wheel(p,angle,pixel,angleNull,factor,physical);}
+ void resetWheel(){my_ui_controls_reset_wheel(p);}
  uint8_t alt(bool isAlt,bool press,bool repeat){return my_ui_controls_alt(p,isAlt,press,repeat);}
  int project(Intent which,int backend,uint64_t now)const{return my_ui_controls_project(p,which,backend,now);}
  int immediate(Intent which,int backend,uint64_t now)const{return my_ui_controls_immediate(p,which,backend,now);}
  void snapshot(){my_ui_controls_snapshot(p);}
  bool toggle(Intent which,bool backend,uint64_t now){return my_ui_controls_toggle(p,which,backend,now);}
- int setVolume(int v,uint64_t now){return my_ui_controls_volume(p,v,now);}
+ int setVolume(int v,uint64_t now,bool fromWheel=false){return my_ui_controls_volume(p,v,now,fromWheel);}
  void initPrefs(int speed,int volume){my_ui_controls_prefs_init(p,speed,volume);}
  ControlPrefs prefs()const{return my_ui_controls_prefs(p);}
  void commitPrefs(int speed,int volume,uint8_t mask){my_ui_controls_prefs_committed(p,speed,volume,mask);}

@@ -64,6 +64,7 @@ struct Controls {
     wheel_units: i64,
     wheel_factor: i64,
     wheel_fraction: i64,
+    wheel_physical: Option<bool>,
     pause: Intent,
     mute: Intent,
     rate: i32,
@@ -82,6 +83,7 @@ impl Default for Controls {
             wheel_units: 0,
             wheel_factor: 120,
             wheel_fraction: 0,
+            wheel_physical: None,
             pause: Intent::default(),
             mute: Intent::default(),
             rate: 10,
@@ -149,6 +151,22 @@ impl Controls {
         activation: bool,
     ) -> bool {
         known && !over_bar && lower && ((movement && moved) || activation)
+    }
+    fn reset_wheel(&mut self) {
+        self.wheel_units = 0;
+        self.wheel_fraction = 0;
+        self.wheel_physical = None;
+    }
+    fn wheel_from(&mut self, angle_y: i32, pixel_y: i32, angle_null: bool, factor: i32, physical: bool) -> i32 {
+        // A horizontal packet is not a new vertical input stream. Within one
+        // smooth gesture angle and pixel packets may legitimately alternate.
+        if angle_y != 0 || (angle_null && pixel_y != 0) {
+            if self.wheel_physical != Some(physical) {
+                self.reset_wheel();
+                self.wheel_physical = Some(physical);
+            }
+        }
+        self.wheel(angle_y, pixel_y, angle_null, factor)
     }
     fn wheel(&mut self, angle_y: i32, pixel_y: i32, angle_null: bool, factor: i32) -> i32 {
         // Prefer actual vertical angle events to pixel estimates. A
@@ -268,12 +286,20 @@ impl Controls {
         }
         self.volume
     }
+    fn set_volume_from(&mut self, value: i32, from_wheel: bool) -> i32 {
+        // Keyboard, slider and external explicit volume changes start a new
+        // transaction; only a wheel result retains its own fractional motion.
+        if !from_wheel {
+            self.reset_wheel();
+        }
+        self.set_volume(value)
+    }
     fn init_prefs(&mut self, rate: i32, volume: i32) {
         self.set_speed(false, rate);
         self.set_volume(volume);
         self.saved_rate = self.rate;
         self.saved_volume = self.volume;
-        self.wheel_units = 0;
+        self.reset_wheel();
     }
     fn prefs(&self) -> ControlPrefs {
         ControlPrefs {
@@ -393,8 +419,15 @@ pub unsafe extern "C" fn my_ui_controls_wheel(
     pixel: i32,
     angle_null: u8,
     factor: i32,
+    physical: u8,
 ) -> i32 {
-    unsafe { state(p) }.map_or(0, |s| s.wheel(angle, pixel, angle_null != 0, factor))
+    unsafe { state(p) }.map_or(0, |s| s.wheel_from(angle, pixel, angle_null != 0, factor, physical != 0))
+}
+#[no_mangle]
+pub unsafe extern "C" fn my_ui_controls_reset_wheel(p: *mut c_void) {
+    if let Some(s) = unsafe { state(p) } {
+        s.reset_wheel();
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn my_ui_controls_alt(p: *mut c_void, alt: u8, press: u8, repeat: u8) -> u8 {
@@ -440,9 +473,9 @@ pub unsafe extern "C" fn my_ui_controls_toggle(
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn my_ui_controls_volume(p: *mut c_void, value: i32, _now: u64) -> i32 {
+pub unsafe extern "C" fn my_ui_controls_volume(p: *mut c_void, value: i32, _now: u64, from_wheel: u8) -> i32 {
     let value = value.clamp(MIN_VOLUME, MAX_VOLUME);
-    unsafe { state(p) }.map_or(value, |s| s.set_volume(value))
+    unsafe { state(p) }.map_or(value, |s| s.set_volume_from(value, from_wheel != 0))
 }
 /// Values only, no borrowed pointers; Qt is responsible for the physical
 /// settings write and acknowledges only successfully persisted dirty fields.
@@ -678,6 +711,41 @@ mod tests {
         }
     }
     #[test]
+    fn wheel_stream_boundaries_preserve_notches_and_manual_resets() {
+        let mut s = Controls::default();
+        s.set_volume_from(50, false);
+        // A negative smooth subpixel cannot turn the next physical 5% notch
+        // into 4%. The opposite transition must likewise be exactly -5%.
+        assert_eq!(s.wheel_from(0, -1, true, 1_000_000, false), 0);
+        assert_eq!(s.wheel_from(300, 0, false, 2_500_000, true), 5);
+        s.set_volume_from(55, true);
+        assert_eq!(s.wheel_from(0, 1, true, 1_000_000, false), 0);
+        assert_eq!(s.wheel_from(-300, 0, false, 2_500_000, true), -5);
+        s.set_volume_from(50, true);
+        // An explicit volume assignment discards the old stream's remainder.
+        assert_eq!(s.wheel_from(-30, 0, false, 2_500_000, true), 0);
+        s.set_volume_from(51, false);
+        assert_eq!(s.wheel_from(300, 0, false, 2_500_000, true), 5);
+        s.set_volume_from(56, true);
+        // Horizontal-only input cannot consume the pending smooth remainder.
+        assert_eq!(s.wheel_from(12, 0, false, 1_000_000, false), 0);
+        assert_eq!(s.wheel_from(0, 99, false, 2_500_000, true), 0);
+        assert_eq!(s.wheel_from(0, 10, true, 1_000_000, false), 1);
+        s.set_volume_from(57, true);
+        // Gesture begin/end resets leave the next gesture independent.
+        assert_eq!(s.wheel_from(0, -19, true, 1_000_000, false), 0);
+        s.reset_wheel();
+        assert_eq!(s.wheel_from(0, 20, true, 1_000_000, false), 1);
+        // Preserve 20 physical detents exactly at a compositor's 2.5x scale.
+        s.set_volume_from(0, false);
+        for _ in 0..20 {
+            let delta=s.wheel_from(300, 0, false, 2_500_000, true);
+            assert_eq!(delta,5);
+            s.set_volume_from(s.volume+delta,true);
+        }
+        assert_eq!(s.volume,100);
+    }
+    #[test]
     fn wheel_and_alt_are_bounded() {
         let mut s = Controls::default();
         // Unknown/malformed factor values use the ordinary native angle.
@@ -803,7 +871,7 @@ mod tests {
                     reserved: [0; 3]
                 }
             );
-            assert_eq!(my_ui_controls_volume(p, 99, 0), 99);
+            assert_eq!(my_ui_controls_volume(p, 99, 0, 0), 99);
             assert_eq!(my_ui_controls_set_speed(p, 1, 20), 1);
             let v = my_ui_controls_prefs(p);
             assert_eq!(v.dirty, 3);
