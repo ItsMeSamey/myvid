@@ -35,12 +35,18 @@ struct Cursor {
     delivered: u64,
     sequential: u64,
     recoverable: bool,
+    // A once-verified route can subsequently refuse every exact Range.
+    // Its admission policy is sticky for this representation's lifetime.
+    range_disabled: bool,
     archive_stream: bool,
     range_pin: Option<(u64, u64)>,
     sequential_waiting: Option<u64>,
     // A previously selected playlist stream can keep its bytes while
     // there is spare RAM, but must not pin the next selected source out.
     parked: bool,
+    // Reselection alone proves no missing bytes were re-fetched. Retain
+    // responsibility for prior parked loss until the route is destroyed.
+    parked_loss: bool,
     reclaimed: bool,
 }
 
@@ -133,7 +139,15 @@ impl Pool {
     fn select_playback(&mut self,id:Option<u64>)->bool {
         if self.active_playback != id {
             if let Some(previous)=self.active_playback {
-                if let Some(cursor)=self.cursors.get_mut(&previous){cursor.parked=true;}
+                if let Some(cursor)=self.cursors.get_mut(&previous){
+                    cursor.parked=true;
+                    // A refusal while selected must not invalidate that
+                    // active reader. Apply the same missing-byte policy
+                    // at the next park before permitting a future reopen.
+                    if cursor.range_disabled && cursor.parked_loss && !cursor.archive_stream {
+                        cursor.reclaimed=true;
+                    }
+                }
             }
             self.active_playback=id;
         }
@@ -151,8 +165,11 @@ impl Pool {
         if let Some(cursor)=self.cursors.get_mut(&page.key.0) {
             // An unverified previous stream cannot recreate a missing
             // header or unread byte. Do not silently pretend it can resume.
-            if cursor.parked && !cursor.recoverable && !cursor.archive_stream && !cursor.reclaimed {
-                cursor.reclaimed=true;lost=true;
+            if cursor.parked && !cursor.archive_stream && !cursor.reclaimed {
+                cursor.parked_loss=true;
+                if !cursor.recoverable {
+                    cursor.reclaimed=true;lost=true;
+                }
             }
         }
         (page,lost)
@@ -357,7 +374,7 @@ impl ByteCache {
             return false;
         }
         self.cursor.store(offset, Ordering::Relaxed);
-        cursor.recoverable = true;
+        cursor.recoverable = !cursor.range_disabled;
         cursor.delivered = offset;
         cursor.range_pin = Some((generation, offset));
         p.trim_reserve();
@@ -367,8 +384,23 @@ impl ByteCache {
 
     pub(super) fn range_recovered(&self) {
         let mut p = pool().0.lock().unwrap();
-        p.cursors.entry(self.id).or_default().recoverable = true;
+        let cursor = p.cursors.entry(self.id).or_default();
+        cursor.recoverable = !cursor.range_disabled;
         p.trim_reserve();
+        pool().1.notify_all();
+    }
+
+    // Match the transport's permanent refusal policy. Do not invalidate
+    // retained bytes or an already-admitted reader; only stop banking on
+    // absent bytes being recoverable on a later selection.
+    pub(super) fn range_unavailable(&self) {
+        let mut p = pool().0.lock().unwrap();
+        let cursor = p.cursors.entry(self.id).or_default();
+        cursor.range_disabled = true;
+        cursor.recoverable = false;
+        if cursor.parked && cursor.parked_loss && !cursor.archive_stream {
+            cursor.reclaimed = true;
+        }
         pool().1.notify_all();
     }
 
@@ -760,6 +792,29 @@ mod tests {
         p.select_playback(Some(2));
         p.evict(slot);
         assert!(!p.cursors[&3].reclaimed); // verified range can refill
+    }
+
+    #[test]
+    fn range_refusal_is_sticky_without_discarding_current_bytes() {
+        let cache=ByteCache::new();
+        let stop=AtomicBool::new(false);
+        cache.begin_read(1,0);
+        assert!(cache.range_verified(1,0));
+        assert!(cache.write_sequential(0,b"old",&stop));
+        cache.range_unavailable();
+        assert!(!cache.reclaimed());
+        // A later primary continuation or an already accepted range can
+        // still deliver identified bytes, but cannot reopen cold seeks
+        // forbidden by the endpoint's permanent refusal flag.
+        cache.range_recovered();
+        assert!(cache.range_verified(1,0));
+        let mut bytes=[0;3];
+        assert_eq!(cache.read(0,&mut bytes),3);
+        assert_eq!(&bytes,b"old");
+        let pool=pool().0.lock().unwrap();
+        let cursor=&pool.cursors[&cache.id()];
+        assert!(cursor.range_disabled&&!cursor.recoverable&&!cursor.reclaimed);
+        assert_eq!(cursor.range_pin,Some((1,0)));
     }
 
     #[test]

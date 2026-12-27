@@ -2464,6 +2464,155 @@ mod tests {
 
     #[test]
     #[ignore="single process-wide selected route; run alone with 16MiB pool"]
+    fn verified_range_refusal_prevents_silent_reselection_after_reclaim() {
+        verified_route_refusal_prevents_silent_reselection_after_reclaim(false, false);
+    }
+
+    #[test]
+    #[ignore="single process-wide selected route; run alone with 16MiB pool"]
+    fn verified_identity_refusal_prevents_silent_reselection_after_reclaim() {
+        verified_route_refusal_prevents_silent_reselection_after_reclaim(true, false);
+    }
+
+    #[test]
+    #[ignore="single process-wide selected route; run alone with 16MiB pool"]
+    fn verified_identity_refusal_while_selected_reclaims_on_next_park() {
+        verified_route_refusal_prevents_silent_reselection_after_reclaim(true, true);
+    }
+
+    fn verified_route_refusal_prevents_silent_reselection_after_reclaim(
+        changed_identity: bool, refusal_while_active: bool,
+    ) {
+        use std::{net::TcpListener, time::{Duration, Instant}};
+        const PAGE: usize = 65536;
+        const MIB: u64 = 1024 * 1024;
+        const TAIL: u64 = 32 * MIB;
+        const TOTAL: u64 = TAIL + 4096;
+        // Both cases earn recoverability through a real, matching 206.
+        // Case one sees a matching full 200 reject later arbitrary Range
+        // before parking. Case two loses bytes while parked, then its
+        // original producer receives a mismatched validator on resume,
+        // either during another park or while reselected but not yet read.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/retained", listener.local_addr().unwrap());
+            let (release, wait) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (mut original, req) = reconnect_fixture_request(&listener);
+                assert!(req.starts_with("get /retained "));
+                assert!(!req.contains("\r\nrange:"));
+                write!(original, "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n").unwrap();
+                original.write_all(&[b'a'; PAGE]).unwrap();
+                let (mut tail, req) = reconnect_fixture_request(&listener);
+                assert!(req.contains(&format!("\r\nrange: bytes={TAIL}-{}\r\n", TOTAL-1)));
+                assert!(req.contains("\r\nif-range: \"fixed\"\r\n"));
+                write!(tail, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4096\r\nContent-Range: bytes {TAIL}-{}/{TOTAL}\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n", TOTAL-1).unwrap();
+                tail.write_all(&[b'z'; 4096]).unwrap();
+                drop(tail);
+                if changed_identity {
+                    wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                    drop(original); // forces the exact committed-frontier retry
+                    let (mut retry, req) = reconnect_fixture_request(&listener);
+                    assert!(req.contains(&format!("\r\nrange: bytes={PAGE}-\r\n")));
+                    assert!(req.contains("\r\nif-range: \"fixed\"\r\n"));
+                    write!(retry, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {PAGE}-{}/{TOTAL}\r\nETag: \"changed\"\r\nConnection: close\r\n\r\n", TOTAL-PAGE as u64, TOTAL-1).unwrap();
+                } else {
+                    let (mut refuse, req) = reconnect_fixture_request(&listener);
+                    assert!(req.contains(&format!("\r\nrange: bytes={}-", 16*MIB)));
+                    assert!(req.contains("\r\nif-range: \"fixed\"\r\n"));
+                    write!(refuse, "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n").unwrap();
+                    drop(refuse);
+                    wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                }
+            });
+            let old = progressive_ram(url.clone()).unwrap();
+            assert_eq!(old.endpoint.cache.read_ahead(), 12*MIB);
+            assert!(!select_playback_cache(Some(&old.url)));
+            let prefix=local_request(&old.url, &format!("Range: bytes=0-{}\r\n",PAGE-1));
+            assert_eq!(prefix.split_once("\r\n\r\n").unwrap().1.as_bytes(), &[b'a'; PAGE]);
+            let tail=local_request(&old.url,&format!("Range: bytes={TAIL}-{}\r\n",TOTAL-1));
+            assert_eq!(tail.split_once("\r\n\r\n").unwrap().1.as_bytes(), &[b'z';4096]);
+            assert!(coherent_cache_stats(&old).range_verified);
+            assert!(!old.endpoint.cache.reclaimed());
+            let reader = if !changed_identity {
+                let local_url = old.url.clone();
+                // The old sequential producer deliberately has not advanced
+                // through this missing region. Its local reader will retire
+                // when the next route is selected, not fabricate the bytes.
+                let reader=std::thread::spawn(move||
+                    local_request(&local_url,&format!("Range: bytes={}-{}\r\n",16*MIB,16*MIB+4095)));
+                let deadline=Instant::now()+Duration::from_secs(2);
+                while !old.endpoint.range_unsupported.load(Ordering::Acquire) {
+                    assert!(Instant::now()<deadline,"matching full response not rejected");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(old.endpoint.cache.has_byte(0));
+                assert!(old.endpoint.cache.has_byte(TAIL));
+                assert!(!old.endpoint.cache.reclaimed(),"refusal alone preserves retained bytes");
+                Some(reader)
+            } else {None};
+            let other=progressive_ram(url).unwrap();
+            assert!(!select_playback_cache(Some(&other.url)));
+            if let Some(reader)=reader {let _=reader.join().unwrap();}
+            let page=[b'b';PAGE];
+            for i in 0..16*MIB/PAGE as u64 {
+                assert!(other.endpoint.cache.write_sequential(i*PAGE as u64,&page,&other.endpoint.stop));
+            }
+            assert!(!old.endpoint.cache.has_byte(0),"real pressure must evict old header");
+            assert!(!old.endpoint.cache.has_byte(TAIL),"real pressure must evict old tail");
+            if changed_identity {
+                assert!(!old.endpoint.cache.reclaimed(),"still verified before refused resume");
+                // A selection with no reader (e.g. rapid queue navigation)
+                // does not restore any of the previously evicted bytes.
+                assert!(!select_playback_cache(Some(&old.url)));
+                assert!(!old.endpoint.cache.has_byte(0));
+                assert!(!old.endpoint.cache.has_byte(TAIL));
+                if !refusal_while_active {
+                    assert!(!select_playback_cache(Some(&other.url)));
+                }
+                release.send(()).unwrap();
+                let deadline=Instant::now()+Duration::from_secs(3);
+                loop {
+                    let state=old.endpoint.state.0.lock().unwrap();
+                    if state.done {
+                        assert!(state.failed&&state.identity_refused);
+                        break;
+                    }
+                    drop(state);
+                    assert!(Instant::now()<deadline,"identity refusal not observed");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if refusal_while_active {
+                    assert!(!old.endpoint.cache.reclaimed(),"do not retire the active reader");
+                    // Its next park, not an arbitrary active-reader cut,
+                    // publishes the retained historical loss.
+                    assert!(!select_playback_cache(Some(&other.url)));
+                }
+            } else {
+                release.send(()).unwrap();
+            }
+            server.join().unwrap();
+            assert!(old.endpoint.cache.reclaimed(),"missing bytes can no longer be recovered");
+            assert!(!coherent_cache_stats(&old).range_verified);
+            let deadline=Instant::now()+Duration::from_secs(1);
+            loop {
+                if let Some(health)=old.transfer_health() {
+                    assert_eq!(health,"restart-required");
+                    break;
+                }
+                assert!(Instant::now()<deadline,"health sample remained contended");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(select_playback_cache(Some(&old.url)),"must not silently reopen reclaimed stream");
+            drop(old);
+            drop(other);
+            select_playback_cache(None);
+        }
+    }
+
+    #[test]
+    #[ignore="single process-wide selected route; run alone with 16MiB pool"]
     fn pre_park_header_request_cannot_override_reselected_decoder() {
         use std::{io::{BufRead,BufReader,Read},net::TcpListener,time::Duration};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4247,6 +4396,16 @@ fn relay_random_range(
     );
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
+    let refuse_range = || {
+        // Serialize the permanent route policy against selection and
+        // reader supersession, using the established state -> pool order.
+        let _state = transfer.0.lock().unwrap();
+        if current() {
+            known_unsupported.store(true, Ordering::Release);
+            cache.range_unavailable();
+            transfer.1.notify_all();
+        }
+    };
     let make_relay = |next:u64| Relay {
         entity,
         cache,
@@ -4365,7 +4524,7 @@ fn relay_random_range(
                     if next>origin_end{admission=Admission::Accepted;break;}
                     relay=make_relay(next);
                     let (outcome,retry)=run(next,curl,&headers_list,&mut relay);admission=outcome;
-                    if outcome==Admission::Refused&&current(){known_unsupported.store(true,Ordering::Release);}
+                    if outcome==Admission::Refused{refuse_range();}
                     if !retry{break;}
                     let frontier=pipe.0.lock().unwrap().frontier;
                     if frontier>next{
@@ -4427,7 +4586,8 @@ fn relay_random_range(
             }
             match p.admission {
                 Admission::Refused => {
-                    known_unsupported.store(true, Ordering::Release);
+                    // The worker already published the refusal before
+                    // marking this pipe terminal. No stale consumer write.
                     return RandomRead::Sequential;
                 }
                 Admission::Pending | Admission::Failed if origin_start>start => {
@@ -4761,6 +4921,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     || w.original_url.as_deref() != Some(url)
                 {
                     state.identity_refused = true;
+                    w.cache.range_unavailable();
                     return 0;
                 }
                 w.response_end = end;
