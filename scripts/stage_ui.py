@@ -32,6 +32,14 @@ REQUIRED = frozenset(Path(name) for name in (
     "qt/applications/myvid/include/smallthingz/myvid/subtitle_appearance_panel.hpp",
     "qt/applications/myvid/include/smallthingz/myvid/settings_panels.hpp",
     "qt/applications/myvid/include/smallthingz/myvid/menu_panels.hpp",
+    "qt/applications/myvid/resources/myvid.svg",
+    "qt/applications/myvid/resources/myvid_icon.qrc",
+    "qt/applications/myvid/include/smallthingz/myvid/timeline_widget.hpp",
+    "qt/include/smallthingz/system_palette.hpp",
+    "qt/include/smallthingz/icon_theme.hpp",
+    "qt/include/smallthingz/tooltip.hpp",
+    "qt/include/smallthingz/surface_color.hpp",
+    "qt/include/smallthingz/widgets.hpp",
 ))
 
 

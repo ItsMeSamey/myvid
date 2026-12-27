@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myvid
 	pkgdesc = Lightweight Qt media player with streaming archive support
 	pkgver = 0.1.0
-	pkgrel = 89
+	pkgrel = 90
 	url = https://github.com/ItsMeSamey/myvid
 	arch = x86_64
 	license = MIT
@@ -32,10 +32,10 @@ pkgbase = itsmesamey.myvid
 	optdepends = mesa: OpenGL acceleration
 	optdepends = nvidia-utils: NVIDIA hardware decoding
 	conflicts = myvid
-	noextract = smallthingz-ui-b3bf4e8d4494587e77de64fac5a0786789d6a84d.tar.gz
+	noextract = smallthingz-ui-e397a019999d282e86ea24671788d85566097ca3.tar.gz
 	options = !debug
 	options = !strip
-	source = smallthingz-ui-b3bf4e8d4494587e77de64fac5a0786789d6a84d.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/b3bf4e8d4494587e77de64fac5a0786789d6a84d
-	sha256sums = 1e814b444c60a975f5a67519e5ddfe698c14d7cc0797bffb681d2ca3fdab1800
+	source = smallthingz-ui-e397a019999d282e86ea24671788d85566097ca3.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/e397a019999d282e86ea24671788d85566097ca3
+	sha256sums = 7718a451ecd1f68895fc673c819554f72b6bc0751f731622cfe701af496049e0
 
 pkgname = itsmesamey.myvid

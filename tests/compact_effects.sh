@@ -10,7 +10,7 @@ mkdir -m700 "$work"/src/tests "$work"/src/ui "$work"/src/shaders "$work"/src/pac
 cp "$root/tests/compact_effects.cpp" "$work/src/tests/"
 cp "$root/ui/compact_effects.hpp" "$work/src/ui/"
 cp "$root/shaders/native_video.vert" "$root/shaders/native_video.frag" "$work/src/shaders/"
-cp "$root/packaging/myvid.qrc" "$root/packaging/myvid.svg" "$work/src/packaging/"
+cp "$root/packaging/myvid.qrc" "$work/src/packaging/"
 local_weston="$root/.tmp/weston/usr"
 if command -v weston >/dev/null;then set --;else test -x "$local_weston/bin/weston";set -- --ro-bind "$local_weston" /fixture/weston;fi
 bwrap --unshare-all --die-with-parent --cap-drop ALL --clearenv --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \

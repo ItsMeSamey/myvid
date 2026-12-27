@@ -32,7 +32,7 @@ for theme in fallback native; do
   set -eu
   mkdir -p "$XDG_CONFIG_HOME/myvid"
   printf "[General]\ntheme=light\n" >"$XDG_CONFIG_HOME/myvid/myvid.conf"
-  printf "[Colors:Window]\nBackgroundNormal=30,45,85\nForegroundNormal=245,245,245\n" >"$XDG_CONFIG_HOME/kdeglobals"
+  printf "[Colors:Window]\nBackgroundNormal=30,45,85\nForegroundNormal=245,245,245\n[Colors:View]\nBackgroundNormal=22,32,50\nForegroundNormal=245,245,245\n[Colors:Button]\nBackgroundNormal=42,56,84\nForegroundNormal=245,245,245\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n" >"$XDG_CONFIG_HOME/kdeglobals"
   # Installed native themes are optional for normal playback. On Breeze
   # desktops additionally prove the explicit configured icon preference.
   if [ -f /usr/share/icons/breeze-dark/index.theme ] && [ -f /usr/share/icons/breeze/index.theme ]; then

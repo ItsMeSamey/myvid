@@ -33,6 +33,14 @@ FILES = {
     "qt/applications/myvid/include/smallthingz/myvid/subtitle_appearance_panel.hpp": b"fixture 15",
     "qt/applications/myvid/include/smallthingz/myvid/settings_panels.hpp": b"fixture 16",
     "qt/applications/myvid/include/smallthingz/myvid/menu_panels.hpp": b"fixture 17",
+    "qt/applications/myvid/resources/myvid.svg": b"fixture 18",
+    "qt/applications/myvid/resources/myvid_icon.qrc": b"fixture 19",
+    "qt/applications/myvid/include/smallthingz/myvid/timeline_widget.hpp": b"fixture 20",
+    "qt/include/smallthingz/system_palette.hpp": b"fixture 21",
+    "qt/include/smallthingz/icon_theme.hpp": b"fixture 22",
+    "qt/include/smallthingz/tooltip.hpp": b"fixture 23",
+    "qt/include/smallthingz/surface_color.hpp": b"fixture 24",
+    "qt/include/smallthingz/widgets.hpp": b"fixture 25",
 }
 assert {str(p) for p in stage_ui.REQUIRED} == FILES.keys()
 

@@ -2,7 +2,7 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=89
+pkgrel=90
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -67,7 +67,9 @@ package() {
   test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel" || return 1
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"
-  install -Dm644 packaging/myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"
+  local ui_root
+  ui_root=$(python3 -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --cache "$srcdir/ui-cache") || return 1
+  install -Dm644 "$ui_root/qt/applications/myvid/resources/myvid.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"
   ln -s myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid-player.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 THIRD-PARTY-NOTICES "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES"

@@ -21,4 +21,4 @@ QMAKE_CXXFLAGS_RELEASE += -O3 -flto
 !equals(MYVID_PORTABLE, 1): QMAKE_CXXFLAGS_RELEASE += -march=native
 QMAKE_LFLAGS_RELEASE += -flto -Wl,--gc-sections
 
-RESOURCES += packaging/myvid.qrc
+RESOURCES += packaging/myvid.qrc "$$UI_ROOT/qt/applications/myvid/resources/myvid_icon.qrc"

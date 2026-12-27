@@ -3568,6 +3568,29 @@ public:
   const QString runtime=qEnvironmentVariable("XDG_RUNTIME_DIR");
   if(runtime.isEmpty()||!QDir::cleanPath(config).startsWith(QFileInfo(runtime).absolutePath()+"/")){QCoreApplication::exit(97);return;}
   const auto path=QDir(config).filePath("kdeglobals");
+  // Shared SystemPalette accepts only complete, valid KDE role sets. Keep this
+  // fixture representative of a real scheme; prove malformed schemes remain
+  // rejected rather than relaxing the shared authority contract.
+  const QByteArray nextScheme=fallback?
+   "[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n"
+   "[Colors:View]\nBackgroundNormal=245,246,247\nForegroundNormal=28,33,39\n"
+   "[Colors:Button]\nBackgroundNormal=221,226,231\nForegroundNormal=28,33,39\n"
+   "[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n":
+   "[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n"
+   "[Colors:View]\nBackgroundNormal=21,32,43\nForegroundNormal=255,255,255\n"
+   "[Colors:Button]\nBackgroundNormal=31,42,53\nForegroundNormal=255,255,255\n"
+   "[Colors:Selection]\nBackgroundNormal=147,65,32\nForegroundNormal=255,255,255\n";
+  QByteArray invalid=nextScheme;
+  invalid.replace(fallback?"245,246,247":"21,32,43","256,0,0");
+  for(const auto& bytes:{QByteArray("[Colors:Window]\nBackgroundNormal=30,45,85\nForegroundNormal=245,245,245\n"),invalid}){
+   QTemporaryFile fixture(QDir(config).filePath("myvid-invalid-palette-XXXXXX"));
+   if(!fixture.open()||fixture.write(bytes)!=bytes.size()||!fixture.flush()){QCoreApplication::exit(97);return;}
+   fixture.close();
+   if(smallthingz::SystemPalette::read(fixture.fileName(),qApp->palette()).has_value()){
+    fprintf(stderr,"SYSTEM_THEME invalid palette accepted\n");QCoreApplication::exit(97);return;
+   }
+  }
+  fprintf(stderr,"SYSTEM_THEME invalid partial and complete malformed palettes rejected\n");
   changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
   auto observer=new QFileSystemWatcher(check);
   if(!observer->addPath(config)||(QFileInfo(path).isFile()&&!observer->addPath(path))){check->deleteLater();QCoreApplication::exit(97);return;}
@@ -3580,7 +3603,7 @@ public:
    if(QFileInfo(path).isFile()&&!observer->files().contains(path))observer->addPath(path);
   };
   connect(observer,&QFileSystemWatcher::fileChanged,check,observed);connect(observer,&QFileSystemWatcher::directoryChanged,check,observed);
-  connect(check,&QTimer::timeout,this,[this,check,elapsed,fallback,icons,nativeIcon,second,text,path,expected,receipts,step=0,changedAt=qint64{},observedBefore=quint64{},pendingLogged=false,barChanged=false,popupChanged=false,panel=QPointer<QWidget>{},oldBar=QImage{},oldPopup=QImage{}]()mutable{
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,fallback,icons,nativeIcon,second,text,path,nextScheme,expected,receipts,step=0,changedAt=qint64{},observedBefore=quint64{},pendingLogged=false,barChanged=false,popupChanged=false,panel=QPointer<QWidget>{},oldBar=QImage{},oldPopup=QImage{}]()mutable{
    auto finish=[&](bool ok){fprintf(stderr,"SYSTEM_THEME %s mode=%s step=%d\n",ok?"PASS":"FAIL",fallback?"standalone":"native",step);check->stop();QCoreApplication::exit(ok?0:97);};
    auto report=[&](const char* event){
     const auto tint=frostTint(qApp->palette());
@@ -3595,9 +3618,7 @@ public:
     // In a native-platform session, a Qt palette notification must flow
     // through every already-open widget; stale KDE settings are ignored.
     QSaveFile settings(path);
-    QByteArray palette=fallback?
-      "[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n":
-      "[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n";
+    QByteArray palette=nextScheme;
     if(icons)palette.append("[Icons]\nTheme=breeze\n");
     *expected=palette;observedBefore=*receipts;
     if(!settings.open(QIODevice::WriteOnly)||settings.write(palette)!=palette.size()||!settings.commit()){finish(false);return;}
@@ -3621,7 +3642,7 @@ public:
    report("ready");
    if(icons&&step==1){
     QSaveFile settings(path);
-    const QByteArray data=(fallback?QByteArray("[Colors:Window]\nBackgroundNormal=231,235,239\nForegroundNormal=28,33,39\n[Colors:Selection]\nBackgroundNormal=78,112,148\nForegroundNormal=255,255,255\n"):QByteArray("[Colors:Window]\nBackgroundNormal=11,22,33\nForegroundNormal=255,255,255\n"))+"[Icons]\nTheme=myvid-invalid-fixture-theme\n";
+    const QByteArray data=nextScheme+"[Icons]\nTheme=myvid-invalid-fixture-theme\n";
     *expected=data;observedBefore=*receipts;
     if(!settings.open(QIODevice::WriteOnly)||settings.write(data)!=data.size()||!settings.commit()){finish(false);return;}
     step=2;changedAt=elapsed->elapsed();pendingLogged=false;return;
