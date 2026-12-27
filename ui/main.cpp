@@ -383,10 +383,10 @@ public:
     QOpenGLFramebufferObjectFormat f;f.setInternalTextureFormat(format);
     const GLint bits=format==GL_RGB10_A2?10:8;
     for(unsigned i=0;i<embedded.size();++i){
-     // Preserve the one authoritative prior state strip for exact still
-     // reprojection or one genuine same-stream resume vote. Allocate only
-     // the missing spare, including the existing packed-format fallback.
-     if((reproject||resumeHeld)&&i==embeddedRead)continue;
+     // A ready read strip is authoritative until the new draw succeeds,
+     // including when replacing a retired spare after mixed-format resume.
+     // Never overwrite that prior merely because its other slot is absent.
+     if(ambient_temporal::preserveReadSlot(embeddedReady,bool(embedded[i]),i,embeddedRead))continue;
      auto& target=embedded[i];
      target=std::make_unique<QOpenGLFramebufferObject>(82,4,f);if(!target->isValid()||!target->bind())return false;
      GLint r=0,g=0,b=0;
@@ -424,10 +424,18 @@ public:
   if(!edgeClock.isValid())edgeClock.start();
   effect.setUniformValue("edgeHistoryAlpha",rates.slow);
   effect.setUniformValue("edgeHistoryFastAlpha",rates.fast);
+  // The held read slot can still be RGB10 while the actual write falls
+  // back to RGBA8. Allocation checked these exact attachment bits.
+  const auto writeFormat=embedded[write]->format().internalTextureFormat();
+  effect.setUniformValue("edgeHistoryLevels",writeFormat==GL_RGB10_A2?1023.f:255.f);
   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
   if(gl->glGetError()!=GL_NO_ERROR)return fail();
   retry.success();embeddedRead=write;embeddedReady=true;embeddedEpoch=info.epoch;embeddedUpload=uploads;embeddedSize=dims;embeddedRect=rect;edgeMode=knownAxis;edgeTarget=physicalTarget;edgeSuppressed=suppress;
-  if(reproject&&heldEncodedProof)embedded[1-embeddedRead].reset();
+  // The old retained proof has now been consumed. If the spare had to
+  // fall back to another precision, do not alternate different quantizers
+  // on subsequent updates. Replace only this obsolete slot next time.
+  const auto& old=embedded[1-embeddedRead];
+  if(ambient_temporal::retireOldSpare(heldEncodedProof,reproject,resumeHeld,old&&old->format().internalTextureFormat()!=writeFormat))embedded[1-embeddedRead].reset();
   if(resumeHeld)heldEncodedProof=false;
   return true;
  }

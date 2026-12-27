@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 #include <utility>
 int main(int argc,char**argv){
@@ -79,7 +80,7 @@ int main(int argc,char**argv){
   for(int i=0;i<frames;++i){
    auto&dst=cur?b:a;auto&prior=cur?a:b;if(!dst.bind()||!now.bind())return 9;
    bind(0,input);if(valid)filter(9,prior.texture());else bind(9,0);
-   geometry(now);now.setUniformValue("historyPass",8);now.setUniformValue("externalEdgeAxis",embedded?0:1);now.setUniformValue("embeddedEnabled",0);now.setUniformValue("embeddedPreviousValid",valid?1:0);now.setUniformValue("edgeHistoryAlpha",1.f);now.setUniformValue("edgeHistoryFastAlpha",1.f);
+   geometry(now);now.setUniformValue("historyPass",8);now.setUniformValue("externalEdgeAxis",embedded?0:1);now.setUniformValue("embeddedEnabled",0);now.setUniformValue("embeddedPreviousValid",valid?1:0);now.setUniformValue("edgeHistoryAlpha",1.f);now.setUniformValue("edgeHistoryFastAlpha",1.f);now.setUniformValue("edgeHistoryLevels",255.f);
    gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();now.release();
    if(gl->glGetError()!=GL_NO_ERROR)return 10;cur=1-cur;valid=true;
   }
@@ -144,7 +145,7 @@ int main(int argc,char**argv){
  QOpenGLFramebufferObjectFormat packedFmt;packedFmt.setInternalTextureFormat(GL_RGB10_A2);
  QOpenGLFramebufferObject ta(82,4,packedFmt),tb(82,4,packedFmt);
  if(!ta.isValid()||!tb.isValid())return 27;
- for(auto*f:{&ta,&tb}){if(!f->bind())return 28;for(GLenum c:{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE}){GLint bits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,c,&bits);if(bits!=10)return 29;}}
+ for(auto*f:{&ta,&tb,&a,&b}){if(!f->bind())return 28;for(GLenum c:{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE}){GLint bits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,c,&bits);if(bits!=(f->format().internalTextureFormat()==GL_RGB10_A2?10:8))return 29;}}
  bool tvalid=false;int tcur=0;
  auto upload=[&](int value,bool embedded,int depth=24){
   std::vector<unsigned char> data(SW*SH*4);
@@ -153,22 +154,32 @@ int main(int argc,char**argv){
   return gl->glGetError()==GL_NO_ERROR;
  };
  struct Obs{int value,depth,confidence;};
- auto advance=[&](bool embedded,double dt,bool reset)->Obs{
+ auto advance=[&](bool embedded,double dt,bool reset,bool packed=true,QOpenGLFramebufferObject* retained=nullptr,bool restartColors=false,QOpenGLFramebufferObject* targetOverride=nullptr)->Obs{
   if(reset)tvalid=false;
-  auto&dst=tcur?tb:ta;auto&src=tcur?ta:tb;
-  if(!dst.bind()||!now.bind())return {-1,-1,-1};
+  auto&dst=targetOverride?*targetOverride:(packed?(tcur?tb:ta):(tcur?b:a));
+  auto&src=retained?*retained:(packed?(tcur?ta:tb):(tcur?a:b));
+  if((tvalid&&dst.texture()==src.texture())||!dst.bind()||!now.bind())return {-1,-1,-1};
   bind(0,input);if(tvalid)filter(9,src.texture());else bind(9,0);
   now.setUniformValue("videoRect",embedded?QVector4D(0,0,1,1):QVector4D(0,float(Wide)/(PictureH+2*Wide),1,float(PictureH)/(PictureH+2*Wide)));
   now.setUniformValue("targetPixels",QVector2D(W,embedded?PictureH:PictureH+2*Wide));
   now.setUniformValue("historyPass",8);now.setUniformValue("externalEdgeAxis",embedded?0:1);now.setUniformValue("embeddedEnabled",0);now.setUniformValue("embeddedPreviousValid",tvalid?1:0);
-  auto rate=ambient_temporal::rates(dt,tvalid);now.setUniformValue("edgeHistoryAlpha",rate.slow);now.setUniformValue("edgeHistoryFastAlpha",rate.fast);
+  auto rate=ambient_temporal::rates(dt,tvalid&&!restartColors);now.setUniformValue("edgeHistoryAlpha",rate.slow);now.setUniformValue("edgeHistoryFastAlpha",rate.fast);now.setUniformValue("edgeHistoryLevels",dst.format().internalTextureFormat()==GL_RGB10_A2?1023.f:255.f);
   gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();now.release();
-  GLuint raw=0,state=0;gl->glReadPixels(5,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&raw);
-  gl->glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&state);
+  Obs result{};
+  if(packed){
+   GLuint raw=0,state=0;gl->glReadPixels(5,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&raw);
+   gl->glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&state);
+   auto byte=[&](int shift){return int((((state>>shift)&1023u)*255u+511u)/1023u);};
+   result={int(raw&1023u),byte(0)+256*byte(10),byte(20)};
+  }else{
+   std::array<unsigned char,4> raw{},state{};
+   gl->glReadPixels(5,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
+   gl->glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,state.data());
+   result={int(raw[0]),int(state[0])+256*int(state[1]),int(state[2])};
+  }
   if(gl->glGetError()!=GL_NO_ERROR)return {-1,-1,-1};
-  auto byte=[&](int shift){return int((((state>>shift)&1023u)*255u+511u)/1023u);};
   tcur=1-tcur;tvalid=true;
-  return {int(raw&1023u),byte(0)+256*byte(10),byte(20)};
+  return result;
  };
  auto expectedStep=[&](int prior,int target,double dt){
   auto rates=ambient_temporal::rates(dt,true);
@@ -193,13 +204,107 @@ int main(int argc,char**argv){
   }
   if(progress[0]<.70||progress[0]>.90||progress[1]<.89||progress[1]>.99||progress[2]<.94||progress[2]>1.)return 35;
   if(fps==24)reference=progress;else for(int i=0;i<3;++i)if(std::abs(progress[i]-reference[i])>.035)return 36;
-  // Same tiny change must remain monotone (may settle within the existing
-  // attachment quantization floor), never sparkle or oscillate.
+  // Same tiny change must remain monotone, never sparkle or oscillate.
   if(!upload(205,false))return 37;int old=previousCode;
   for(int i=0;i<fps/4;++i){auto v=advance(false,dt,false);if(v.value<old||v.value>823)return 38;old=v.value;}
   if(!upload(51,false))return 39;auto reset=advance(false,dt,true);if(reset.value!=initial.value)return 40;
   fprintf(stderr,"TAIL_TEMPORAL_RATE fps=%d progress250=%.5f progress500=%.5f progress1000=%.5f reset_low_code PASS\n",fps,progress[0],progress[1],progress[2]);
  }
+ // Actual 8/10-bit attachment codes, not a float-only recurrence. A
+ // constant target that differs by a single code must settle immediately;
+ // a broad transition to/from literal black must converge at every cadence.
+ auto uploadCode=[&](int code,bool packed){
+  filter(0,input);
+  if(packed){
+   const GLuint v=GLuint(code)|(GLuint(code)<<10)|(GLuint(code)<<20)|(3u<<30);
+   std::vector<GLuint> data(SW*SH,v);
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGB10_A2,SW,SH,0,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,data.data());
+  }else{
+   std::vector<unsigned char> data(SW*SH*4,static_cast<unsigned char>(code));
+   for(int i=3;i<int(data.size());i+=4)data[i]=255;
+   gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,SW,SH,0,GL_RGBA,GL_UNSIGNED_BYTE,data.data());
+  }
+  return gl->glGetError()==GL_NO_ERROR;
+ };
+ for(bool packed:{false,true})for(int fps:{24,60,120}){
+  const int levels=packed?1023:255,initial=levels/5;
+  const double dt=1./fps;
+  if(!uploadCode(initial,packed)||advance(false,dt,true,packed).value!=initial)return 56;
+  for(int target:{initial+1,initial,initial-1,initial}){
+   if(!uploadCode(target,packed))return 57;
+   for(int frame=0;frame<3;++frame)if(advance(false,dt,false,packed).value!=target)return 58;
+  }
+  int from=initial;
+  for(int target:{0,initial,0,levels,levels-1,levels,0}){
+   if(!uploadCode(target,packed))return 59;
+   int prior=from;
+   for(int frame=0;frame<fps*4;++frame){
+    const int next=advance(false,dt,false,packed).value;
+    if(target>from?(next<prior||next>target):(next>prior||next<target))return 60;
+    if(prior!=target&&next==prior)return 61;
+    prior=next;
+   }
+   if(prior!=target)return 62;
+   for(int frame=0;frame<3;++frame)if(advance(false,dt,false,packed).value!=target)return 63;
+   from=target;
+  }
+  fprintf(stderr,"TAIL_TEMPORAL_CONVERGED bits=%d fps=%d adjacent_up_down_black_exact_stationary PASS\n",packed?10:8,fps);
+ }
+ // Exercise the same ownership predicates as NativeSurface on actual
+ // FBOs: retire a retained RGB10 proof only after successful RGBA8 resume,
+ // allocate one missing spare without replacing the authoritative new readSlot.
+ std::array<std::unique_ptr<QOpenGLFramebufferObject>,2> edgeBuffers;
+ unsigned readSlot=0,allocations=0;bool ready=false;
+ auto fillSpare=[&](bool packed){
+  if(edgeBuffers[0]&&edgeBuffers[1])return true;
+  for(unsigned i=0;i<2;++i){
+   if(ambient_temporal::preserveReadSlot(ready,bool(edgeBuffers[i]),i,readSlot))continue;
+   edgeBuffers[i]=std::make_unique<QOpenGLFramebufferObject>(82,4,packed?packedFmt:rgba);
+   ++allocations;
+   if(!edgeBuffers[i]->isValid()||!edgeBuffers[i]->bind())return false;
+   for(GLenum c:{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE}){
+    GLint bits=0;gl->glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,c,&bits);
+    if(bits!=(packed?10:8))return false;
+   }
+   filter(9,edgeBuffers[i]->texture());
+  }
+  return gl->glGetError()==GL_NO_ERROR;
+ };
+ if(!fillSpare(true)||allocations!=2||!upload(51,true))return 64;
+ for(int i=0;i<24;++i){
+  const unsigned write=1-readSlot;
+  auto proof=advance(true,1./120.,i==0,true,edgeBuffers[readSlot].get(),false,edgeBuffers[write].get());
+  if(proof.depth!=Depth||proof.confidence!=i+1)return 65;
+  readSlot=write;ready=true;
+ }
+ edgeBuffers[1-readSlot].reset(); // hidden state holds only its known readSlot proof
+ const auto oldId=edgeBuffers[readSlot]->texture();
+ if(!edgeBuffers[readSlot]->bind())return 66;
+ GLuint oldCode=0,oldProof=0;gl->glReadPixels(5,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&oldCode);
+ gl->glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&oldProof);
+ if(!fillSpare(false)||allocations!=3||edgeBuffers[readSlot]->texture()!=oldId||!upload(204,true))return 67;
+ const unsigned write=1-readSlot;
+ auto resumed=advance(true,1./120.,false,false,edgeBuffers[readSlot].get(),true,edgeBuffers[write].get());
+ if(resumed.value!=204||resumed.depth!=Depth||resumed.confidence!=24||!edgeBuffers[readSlot]->bind())return 68;
+ GLuint heldCode=0,heldProof=0;gl->glReadPixels(5,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&heldCode);
+ gl->glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&heldProof);
+ if(oldCode!=heldCode||oldProof!=heldProof||gl->glGetError()!=GL_NO_ERROR)return 69;
+ readSlot=write;const auto resumedId=edgeBuffers[readSlot]->texture();
+ if(!ambient_temporal::retireOldSpare(true,false,true,edgeBuffers[1-readSlot]->format().internalTextureFormat()!=edgeBuffers[readSlot]->format().internalTextureFormat()))return 70;
+ edgeBuffers[1-readSlot].reset(); // exactly the production after-success branch
+ if(!fillSpare(false)||allocations!=4||edgeBuffers[readSlot]->texture()!=resumedId||edgeBuffers[1-readSlot]->texture()==resumedId)return 71;
+ for(int target:{204,203,204}){if(!upload(target,true))return 72;
+  for(int frame=0;frame<4;++frame){
+   const unsigned next=1-readSlot;
+   if(!fillSpare(false)||allocations!=4||edgeBuffers[readSlot]->texture()==edgeBuffers[next]->texture())return 73;
+   auto current=advance(true,1./120.,false,false,edgeBuffers[readSlot].get(),false,edgeBuffers[next].get());
+   if(current.value!=target||current.depth!=Depth||current.confidence!=24)return 74;
+   readSlot=next;
+  }
+ }
+ if(ambient_temporal::retireOldSpare(true,false,true,false)||ambient_temporal::retireOldSpare(false,false,true,true)||
+    !ambient_temporal::retireOldSpare(true,true,false,false)||ambient_temporal::preserveReadSlot(false,true,0,0))return 75;
+ puts("TAIL_TEMPORAL_MIXED_RGB10_TO_RGBA8 held_unchanged resumed_read_preserved_distinct_spare_no_jitter PASS");
  if(!upload(51,true))return 41;
  Obs admitted{};for(int i=0;i<24;++i){admitted=advance(true,1./60.,i==0);if(admitted.depth!=Depth||admitted.confidence!=i+1)return 42;}
  if(admitted.value<204||admitted.value>205)return 43;

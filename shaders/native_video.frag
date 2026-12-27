@@ -68,7 +68,7 @@ uniform int ambientHistoryMissing; // default 0; direct margin fallback only
 uniform sampler2D embeddedState;
 uniform int embeddedEnabled,embeddedPreviousValid,externalEdgeAxis,externalEdgeReady;
 uniform int embeddedReproject,embeddedSuppress; // same upload: no vote; seeking: no proof
-uniform float edgeHistoryAlpha,edgeHistoryFastAlpha;
+uniform float edgeHistoryAlpha,edgeHistoryFastAlpha,edgeHistoryLevels;
 uniform float overlayStrength;
 // Compact production effects. Legacy area/ambient tests leave mode 0.
 #if defined(MYVID_RENDER_PASS) && MYVID_RENDER_PASS == 3
@@ -398,11 +398,22 @@ vec4 embeddedStrip(ivec2 cell){
         // easing into the .20s tail as it settles. No per-pixel power,
         // new buffers, or frame-rate-dependent smoothing of dt itself.
         float rate=mix(edgeHistoryAlpha,max(edgeHistoryAlpha,edgeHistoryFastAlpha),smoothstep(.04,.35,change));
-        v=mix(prior,v,rate);
+        // Emit exact representable codes rather than depending on the
+        // attachment's implementation-dependent rounding of a float blend.
+        // If the rounded blend stalls short of the target, move just one
+        // code toward it; never overshoot or introduce stationary dither.
+        vec3 previousCode=floor(prior*edgeHistoryLevels+.5);
+        vec3 targetCode=floor(v*edgeHistoryLevels+.5);
+        vec3 nextCode=floor(mix(prior,v,rate)*edgeHistoryLevels+.5);
+        vec3 stepCode=previousCode+sign(targetCode-previousCode);
+        v=mix(nextCode,stepCode,equal(nextCode,previousCode))/edgeHistoryLevels;
+    }else{
+        // The reset and steady target use identical explicit quantization.
+        v=floor(v*edgeHistoryLevels+.5)/edgeHistoryLevels;
     }
     // Renderable RGB10_A2 keeps normalized 10-bit component codes.
-    // RGBA8 fallback rounds at the attachment; intentional dither is
-    // applied only to the final display-encoded ambient output.
+    // The same rule uses 255 levels for the RGBA8 fallback; intentional
+    // dither is applied only to the final display-encoded ambient output.
     return vec4(v,1.);
 }
 
