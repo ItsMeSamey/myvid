@@ -6,10 +6,11 @@ FFmpeg, libass and Qt) retain the licenses of the independently installed packag
 
 Shared SmallThingz/ui MyVid chrome and desktop Qt widget headers are MIT,
 Copyright (c) 2026 ItsMeSamey, under the same MIT license included with MyVid.
-The exact source pin is in ui.lock. The scripts/stage_ui.py bootstrap is adapted from the reviewed selective
-SmallThingz UI staging helper for MyVid’s exact header closure. It is used
-during builds only, under Apache-2.0; original license text is included in
-scripts/SmallThingz-ui-APACHE-2.0.txt.
+The exact source pin is in ui.lock; ui.stage.lock pins the independently
+verified raw helper and ui.sources.sha256 manifest. The shared staging helper,
+local scripts/stage_ui_bootstrap.py and scripts/stage_ui.py compatibility entry
+point are used during builds only, under Apache-2.0; original license text is
+included in scripts/SmallThingz-ui-APACHE-2.0.txt.
 
 ===== bitflags 2.13.2 =====
 Copyright (c) 2014 The Rust Project Developers

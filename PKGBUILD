@@ -22,19 +22,31 @@ _ui_commit="${BASH_REMATCH[1]}"
 _ui_sha256="${BASH_REMATCH[1]}"
 printf '_ui_commit=%s\n_ui_sha256=%s\n' "$_ui_commit" "$_ui_sha256" | cmp -s - "$_ui_lock" || return 1
 unset _ui_lock _ui_lock_lines
+# The executable helper and the selected-file manifest have separate pins.
+_stage_lock="${startdir:-$PWD}/ui.stage.lock"
+[[ -f "$_stage_lock" && ! -L "$_stage_lock" && $(stat -c %s "$_stage_lock") == 169 ]] || return 1
+mapfile -t _stage_lines < "$_stage_lock" || return 1
+[[ ${#_stage_lines[@]} == 2 && ${_stage_lines[0]} =~ ^_ui_helper_sha256=([a-f0-9]{64})$ ]] || return 1
+_ui_helper_sha256="${BASH_REMATCH[1]}"
+[[ ${_stage_lines[1]} =~ ^_ui_selection_sha256=([a-f0-9]{64})$ ]] || return 1
+_ui_selection_sha256="${BASH_REMATCH[1]}"
+printf '_ui_helper_sha256=%s\n_ui_selection_sha256=%s\n' "$_ui_helper_sha256" "$_ui_selection_sha256" | cmp -s - "$_stage_lock" || return 1
+unset _stage_lock _stage_lines _ui_selection_sha256
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
-source=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit")
-noextract=("$_ui_archive")
-sha256sums=("$_ui_sha256")
+_ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
+source=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit"
+        "$_ui_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py")
+noextract=("$_ui_archive" "$_ui_helper")
+sha256sums=("$_ui_sha256" "$_ui_helper_sha256")
 build() {
   cd "$startdir"
   rm -f build/main.o build/qrc_myvid.o
-  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache" MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
+  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache-selective" MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
 }
 check() {
   cd "$startdir"
-  export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache"
-  python3 -B tests/stage_ui.py
+  export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache-selective"
+  python3 -I -B tests/stage_ui.py
   mkdir -p "$startdir/.tmp"
   TMPDIR="$startdir/.tmp" cargo test --locked
   tests/subtitle_credentials.sh
@@ -68,7 +80,7 @@ package() {
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"
   local ui_root
-  ui_root=$(python3 -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --cache "$srcdir/ui-cache") || return 1
+  ui_root=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper" --cache "$srcdir/ui-cache-selective") || return 1
   install -Dm644 "$ui_root/qt/applications/myvid/resources/myvid.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"
   ln -s myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid-player.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

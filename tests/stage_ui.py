@@ -1,187 +1,149 @@
 #!/usr/bin/env python3
-"""Focused synthetic global archive admission and exact MyVid header-only warm staging."""
-# Derived from MyFM's MIT synthetic staging fixture (Copyright ItsMeSamey).
+"""MyVid adapter, pin wiring and warm-cache regression; shared parser has its own tests."""
 import gzip
 import hashlib
-import importlib.util
 import io
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("myvid_stage_ui", ROOT / "scripts/stage_ui.py")
-stage_ui = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stage_ui)
-FILES = {
-    "qt/applications/myvid/include/smallthingz/myvid/frost_chrome.hpp": b"fixture 1",
-    "qt/applications/myvid/include/smallthingz/myvid/transport_controls.hpp": b"fixture 2",
-    "qt/applications/myvid/include/smallthingz/myvid/subtitle_label.hpp": b"fixture 3",
-    "qt/include/smallthingz/desktop_theme.hpp": b"fixture 4",
-    "qt/include/smallthingz/thin_scroll_style.hpp": b"fixture 5",
-    "qt/include/smallthingz/scroll_style.hpp": b"fixture 6",
-    "qt/applications/myvid/LICENSE.txt": b"fixture 7",
-    "qt/licenses/MyVid-MIT.txt": b"fixture 8",
-    "qt/include/smallthingz/LICENSE-myted": b"fixture 9",
-    "qt/applications/myvid/include/smallthingz/myvid/application_styles.hpp": b"fixture 10",
-    "qt/applications/myvid/include/smallthingz/myvid/timeline_paint.hpp": b"fixture 11",
-    "qt/applications/myvid/include/smallthingz/myvid/player_chrome.hpp": b"fixture 12",
-    "qt/applications/myvid/include/smallthingz/myvid/queue_effects.hpp": b"fixture 13",
-    "qt/applications/myvid/include/smallthingz/myvid/subtitle_search_panel.hpp": b"fixture 14",
-    "qt/applications/myvid/include/smallthingz/myvid/subtitle_appearance_panel.hpp": b"fixture 15",
-    "qt/applications/myvid/include/smallthingz/myvid/settings_panels.hpp": b"fixture 16",
-    "qt/applications/myvid/include/smallthingz/myvid/menu_panels.hpp": b"fixture 17",
-    "qt/applications/myvid/resources/myvid.svg": b"fixture 18",
-    "qt/applications/myvid/resources/myvid_icon.qrc": b"fixture 19",
-    "qt/applications/myvid/include/smallthingz/myvid/timeline_widget.hpp": b"fixture 20",
-    "qt/include/smallthingz/system_palette.hpp": b"fixture 21",
-    "qt/include/smallthingz/icon_theme.hpp": b"fixture 22",
-    "qt/include/smallthingz/tooltip.hpp": b"fixture 23",
-    "qt/include/smallthingz/surface_color.hpp": b"fixture 24",
-    "qt/include/smallthingz/widgets.hpp": b"fixture 25",
-}
-assert {str(p) for p in stage_ui.REQUIRED} == FILES.keys()
 
 
-def archive(commit, files, extra=()):
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def cli(lock, archive, helper, cache, *extra):
+    return subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/stage_ui.py"),
+        "--lock", str(lock), "--archive", str(archive), "--helper", str(helper),
+        "--cache", str(cache), *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=30)
+
+
+def success(result):
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def rejects(result):
+    assert result.returncode != 0, "unsafe UI input admitted"
+
+
+def archive(commit, files, raw_helper, extra):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:") as tar:
-        for path, data in files.items():
-            info = tarfile.TarInfo("ui-" + commit + "/" + path)
+        for name, data in {**files, "scripts/stage_ui.py": raw_helper, **extra}.items():
+            info = tarfile.TarInfo(f"ui-{commit}/{name}")
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
-        for path, kind, value in extra:
-            info = tarfile.TarInfo("ui-" + commit + "/" + path)
-            info.type = kind
-            if kind == tarfile.SYMTYPE:
-                info.linkname = value
-                tar.addfile(info)
-            elif kind == tarfile.DIRTYPE:
-                tar.addfile(info)
-            else:
-                info.size = len(value)
-                tar.addfile(info, io.BytesIO(value))
     return gzip.compress(buf.getvalue(), mtime=0)
 
 
-def install_inputs(directory, commit, data):
-    path = directory / ("archive-" + commit + ".tar.gz")
-    path.write_bytes(data)
-    digest = hashlib.sha256(data).hexdigest()
-    lock = directory / "ui.lock"
-    lock.write_bytes(f"_ui_commit={commit}\n_ui_sha256={digest}\n".encode())
-    return lock, path, digest
-
-
 def fingerprint(root):
-    return sorted((str(p.relative_to(root)), p.lstat().st_ino,
+    return sorted((p.relative_to(root).as_posix(), p.lstat().st_ino,
                    p.lstat().st_mtime_ns, p.lstat().st_mode, p.lstat().st_size)
                   for p in [root, *root.rglob("*")])
 
 
-def rejects(call):
-    try:
-        call()
-    except (OSError, ValueError, EOFError, tarfile.TarError):
-        return
-    raise AssertionError("unsafe UI input accepted")
-
-
 def pkg_lock(directory):
-    return subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-c",
-         'set -eu; startdir=$1; source "$2"; printf "%s %s\n" "$_ui_commit" "$_ui_sha256"',
-         "fixture", str(directory), str(ROOT / "PKGBUILD")],
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5,
-    )
+    # Source only validated data and inspect makepkg metadata, not build steps.
+    return subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
+        'set -eu; startdir=$1; source "$2"; printf "%s\\n" "${source[@]}" "${noextract[@]}" "${sha256sums[@]}"',
+        "fixture", str(directory), str(ROOT / "PKGBUILD")],
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, timeout=5)
 
 
-with tempfile.TemporaryDirectory(prefix="myvid-stage-ui-") as tmp:
-    private = Path(tmp)
-    cache = private / "cache"
-    a, b, c = "a" * 40, "b" * 40, "c" * 40
-    # Full verified archive includes unrelated app code but only the
-    # exact include/license closure can be materialized.
-    lock, path, digest = install_inputs(private, a, archive(a, {
-        **FILES, "native/applications/other/other.cpp": b"other A",
-        "qt/applications/myvid/chrome_tests.cpp": b"unselected MyVid test A",
-        "kotlin/ui/View.kt": b"kotlin A",
-    }))
-    assert stage_ui.read_lock(lock) == (a, digest)
-    shell = pkg_lock(private)
-    assert shell.returncode == 0 and shell.stdout.strip() == f"{a} {digest}", shell.stderr
-    root = stage_ui.stage(lock, path, cache)
-    assert {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} == FILES.keys()
-    assert all((root / name).read_bytes() == value for name, value in FILES.items())
-    assert not (root / "native").exists() and not (root / "kotlin").exists()
-    assert not (root / "qt/applications/myvid/chrome_tests.cpp").exists()
-    before = fingerprint(cache)
-    assert stage_ui.stage(lock, path, cache) == root
-    assert fingerprint(cache) == before
-    lock, second, second_digest = install_inputs(private, b, archive(b, {
-        **FILES, "native/applications/other/other.cpp": b"other B",
-        "qt/applications/myvid/chrome_tests.cpp": b"unselected MyVid test B",
-        "kotlin/ui/View.kt": b"kotlin B",
-    }))
-    assert second_digest != digest
-    assert stage_ui.stage(lock, second, cache) == root
-    assert fingerprint(cache) == before
-    print("MYVID_STAGE_ONLY_MODULE_WARM_UNRELATED_COMMIT_REUSE_PASS", flush=True)
+pin = re.fullmatch(rb"_ui_helper_sha256=([a-f0-9]{64})\n_ui_selection_sha256=([a-f0-9]{64})\n",
+                   (ROOT / "ui.stage.lock").read_bytes())
+assert pin is not None
+helper_digest, selection_digest = (v.decode("ascii") for v in pin.groups())
+selection = (ROOT / "ui.sources.sha256").read_bytes()
+assert sha(selection) == selection_digest
+names = [row.split("  ", 1)[1] for row in selection.decode("ascii").splitlines()]
+assert names == sorted(set(names)) and len(names) == 25
+helper = Path(os.getenv("SMALLTHINGZ_UI_HELPER", str(ROOT / f"smallthingz-stage-{helper_digest}.py")))
+with helper.open("rb") as stream:
+    helper_bytes = stream.read(128 * 1024 + 1)
+assert len(helper_bytes) <= 128 * 1024 and sha(helper_bytes) == helper_digest
+files = {name: f"fixture {i}\n".encode() for i, name in enumerate(names)}
+manifest = "".join(f"{sha(data)}  {name}\n" for name, data in files.items()).encode()
+stage_pin = f"_ui_helper_sha256={helper_digest}\n_ui_selection_sha256={sha(manifest)}\n".encode()
 
-    changed = dict(FILES)
-    changed["qt/applications/myvid/include/smallthingz/myvid/transport_controls.hpp"] = b"changed frontend"
-    lock, third, _ = install_inputs(private, c, archive(c, changed))
-    changed_root = stage_ui.stage(lock, third, cache)
-    assert changed_root != root and (changed_root / "qt/applications/myvid/include/smallthingz/myvid/transport_controls.hpp").read_bytes() == b"changed frontend"
-    assert (root / "qt/applications/myvid/include/smallthingz/myvid/transport_controls.hpp").read_bytes() == FILES["qt/applications/myvid/include/smallthingz/myvid/transport_controls.hpp"]
-    assert set(cache.iterdir()) == {root, changed_root}
-    (changed_root / "qt/applications/myvid/include/smallthingz/myvid/transport_controls.hpp").write_bytes(b"bad cache")
-    altered = fingerprint(cache)
-    rejects(lambda: stage_ui.stage(lock, third, cache))
-    assert fingerprint(cache) == altered
-    print("MYVID_STAGE_CHANGED_MODULE_AND_CORRUPT_CACHE_FENCE_PASS", flush=True)
+# Independent legacy MyVid framing oracle; the app must retain this exact key.
+expected = hashlib.sha256(b"smallthingz-myvid-ui-header-closure-v1\0")
+for name, data in files.items():
+    name = name.encode("ascii")
+    expected.update(len(name).to_bytes(4, "big") + name + len(data).to_bytes(8, "big") + data)
+key = "myvid-" + expected.hexdigest()
 
-    # Exact hash admission, strict two-line data lock, no shell evaluation.
-    evil = private / "should-not-exist"
-    for raw in (
-        f"_ui_commit={a}\n_ui_sha256={digest}\n$(touch {evil})\n".encode(),
-        f"_ui_commit={a}\n_ui_sha256={digest}".encode(),
-        f"_ui_commit={a.upper()}\n_ui_sha256={digest}\n".encode(),
-        f"_ui_commit={a}\n_ui_sha256={digest}\x00".encode(),
-        f"_ui_commit={a}\n_ui_sha256='$(touch {evil})'\n".encode(),
-    ):
-        lock.write_bytes(raw)
-        rejects(lambda: stage_ui.read_lock(lock))
-        assert pkg_lock(private).returncode != 0
-        assert not evil.exists()
-    lock.unlink()
-    lock.symlink_to(path)
-    rejects(lambda: stage_ui.read_lock(lock))
-    assert pkg_lock(private).returncode != 0
-    lock.unlink()
-    lock.write_bytes(f"_ui_commit={a}\n_ui_sha256={'0' * 64}\n".encode())
-    rejects(lambda: stage_ui.stage(lock, path, cache))
-    print("MYVID_STAGE_HASH_AND_BOTH_STRICT_NO_SHELL_LOCK_PARSERS_PASS", flush=True)
+work = Path(os.getenv("SMALLTHINGZ_UI_CACHE", str(ROOT / "build/smallthingz"))).absolute().parent
+work.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="myvid-stage-ui-", dir=work) as tmp:
+    base = Path(tmp)
+    cache = base / "cache"
+    lock = base / "ui.lock"
+    stage_lock = base / "ui.stage.lock"
+    stage_lock.write_bytes(stage_pin)
+    (base / "ui.sources.sha256").write_bytes(manifest)
 
-    # Full path/type validation still guards *unselected* archive entries.
-    bad = [
-        ("../outside", tarfile.REGTYPE, b"escape"),
-        ("native/applications/another/link", tarfile.SYMTYPE, "/etc/passwd"),
-        ("native/applications/another/file", tarfile.REGTYPE, b"duplicate"),
-        ("native/applications/another", tarfile.REGTYPE, b"file ancestor"),
+    def inputs(commit, extra):
+        path = base / f"smallthingz-ui-{commit}.tar.gz"
+        data = archive(commit, files, helper_bytes, extra)
+        path.write_bytes(data)
+        digest = sha(data)
+        lock.write_bytes(f"_ui_commit={commit}\n_ui_sha256={digest}\n".encode())
+        return path, digest
+
+    a, b = "a" * 40, "b" * 40
+    path, digest = inputs(a, {"native/unselected.hpp": b"first"})
+    assert success(cli(lock, path, helper, cache, "--print-lock")) == f"{a} {digest}"
+    u, h = f"smallthingz-ui-{a}.tar.gz", f"smallthingz-stage-{helper_digest}.py"
+    assert success(pkg_lock(base)).splitlines() == [
+        f"{u}::https://codeload.github.com/SmallThingz/ui/tar.gz/{a}",
+        f"{h}::https://raw.githubusercontent.com/SmallThingz/ui/{a}/scripts/stage_ui.py",
+        u, h, digest, helper_digest,
     ]
-    for item in bad:
-        data = archive(a, {**FILES, "native/applications/another/file": b"outside module"},
-                       [item])
-        lock, bad_path, _ = install_inputs(private, a, data)
-        rejects(lambda: stage_ui.stage(lock, bad_path, cache))
-        assert fingerprint(cache) == altered
-    incomplete = dict(FILES)
-    del incomplete["qt/include/smallthingz/scroll_style.hpp"]
-    lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))
-    rejects(lambda: stage_ui.stage(lock, bad_path, cache))
-    assert fingerprint(cache) == altered
-    print("MYVID_STAGE_GLOBAL_ARCHIVE_PATH_AND_TYPE_VALIDATION_PASS", flush=True)
+    root = Path(success(cli(lock, path, helper, cache)))
+    assert root == cache / key
+    assert {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()} == set(files)
+    assert all((root / name).read_bytes() == data and
+               stat.S_IMODE((root / name).stat().st_mode) == 0o644 for name, data in files.items())
+    before = fingerprint(cache)
+    path, _ = inputs(b, {"native/unselected.hpp": b"different"})
+    assert Path(success(cli(lock, path, helper, cache))) == root and fingerprint(cache) == before
+    print("MYVID_STAGE_ADAPTER_FRAMING_AND_WARM_REUSE_PASS", flush=True)
+
+    # A legacy 0600 cache is not repaired in place or replaced.
+    old = root / names[0]
+    old.chmod(0o600)
+    before = fingerprint(cache)
+    rejects(cli(lock, path, helper, cache))
+    assert fingerprint(cache) == before and old.read_bytes() == files[names[0]]
+    new = Path(success(cli(lock, path, helper, base / "new-cache")))
+    assert new.name == key and stat.S_IMODE((new / names[0]).stat().st_mode) == 0o644
+    assert fingerprint(cache) == before
+    print("MYVID_STAGE_OLD_MODE_FAILS_CLOSED_NEW_PRIVATE_CACHE_PASS", flush=True)
+
+    # Malformed lock data must never execute as shell, nor bypass the helper pin.
+    evil = base / "should-not-exist"
+    safe_lock = lock.read_bytes()
+    lock.write_bytes(safe_lock + f"$(touch {evil})\n".encode())
+    rejects(pkg_lock(base))
+    rejects(cli(lock, path, helper, cache, "--print-lock"))
+    lock.write_bytes(safe_lock)
+    stage_lock.write_bytes(stage_pin + f"$(touch {evil})\n".encode())
+    rejects(pkg_lock(base))
+    rejects(cli(lock, path, helper, cache))
+    stage_lock.write_bytes(stage_pin)
+    bad_helper = base / "bad-helper.py"
+    bad_helper.write_text(f"from pathlib import Path\nPath({str(evil)!r}).touch()\n")
+    rejects(cli(lock, path, bad_helper, cache))
+    assert not evil.exists() and fingerprint(cache) == before
+    print("MYVID_STAGE_BOTH_PIN_PARSERS_AND_RAW_HELPER_FENCE_PASS", flush=True)

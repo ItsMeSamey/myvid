@@ -44,6 +44,18 @@ and [anonymous download guide](https://blog.opensubtitles.com/opensubtitles/how-
 
 ## Build and test
 
+The shared UI archive and raw staging helper must both be present before
+building. `ui.lock` pins the exact commit and archive SHA-256;
+`ui.stage.lock` pins the raw helper and `ui.sources.sha256` selection.
+`makepkg` downloads and verifies both inputs without extracting them. For a
+manual/offline build, put the two verified files next to `ui.lock` under
+`smallthingz-ui-<commit>.tar.gz` and `smallthingz-stage-<helper-sha256>.py`,
+or set `SMALLTHINGZ_UI_ARCHIVE` and `SMALLTHINGZ_UI_HELPER` to the verified
+local files. The default `build/smallthingz` cache retains the legacy
+content-framed key. Any old entry with incorrect bytes or non-0644 file modes
+is rejected without modification; set `SMALLTHINGZ_UI_CACHE` to a new private
+cache directory if needed.
+
 ```sh
 ./build.sh
 tests/controller.sh

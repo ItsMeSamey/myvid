@@ -7,7 +7,7 @@ case "$version" in
   *[!a-zA-Z0-9._+-]*) printf '%s\n' 'Invalid MyVid build version' >&2; exit 2 ;;
 esac
 # Verify the exact shared UI archive before compiling anything.
-SMALLTHINGZ_UI=$(python3 -B scripts/stage_ui.py --cache "${SMALLTHINGZ_UI_CACHE:-build/smallthingz}")
+SMALLTHINGZ_UI=$(python3 -I -B scripts/stage_ui.py --cache "${SMALLTHINGZ_UI_CACHE:-build/smallthingz}")
 export SMALLTHINGZ_UI
 cargo build --release --locked
 mkdir -p build

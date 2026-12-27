@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-ui_root=$(python3 -B scripts/stage_ui.py --cache "${SMALLTHINGZ_UI_CACHE:-build/smallthingz}")
+ui_root=$(python3 -I -B scripts/stage_ui.py --cache "${SMALLTHINGZ_UI_CACHE:-build/smallthingz}")
 mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/scroll-style.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
