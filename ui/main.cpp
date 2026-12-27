@@ -364,10 +364,17 @@ public:
   const bool sameStream=effect_retry::sameDetectorStream(embeddedReady,embeddedEpoch!=0&&embeddedEpoch==info.epoch&&embeddedSize==dims,
       edgeSuppressed==suppress,embedded[embeddedRead]&&embedded[embeddedRead]->isValid());
   const bool exactUpload=sameStream&&embeddedUpload==uploads&&currentEncodedProof();
-  const bool currentSurface=exactUpload&&(heldEncodedProof||geometryChanged)&&renderer&&my_video_surface_current(renderer,info.epoch);
+  const bool newerUpload=uploads>embeddedUpload;
+  const bool freshHeldCandidate=heldEncodedProof&&sameStream&&newerUpload&&!suppress&&haveFrame&&!clearFrame&&planes[0];
+  const bool currentSurface=((exactUpload&&(heldEncodedProof||geometryChanged))||freshHeldCandidate)&&
+      renderer&&my_video_surface_current(renderer,info.epoch);
   const bool reproject=effect_retry::reprojectEncoded(exactUpload&&!suppress,geometryChanged,currentSurface);
-  // A hidden single strip belongs only to its exact authoritative source
-  // texture. A lost owner cannot vote again or preserve its old colors.
+  const bool resumeHeld=effect_retry::resumeHeldEncoded(heldEncodedProof,sameStream,newerUpload,
+      freshHeldCandidate&&currentSurface,suppress);
+  // An exact retained still may reproject without a vote. A genuinely newer
+  // current upload of the same stream may use its held detector state as
+  // prior evidence, just as consecutive visible frames do. A lost owner or
+  // any source/representation/suppression change must discard that proof.
   if(heldEncodedProof&&!currentSurface)clearEmbedded();
   if(exactUpload&&geometryChanged&&!suppress&&!reproject){clearEmbedded();return false;}
   auto& retry=edgeRetry.select(knownAxis);
@@ -384,9 +391,10 @@ public:
     QOpenGLFramebufferObjectFormat f;f.setInternalTextureFormat(format);
     const GLint bits=format==GL_RGB10_A2?10:8;
     for(unsigned i=0;i<embedded.size();++i){
-     // Preserve the one authoritative state strip while reprojecting a
-     // retained hidden still, including the actual packed fallback.
-     if(reproject&&i==embeddedRead)continue;
+     // Preserve the one authoritative prior state strip for exact still
+     // reprojection or one genuine same-stream resume vote. Allocate only
+     // the missing spare, including the existing packed-format fallback.
+     if((reproject||resumeHeld)&&i==embeddedRead)continue;
      auto& target=embedded[i];
      target=std::make_unique<QOpenGLFramebufferObject>(82,4,f);if(!target->isValid()||!target->bind())return false;
      GLint r=0,g=0,b=0;
@@ -402,7 +410,7 @@ public:
     return true;
    };
    if(edgePacked&&!allocate(GL_RGB10_A2)){
-    if(reproject)embedded[1-embeddedRead].reset();else clearEmbedded();
+    if(reproject||resumeHeld)embedded[1-embeddedRead].reset();else clearEmbedded();
     edgePacked=false;for(int i=0;i<8&&gl->glGetError()!=GL_NO_ERROR;++i){}
    }
    if(!edgePacked&&!allocate(GL_RGBA8))return fail();
@@ -416,8 +424,9 @@ public:
   effect.setUniformValue("embeddedReproject",reproject?1:0);effect.setUniformValue("embeddedSuppress",suppress?1:0);
   effect.setUniformValue("externalEdgeAxis",knownAxis);effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(physicalTarget.width(),physicalTarget.height()));
   // Prior detector evidence is independent of viewport geometry; prior
-  // colors are not. A new geometry must never blend an old strip.
-  if(geometryChanged)edgeClock.invalidate();
+  // colors are not. New geometry or a held-to-live transition must
+  // never blend the old colors across the hidden interval.
+  if(geometryChanged||resumeHeld)edgeClock.invalidate();
   const bool continueHistory=embeddedReady&&edgeClock.isValid();
   const auto rates=ambient_temporal::rates(continueHistory?edgeClock.restart()/1000.:0.,continueHistory);
   if(!edgeClock.isValid())edgeClock.start();
@@ -427,6 +436,7 @@ public:
   if(gl->glGetError()!=GL_NO_ERROR)return fail();
   retry.success();embeddedRead=write;embeddedReady=true;embeddedEpoch=info.epoch;embeddedUpload=uploads;embeddedSize=dims;embeddedRect=rect;edgeMode=knownAxis;edgeTarget=physicalTarget;edgeSuppressed=suppress;
   if(reproject&&heldEncodedProof)embedded[1-embeddedRead].reset();
+  if(resumeHeld)heldEncodedProof=false;
   return true;
  }
  GLuint embeddedTexture()const{return embeddedReady&&embedded[embeddedRead]?embedded[embeddedRead]->texture():0;}
@@ -4160,7 +4170,7 @@ public:
       before=Video::TestEdgeProbe{},stamp=qint64(0),stable=qint64(0),lastProbe=qint64(-250),
       uploads=quint64{},frames=quint64{},swaps=quint64{},hiddenQt=quint64{},revealQt=quint64{},
       epoch=quint64{},serial=quint64{},seeks=quint64{},edgeUpload=quint64{},history=quint64{},
-      texture=GLuint{},reclaims=0u,secondStarted=false,lateSerialPending=false,lateSerialQt=quint64{},queueProbe=Video::TestEdgeProbe{}]()mutable{
+      texture=GLuint{},reclaims=0u,secondStarted=false,lateSerialPending=false,lateSerialQt=quint64{},resumeQt=quint64{},queueProbe=Video::TestEdgeProbe{}]()mutable{
    const auto now=elapsed->elapsed();
    auto finish=[&](bool ok,const char* reason){
     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE %s step=%d reason=%s elapsed=%lld\n",ok?"PASS":"FAIL",step,reason,static_cast<long long>(now));
@@ -4207,6 +4217,12 @@ public:
     }
     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_SWITCH_SELECT row=1 pending_token=%s source_match=1\n",qPrintable(token));
     cmd("playlist-play-index","1",token);advance(5);
+   };
+   auto resumeCurrent=[&]{
+    // Resume the actual decoder on the same queued source. The first
+    // subsequent presentation must carry the held detector proof, not
+    // silently wait through another 24-frame certification interval.
+    resumeQt=*actualQtSwaps;cmd("set","pause","no");advance(7);
    };
    if(now>60000||now-stamp>18000){finish(false,"timeout");return;}
    if(!video||!loadedSerial())return;
@@ -4302,7 +4318,7 @@ public:
     fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_REVEAL_PASS texture=%u bytes=1312 uploads=%llu qt_swaps=%llu rgb=%d,%d,%d\n",
        texture,static_cast<unsigned long long>(uploads),static_cast<unsigned long long>(*actualQtSwaps-revealQt),probe.red,probe.green,probe.blue);
     if(mixed){revealQt=*actualQtSwaps;advance(6);ready("resize");return;}
-    selectQueue();return;
+    resumeCurrent();return;
    }
    if(step==6){
     // The external private compositor delivers the actual changed geometry.
@@ -4319,6 +4335,26 @@ public:
     fprintf(stderr,"AMBIENT_MIXED_REPROJECT_PASS epoch=%llu uploads=%llu old_target=%dx%d target=%dx%d depth=%d confidence=%d bytes=1312 inside=%d,%d,%d exterior=%d,%d,%d\n",
        static_cast<unsigned long long>(epoch),static_cast<unsigned long long>(uploads),before.width,before.height,probe.width,probe.height,probe.depth[0],probe.confidence[0],
        probe.red,probe.green,probe.blue,probe.outerRed,probe.outerGreen,probe.outerBlue);
+    resumeCurrent();return;
+   }
+   if(step==7){
+    if(!visualExposed||!video->presentationDemand()||loadedSerial()!=serial||get("path")!=first||
+       video->presentedEpoch()!=epoch||get("seek-count").toULongLong()!=seeks||video->seekingFrame()){
+      finish(false,"resume changed source/epoch/seek/visibility");return;
+    }
+    const auto currentUploads=video->testEdgeUploads();
+    if(currentUploads<uploads||currentUploads-uploads>=24){finish(false,"resume missed first detector window");return;}
+    if(get("pause")!="no"||currentUploads==uploads||video->presentedFrames()<=frames||video->actualSwaps()<=swaps||*actualQtSwaps<=resumeQt)return;
+    Video::TestEdgeProbe probe;if(!sample(false,probe))return;
+    if(!red(probe)||!proof(probe,20)||probe.depth[0]!=before.depth[0]||
+       !video->testEdgeReady()||video->testHeldEncodedProof()||video->testEdgeStateUpload()!=currentUploads||
+       mem("embedded_detection_nominal_bytes")!=2624){
+      finish(false,"same-stream first resume lost detector proof");return;
+    }
+    fprintf(stderr,"AMBIENT_HIDDEN_QUEUE_RESUME_PROOF_PASS epoch=%llu uploads_delta=%llu qt_swaps=%llu confidence=%d bytes=2624 rgb=%d,%d,%d\n",
+       static_cast<unsigned long long>(epoch),static_cast<unsigned long long>(currentUploads-uploads),
+       static_cast<unsigned long long>(*actualQtSwaps-resumeQt),probe.confidence[0],probe.red,probe.green,probe.blue);
+    uploads=currentUploads;frames=video->presentedFrames();swaps=video->actualSwaps();
     selectQueue();return;
    }
    if(step==5){

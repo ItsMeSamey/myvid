@@ -54,6 +54,14 @@ constexpr bool sameDetectorStream(bool ready, bool sameEpochRaster, bool sameSup
 constexpr bool reprojectEncoded(bool exactUpload, bool geometryChanged, bool currentSurface) {
     return exactUpload && geometryChanged && currentSurface;
 }
+// Re-exposure may acquire a genuinely newer frame of the same stream. A held
+// strip may become ordinary previous detector state, but only with a current
+// authoritative unsuppressed upload. Never preserve it across a source,
+// representation, suppression or visibility-owner loss.
+constexpr bool resumeHeldEncoded(bool held, bool sameStream, bool newerUpload,
+                                 bool currentSurface, bool suppressed) {
+    return held && sameStream && newerUpload && currentSurface && !suppressed;
+}
 // The direct external-margin fallback is independent of encoded-bar
 // classification. A source may first present with its previous aspect and
 // only later receive the new metadata. Exhausting either GL route must not

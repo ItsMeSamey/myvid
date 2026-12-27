@@ -96,5 +96,12 @@ int main(){
  for(unsigned mask=0;mask<8;++mask)
   assert(effect_retry::reprojectEncoded(mask&1,mask&2,mask&4)==(mask==7));
  std::puts("EFFECT_MIXED_STATE_STREAM_REPROJECT_PASS");
+ // A genuinely newer current upload on the same stream may consume the
+ // retained previous detector state exactly once. Static, stale, changed
+ // stream, suppressed and ordinary visible cases never use this route.
+ for(unsigned mask=0;mask<16;++mask)
+  for(bool suppressed:{false,true})
+   assert(effect_retry::resumeHeldEncoded(mask&1,mask&2,mask&4,mask&8,suppressed)==(mask==15&&!suppressed));
+ std::puts("EFFECT_HELD_RESUME_ADMISSION_PASS");
  std::puts("EFFECT_RETRY_ADMISSION_PASS");
 }
