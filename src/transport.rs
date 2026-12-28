@@ -1780,6 +1780,82 @@ mod tests {
     }
 
     #[test]
+    fn progressive_incomplete_header_eof_initial_recovers_only_unadmitted_get() {
+        progressive_incomplete_header_eof_cases(false);
+    }
+    #[test]
+    fn progressive_incomplete_header_eof_resume_recovers_only_exact_frontier() {
+        progressive_incomplete_header_eof_cases(true);
+    }
+    fn progressive_incomplete_header_eof_cases(resumed:bool) {
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        let initial_cut="HTTP/1.1 200 OK\r\nETag: \"unadmitted\"\r\n";
+        let initial_ok="HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nABCDEF";
+        let head="HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\nAB";
+        // No Content-Length: actual libcurl can return CURLE_OK at EOF
+        // despite no terminating header line. Neither response is admitted.
+        let range_cut="HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/6\r\nETag: \"fixed\"\r\n";
+        let range_ok="HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/6\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\nCDEF";
+        for (case,resume,replies,expected,refused) in [
+            ("initial-cut",false,vec![initial_cut,initial_ok],true,false),
+            ("initial-empty-budget",false,vec![initial_cut,initial_cut,initial_cut],false,false),
+            ("initial-malformed",false,vec!["HTTP/1.1 200 OK\r\nContent-Range: invalid\r\n"],false,false),
+            ("initial-complete-redirect-refusal",false,vec!["HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"],false,false),
+            ("resume-cut",true,vec![head,range_cut,range_ok],true,false),
+            ("resume-empty-budget",true,vec![head,range_cut,range_cut,range_cut],false,false),
+            ("resume-partial-changed",true,vec![head,"HTTP/1.1 206 Partial Content\r\nETag: \"other\"\r\n"],false,false),
+            // With Content-Length this premature EOF often returns 18,
+            // not 0. It still cannot renew a contradicted identity.
+            ("resume-partial-changed-length",true,vec![head,"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nETag: \"other\"\r\n"],false,false),
+            ("resume-partial-wrong-range",true,vec![head,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\n"],false,false),
+            ("resume-partial-impossible-length",true,vec![head,"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\n"],false,false),
+            ("resume-complete-changed",true,vec![head,"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/6\r\nETag: \"other\"\r\n\r\nCDEF"],false,true),
+            ("resume-complete-redirect-refusal",true,vec![head,"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"],false,false),
+        ] {
+            if resume!=resumed{continue;}
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/partial",listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let origin=std::thread::spawn(move||{
+                for (n,reply) in replies.into_iter().enumerate(){
+                    let (mut socket,request)=reconnect_fixture_request(&listener);
+                    assert!(request.starts_with("get /partial "),"{case}: {request}");
+                    if resume&&n>0{
+                        assert!(request.contains("\r\nrange: bytes=2-\r\n"),"{case}: {request}");
+                        assert!(request.contains("\r\nif-range: \"fixed\"\r\n"),"{case}: {request}");
+                    }else{
+                        assert!(!request.contains("\r\nrange:")&&!request.contains("\r\nif-range:"),"{case}: {request}");
+                    }
+                    socket.write_all(reply.as_bytes()).unwrap();
+                }
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until{
+                    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected extra GET: {case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let cache=progressive_ram(url).unwrap();
+            {
+                let mut s=cache.endpoint.state.0.lock().unwrap();
+                cache.endpoint.admit(&mut s,true);
+            }
+            origin.join().unwrap();
+            let s=cache.endpoint.state.0.lock().unwrap();
+            let(s,timeout)=cache.endpoint.state.1.wait_timeout_while(s,Duration::from_secs(3),|s|!s.done).unwrap();
+            assert!(!timeout.timed_out()&&s.done&&!s.retrying,"{case}");
+            assert_eq!(s.failed,!expected,"{case}");
+            assert_eq!(s.identity_refused,refused,"{case}");
+            let frontier=if expected{6}else if resume{2}else{0};
+            assert_eq!(s.frontier,frontier,"{case}");
+            assert_eq!(s.length,if expected||resume{Some(6)}else{None},"{case}");
+            let mut bytes=[0;6];
+            assert_eq!(cache.endpoint.cache.read(0,&mut bytes),frontier as usize,"{case}");
+            assert_eq!(&bytes[..frontier as usize],&b"ABCDEF"[..frontier as usize],"{case}");
+            assert_eq!(cache.endpoint.seek_entity.get().is_some(),resume,"{case}");
+        }
+    }
+
+    #[test]
     fn progressive_zero_body_resume_requires_exact_entity_and_bounded_progress(){
         use std::{net::TcpListener,time::{Duration,Instant}};
         // Exercise the primary producer directly; no independent downstream
@@ -2040,6 +2116,7 @@ mod tests {
         let partial="HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nETag: \"fixed\"\r\n";
         for (case,replies,expected) in [
             ("partial-206",vec![partial,valid],true),
+            ("partial-no-length",vec!["HTTP/1.1 206 Partial Content\r\nETag: \"fixed\"\r\n",valid],true),
             ("three-empty",vec![partial,partial,partial],false),
             ("changed-partial",vec!["HTTP/1.1 206 Partial Content\r\nETag: \"other\"\r\n"],false),
             ("weak-partial",vec!["HTTP/1.1 206 Partial Content\r\nETag: W/\"fixed\"\r\n"],false),
@@ -4474,6 +4551,29 @@ fn finite_range_response_end(
     (end <= expected.1.checked_add(1)?).then_some(end)
 }
 
+// An incomplete 206 block has not admitted representation bytes or
+// changed its identity. A safe retry may omit as-yet unseen fields, but
+// any fields already present must agree with the exact requested interval
+// and validator. Shared by primary and finite-range producer ownership.
+fn partial_range_compatible(
+    range: Option<(u64,u64,u64)>, length: Option<u64>, expected:(u64,u64,u64),
+    validators:&ResponseValidators, validator:&RangeValidator,
+) -> bool {
+    let Some(span)=expected.1.checked_sub(expected.0).and_then(|n|n.checked_add(1))else{return false;};
+    length.is_none_or(|len|len>0&&len<=span)
+        && range.is_none_or(|(first,last,total)|first==expected.0
+            && last>=first&&last<=expected.1&&last<total&&total==expected.2
+            && length.is_none_or(|len|len==last-first+1))
+        && match validator {
+            RangeValidator::Tag(tag)=>matches!(&validators.tag,HeaderValue::Missing)
+                || validators.tag.value()==Some(tag.as_str()),
+            RangeValidator::Modified(modified)=>matches!(&validators.tag,HeaderValue::Missing)
+                && (matches!(&validators.modified,HeaderValue::Missing)
+                    || validators.modified.value()==Some(modified.as_str()))
+                && validators.strong().is_none_or(|v|v==*validator),
+        }
+}
+
 fn progressive_body_end(frontier: u64, len: u64, response_end: Option<u64>) -> Option<u64> {
     let end = frontier.checked_add(len)?;
     response_end.is_none_or(|limit| end <= limit).then_some(end)
@@ -4820,17 +4920,8 @@ fn relay_random_range(
             // attempt budget applies as for a body interruption.
             let incomplete=!relay.final_headers&&!relay.invalid
                 && matches!(relay.status,0|100|102|103|206)
-                && relay.range.is_none_or(|(first,last,total)|first==relay.expected.0
-                    && last>=first&&last<=relay.expected.1&&last<total&&total==relay.expected.2
-                    && relay.length.is_none_or(|len|len==last-first+1))
-                && match &relay.entity.validator {
-                    RangeValidator::Tag(tag)=>matches!(&relay.validators.tag,HeaderValue::Missing)
-                        || relay.validators.tag.value()==Some(tag.as_str()),
-                    RangeValidator::Modified(modified)=>matches!(&relay.validators.tag,HeaderValue::Missing)
-                        && (matches!(&relay.validators.modified,HeaderValue::Missing)
-                            || relay.validators.modified.value()==Some(modified.as_str()))
-                        && relay.validators.strong().is_none_or(|v|v==relay.entity.validator),
-                };
+                && partial_range_compatible(relay.range,relay.length,relay.expected,
+                    &relay.validators,&relay.entity.validator);
             let interrupted=stalled||completed_code.is_some_and(|code|code==0||transient_media_network_error(code,false));
             let origin_error=(500..600).contains(&relay.status);
             (Admission::Failed,relay.current()&&(origin_error||incomplete&&interrupted))
@@ -5101,6 +5192,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         content_range: Option<(u64, u64, u64)>,
         encoded: bool,
         bad_headers: bool,
+        header_block_complete: bool,
         started: bool,
         resume_from: Option<u64>,
         response_end: Option<u64>,
@@ -5215,11 +5307,13 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
             w.content_range = None;
             w.encoded = false;
             w.bad_headers = false;
+            w.header_block_complete = false;
             w.ready = false;
             w.response_end = None;
             return len;
         }
         if line == "\r\n" {
+            w.header_block_complete=true;
             if matches!(w.status, 100..=199 | 300..=399) {
                 return len;
             }
@@ -5324,6 +5418,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         content_range: None,
         encoded: false,
         bad_headers: false,
+        header_block_complete: false,
         started: false,
         resume_from: None,
         response_end: None,
@@ -5389,6 +5484,12 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 writer.ready = false;
                 writer.response_end = None;
                 writer.status = 0;
+                writer.length=None;
+                writer.validators=ResponseValidators::default();
+                writer.content_range=None;
+                writer.encoded=false;
+                writer.bad_headers=false;
+                writer.header_block_complete=false;
                 writer.handle = h.0 as usize;
                 writer.last_activity = std::time::Instant::now();
                 writer.stalled = false;
@@ -5402,7 +5503,34 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     return Ok(());
                 }
                 let offset = state.frontier;
-                let transient=transient_media_network_error(result,writer.stalled);
+                // libcurl can report CURLE_OK when the connection
+                // ends after a 200/206 status line but before its header
+                // terminator (notably without Content-Length). This is
+                // neither admission nor a complete successful transfer.
+                // Only this exact incomplete compatible block may join
+                // the ordinary bounded reconnect policy; a completed
+                // redirect, malformed header, or changed identity cannot.
+                let incomplete_compatible=!writer.ready&&!writer.header_block_complete
+                    && !writer.bad_headers&&!writer.encoded
+                    && match writer.resume_from {
+                        None=>writer.status==200&&writer.content_range.is_none(),
+                        Some(start)=>writer.status==206&&offset==start&&attempt_frontier==start
+                            && state.length.zip(writer.original_validator.as_ref()).is_some_and(|(total,validator)|{
+                                total.checked_sub(1).is_some_and(|last|start<=last
+                                    && partial_range_compatible(writer.content_range,writer.length,(start,last,total),
+                                        &writer.validators,validator))
+                            }),
+                    };
+                let network_failure=transient_media_network_error(result,writer.stalled);
+                // Once a range is requested, a disconnected partial
+                // response that already contradicted the validator or
+                // interval is not transient merely because curl reports
+                // CURLE_PARTIAL_FILE/RECV_ERROR. Existing informative or
+                // followed redirect statuses remain pre-admission.
+                let retryable_network_failure=network_failure&&(writer.ready||writer.resume_from.is_none()
+                    || matches!(writer.status,0|100|102|103|301|302|303|307|308)
+                    || incomplete_compatible);
+                let transient=retryable_network_failure||result==0&&incomplete_compatible;
                 // A failed connection before *any* admitted final headers
                 // or representation bytes may retry the original GET.
                 // No decoder-visible length, cache frontier or seek
