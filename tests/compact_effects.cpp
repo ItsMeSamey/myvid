@@ -10,6 +10,7 @@
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
 #include <QFile>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QVector2D>
 #include <QVector3D>
@@ -174,6 +175,71 @@ int main(int argc,char** argv){
   if(gl->glGetError()!=GL_NO_ERROR)return 113;
   std::printf("PRESENTATION_FIXED_EXACT_RETRY_PASS firstPaints=%u retries=%u shown=%u,%u,%u\n",firstPaints,retries,shown[0],shown[1],shown[2]);
   return 0;
+ }
+ if(qEnvironmentVariableIsSet("MYVID_BROAD_FALLBACK_ONLY")){
+  QOpenGLShaderProgram raw;auto fragment=read(":/native_video.frag");
+  fragment.insert(fragment.indexOf('\n')+1,"#define MYVID_PRESENTATION_ONLY 1\n#define MYVID_NEUTRAL_COLOR 1\n#define MYVID_RENDER_PASS 0\n");
+  auto vertex=read(":/native_video.vert");vertex.insert(vertex.indexOf('\n')+1,"#define MYVID_RENDER_PASS 0\n");
+  const QByteArray main="void main() {";if(fragment.count(main)!=1)return 114;
+  fragment.replace(main,"uniform int fallbackAxis;uniform int fallbackRaw;\nvoid main() { bool vertical=fallbackAxis==1; vec2 fit=videoRect.zw*targetPixels; vec2 probeEdge=vertical?vec2(uv.x,0.):vec2(0.,uv.x); float d=uv.y*120.; vec2 at=probeEdge-(vertical?vec2(0.,d/fit.y):vec2(d/fit.x,0.)); color=vec4(fallbackRaw!=0?diffuseAmbient(at,probeEdge):ambientColor(at,probeEdge),1.);return;");
+  if(!raw.addShaderFromSourceCode(QOpenGLShader::Vertex,vertex)||!raw.addShaderFromSourceCode(QOpenGLShader::Fragment,fragment)||!raw.link()){fprintf(stderr,"BROAD_SHADER_LOG %s\n",qPrintable(raw.log()));return 115;}
+  const int tangent=1920,margin=120;QOpenGLFramebufferObjectFormat ef;ef.setInternalTextureFormat(GL_RGB10_A2);
+  QOpenGLFramebufferObject atlas(82,4,ef),out(tangent,margin);
+  if(!atlas.isValid()||!out.isValid())return 116;
+  auto summary=[&](const QImage& image,int d){
+   // QImage top-left rows reverse the GL output: outermost margin d=119.
+   double sum=0.,var=0.;int n=0;int transition=0,maxSlope=0,previous=-1;
+   for(int x=240;x<tangent-240;++x){int v=qRed(image.pixel(x,margin-1-d));sum+=v;var+=v*v;++n;if(v>=77&&v<=179)++transition;if(previous>=0)maxSlope=std::max(maxSlope,std::abs(v-previous));previous=v;}
+   return std::array<double,4>{sum/n,std::sqrt(std::max(0.,var/n-sum*sum/n/n)),double(transition),double(maxSlope)};
+  };
+  for(int format:{0,1})for(bool vertical:{true,false})for(bool step:{true,false}){
+   int sw=vertical?3840:2160,sh=vertical?2160:3840;
+   const QSize target(vertical?1920:1320,vertical?1320:1920);
+   const QVector4D fit=vertical?QVector4D(0,120.f/1320,1,1080.f/1320):QVector4D(120.f/1320,0,1080.f/1320,1);
+   // Actual native full-range RGB and NV12 texture paths, with neutral
+   // chroma so the identical luma/physical spread oracle applies to both.
+   const int channels=format?1:4;
+   std::vector<unsigned char> pixels(size_t(sw)*sh*channels);
+   for(int y=0;y<sh;++y)for(int x=0;x<sw;++x){int a=vertical?x:y;unsigned char c=(step?a>=1920:((a/128)&1))?230:26;auto i=(size_t(y)*sw+x)*channels;pixels[i]=c;if(!format){pixels[i+1]=pixels[i+2]=c;pixels[i+3]=255;}}
+   filter(0,tex[0]);gl->glTexImage2D(GL_TEXTURE_2D,0,format?GL_R8:GL_RGBA8,sw,sh,0,format?GL_RED:GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+   if(format){std::vector<unsigned char> uv(size_t(sw)*sh/2,128);filter(1,tex[1]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG8,sw/2,sh/2,0,GL_RG,GL_UNSIGNED_BYTE,uv.data());}
+   constexpr float kr=.2126f,kb=.0722f,kg=1-kr-kb;const float matrix[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
+   auto yuv=[&](QOpenGLShaderProgram& q){q.setUniformValue("yuvMatrix",QMatrix3x3(matrix));q.setUniformValue("yuvOffset",QVector3D(0,128.f/255,128.f/255));q.setUniformValue("yuvScale",QVector3D(1,1,1));};
+   if(!atlas.bind()||!p.bind())return 117;
+   bind(0,tex[0]);if(format)bind(1,tex[1]);bind(9,0);p.setUniformValue("pixelLayout",format);yuv(p);p.setUniformValue("flipVideo",1);p.setUniformValue("sourceRect",QVector4D(0,0,1,1));
+   p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",vertical?1:2);p.setUniformValue("embeddedEnabled",0);p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("embeddedReproject",0);p.setUniformValue("embeddedSuppress",0);
+   p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);p.setUniformValue("edgeHistoryLevels",1023.f);
+   p.setUniformValue("videoRect",fit);p.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));gl->glUniform2i(p.uniformLocation("framePixels"),sw,sh);
+   gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();if(gl->glGetError()!=GL_NO_ERROR)return 118;
+   filter(9,atlas.texture());
+   std::array<QImage,4> images;
+   for(int rawMode:{1,0})for(int retained:{0,1}){
+    if(!out.bind()||!raw.bind())return 119;
+    bind(0,tex[0]);if(format)bind(1,tex[1]);bind(9,atlas.texture());raw.setUniformValue("rgbFrame",0);raw.setUniformValue("planeY",0);raw.setUniformValue("planeUV",1);raw.setUniformValue("embeddedState",9);raw.setUniformValue("pixelLayout",format);yuv(raw);raw.setUniformValue("flipVideo",1);raw.setUniformValue("sourceRect",QVector4D(0,0,1,1));
+    raw.setUniformValue("historyPass",0);raw.setUniformValue("embeddedEnabled",0);raw.setUniformValue("externalEdgeReady",retained);raw.setUniformValue("externalEdgeAxis",vertical?1:2);raw.setUniformValue("ambientHistoryMissing",1);raw.setUniformValue("compactMode",0);raw.setUniformValue("ambientStrength",.8f);
+    raw.setUniformValue("videoRect",fit);raw.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));raw.setUniformValue("fallbackAxis",vertical?1:2);raw.setUniformValue("fallbackRaw",rawMode);
+    gl->glViewport(0,0,tangent,margin);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);gl->glFinish();
+    // Software GL draw receipt only: no readback/compilation in timed
+    // section and same synthetic shape and source for both arms.
+    if(rawMode){std::array<qint64,3> micros{};for(auto& us:micros){QElapsedTimer timer;timer.start();gl->glDrawArrays(GL_TRIANGLES,0,3);gl->glFinish();us=timer.nsecsElapsed()/1000;}std::sort(micros.begin(),micros.end());printf("BROAD_FALLBACK_DRAW_PROXY format=%d axis=%s pattern=%s atlas=%d median_us=%lld\n",format,vertical?"top":"side",step?"step":"stripe",retained,(long long)micros[1]);}
+    vao.release();raw.release();if(gl->glGetError()!=GL_NO_ERROR)return 120;
+    images[rawMode*2+retained]=out.toImage();if(images[rawMode*2+retained].isNull())return 121;
+   }
+   for(int d:{0,8,30,60,119}){
+    const auto a=summary(images[2],d),b=summary(images[3],d),c=summary(images[0],d),e=summary(images[1],d);
+    printf("BROAD_FALLBACK format=%d axis=%s pattern=%s distance=%d rawStd=%.2f/%.2f rawTransition=%.0f/%.0f rawSlope=%.0f/%.0f perceptualStd=%.2f/%.2f perceptualSlope=%.0f/%.0f\n",format,vertical?"top":"side",step?"step":"stripe",d,a[1],b[1],a[2],b[2],a[3],b[3],c[1],e[1],c[3],e[3]);
+    // The near edge must keep detail. Across the broad margin the
+    // fallback is an approximation, not another exact area reducer;
+    // reject the old narrow rays, abrupt adjacent slopes and dark tail
+    // columns while keeping genuine broad step transitions.
+    if(d==0){int maximum=0;for(int x=0;x<tangent;++x)maximum=std::max(maximum,std::abs(qRed(images[2].pixel(x,margin-1))-qRed(images[3].pixel(x,margin-1))));printf("BROAD_NEAR_MAX_DIFF %d\n",maximum);if(maximum>4)return 122;}
+    if(step&&d>=30&&(std::abs(a[2]-b[2])>8||a[3]>b[3]+1))return 123;
+    if(!step&&d>=30&&(a[3]>b[3]+1||c[3]>e[3]+1))return 124;
+    if(!step&&d==60&&(a[1]>16.||c[1]>10.))return 125;
+    if(!step&&d==119&&(a[1]>4.||c[1]>2.||c[3]>1.))return 126;
+   }
+  }
+  puts("BROAD_PHYSICAL_FALLBACK_PASS");return 0;
  }
  const bool directChromaOnly=qEnvironmentVariableIsSet("MYVID_DIRECT_CHROMA_ONLY");
  if(qEnvironmentVariableIsSet("MYVID_EDGE_CHROMA_ONLY")||directChromaOnly){

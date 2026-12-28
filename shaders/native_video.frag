@@ -260,6 +260,40 @@ int stripCells(bool vertical,vec2 fitted,float extent,int crop){
     int adaptive=int(clamp(floor(6.*tangentPx/max(extent,1.)+.0001),1.,80.));
     return max(1,min(tangentN,adaptive));
 }
+// With no retained edge strip the old decoder-texel filter caps its
+// support at a few display pixels, even when the margin is hundreds of
+// pixels wide. Sample a fixed tangent lattice at the same physical scale
+// as the strip instead. Each coarse source site stays stationary; only
+// its compact continuous weight changes. This bounded approximation
+// needs neither a larger texture nor another pass, and keeps the exact
+// native edge in the same narrow transition band as the retained path.
+vec3 radialFallbackLine(bool vertical,float along,float normal,float d,vec2 fitted,float extent){
+    int n=stripCells(vertical,fitted,extent,0);
+    int full=vertical?textureSize(planeY,0).x:textureSize(planeY,0).y;
+    if(n>=full)return radialSourceLine(vertical,along,normal,d,fitted);
+    float tangentPx=vertical?fitted.x:fitted.y;
+    float cellPx=tangentPx/float(n);
+    float nearBand=min(8.,cellPx*.25);
+    float normalN=float(vertical?textureSize(planeY,0).y:textureSize(planeY,0).x);
+    normal=clamp(normal,.5/normalN,1.-.5/normalN);
+    float z=along*float(n)-.5;
+    float sigma=radialSigma(d,cellPx);
+    vec3 sum=vec3(0.);float total=0.;
+    // Center the 25 sites on the nearest cell: at a phase rollover
+    // the entering/leaving endpoint is exactly 12.5 cells away and
+    // has zero compact weight, so no repeated vertical seam can enter.
+    float center=floor(z+.5);
+    for(int k=-12;k<=12;++k){
+        float i=center+float(k);
+        float w=radialWeight(i,z,sigma);
+        if(w<=0.)continue;
+        vec2 p=tangentAt(vertical,clamp(i+.5,.5,float(n)-.5)/float(n),normal);
+        sum+=sourceComponents(p)*w;total+=w;
+    }
+    vec3 diffuse=compactDecode(sum/max(total,.00001));
+    if(d<nearBand)diffuse=mix(radialSourceLine(vertical,along,normal,d,fitted),diffuse,smoothstep(0.,nearBand,d));
+    return diffuse;
+}
 vec3 radialContentStrip(bool vertical,int row,float along,float normal,float d,vec2 fitted,float extent,int crop){
     int n=stripCells(vertical,fitted,extent,crop);
     int full=vertical?textureSize(planeY,0).x:textureSize(planeY,0).y;
@@ -807,10 +841,10 @@ vec3 diffuseAmbient(vec2 p,vec2 edge){
     // compactMode: no history => missing, else compact. Thus the
     // legacy noncompact diffusion branch is unreachable; keep the
     // same radial source fallback after the retained edge route.
-    return adjusted(radialSourceLine(vertical,along,normal,d,fitted));
+    return adjusted(radialFallbackLine(vertical,along,normal,d,fitted,externalMarginPx(vertical)));
 #else
     bool reduced=ambientHistoryMissing==0;
-    if(!reduced||compactMode!=0)return adjusted(radialSourceLine(vertical,along,normal,d,fitted));
+    if(!reduced||compactMode!=0)return adjusted(radialFallbackLine(vertical,along,normal,d,fitted,externalMarginPx(vertical)));
     float factor=compactAmbientScene!=0?2.:1.;
     vec2 samples=reduced?(compactMode!=0?vec2(compactGrid)*factor:1./backdropTexel):vec2(textureSize(planeY,0));
     samples=max(samples,vec2(1.));
