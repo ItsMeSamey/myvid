@@ -115,11 +115,14 @@ vec3 adjusted(vec3 c) {
     return pow(clamp(c,0.0,1.0), vec3(1.0/max(gammaValue,0.01)));
 #endif
 }
+// Native chroma at an already source-oriented normalized coordinate.
+vec2 nativeChromaAt(vec2 p){
+    return pixelLayout==1?texture(planeUV,p).rg:vec2(texture(planeUV,p).r,texture(planeV,p).r);
+}
 vec3 sourceComponents(vec2 p) {
     if(flipVideo!=0)p.y=1.0-p.y;
     if(pixelLayout==0) return texture(rgbFrame,sourceRect.xy+p*sourceRect.zw).rgb;
-    vec2 chroma = pixelLayout==1 ? texture(planeUV,p).rg : vec2(texture(planeUV,p).r,texture(planeV,p).r);
-    return vec3(texture(planeY,p).r,chroma);
+    return vec3(texture(planeY,p).r,nativeChromaAt(p));
 }
 vec3 sourceVideo(vec2 p) {
     vec3 c=sourceComponents(p);
@@ -182,10 +185,36 @@ vec3 radialContentLine(bool vertical,float along,float normal,float d,vec2 fitte
     float z=along*n-.5;
     normal=clamp(normal,.5/normalN,1.-.5/normalN);
     vec3 sum=vec3(0.);float total=0.;
+    // This direct source path is used only in the small near-edge band
+    // or when the optional edge strip is unavailable. RGB and linear
+    // chroma segments keep the existing paired sample. Subsampled
+    // chroma has a piecewise-linear knot inside some weighted pairs:
+    // sample its two luma sites only when that knot is crossed.
+    float chromaN=pixelLayout!=0?float(vertical?textureSize(planeUV,0).x:textureSize(planeUV,0).y):0.;
     for(int k=-12;k<=12;k+=2){
-        vec2 pair=radialPair(floor(z)+float(k),z,sigma);
-        sum+=sourceComponents(tangentAt(vertical,(float(crop)+clamp(pair.x,.5,n-.5))/full,normal))*pair.y;
-        total+=pair.y;
+        float i=floor(z)+float(k);
+        vec2 pair=radialPair(i,z,sigma);
+        if(pair.y<=0.)continue;
+        vec2 middle=tangentAt(vertical,(float(crop)+clamp(pair.x,.5,n-.5))/full,normal);
+        float fraction=clamp(pair.x-i-.5,0.,1.);
+        bool split=false;
+        vec2 first=vec2(0.),second=vec2(0.);
+        if(chromaN>0.&&fraction>0.&&fraction<1.){
+            first=tangentAt(vertical,(float(crop)+clamp(i+.5,.5,n-.5))/full,normal);
+            second=tangentAt(vertical,(float(crop)+clamp(i+1.5,.5,n-.5))/full,normal);
+            if(flipVideo!=0){first.y=1.-first.y;second.y=1.-second.y;}
+            float a=(vertical?first.x:first.y)*chromaN-.5;
+            float b=(vertical?second.x:second.y)*chromaN-.5;
+            split=floor(a)!=floor(b);
+        }
+        vec3 value;
+        if(split){
+            if(flipVideo!=0)middle.y=1.-middle.y;
+            // One paired luma lookup is still exact across its linear
+            // interval. Only the crossed chroma tent needs both sites.
+            value=vec3(texture(planeY,middle).r,mix(nativeChromaAt(first),nativeChromaAt(second),fraction));
+        }else value=sourceComponents(middle);
+        sum+=value*pair.y;total+=pair.y;
     }
     return compactDecode(sum/max(total,.00001));
 }

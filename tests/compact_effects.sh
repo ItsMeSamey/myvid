@@ -3,7 +3,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 mode=${1:-all}
-case "$mode" in all|--error-only|--edge-chroma-only|--edge-chroma-gles-only) ;; *) exit 2 ;; esac
+case "$mode" in all|--error-only|--edge-chroma-only|--edge-chroma-gles-only|--direct-chroma-only|--direct-chroma-gles-only) ;; *) exit 2 ;; esac
 work_root=${MYVID_TEST_WORK_ROOT:-"$root/target/qualification"}
 mkdir -p "$work_root"
 work=$(mktemp -d "$work_root/myvid-compact-check.XXXXXX")
@@ -46,11 +46,17 @@ bwrap --unshare-all --die-with-parent --cap-drop ALL --clearenv --ro-bind /usr /
   MYVID_EDGE_CHROMA_ONLY=1 timeout 90s ./compact-probe
  elif [[ $1 == --edge-chroma-gles-only ]];then
   MYVID_SHADER_GLES=1 MYVID_EDGE_CHROMA_ONLY=1 timeout 90s ./compact-probe
+ elif [[ $1 == --direct-chroma-only ]];then
+  MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
+ elif [[ $1 == --direct-chroma-gles-only ]];then
+  MYVID_SHADER_GLES=1 MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
  else
   timeout 90s ./compact-probe
   MYVID_COMPACT_ERROR_ONLY=1 timeout 90s ./compact-probe
   MYVID_EDGE_CHROMA_ONLY=1 timeout 90s ./compact-probe
+  MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
   MYVID_SHADER_GLES=1 timeout 90s ./compact-probe
   MYVID_SHADER_GLES=1 MYVID_EDGE_CHROMA_ONLY=1 timeout 90s ./compact-probe
+  MYVID_SHADER_GLES=1 MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
  fi
  ' bash "$mode"
