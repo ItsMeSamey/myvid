@@ -17,6 +17,17 @@ static void staticRetryTicket(){
  EdgeGate edge;auto& encoded=edge.select(0);encoded.fail(1);const auto old=encoded.queueStatic(1);auto& external=edge.select(1);
  external.fail(1);const auto ext=external.queueStatic(1);assert(ext&&!external.admits(1));
  edge.reset();assert(!encoded.permitStatic(old,1)&&!external.permitStatic(ext,1));
+ effect_retry::CompactGate compact;using effect_retry::OverlayOwner;
+ compact.setOwner(OverlayOwner::Popup,true);compact.fail(42);const auto crop=compact.queueStatic(42);assert(crop&&compact.ownerMask()==1);
+ compact.setOwner(OverlayOwner::Tooltip,true);assert(!compact.permitStatic(crop,42)&&!compact.admits(true,42,true));
+ const auto changed=compact.queueStatic(42);assert(changed&&changed!=crop&&compact.permitStatic(changed,42));
+ assert(compact.admits(true,42,true)&&!compact.admits(true,42)&&!compact.admits(false,42,true));
+ compact.retireStatic();assert(!compact.admits(true,42,true)&&!compact.permitStatic(changed,42));
+ compact.setOwner(OverlayOwner::Popup,false);assert(compact.demanded()&&!compact.admits(true,42));
+ compact.setOwner(OverlayOwner::Tooltip,false);compact.setOwner(OverlayOwner::Popup,true);assert(compact.admits(true,42)&&!compact.permitStatic(changed,42));
+ compact.fail(42);const auto terminal=compact.queueStatic(42);assert(terminal&&compact.permitStatic(terminal,42));compact.fail(42);
+ assert(compact.exhausted()&&!compact.queueStatic(42)&&!compact.admits(true,42,true)&&!compact.admits(true,44));
+ puts("STATIC_COMPACT_OWNER_TICKET_PASS");
  puts("STATIC_EDGE_RETRY_EXACT_FAILURE_TICKET_PASS");
 }
 static void programFactoryRetry(){

@@ -81,8 +81,11 @@ public:
         if(failures!=1||upload!=failedUpload||staticQueued||staticPermitted)return 0;
         staticQueued=true;nextTicket();return failureTicket;
     }
+    constexpr bool staticPending(std::uint64_t ticket,std::uint64_t upload)const{
+        return ticket&&ticket==failureTicket&&failures==1&&upload==failedUpload&&staticQueued&&!staticPermitted;
+    }
     constexpr bool permitStatic(std::uint64_t ticket,std::uint64_t upload){
-        if(!ticket||ticket!=failureTicket||failures!=1||upload!=failedUpload||!staticQueued||staticPermitted)return false;
+        if(!staticPending(ticket,upload))return false;
         staticPermitted=true;return true;
     }
     constexpr void cancelStatic(std::uint64_t ticket){if(ticket&&ticket==failureTicket&&!staticPermitted){staticQueued=false;nextTicket();}}
@@ -108,12 +111,19 @@ public:
         const auto previous = owners;
         if (visible) owners |= bit;
         else owners &= static_cast<std::uint8_t>(~bit);
+        if(previous!=owners)retries.retireStatic();
         if (previous && !owners) retries.reset();
     }
     constexpr bool demanded() const { return owners != 0; }
-    constexpr bool admits(bool geometryReady, std::uint64_t upload) const {
-        return demanded() && geometryReady && retries.admits(upload);
+    constexpr std::uint8_t ownerMask()const{return owners;}
+    constexpr bool admits(bool geometryReady, std::uint64_t upload,bool staticFrame=false) const {
+        return demanded() && geometryReady && retries.admits(upload,staticFrame);
     }
+    constexpr std::uint64_t queueStatic(std::uint64_t upload){return demanded()?retries.queueStatic(upload):0;}
+    constexpr bool staticPending(std::uint64_t ticket,std::uint64_t upload)const{return demanded()&&retries.staticPending(ticket,upload);}
+    constexpr bool permitStatic(std::uint64_t ticket,std::uint64_t upload){return demanded()&&retries.permitStatic(ticket,upload);}
+    constexpr void cancelStatic(std::uint64_t ticket){retries.cancelStatic(ticket);}
+    constexpr void retireStatic(){retries.retireStatic();}
     constexpr void fail(std::uint64_t upload) { retries.fail(upload); }
     constexpr void success() { retries.success(); }
     // Source/representation, explicit enable, or actual visual resource

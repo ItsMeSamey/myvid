@@ -695,30 +695,33 @@ public:
   gl->glUniform2i(effect.uniformLocation("prefilterPixels"),compactGrid.width()*2,compactGrid.height()*2);
   effect.setUniformValue("backdropTexel",QVector2D(1.f/compactGrid.width(),1.f/compactGrid.height()));
  }
- template<class Programs>
- bool updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
+ struct CompactGeometry { QSize grid; QRegion coverage; QRect crop; };
+ CompactGeometry compactGeometry(bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit)const{
+  CompactGeometry geometry;geometry.grid=compact_effects::grid(QSize(info.width,info.height),physicalFit,embeddedCandidate?compact_effects::embeddedBytes:0);
+  auto add=[&](QRectF screen,int pad){
+   screen=screen.intersected(QRectF(QPointF(),QSizeF(viewport)));
+   auto r=compact_effects::covered(screen,fitted,geometry.grid,pad);if(!r.isEmpty())geometry.coverage+=r;
+  };
+  for(auto rect:popupRegions)if(!rect.isEmpty())add(rect,6);
+  if(!tooltipRegion.isEmpty())add(tooltipRegion,6);
+  if(!osdRegion.isEmpty())add(osdRegion,6);
+  if(strip)add(QRectF(0,viewport.height()-strip,viewport.width(),strip),6);
+  geometry.crop=geometry.coverage.boundingRect();return geometry;
+ }
+ template<class Programs,class StaticRetry>
+ bool updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,bool staticFrame,const QRectF& fitted,QSize viewport,QSize physicalFit,StaticRetry&& staticRetry){
   auto readError=[&]{return gl->glGetError();};
   if(!compactErrors.beforeEffects(overlayVisible||embeddedCandidate,readError))return false;
   const bool geometryReady=overlayVisible&&!fitted.isEmpty();
-  if(!compactRetry.admits(geometryReady,uploads)){
+  if(!compactRetry.admits(geometryReady,uploads,staticFrame)){
    // Clipped/invalid geometry may retire physical storage without
    // releasing its logical owner or renewing that owner's retry budget.
    if((!compactRetry.demanded()||!geometryReady)&&(history||prefilter))clearReduced();
    return true;
   }
-  QSize grid=compact_effects::grid(QSize(info.width,info.height),physicalFit,embeddedCandidate?compact_effects::embeddedBytes:0);
-  QRegion coverage;
-  auto add=[&](QRectF screen,int pad){
-   screen=screen.intersected(QRectF(QPointF(),QSizeF(viewport)));
-   auto r=compact_effects::covered(screen,fitted,grid,pad);if(!r.isEmpty())coverage+=r;
-  };
-  if(overlayVisible){
-   for(auto rect:popupRegions)if(!rect.isEmpty())add(rect,6);
-   if(!tooltipRegion.isEmpty())add(tooltipRegion,6);
-   if(!osdRegion.isEmpty())add(osdRegion,6);
-   if(strip)add(QRectF(0,viewport.height()-strip,viewport.width(),strip),6);
-  }
-  const QRect crop=coverage.boundingRect();if(crop.isEmpty()){clearReduced();return true;}
+  const auto geometry=compactGeometry(embeddedCandidate,fitted,viewport,physicalFit);
+  const auto& grid=geometry.grid;const auto& coverage=geometry.coverage;const auto& crop=geometry.crop;
+  if(crop.isEmpty()){clearReduced();return true;}
   const bool changed=grid!=compactGrid||crop!=compactCrop||coverage!=historyCoverage||overlayVisible!=compactOverlay;
   const bool fresh=!history||!prefilter||history->size()!=crop.size();
   const bool reset=std::exchange(resetHistory,false);
@@ -729,7 +732,11 @@ public:
   auto unavailable=[&](const char* reason){
    if(!historyFailureReported){qWarning()<<"MyVid: compact effects unavailable; direct ambient/tint fallback:"<<reason;historyFailureReported=true;}
    clearReduced();compactRetry.fail(uploads);
-   return compactErrors.afterFailure(readError);
+   const bool edgeSafe=compactErrors.afterFailure(readError);
+   // A single paused overlay failure owns exactly this logical crop and
+   // current native frame. No retained texture or history can be reused.
+   if(edgeSafe&&staticFrame)staticRetry(geometry,fitted,viewport,physicalFit,embeddedCandidate);
+   return edgeSafe;
   };
   auto* sceneProgram=programs(RenderPass::Prefilter);if(!sceneProgram){return unavailable("scene shader");}
   auto* resultProgram=programs(RenderPass::Reduce);if(!resultProgram){return unavailable("result shader");}
@@ -820,7 +827,7 @@ class Video:public QOpenGLWidget{
  EffectProgram edgeProgram,prefilterProgram,reduceProgram;
  unsigned testFailEdgeFactory=0;
  unsigned testEdgeFactoryAttempts=0,testStaticRetryPermits=0;
- unsigned testFailCompactFactory=0,testCompactFactoryAttempts=0;
+ unsigned testFailCompactFactory=0,testCompactFactoryAttempts=0,testCompactPermitCount=0;
  QOpenGLShaderProgram* effectProgram(RenderPass pass){
   auto factory=[this,pass]{return fusedProgram(context(),true,pass);};
   switch(pass){
@@ -933,6 +940,24 @@ class Video:public QOpenGLWidget{
    if(gate->permitStatic(ticket,upload)){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testStaticRetryPermits;requestPaint();}
   });
  }
+ void queueStaticCompactRetry(const NativeSurface::CompactGeometry& geometry,QRectF fitted,QSize viewport,QSize physicalFit,bool embeddedCandidate){
+  if(playDemand||seekDemand||noVideo||retired||!canDemand()||!renderer.renderer||!renderer.haveFrame||renderer.clearFrame)return;
+  const uint64_t epoch=renderer.info.epoch,upload=renderer.uploads;
+  const auto owners=renderer.compactRetry.ownerMask();const auto ticket=renderer.compactRetry.queueStatic(upload);if(!ticket)return;
+  const qreal dpr=devicePixelRatioF();
+  QTimer::singleShot(32,this,[this,geometry,fitted,viewport,physicalFit,embeddedCandidate,epoch,upload,owners,ticket,dpr]{
+   auto& gate=renderer.compactRetry;
+   if(!gate.staticPending(ticket,upload))return;
+   if(playDemand||seekDemand||noVideo||retired||!canDemand()||!renderer.renderer||!renderer.haveFrame||renderer.clearFrame||
+      renderer.info.epoch!=epoch||renderer.uploads!=upload||gate.ownerMask()!=owners||renderer.ambient!=embeddedCandidate||
+      size()!=viewport||devicePixelRatioF()!=dpr||!my_video_surface_current(renderer.renderer,epoch)){
+    gate.cancelStatic(ticket);return;
+   }
+   const auto current=renderer.compactGeometry(embeddedCandidate,fitted,viewport,physicalFit);
+   if(current.grid!=geometry.grid||current.coverage!=geometry.coverage||current.crop!=geometry.crop){gate.cancelStatic(ticket);return;}
+   if(gate.permitStatic(ticket,upload)){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testCompactPermitCount;requestPaint();}
+  });
+ }
  void readmitIdleReclaim(){
   // Only existing snapshot, exposure and display readiness/swap events
   // can re-admit a deferred obligation. If none arrives later there is no
@@ -947,7 +972,7 @@ class Video:public QOpenGLWidget{
   if(demandVisible==visible)return;
   demandVisible=visible;subtitleRetries=0;
   if(!visible){
-   renderer.edgeRetry.retireStatic();seekEffectResume.clear();
+   renderer.edgeRetry.retireStatic();renderer.compactRetry.retireStatic();seekEffectResume.clear();
    my_video_expect(player,false);retirePresentationReceipt();videoTick.stop();importRetry.stop();idleReclaim.stop();
    if(noVideo)idleGate.defer();
    if(displayEvents)displayEvents->setEnabled(false);
@@ -1051,7 +1076,7 @@ public:
   });
  }
  ~Video(){retire();}
- void retire(){retired=true;renderer.edgeRetry.retireStatic();idleReclaim.stop();my_video_expect(player,false);if(displayEvents)displayEvents->setEnabled(false);QObject::disconnect(aboutToDestroy);releaseGl();}
+ void retire(){retired=true;renderer.edgeRetry.retireStatic();renderer.compactRetry.retireStatic();idleReclaim.stop();my_video_expect(player,false);if(displayEvents)displayEvents->setEnabled(false);QObject::disconnect(aboutToDestroy);releaseGl();}
  void showEvent(QShowEvent* event)override{
   QOpenGLWidget::showEvent(event);if(!retired)applyAvailability(canDemand());
  }
@@ -1099,8 +1124,8 @@ public:
   // cancel this idle retirement before allocations are destroyed.
   idleReclaim.start(300);
  }
- void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;if(active)renderer.edgeRetry.retireStatic();my_video_set_rgba_reuse(renderer.renderer,active);refreshWatchdog();if(active&&nativePending())requestPaint();else if(!active)queueStaticEdgeRetry();}}
- void startSeekFrame(){renderer.edgeRetry.retireStatic();seekEffectResume.clear();renderer.invalidateEmbedded();retirePresentationReceipt();seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
+ void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;if(active){renderer.edgeRetry.retireStatic();renderer.compactRetry.retireStatic();}my_video_set_rgba_reuse(renderer.renderer,active);refreshWatchdog();if(active&&nativePending())requestPaint();else if(!active)queueStaticEdgeRetry();}}
+ void startSeekFrame(){renderer.edgeRetry.retireStatic();renderer.compactRetry.retireStatic();seekEffectResume.clear();renderer.invalidateEmbedded();retirePresentationReceipt();seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
  void endSeekFrame(){
   if(!seekDemand)return;
   seekDemand=false;refreshWatchdog();
@@ -1144,7 +1169,7 @@ public:
   if(value)adjustments.insert(key,value);else adjustments.remove(key);
   adjustmentsDirty=true;requestPaint();
  }
- void setAmbient(bool on){if(renderer.ambient!=on){seekEffectResume.clear();if(on)renderer.resetEffectAdmission();else {renderer.edgeRetry.retireStatic();renderer.invalidateEmbedded();}renderer.ambient=on;requestPaint();}}
+ void setAmbient(bool on){if(renderer.ambient!=on){seekEffectResume.clear();if(on)renderer.resetEffectAdmission();else {renderer.edgeRetry.retireStatic();renderer.compactRetry.retireStatic();renderer.invalidateEmbedded();}renderer.ambient=on;requestPaint();}}
  // Isolated self-test only: exercise the very same failure admission path
  // as a real edge bind/draw error without touching a user frame or driver.
  void testFailNextEdge(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;renderer.testFailEdge=true;renderer.invalidateEmbedded();requestPaint();}
@@ -1155,6 +1180,7 @@ public:
  unsigned testEdgeStaticPermits()const{return testStaticRetryPermits;}
  void testFailCompactProgramOnDemand(unsigned failures=1){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("MYVID_COMPACT_STATIC_RETRY_TEST")!="1")return;testFailCompactFactory=failures;}
  unsigned testCompactProgramAttempts()const{return testCompactFactoryAttempts;}
+ unsigned testCompactStaticPermits()const{return testCompactPermitCount;}
  unsigned testCompactFailures()const{return renderer.compactRetry.failureCount();}
  bool testCompactDemanded()const{return renderer.compactRetry.demanded();}
  bool testCompactReady()const{return renderer.usableHistory();}
@@ -1270,22 +1296,22 @@ public:
  }
  void blurPopups(const std::array<QRect,4>& regions,bool demanded){
   renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Popup,demanded);
-  if(renderer.popupRegions!=regions){renderer.popupRegions=regions;requestPaint();}
+  if(renderer.popupRegions!=regions){renderer.compactRetry.retireStatic();renderer.popupRegions=regions;requestPaint();}
  }
  void blurTooltip(QRect r){
   // FrostHints publishes a positive-sized show rectangle and a null
   // rectangle only on actual hide, independent of viewport intersection.
   renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Tooltip,!r.isNull());
-  if(renderer.tooltipRegion!=r){renderer.tooltipRegion=r;requestPaint();}
+  if(renderer.tooltipRegion!=r){renderer.compactRetry.retireStatic();renderer.tooltipRegion=r;requestPaint();}
  }
  void blurOsd(QRect r,bool demanded){
   renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Osd,demanded);
-  if(renderer.osdRegion!=r){renderer.osdRegion=r;requestPaint();}
+  if(renderer.osdRegion!=r){renderer.compactRetry.retireStatic();renderer.osdRegion=r;requestPaint();}
  }
  QRect tooltipBlurGeometry()const{return renderer.tooltipRegion;}
  void blurStrip(int h,bool demanded){
   renderer.compactRetry.setOwner(effect_retry::OverlayOwner::Strip,demanded);
-  if(renderer.strip!=h){renderer.strip=h;requestPaint();}
+  if(renderer.strip!=h){renderer.compactRetry.retireStatic();renderer.strip=h;requestPaint();}
  }
  void initializeGL()override{
   aboutToDestroy=connect(context(),&QOpenGLContext::aboutToBeDestroyed,this,[this]{releaseGl();},Qt::DirectConnection);
@@ -1304,7 +1330,7 @@ public:
   refreshWatchdog();
   if(nativePending())requestPaint();
  }
- void resizeGL(int,int)override{publishSubtitleViewport();}
+ void resizeGL(int,int)override{renderer.compactRetry.retireStatic();publishSubtitleViewport();}
  void paintGL()override{
   if(!canDemand())return;
   // Also captures physical DPI changes not delivered as logical resizes,
@@ -1356,7 +1382,8 @@ public:
    const bool embeddedCandidate=seekEffectResume.painted(renderer.ambient,seekDemand,knownEdgeAxis);
    if(!embeddedCandidate&&(renderer.embedded[0]||renderer.embedded[1]))renderer.clearEmbedded(); // retire before expanding compact budget
    auto programs=[this](RenderPass pass){return effectProgram(pass);};
-   const bool compactBoundaryClear=renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())));
+   auto retryCompact=[this](const NativeSurface::CompactGeometry& geometry,QRectF fitted,QSize viewport,QSize physicalFit,bool embedded){queueStaticCompactRetry(geometry,fitted,viewport,physicalFit,embedded);};
+   const bool compactBoundaryClear=renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,!playDemand&&!seekDemand,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())),retryCompact);
    // Same tiny edge storage for known external margins or conservatively
    // detected encoded borders. Popup visibility never changes the strip.
    // A context that did not clear its compact error flags cannot give
@@ -4220,27 +4247,58 @@ public:
      QFileInfo(first).fileName()!="encoded-red.mkv"||QFileInfo(first).canonicalFilePath()!=first){QCoreApplication::exit(97);return;}
   ambient=false;open(first);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* timer=new QTimer(this);
   connect(timer,&QTimer::timeout,this,[this,timer,elapsed,phase=0,surface=QPointer<Video>(),panel=QPointer<QWidget>(),stamp=qint64{},stable=qint64{},
-      serial=quint64{},epoch=quint64{},uploads=quint64{},swaps=quint64{},history=quint64{},attempts=0u,decoded=QString(),seek=QString(),pts=QString(),sawFailure=false]()mutable{
+      serial=quint64{},epoch=quint64{},uploads=quint64{},swaps=quint64{},history=quint64{},attempts=0u,permits=0u,decoded=QString(),seek=QString(),pts=QString(),sawFailure=false]()mutable{
    const auto now=elapsed->elapsed();
    auto finish=[&](bool ok,const char* reason){fprintf(stderr,"COMPACT_STATIC_RETRY %s phase=%d reason=%s\n",ok?"PASS":"FAIL",phase,reason);timer->stop();QCoreApplication::exit(ok?0:97);};
    if(now>30000||now-stamp>18000){finish(false,"timeout");return;}
    if(!video||!loadedSerial())return;if(phase&&(!surface||surface!=video)){finish(false,"renderer replaced");return;}
    auto same=[&]{return loadedSerial()==serial&&video->presentedEpoch()==epoch&&video->testEdgeUploads()==uploads&&video->actualSwaps()==swaps&&
        get("decoded-video-frames")==decoded&&get("seek-count")==seek&&get("time-pos")==pts&&get("pause")=="yes";};
+   auto openPanel=[&](unsigned failures){
+    attempts=video->testCompactProgramAttempts();history=video->effectHistoryUpdates();permits=video->testCompactStaticPermits();
+    if(failures)video->testFailCompactProgramOnDemand(failures);
+    auto* lower=new QWidget(videoHost);lower->setAttribute(Qt::WA_DeleteOnClose);auto* layout=new QVBoxLayout(lower);
+    for(int i=0;i<6;++i)layout->addWidget(new QLabel(QString("Compact static test %1").arg(i)));
+    panel=lower;placePopup(lower,controlAnchor(nullptr));
+   };
    if(phase==0){if(video->actualSwaps()<10)return;surface=video;ambient=false;video->setAmbient(false);controlModel.hover(false);hideTimer.stop();closeInline();clearOsd();bar->hide();positionBar();cmd("set","pause","yes");phase=1;stamp=now;return;}
-   if(phase==1){if(get("pause")!="yes")return;if(!same()){
+   if(phase==1||phase==6){if(get("pause")!="yes"||!video->presentationDemand())return;if(!same()){
       serial=loadedSerial();epoch=video->presentedEpoch();uploads=video->testEdgeUploads();swaps=video->actualSwaps();decoded=get("decoded-video-frames");seek=get("seek-count");pts=get("time-pos");stable=now;return;}
     if(now-stable<400||video->testCompactDemanded()||video->compactEffectBytes())return;
-    attempts=video->testCompactProgramAttempts();history=video->effectHistoryUpdates();
+    const auto previous=phase;openPanel(previous==1?1:0);
     fprintf(stderr,"COMPACT_STATIC_BEFORE serial=%llu epoch=%llu uploads=%llu swaps=%llu decoded=%s seek=%s time=%s history=%llu\n",
         (unsigned long long)serial,(unsigned long long)epoch,(unsigned long long)uploads,(unsigned long long)swaps,qPrintable(decoded),qPrintable(seek),qPrintable(pts),(unsigned long long)history);
-    video->testFailCompactProgramOnDemand();auto* lower=new QWidget(videoHost);lower->setAttribute(Qt::WA_DeleteOnClose);auto* layout=new QVBoxLayout(lower);for(int i=0;i<6;++i)layout->addWidget(new QLabel(QString("Compact static test %1").arg(i)));
-    panel=lower;placePopup(lower,controlAnchor(nullptr));phase=2;stamp=now;return;}
+    phase=previous==1?2:7;stamp=now;return;}
+   if(phase==5){
+    if(video->presentationDemand()||video->testCompactStaticPermits()!=permits||video->compactEffectBytes()){finish(false,"stale callback or hidden blur work");return;}
+    if(now-stamp<400)return;puts("COMPACT_STATIC_STALE_CROP_CLOSE_HIDE_DENIED");show();phase=6;stamp=now;stable=now;return;
+   }
    if(!same()){finish(false,"static media counters changed");return;}
+   if(phase==3||phase==8){
+    if(video->testCompactDemanded()||video->compactEffectBytes()||!popupStack.isEmpty())return;
+    const auto previous=phase;openPanel(previous==3?1:2);phase=previous==3?4:9;stamp=now;return;
+   }
    if(!panel||!panel->isVisible()||popupStack.size()!=1||panel->graphicsEffect()||!video->testCompactDemanded()){finish(false,"popup ownership changed");return;}
    const auto tries=video->testCompactProgramAttempts();const auto failures=video->testCompactFailures();const auto bytes=video->compactEffectBytes();const auto updates=video->effectHistoryUpdates();
    if(failures==1&&tries==attempts+1&&!video->testCompactReady()&&!bytes&&updates==history&&!sawFailure){sawFailure=true;fprintf(stderr,"COMPACT_STATIC_FAILURE same=1 ready=0 attempts=%u bytes=0 history=%llu\n",tries,(unsigned long long)history);}
-   if(tries==attempts+2&&!failures&&video->testCompactReady()&&bytes&&bytes<=72000&&updates==history+1){fprintf(stderr,"COMPACT_STATIC_RECOVERED same=1 attempts=%u bytes=%llu history=%llu\n",tries,(unsigned long long)bytes,(unsigned long long)updates);finish(true,"same paused frame popup history recovered");return;}
+   if(phase==2&&tries==attempts+2&&!failures&&video->testCompactReady()&&bytes&&bytes<=72000&&updates==history+1){
+    if(video->testCompactStaticPermits()!=permits+1){finish(false,"static permit count");return;}
+    fprintf(stderr,"COMPACT_STATIC_RECOVERED same=1 attempts=%u bytes=%llu history=%llu\n",tries,(unsigned long long)bytes,(unsigned long long)updates);
+    closeInline();phase=3;stamp=now;return;
+   }
+   if(phase==4&&failures==1&&tries==attempts+1&&!video->testCompactReady()&&!bytes&&updates==history){
+    if(video->testCompactStaticPermits()!=permits){finish(false,"stale cancellation setup");return;}
+    const auto original=panel->pos();panel->move(original+QPoint(96,0));if(panel->pos()==original){finish(false,"crop move not applied");return;}
+    refreshPopupBlur();closeInline();hide();phase=5;stamp=now;return;
+   }
+   if(phase==7&&!failures&&video->testCompactReady()&&bytes&&bytes<=72000&&updates==history+1){
+    if(video->testCompactStaticPermits()!=permits){finish(false,"new owner reused stale permission");return;}
+    puts("COMPACT_STATIC_NEW_OWNER_READY_WITHOUT_RETRY");closeInline();phase=8;stamp=now;return;
+   }
+   if(phase==9&&failures==2&&tries==attempts+2&&!video->testCompactReady()&&!bytes&&updates==history){
+    if(video->testCompactStaticPermits()!=permits+1){finish(false,"terminal retry count");return;}
+    if(now-stamp<400)return;puts("COMPACT_STATIC_TERMINAL_TWO_FAILURES_NO_LOOP");closeInline();finish(true,"same paused popup, stale cancellation, terminal bounded retry");return;
+   }
    if(now-stamp>=1500){fprintf(stderr,"COMPACT_STATIC_STUCK same=1 saw_failure=%d ready=%d failures=%u attempts=%u bytes=%llu history=%llu\n",sawFailure,video->testCompactReady(),failures,tries,(unsigned long long)bytes,(unsigned long long)updates);finish(false,"static popup blur did not recover");}
   });timer->start(10);
  }
