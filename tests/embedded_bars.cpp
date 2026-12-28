@@ -31,6 +31,7 @@ int main(int argc,char** argv){
  p.setUniformValue("rgbFrame",0);p.setUniformValue("planeY",0);p.setUniformValue("planeUV",1);p.setUniformValue("planeV",2);
  p.setUniformValue("backdrop",3);p.setUniformValue("bitmapSubtitle",4);p.setUniformValue("stackUi",5);p.setUniformValue("stackResult",6);p.setUniformValue("ambientGrid",7);p.setUniformValue("ambientScratch",8);p.setUniformValue("embeddedState",9);
  constexpr int W=192,H=128;
+ gl->glUniform2i(p.uniformLocation("framePixels"),W,H);
  p.setUniformValue("flipVideo",1);p.setUniformValue("sourceRect",QVector4D(0,0,1,1));p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.setUniformValue("targetPixels",QVector2D(W,H));p.setUniformValue("backdropTexel",QVector2D(.25f,.333333f));p.setUniformValue("outputQuantization",1.f/255);p.release();
  QOpenGLFramebufferObjectFormat rgba;rgba.setInternalTextureFormat(GL_RGBA8);
  QOpenGLFramebufferObjectFormat rgb10;rgb10.setInternalTextureFormat(GL_RGB10_A2);
