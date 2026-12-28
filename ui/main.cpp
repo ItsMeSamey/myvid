@@ -828,6 +828,10 @@ class Video:public QOpenGLWidget{
  QMetaObject::Connection aboutToDestroy;
  uint64_t uniquePaints=0,uniqueSwaps=0,hardwareSurfacePaints=0,pendingSwapEpoch=0,pendingSwapUpload=0; qint64 firstPaintNs=0,uniqueSwapGapNs=0,lastUniqueSwapNs=0;
  presentation_receipt::Gate drawReceipt;
+ // Fault injection is armed only by the explicit private --self-test
+ // entry, never by an environment flag on ordinary playback.
+ bool testDrawArmed=false,testDrawFailed=false,testDrawRetry=false,testDrawRecovered=false,testDrawCleared=false;
+ uint64_t testDrawUpload=0,testDrawEpoch=0;
  const bool profile=qEnvironmentVariableIsSet("MYVID_PERF_TEST");
  const bool testBlankStorage=qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1&&qEnvironmentVariableIntValue("MYVID_ISOLATED_TEST")==1;
  quint64 testBlankPaintCount=0;
@@ -1100,6 +1104,14 @@ public:
  bool testEdgeReady()const{return renderer.embeddedReady&&renderer.embeddedEpoch==renderer.info.epoch&&renderer.haveFrame;}
  bool testEdgeExhausted()const{return renderer.edgeRetry.current().exhausted();}
  unsigned testEdgeFailures()const{return renderer.edgeRetry.current().failures;}
+ struct TestDrawProbe { bool failed,retry,recovered,cleared;uint64_t upload,epoch; };
+ bool armPresentationFailureSelftest(){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("MYVID_PRESENTATION_FAILURE_TEST")!="1")return false;
+  testDrawArmed=true;testDrawFailed=testDrawRetry=testDrawRecovered=testDrawCleared=false;testDrawUpload=testDrawEpoch=0;return true;
+ }
+ TestDrawProbe testPresentationFailureProbe()const{
+  return {testDrawFailed,testDrawRetry,testDrawRecovered,testDrawCleared,testDrawUpload,testDrawEpoch};
+ }
  struct TestEdgeProbe {
   bool geometry=false,read=false,glow=false,state=false;
   int width=0,height=0,x=0,y=0,red=-1,green=-1,blue=-1,depth[2]={-1,-1},confidence[2]={-1,-1};
@@ -1293,7 +1305,9 @@ public:
    auto failDraw=[&]{
     clearPendingSwap();
     effect_retry::drainErrorBoundary([&]{return gl->glGetError();});
-    if(drawReceipt.failed(renderer.uploads,renderer.info.epoch,currentDraw()))requestPaint();
+    const bool sameRetry=drawReceipt.failed(renderer.uploads,renderer.info.epoch,currentDraw());
+    if(sameRetry)requestPaint();
+    return sameRetry;
    };
    if(!drawProgram->bind()){sampled();failDraw();return;}
    renderer.bindVideo(*drawProgram,gl);
@@ -1326,16 +1340,26 @@ public:
    drawProgram->setUniformValue("ambientStrength",marginVisible?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
 
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
-   presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
+   const bool inject=advanced&&std::exchange(testDrawArmed,false);
+   presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,inject?-1:3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    // The actual draw owns this receipt. A successful decoded upload is
    // not enough, and a failed draw cannot earn a stale Qt swap receipt.
    const bool drawSucceeded=gl->glGetError()==GL_NO_ERROR;
    sampled(); // optional effects may already have sampled a DMA image
-   if(!drawSucceeded){failDraw();return;}
+   if(!drawSucceeded){
+    const bool sameRetry=failDraw();
+    if(inject){
+     testDrawFailed=true;testDrawRetry=sameRetry;testDrawCleared=!pendingSwapEpoch&&!pendingSwapUpload;
+     testDrawUpload=renderer.uploads;testDrawEpoch=renderer.info.epoch;
+    }
+    return;
+   }
    if(applyAdjustments)adjustmentsDirty=false;
    const bool current=currentDraw();
    if(!current)clearPendingSwap();
    const auto drawn=drawReceipt.drawn(renderer.uploads,renderer.info.epoch,current);
+   if(testDrawFailed&&!testDrawRecovered&&drawn==presentation_receipt::Drawn::First&&
+      renderer.uploads==testDrawUpload&&renderer.info.epoch==testDrawEpoch)testDrawRecovered=true;
    if(drawn!=presentation_receipt::Drawn::None){
     pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;pendingSwapUpload=renderer.uploads;
     pendingSwapRoute=renderer.info.software?UploadRoute::Cpu:
@@ -4560,6 +4584,55 @@ public:
    }
   });check->start(25);
  }
+ void presentationFailureSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
+     qEnvironmentVariable("MYVID_PRESENTATION_FAILURE_TEST")!="1"||QFileInfo(file).fileName()!="encoded-red.mkv"){
+   QCoreApplication::exit(99);return;
+  }
+  open(file);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* check=new QTimer(this);
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,step=0,stable=qint64{},serial=quint64{},
+      beforeEpoch=uint64_t{},beforeSwaps=uint64_t{},beforePaints=uint64_t{},beforeStale=uint64_t{},
+      ticket=uint64_t{},settledSwaps=uint64_t{},settledPaints=uint64_t{}]()mutable{
+   const auto now=elapsed->elapsed();
+   auto finish=[&](bool ok,const char* reason){
+    const auto p=video?video->testPresentationFailureProbe():Video::TestDrawProbe{};
+    fprintf(stderr,"PRESENTATION_NATIVE_RETRY %s step=%d reason=%s failed=%d retry=%d cleared=%d recovered=%d upload=%llu epoch=%llu actualEpoch=%llu swaps=%llu\n",
+      ok?"PASS":"FAIL",step,reason,p.failed,p.retry,p.cleared,p.recovered,
+      static_cast<unsigned long long>(p.upload),static_cast<unsigned long long>(p.epoch),
+      static_cast<unsigned long long>(video?video->presentedEpoch():0),static_cast<unsigned long long>(video?video->actualSwaps():0));
+    check->stop();QCoreApplication::exit(ok?0:99);
+   };
+   if(now>20000){finish(false,"timeout");return;}
+   if(!video||!loadedSerial())return;
+   if(serial&&loadedSerial()!=serial){finish(false,"row changed");return;}
+   if(step==0){
+    if(video->actualSwaps()<2)return;
+    serial=loadedSerial();cmd("set","pause","yes");stable=now;step=1;return;
+   }
+   if(step==1){
+    if(get("pause")!="yes"||now-stable<250)return;
+    beforeEpoch=video->presentedEpoch();beforeSwaps=video->actualSwaps();beforePaints=video->presentedFrames();beforeStale=video->staleSeekPaints();
+    if(!video->armPresentationFailureSelftest()){finish(false,"fault not armed");return;}
+    ticket=cmd("seek","2.000","absolute+exact");if(!ticket){finish(false,"seek denied");return;}step=2;return;
+   }
+   if(step==2){
+    const auto p=video->testPresentationFailureProbe();
+    if(p.failed&&(!p.retry||!p.cleared)){finish(false,"failed draw kept receipt or lost retry");return;}
+    if(get("seek-outcome")=="failed"){finish(false,"seek failed");return;}
+    if(get("seek-ticket").toULongLong()!=ticket||get("seek-outcome")!="presented"||video->seekingFrame())return;
+    if(!p.failed||!p.recovered||p.epoch==beforeEpoch||video->presentedEpoch()!=p.epoch||
+       video->testEdgeUploads()!=p.upload||video->actualSwaps()!=beforeSwaps+1||video->presentedFrames()!=beforePaints+1||
+       video->staleSeekPaints()!=beforeStale||qAbs(video->presentedPts()-2.0)>.035){
+     finish(false,"not one current retained-texture presentation");return;
+    }
+    settledSwaps=video->actualSwaps();settledPaints=video->presentedFrames();stable=now;step=3;return;
+   }
+   if(get("pause")!="yes"||video->actualSwaps()!=settledSwaps||video->presentedFrames()!=settledPaints){
+    finish(false,"paused receipt repeated");return;
+   }
+   if(now-stable>=300)finish(true,"same upload/epoch, one real swap");
+  });check->start(15);
+ }
  void ambientQueueSelftest(const QString& first){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(97);return;}
   const auto second=qEnvironmentVariable("MYVID_AMBIENT_QUEUE_SECOND"),external=qEnvironmentVariable("MYVID_AMBIENT_QUEUE_EXTERNAL");
@@ -4665,6 +4738,7 @@ public:
   if(qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1){blankStorageSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_MIXED_LIFECYCLE_TEST")=="1"){ambientHiddenQueueSelftest(file,true);return;}
   if(qEnvironmentVariable("MYVID_HIDDEN_QUEUE_TEST")=="1"){ambientHiddenQueueSelftest(file);return;}
+  if(qEnvironmentVariable("MYVID_PRESENTATION_FAILURE_TEST")=="1"){presentationFailureSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_AMBIENT_QUEUE_TEST")=="1"){ambientQueueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
