@@ -464,6 +464,11 @@ impl Entry {
 }
 
 const UNVERIFIED_COLD_SEEK:&str="Cannot seek beyond buffered media: the server does not verify byte ranges";
+const ADAPTIVE_CHILD_REFUSED:&str="Adaptive child could not be opened safely. Authenticated or redirected child resources require a supported direct HLS URL.";
+fn admitted_child_refused(path:&str,error:ffmpeg::Error)->bool {
+    error == (ffmpeg::Error::Other { errno: ffmpeg::error::EACCES })
+        && crate::transport::admitted_hls_origin(path).is_some()
+}
 
 // A registered own RAM route is a local reader of the already admitted
 // transport, not another origin. Do not impose an independent five-second
@@ -506,7 +511,9 @@ fn open_input(
     let seek = Arc::clone(seek);
     let interrupt = move || revision.load(Ordering::Acquire) != epoch
         || (interrupt_for_seek && (seek.interrupted(epoch) || seek.interrupt_pause_read()));
-    if dash_io::candidate(path, direct) {
+    if let Some(origin) = crate::transport::admitted_hls_origin(path) {
+        dash_io::open_admitted_hls(path, &origin, interrupt, options)
+    } else if dash_io::candidate(path, direct) {
         dash_io::open(path, interrupt, options)
     } else {
         ffmpeg::format::input_with_interrupt_and_dictionary(path, interrupt, options)
@@ -2316,7 +2323,9 @@ impl Playback {
                 }
             }
             Err(e) => {
-                self.status = if cold{"Cannot open media: required metadata is outside the buffer and the server does not verify byte ranges".into()}else{format!("Cannot open media: {e}")};
+                self.status = if admitted_child_refused(&self.list[index].row.path,e) {
+                    ADAPTIVE_CHILD_REFUSED.into()
+                } else if cold{"Cannot open media: required metadata is outside the buffer and the server does not verify byte ranges".into()}else{format!("Cannot open media: {e}")};
                 if let Some(request)=resume{self.seek_control.settle(request,Err(()));}
             },
         }
@@ -4058,7 +4067,9 @@ impl Playback {
             }
         }
         let cold=self.list.get(self.index).is_some_and(|entry|crate::transport::take_cold_range_refusal(&entry.row.path));
-        self.status = if cold&&pending_seek{UNVERIFIED_COLD_SEEK.into()}else{format!("Playback failed: {e}")};
+        self.status = if self.list.get(self.index).is_some_and(|entry|admitted_child_refused(&entry.row.path,e)){
+            ADAPTIVE_CHILD_REFUSED.into()
+        }else if cold&&pending_seek{UNVERIFIED_COLD_SEEK.into()}else{format!("Playback failed: {e}")};
         self.anchor = (Instant::now(), position);
         self.paused = true;
     }

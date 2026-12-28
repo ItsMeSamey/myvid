@@ -113,6 +113,16 @@ impl Reader {
         }
     }
 }
+// Tests of the actual player actor must read the same separate status
+// slice as Qt; diagnostic JSON intentionally omits it.
+#[cfg(test)]
+pub(crate) unsafe fn status_slice_for_test(player:*mut c_void, reader:*mut c_void)->Option<String>{
+    let view=unsafe{my_ui_snapshot_read(player,reader,0,0)};
+    if view.valid==0{return None}
+    if view.status_len==0{return Some(String::new())}
+    let bytes=unsafe{std::slice::from_raw_parts(view.text.add(view.status_offset),view.status_len)};
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
 #[no_mangle]
 pub extern "C" fn my_ui_snapshot_new() -> *mut c_void {
     Box::into_raw(Box::new(Reader::default())).cast()

@@ -35,6 +35,7 @@ enum View {
 enum RouteSample {
     Missing,
     Zip,
+    Adaptive,
     Ram {
         id: u64,
         sample: Option<(CacheStats, Option<Bytes>)>,
@@ -98,6 +99,7 @@ impl CacheView {
             None=>{self.mark_missed();false}
             Some(RouteSample::Missing)=>{self.classify(direct());true}
             Some(RouteSample::Zip)=>{self.classify(View::ExtractedZip);true}
+            Some(RouteSample::Adaptive)=>{self.classify(View::Adaptive);true}
             Some(RouteSample::Ram{id,sample,health})=>{
                 let sampled=self.record_ram(id,sample.map(|s|s.0));
                 if let Some((stats,media))=sample{
@@ -146,6 +148,7 @@ impl CacheView {
                 sample_registry(streams,|streams|{
                     let Some(stream)=streams.iter().find(|s|s.url==path)else{return RouteSample::Missing};
                     if stream.extracted_zip(){return RouteSample::Zip}
+                    if stream.admitted_hls(){return RouteSample::Adaptive}
                     RouteSample::Ram{
                         id:stream.cache_identity(),
                         sample:stream.cache_stats_with_probe(probe.map(|p|p.bytes.0)),

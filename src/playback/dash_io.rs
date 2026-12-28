@@ -4,11 +4,11 @@
 //! on its own HTTP child opens; retain its existing live-gap/error policy.
 use ffmpeg_next::{self as ffmpeg, ffi, format::context::Input};
 use std::{
-    ffi::{c_char, c_int, CStr, CString},
+    ffi::{c_char, c_int, c_void, CStr, CString},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -25,6 +25,13 @@ struct DashIo {
     enabled: AtomicBool, // DASH-only fatal child tracking
     hls_http_source: bool,
     failed: AtomicI32,
+    admitted: bool,
+    cache_path: Option<CString>,
+    root_complete: AtomicBool,
+    admission_refused: AtomicBool,
+    // Input owns the interrupt guard through avformat_close_input;
+    // the custom AVIO and its local reader are retired afterwards.
+    initial: OnceLock<InitialIo>,
 }
 
 fn named(path: &str, extension: &str) -> bool {
@@ -44,6 +51,124 @@ pub(super) fn candidate(path: &str, direct: bool) -> bool {
 fn http_url(url: &[u8]) -> bool {
     url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
         || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
+// The only bytes in this adapter come from the already admitted local
+// cache. A custom AVIO deliberately exposes no local URL/mime/cookies to
+// the HLS parser, so it resolves children against the genuine ctx.url.
+struct InitialIo { local: usize, wrapper: usize }
+impl InitialIo {
+    unsafe fn open(path: &CStr, interrupt: &ffi::AVIOInterruptCB) -> Result<Self, ffmpeg::Error> {
+        unsafe extern "C" fn read(opaque: *mut c_void, buffer: *mut u8, len: c_int) -> c_int {
+            let n = ffi::avio_read(opaque.cast::<ffi::AVIOContext>(), buffer, len);
+            if n == 0 { ffmpeg::Error::Eof.into() } else { n }
+        }
+        let mut local = ptr::null_mut();
+        let mut opts = ffmpeg::Dictionary::new();
+        opts.set("protocol_whitelist", "http,tcp");
+        opts.set("http_proxy", "");
+        opts.set("seekable", "0");
+        let mut raw = opts.disown();
+        let result = ffi::avio_open2(&mut local, path.as_ptr(), ffi::AVIO_FLAG_READ as c_int, interrupt, &mut raw);
+        drop(ffmpeg::Dictionary::own(raw));
+        if result < 0 { return Err(result.into()); }
+        let buffer = ffi::av_malloc(4096).cast::<u8>();
+        if buffer.is_null() {
+            ffi::avio_closep(&mut local);
+            return Err(ffmpeg::Error::Other { errno: ffmpeg::error::ENOMEM });
+        }
+        let wrapper = ffi::avio_alloc_context(buffer, 4096, 0, local.cast(), Some(read), None, None);
+        if wrapper.is_null() {
+            ffi::av_free(buffer.cast());
+            ffi::avio_closep(&mut local);
+            return Err(ffmpeg::Error::Other { errno: ffmpeg::error::ENOMEM });
+        }
+        Ok(Self { local: local as usize, wrapper: wrapper as usize })
+    }
+    fn pointer(&self) -> *mut ffi::AVIOContext { self.wrapper as *mut ffi::AVIOContext }
+}
+impl Drop for InitialIo {
+    fn drop(&mut self) {
+        // These handles are exclusively owned by the enclosing actor Input;
+        // only the local reader is called by the custom AVIO read callback.
+        unsafe {
+            let mut wrapper = self.pointer();
+            ffi::av_freep((&mut (*wrapper).buffer as *mut *mut u8).cast());
+            ffi::avio_context_free(&mut wrapper);
+            let mut local = self.local as *mut ffi::AVIOContext;
+            ffi::avio_closep(&mut local);
+        }
+    }
+}
+fn auth_header(name: &[u8]) -> bool {
+    [b"cookie".as_slice(), b"authorization", b"proxy-authorization"].iter()
+        .any(|key| name.eq_ignore_ascii_case(key))
+}
+fn stateless_protocol_receipts(url: &CStr) -> bool {
+    static HTTP: OnceLock<bool> = OnceLock::new();
+    static HTTPS: OnceLock<bool> = OnceLock::new();
+    let secure=url.to_bytes().get(..8).is_some_and(|prefix|prefix.eq_ignore_ascii_case(b"https://"));
+    let owner=if secure{&HTTPS}else{&HTTP};
+    *owner.get_or_init(||unsafe{
+        let mut class=ffi::avio_protocol_get_class(if secure{c"https".as_ptr()}else{c"http".as_ptr()});
+        if class.is_null(){return false}
+        let object=(&mut class as *mut *const ffi::AVClass).cast::<c_void>();
+        let scope=ffi::AV_OPT_SEARCH_FAKE_OBJ as c_int;
+        let redirects=ffi::av_opt_find(object,c"max_redirects".as_ptr(),ptr::null(),0,scope);
+        let cookies=ffi::av_opt_find(object,c"cookies".as_ptr(),ptr::null(),0,scope);
+        // Fail before any network request if the linked HTTP protocol
+        // cannot expose both required options on this actual scheme.
+        !redirects.is_null() && (*redirects).min<=0. && (*redirects).max>=0.
+            && !cookies.is_null()
+    })
+}
+unsafe fn protected_child(url: *const c_char, options: *mut *mut ffi::AVDictionary) -> bool {
+    if url.is_null() { return true; }
+    // Only direct HTTP(S) child AVIO exposes a verifiable redirect and
+    // accepted-cookie receipt. Nested/opaque protocols require the existing
+    // supported direct HLS route, not an unverified credential handoff.
+    let target=CStr::from_ptr(url);
+    if !crate::transport::stateless_hls_url(target) || !stateless_protocol_receipts(target) { return true; }
+    if options.is_null() || (*options).is_null() { return false; }
+    for key in [c"cookies", c"authorization", c"proxy-authorization", c"user", c"password"] {
+        let e = ffi::av_dict_get(*options, key.as_ptr(), ptr::null(), 0);
+        if !e.is_null() && !(*e).value.is_null() && *(*e).value != 0 { return true; }
+    }
+    let proxy = ffi::av_dict_get(*options, c"http_proxy".as_ptr(), ptr::null(), 0);
+    if !proxy.is_null() && !(*proxy).value.is_null() && *(*proxy).value != 0
+        && !crate::transport::stateless_hls_url(CStr::from_ptr((*proxy).value)) { return true; }
+    let header = ffi::av_dict_get(*options, c"headers".as_ptr(), ptr::null(), 0);
+    if !header.is_null() && !(*header).value.is_null() {
+        for line in CStr::from_ptr((*header).value).to_bytes().split(|&b| b == b'\n' || b == b'\r') {
+            let Some(i) = line.iter().position(|&b| b == b':') else { continue; };
+            if auth_header(line[..i].trim_ascii()) { return true; }
+        }
+    }
+    false
+}
+
+impl DashIo {
+    fn deny_admitted(&self) -> c_int {
+        let denied = i32::from(ffmpeg::Error::Other { errno: ffmpeg::error::EACCES });
+        self.admission_refused.store(true, Ordering::Release);
+        let _ = self.failed.compare_exchange(0, denied, Ordering::AcqRel, Ordering::Acquire);
+        denied
+    }
+}
+unsafe fn stateless_child_receipt(pb: *mut ffi::AVIOContext) -> bool {
+    if pb.is_null() { return false; }
+    // The HTTP protocol exposes these options, including cookies accepted
+    // in the just-completed response. Inspect presence only, and free the
+    // allocated value immediately; never log/copy it into another request.
+    let mut redirects = -1i64;
+    let scope = ffi::AV_OPT_SEARCH_CHILDREN as c_int;
+    let redirects_ok = ffi::av_opt_get_int(pb.cast(), c"max_redirects".as_ptr(), scope, &mut redirects) >= 0
+        && redirects == 0;
+    let mut cookie: *mut u8 = ptr::null_mut();
+    let cookie_result = ffi::av_opt_get(pb.cast(), c"cookies".as_ptr(), scope, &mut cookie);
+    let no_cookie = cookie_result >= 0 && (cookie.is_null() || *cookie == 0);
+    if !cookie.is_null() { ffi::av_free(cookie.cast()); }
+    redirects_ok && no_cookie
 }
 
 fn state(input: &Input) -> Option<&DashIo> {
@@ -77,13 +202,31 @@ unsafe extern "C" fn io_open(
     let format = (*ctx).iformat.as_ref().filter(|f| !f.name.is_null())
         .map(|f| CStr::from_ptr(f.name).to_bytes());
     let hls = state.hls_http_source && format == Some(b"hls".as_slice());
+    if state.admitted {
+        let denied = i32::from(ffmpeg::Error::Other { errno: ffmpeg::error::EACCES });
+        if state.admission_refused.load(Ordering::Acquire) { return denied; }
+        let interrupted = || (*ctx).interrupt_callback.callback
+            .is_some_and(|callback| callback((*ctx).interrupt_callback.opaque) != 0);
+        // Do not silently strip a required credential or forward it through
+        // a different cookie implementation. This refusal is terminal even
+        // if the HLS demuxer would otherwise skip the child.
+        let complete = state.root_complete.load(Ordering::Acquire)
+            || state.cache_path.as_ref().and_then(|path|path.to_str().ok())
+                .is_some_and(|path|crate::transport::admitted_hls_complete(path, interrupted));
+        if interrupted() { return ffmpeg::Error::Exit.into(); }
+        if !complete || flags & ffi::AVIO_FLAG_WRITE as c_int != 0 || protected_child(url, options) {
+            return state.deny_admitted();
+        }
+        state.root_complete.store(true, Ordering::Release);
+    }
+
     if format == Some(b"dash".as_slice()) {
         state.enabled.store(true, Ordering::Release);
     }
     // A nominal .mpd endpoint can redirect to an actual HLS demuxer.
     // Its child opens must not inherit the DASH-only fatal receipt.
     let dash = !hls && state.enabled.load(Ordering::Acquire);
-    if (!dash && !hls)
+    if (!dash && !hls && !state.admitted)
         || url.is_null()
         || flags & ffi::AVIO_FLAG_WRITE as c_int != 0
         || !http_url(CStr::from_ptr(url).to_bytes())
@@ -110,6 +253,12 @@ unsafe extern "C" fn io_open(
             break;
         }
     }
+    if result >= 0 && state.admitted {
+        // A redirect can set a scoped cookie before the next hop. FFmpeg
+        // cannot expose that intermediate receipt to this callback, so
+        // the newly sniffed/stateless route refuses child redirects.
+        result = ffi::av_dict_set(dict, c"max_redirects".as_ptr(), c"0".as_ptr(), 0);
+    }
     if result >= 0 {
         // Preserve the original FFmpeg open/close pair, interrupt callback,
         // protocol whitelist/blacklist, and every unrelated child option.
@@ -117,6 +266,25 @@ unsafe extern "C" fn io_open(
     }
     if options.is_null() {
         ffi::av_dict_free(&mut local);
+    }
+    if state.admitted {
+        if result >= 0 && (pb.is_null() || !stateless_child_receipt(*pb)) {
+            if !pb.is_null() && !(*pb).is_null() {
+                if let Some(close) = (*ctx).io_close2 { close(ctx, *pb); *pb = ptr::null_mut(); }
+                else { ffi::avio_closep(pb); }
+            }
+            return state.deny_admitted();
+        }
+        if result < 0 {
+            let error = ffmpeg::Error::from(result);
+            // FFmpeg reports a refused redirect as EIO. A failure in
+            // this class cannot prove stateless continuation. Preserve
+            // regular live 404 gaps, but no parser skip after auth or
+            // an ambiguous network/policy failure in the new route.
+            if !matches!(error, ffmpeg::Error::Exit | ffmpeg::Error::HttpNotFound) {
+                return state.deny_admitted();
+            }
+        }
     }
     if dash && result < 0 {
         // DASH child failure can be swallowed during an exact seek. HLS has
@@ -139,13 +307,26 @@ unsafe extern "C" fn io_open(
 
 pub(super) fn open<F>(
     path: &str,
-    mut closure: F,
+    closure: F,
     options: ffmpeg::Dictionary<'_>,
 ) -> Result<Input, ffmpeg::Error>
-where
-    F: FnMut() -> bool + Send + 'static,
-{
-    let cpath = CString::new(path).map_err(|_| ffmpeg::Error::InvalidData)?;
+where F: FnMut() -> bool + Send + 'static {
+    let path = CString::new(path).map_err(|_| ffmpeg::Error::InvalidData)?;
+    open_owned(path, None, closure, options)
+}
+pub(super) fn open_admitted_hls<F>(
+    cache_path: &str, origin: &CStr, closure: F, options: ffmpeg::Dictionary<'_>,
+) -> Result<Input, ffmpeg::Error>
+where F: FnMut() -> bool + Send + 'static {
+    let cache = CString::new(cache_path).map_err(|_| ffmpeg::Error::InvalidData)?;
+    if !crate::transport::stateless_hls_url(origin) { return Err(ffmpeg::Error::InvalidData); }
+    open_owned(origin.to_owned(), Some(cache), closure, options)
+}
+fn open_owned<F>(
+    cpath: CString, cache: Option<CString>, mut closure: F, mut options: ffmpeg::Dictionary<'_>,
+) -> Result<Input, ffmpeg::Error>
+where F: FnMut() -> bool + Send + 'static {
+    let admitted = cache.is_some();
     unsafe {
         let mut ctx = ffi::avformat_alloc_context();
         if ctx.is_null() {
@@ -153,13 +334,20 @@ where
         }
         let Some(original)=(*ctx).io_open.filter(|_| (*ctx).opaque.is_null()) else {
             ffi::avformat_free_context(ctx);
-            return ffmpeg::format::input_with_interrupt_and_dictionary(path, closure, options);
+            if admitted { return Err(ffmpeg::Error::Bug); }
+            return ffmpeg::format::input_with_interrupt_and_dictionary(
+                cpath.to_str().map_err(|_|ffmpeg::Error::InvalidData)?, closure, options);
         };
         let guard = Arc::new(DashIo {
             original,
-            enabled: AtomicBool::new(dash_name(path)),
-            hls_http_source: http_url(path.as_bytes()),
+            enabled: AtomicBool::new(!admitted && cpath.to_str().is_ok_and(dash_name)),
+            hls_http_source: http_url(cpath.to_bytes()),
             failed: AtomicI32::new(0),
+            admitted,
+            cache_path: cache.clone(),
+            root_complete: AtomicBool::new(false),
+            admission_refused: AtomicBool::new(false),
+            initial: OnceLock::new(),
         });
         (*ctx).opaque = Arc::as_ptr(&guard).cast_mut().cast();
         (*ctx).io_open = Some(io_open);
@@ -169,11 +357,27 @@ where
             closure()
         }));
         (*ctx).interrupt_callback = interrupt.interrupt;
+        let mut format = ptr::null();
+        if let Some(cache) = cache {
+            format = ffi::av_find_input_format(c"hls".as_ptr());
+            if format.is_null() { ffi::avformat_free_context(ctx); return Err(ffmpeg::Error::DemuxerNotFound); }
+            // Custom input has no protocol defaults to inherit. Explicitly
+            // disallow file/data/concat and non-HTTP input transports.
+            options.set("protocol_whitelist", "http,https,tcp,tls,httpproxy");
+            let initial = match InitialIo::open(&cache, &(*ctx).interrupt_callback) {
+                Ok(initial) => initial,
+                Err(error) => { ffi::avformat_free_context(ctx); return Err(error); }
+            };
+            (*ctx).pb = initial.pointer();
+            (*ctx).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
+            let _ = guard.initial.set(initial);
+        }
         let mut opts = options.disown();
-        let result = ffi::avformat_open_input(&mut ctx, cpath.as_ptr(), ptr::null_mut(), &mut opts);
+        let result = ffi::avformat_open_input(&mut ctx, cpath.as_ptr(), format, &mut opts);
         drop(ffmpeg::Dictionary::own(opts));
         if result < 0 {
-            return Err(result.into());
+            let child_failure = guard.failed.swap(0, Ordering::AcqRel);
+            return Err(if admitted && child_failure < 0 { child_failure.into() } else { result.into() });
         }
         let result = ffi::avformat_find_stream_info(ctx, ptr::null_mut());
         let child_failure = guard.failed.swap(0, Ordering::AcqRel);
@@ -193,7 +397,10 @@ pub(super) fn enabled(input: &Input) -> bool {
 
 pub(super) fn begin(input: &Input) {
     if let Some(s) = state(input) {
-        s.failed.store(0, Ordering::Release);
+        let failure = if s.admission_refused.load(Ordering::Acquire) {
+            i32::from(ffmpeg::Error::Other { errno: ffmpeg::error::EACCES })
+        } else { 0 };
+        s.failed.store(failure, Ordering::Release);
     }
 }
 
@@ -335,7 +542,10 @@ mod tests {
         seek.begin_row(1,1);
         let _io=seek.enable_io();
         let revision=Arc::new(AtomicU64::new(1));
-        let mut input=super::super::open_input(&origin.url,true,&revision,1,&seek).unwrap();
+        let input=super::super::open_input(&origin.url,true,&revision,1,&seek).unwrap();
+        read_packets(input,&seek).unwrap()
+    }
+    fn read_packets(mut input:Input, seek:&crate::seek_control::SeekControl)->Result<Vec<Packet>,ffmpeg::Error>{
         assert!(!enabled(&input),"HLS must not enable DASH fatal tracking");
         let stream=input.streams().best(ffmpeg::media::Type::Video).unwrap().index();
         let mut out=Vec::new();
@@ -348,13 +558,255 @@ mod tests {
             match result{
                 Ok(())=>if packet.stream()==stream{out.push((packet.pts(),packet.dts(),packet.data().unwrap().to_vec()));},
                 Err(ffmpeg::Error::Eof)=>break,
-                Err(e)=>panic!("HLS demux: {e}"),
+                Err(e)=>return Err(e),
             }
         }
-        out
+        Ok(out)
     }
     fn segment_events(origin:&Origin)->Vec<u16>{
         origin.events.lock().unwrap().iter().filter(|(path,_)|path=="seg02.ts").map(|(_,s)|*s).collect()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AdmissionCase { Octet, CrLf, HeadRefusalRedirect, RootCookie, RedirectCookie, Userinfo,
+        RootRefusal, Malformed, MalformedCr, ChildCookie, ChildRedirectCookie, ChildUserinfo, FileChild, Incomplete }
+    struct AdmittedOrigin {
+        url:String, events:Arc<Mutex<Vec<(String,String,u16,bool)>>>,
+        stop:Arc<AtomicBool>, cross_poll:Arc<AtomicU64>, worker:Option<thread::JoinHandle<()>>,
+    }
+    impl AdmittedOrigin {
+        fn new(files:HashMap<String,Vec<u8>>, case:AdmissionCase)->Self{
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address=listener.local_addr().unwrap();
+            let cross=if case==AdmissionCase::ChildRedirectCookie{
+                let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+                peer.set_nonblocking(true).unwrap();Some(peer)
+            }else{None};
+            let cross_address=cross.as_ref().map(|peer|peer.local_addr().unwrap());
+            let url=if case==AdmissionCase::Userinfo{format!("http://fixture@{address}/entry")}
+                else{format!("http://{address}/entry")};
+            let events=Arc::new(Mutex::new(Vec::new()));
+            let stop=Arc::new(AtomicBool::new(false));
+            let (out,done)=(events.clone(),stop.clone());
+            let cross_poll=Arc::new(AtomicU64::new(0));let polled=cross_poll.clone();
+            let worker=thread::spawn(move||{
+                let redirect=matches!(case,AdmissionCase::HeadRefusalRedirect|AdmissionCase::RedirectCookie);
+                let mut admitted=false;
+                while !done.load(Ordering::Acquire){
+                    // A different port is a distinct origin; a redirect
+                    // must not make any request here, even anonymously.
+                    if let Some(cross)=cross.as_ref(){
+                        if let Ok((mut peer,_))=cross.accept(){
+                            out.lock().unwrap().push(("GET".into(),"/cross-origin".into(),403,false));
+                            let _=peer.write_all(b"HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                        }
+                        polled.fetch_add(1,Ordering::Release);
+                    }
+                    let mut peer=match listener.accept(){
+                        Ok((peer,_))=>peer,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(1));continue},
+                        Err(e)=>panic!("{e}"),
+                    };
+                    peer.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                    peer.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+                    let mut request=Vec::new();
+                    let mut buf=[0;1024];
+                    while !request.windows(4).any(|w|w==b"\r\n\r\n")&&request.len()<16384{
+                        match peer.read(&mut buf){Ok(n) if n>0=>request.extend_from_slice(&buf[..n]),_=>break}
+                    }
+                    let req=String::from_utf8_lossy(&request);
+                    let mut line=req.lines().next().unwrap_or("").split_ascii_whitespace();
+                    let Some(method)=line.next() else{continue};
+                    let Some(path)=line.next() else{continue};
+                    let auth=req.lines().skip(1).any(|line|line.split_once(':').is_some_and(|(k,_)|
+                        ["cookie","authorization","proxy-authorization"].iter().any(|s|k.eq_ignore_ascii_case(s))));
+                    let mut status=404;
+                    let mut payload=Vec::new();
+                    let mut headers=String::new();
+                    let mut declared_extra=0;
+                    if method=="HEAD"&&case==AdmissionCase::HeadRefusalRedirect{status=405;}
+                    else if path=="/entry"&&redirect{
+                        status=302;headers.push_str("Location: /media/movie\r\n");
+                        if case==AdmissionCase::RedirectCookie{headers.push_str("Set-Cookie: fixture=scope; Path=/other; HttpOnly\r\n");}
+                    }else if path=="/entry"&&!redirect||path=="/media/movie"&&redirect{
+                        status=if case==AdmissionCase::RootRefusal{403}else if admitted&&method=="GET"{410}else{200};
+                        if status==200 {
+                            if method=="GET"{admitted=true;}
+                            payload=files["movie.m3u8"].clone();
+                            match case {
+                                AdmissionCase::RootCookie=>headers.push_str("Set-Cookie: fixture=scope; Path=/; HttpOnly\r\n"),
+                                AdmissionCase::Malformed=>payload[7]=b'x',
+                                AdmissionCase::MalformedCr=>{payload[7]=b'\r';payload.insert(8,b'x');},
+                                AdmissionCase::CrLf=>payload=String::from_utf8(payload).unwrap().replace('\n',"\r\n").into_bytes(),
+                                AdmissionCase::ChildUserinfo=>{
+                                    payload=String::from_utf8(payload).unwrap().replace("seg00.ts",&format!("http://fixture@{address}/seg00.ts")).into_bytes();
+                                },
+                                AdmissionCase::FileChild=>{
+                                    payload=String::from_utf8(payload).unwrap().replace("seg00.ts","file:///nonexistent/myvid-owned-fixture.ts").into_bytes();
+                                },
+                                AdmissionCase::Incomplete=>declared_extra=100,
+                                _=>{},
+                            }
+                        }
+                    }else if let Some(name)=if redirect{path.strip_prefix("/media/")}else{path.strip_prefix('/')}{
+                        if let Some(data)=files.get(name).filter(|_|name.starts_with("seg")){
+                            status=200;payload=data.clone();
+                            if matches!(case,AdmissionCase::ChildCookie|AdmissionCase::ChildRedirectCookie)&&name=="seg00.ts"{
+                                headers.push_str("Set-Cookie: fixture=scope; Path=/; HttpOnly\r\n");
+                                if case==AdmissionCase::ChildRedirectCookie {
+                                    status=302;payload.clear();
+                                    headers.push_str(&format!("Location: http://{}/cross-origin\r\n",cross_address.unwrap()));
+                                }
+                            }
+                        }
+                    }
+                    out.lock().unwrap().push((method.into(),path.into(),status,auth));
+                    let _=write!(peer,"HTTP/1.0 {status} Fixture\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                        payload.len()+declared_extra);
+                    if method=="GET"{let _=peer.write_all(&payload);}
+                }
+            });
+            Self{url,events,stop,cross_poll,worker:Some(worker)}
+        }
+        fn cross_checked(&self){
+            let before=self.cross_poll.load(Ordering::Acquire);
+            let deadline=Instant::now()+Duration::from_secs(1);
+            while self.cross_poll.load(Ordering::Acquire)==before{
+                assert!(Instant::now()<deadline,"second-hop fixture not polled");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn gets(&self)->Vec<(String,u16,bool)>{
+            self.events.lock().unwrap().iter().filter(|e|e.0=="GET").map(|e|(e.1.clone(),e.2,e.3)).collect()
+        }
+    }
+    impl Drop for AdmittedOrigin {fn drop(&mut self){self.stop.store(true,Ordering::Release);self.worker.take().unwrap().join().unwrap();}}
+    fn admitted_stream(origin:&AdmittedOrigin)->Result<crate::transport::Progressive,String>{
+        match crate::transport::sniff_remote(origin.url.clone(),&AtomicBool::new(false),1024*1024)?{
+            crate::transport::SniffedRemote::Media(stream)=>Ok(stream),
+            _=>Err("Unexpected archive".into()),
+        }
+    }
+    fn admitted_packets(stream:&crate::transport::Progressive)->Result<Vec<Packet>,ffmpeg::Error>{
+        assert!(stream.admitted_hls());
+        ffmpeg::init().unwrap();
+        let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
+        let _io=seek.enable_io();let revision=Arc::new(AtomicU64::new(1));
+        let input=super::super::open_input(&stream.url,true,&revision,1,&seek)?;
+        read_packets(input,&seek)
+    }
+    #[test]
+    fn admitted_hls_actual_prefix_uses_one_root_and_effective_relative_children(){
+        let fixture=Fixture::new();
+        let expected=packets(&Origin::new(fixture.files(),"movie.m3u8",false,None));
+        assert_eq!(expected.len(),96);
+        for case in [AdmissionCase::Octet,AdmissionCase::CrLf,AdmissionCase::HeadRefusalRedirect]{
+            let origin=AdmittedOrigin::new(fixture.files(),case);
+            let stream=admitted_stream(&origin).unwrap();
+            assert_eq!(admitted_packets(&stream).unwrap(),expected);
+            let redirect=case==AdmissionCase::HeadRefusalRedirect;
+            let mut gets=vec![("/entry".to_owned(),if redirect{302}else{200},false)];
+            if redirect{gets.push(("/media/movie".into(),200,false));}
+            for n in 0..4{gets.push((format!("{}seg{n:02}.ts",if redirect{"/media/"}else{"/"}),200,false));}
+            assert_eq!(origin.gets(),gets,"{case:?}: no root replay or wrong relative base");
+        }
+    }
+    #[test]
+    fn admitted_hls_protected_or_invalid_root_and_child_fail_closed(){
+        let fixture=Fixture::new();
+        for case in [AdmissionCase::RootCookie,AdmissionCase::RedirectCookie,AdmissionCase::Userinfo,AdmissionCase::RootRefusal]{
+            let origin=AdmittedOrigin::new(fixture.files(),case);
+            let err=admitted_stream(&origin).err().expect("protected or refused root admitted");
+            if case!=AdmissionCase::RootRefusal{assert!(err.contains("Authenticated adaptive manifests"),"{case:?}");}
+            let gets=origin.gets();
+            assert_eq!(gets.len(),if case==AdmissionCase::RedirectCookie{2}else{1});
+            assert!(gets.iter().all(|e|!e.0.contains("seg")));
+        }
+        for case in [AdmissionCase::Malformed,AdmissionCase::MalformedCr]{
+            let malformed=AdmittedOrigin::new(fixture.files(),case);
+            let stream=admitted_stream(&malformed).unwrap();assert!(!stream.admitted_hls());
+            let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
+            let _io=seek.enable_io();let revision=Arc::new(AtomicU64::new(1));
+            let input=super::super::open_input(&stream.url,false,&revision,1,&seek);
+            assert!(input.is_err(),"malformed marker must not force the HLS parser");
+            assert_eq!(malformed.gets().len(),1);
+        }
+        for case in [AdmissionCase::ChildCookie,AdmissionCase::ChildRedirectCookie,AdmissionCase::ChildUserinfo,AdmissionCase::FileChild,AdmissionCase::Incomplete]{
+            let origin=AdmittedOrigin::new(fixture.files(),case);
+            let stream=admitted_stream(&origin).unwrap();
+            assert!(admitted_packets(&stream).is_err(),"{case:?} was not rejected");
+            if case==AdmissionCase::ChildRedirectCookie{origin.cross_checked();}
+            let gets=origin.gets();
+            assert_eq!(gets[0],("/entry".into(),200,false));
+            assert!(gets.iter().all(|e|!e.2),"credential sent to child");
+            assert!(gets.iter().all(|e|e.0=="/entry"||matches!(case,AdmissionCase::ChildCookie|AdmissionCase::ChildRedirectCookie)&&e.0=="/seg00.ts"),"{case:?}: unexpected child");
+            if case==AdmissionCase::ChildCookie||case==AdmissionCase::ChildRedirectCookie {
+                assert_eq!(gets.len(),2,"{case:?}: no child retry or second hop");
+            }
+        }
+        unsafe{
+            let target=c"http://example.invalid/a/seg.ts";
+            let mut opts=ffmpeg::Dictionary::new();opts.set("headers","Cookie: fixture=x\r\n");
+            let mut raw=opts.disown();
+            assert!(protected_child(target.as_ptr(),&mut raw));
+            drop(ffmpeg::Dictionary::own(raw));
+            let mut opts=ffmpeg::Dictionary::new();opts.set("cookies","fixture=x; Path=/other; Domain=example.invalid");
+            let mut raw=opts.disown();
+            assert!(protected_child(target.as_ptr(),&mut raw));
+            drop(ffmpeg::Dictionary::own(raw));
+            assert!(protected_child(c"file:///nonexistent/fixture.ts".as_ptr(),ptr::null_mut()));
+            assert!(protected_child(c"http://fixture@example.invalid/seg.ts".as_ptr(),ptr::null_mut()));
+        }
+    }
+    #[test]
+    #[ignore = "requires isolated HOME/network and software-only decoder"]
+    fn admitted_hls_full_player_adapter_after_head_refusal(){
+        // This test must run with an owned private HOME/network and software
+        // decoder; it exercises the actual actor + selected-source adapter,
+        // not a direct demux helper or a physical user session.
+        assert_eq!(std::env::var("MYVID_QUIET_TEST").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("MYVID_HWDEC").as_deref(),Ok("software"));
+        let fixture=Fixture::new();
+        let origin=AdmittedOrigin::new(fixture.files(),AdmissionCase::HeadRefusalRedirect);
+        struct Player(*mut c_void);impl Drop for Player{fn drop(&mut self){crate::my_drop(self.0)}}
+        let player=Player(crate::my_new());assert!(!player.0.is_null());
+        let source=CString::new(origin.url.clone()).unwrap();
+        assert_eq!(unsafe{crate::my_open_sources(player.0,&source.as_ptr(),1,false)},0);
+        let prop=|key:&CStr|{let raw=crate::my_prop(player.0,key.as_ptr());
+            assert!(!raw.is_null());let value=unsafe{CStr::from_ptr(raw)}.to_string_lossy().into_owned();crate::my_free(raw);value};
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while prop(c"playback-eof")!="yes"{
+            assert!(Instant::now()<deadline,"actor failed to finish the admitted HLS fixture");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(prop(c"decoded-video-frames"),"96");
+        assert_eq!(prop(c"video-packets"),"96");
+        assert_eq!(prop(c"cache-kind"),"adaptive");
+        {
+            let events=origin.events.lock().unwrap();
+            assert!(events.iter().any(|e|e.0=="HEAD"&&e.1=="/entry"&&e.2==405));
+            assert_eq!(events.iter().filter(|e|e.0=="GET"&&e.1=="/media/movie").count(),1);
+            assert_eq!(events.iter().filter(|e|e.0=="GET"&&e.1.starts_with("/media/seg")).count(),4);
+        }
+        struct Reader(*mut c_void);impl Drop for Reader{fn drop(&mut self){unsafe{crate::ui_snapshot::my_ui_snapshot_drop(self.0)}}}
+        let reader=Reader(crate::ui_snapshot::my_ui_snapshot_new());assert!(!reader.0.is_null());
+        for (case,expected) in [
+            (AdmissionCase::RootCookie,"Authenticated adaptive manifests"),
+            (AdmissionCase::ChildCookie,"Adaptive child could not be opened safely"),
+        ]{
+            let protected=AdmittedOrigin::new(fixture.files(),case);
+            let source=CString::new(protected.url.clone()).unwrap();
+            assert_eq!(unsafe{crate::my_open_sources(player.0,&source.as_ptr(),1,false)},0);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            loop{
+                let status=unsafe{crate::ui_snapshot::status_slice_for_test(player.0,reader.0)};
+                if status.as_deref().is_some_and(|status|status.contains(expected)){break}
+                assert!(Instant::now()<deadline,"{case:?}: missing explicit safety status");
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(protected.gets().len(),if case==AdmissionCase::RootCookie{1}else{2});
+        }
     }
 
     #[test]

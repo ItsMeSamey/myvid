@@ -57,6 +57,10 @@ fn archive_signature(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"Rar!\x1a\x07\x01\x00")
 }
 
+fn hls_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"#EXTM3U\n") || bytes.starts_with(b"#EXTM3U\r\n")
+}
+
 fn archive_extension(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("rar")
 }
@@ -148,6 +152,7 @@ impl PreviewWriter {
             stream: Progressive {
                 url: url.clone(),
                 endpoint,
+                admitted_hls: false,
             },
         })?;
         preview.used = true;
@@ -3182,6 +3187,35 @@ pub(crate) fn valid_http_source(url: &std::ffi::CStr) -> bool {
         valid
     }
 }
+// Use libcurl's own HTTP URL parser with CURLU_DISALLOW_USER. A genuine
+// final HTTP(S) URL, without userinfo, is safe to use as a resolution base.
+pub(crate) fn stateless_hls_url(url: &CStr) -> bool {
+    if !curl_ready() { return false; }
+    let raw = url.to_bytes();
+    if !(raw.get(..7).is_some_and(|v|v.eq_ignore_ascii_case(b"http://"))
+        || raw.get(..8).is_some_and(|v|v.eq_ignore_ascii_case(b"https://")))
+        || raw.iter().any(|&b| b <= b' ' || b == b'\\' || b == 127) { return false; }
+    unsafe {
+        let parser = curl_url();
+        if parser.is_null() { return false; }
+        let mut host = std::ptr::null_mut();
+        let valid = curl_url_set(parser, 0, url.as_ptr(), 1 << 5) == 0
+            && curl_url_get(parser, 5, &mut host, 0) == 0
+            && !host.is_null() && *host != 0;
+        if !host.is_null() { curl_free(host.cast()); }
+        curl_url_cleanup(parser);
+        valid
+    }
+}
+fn redirect_may_use_auth(value: &str) -> bool {
+    let absolute = if let Some(rest) = value.strip_prefix("//") {
+        format!("http://{rest}")
+    } else if value.get(..7).is_some_and(|v|v.eq_ignore_ascii_case("http://"))
+        || value.get(..8).is_some_and(|v|v.eq_ignore_ascii_case("https://")) {
+        value.to_owned()
+    } else { return false; };
+    CString::new(absolute).ok().is_none_or(|url| !stateless_hls_url(&url))
+}
 // curl/multi.h: CURLMSG_DONE is 1. The result shares storage with a
 // pointer, so the C union (including its alignment) must be represented.
 #[repr(C)]
@@ -4081,7 +4115,7 @@ pub(crate) fn sniff_remote(
     if cancelled.load(Ordering::Acquire) {
         return Err("Remote source cancelled".into());
     }
-    let stream = progressive_with_admission(source, Admission::Peek)?;
+    let mut stream = progressive_with_admission(source, Admission::Peek)?;
     let endpoint = &stream.endpoint;
     let mut state = endpoint.state.0.lock().unwrap();
     // Permit the tiny prefix to use the existing bounded emergency reserve
@@ -4105,7 +4139,41 @@ pub(crate) fn sniff_remote(
     if endpoint.cache.read(0, &mut prefix[..available]) != available {
         return Err("Remote signature prefix unavailable".into());
     }
-    if archive_signature(&prefix[..available]) {
+    let mut hls = hls_signature(&prefix[..available]);
+    if &prefix[..available] == b"#EXTM3U\r" {
+        // Only this possible CRLF marker needs a ninth byte. Ordinary
+        // media/archive probes remain exactly eight bytes and this byte
+        // comes from the already admitted response, never another GET.
+        while state.frontier < 9 && !state.done {
+            if cancelled.load(Ordering::Acquire) || endpoint.stop.load(Ordering::Acquire) {
+                return Err("Remote source cancelled".into());
+            }
+            state=endpoint.state.1.wait_timeout(state,Duration::from_millis(100)).unwrap().0;
+        }
+        if cancelled.load(Ordering::Acquire) || endpoint.stop.load(Ordering::Acquire) {
+            return Err("Remote source cancelled".into());
+        }
+        if state.frontier >= 9 {
+            let mut next=[0];
+            if endpoint.cache.read(8,&mut next)!=1 { return Err("Remote signature prefix unavailable".into()); }
+            hls=next[0]==b'\n';
+        }
+    }
+    if hls {
+        let Some((origin, protected)) = state.peek_origin.take() else {
+            return Err("Adaptive manifest origin was not admitted".into());
+        };
+        if protected {
+            return Err("Authenticated adaptive manifests require a supported direct HLS URL".into());
+        }
+        state.adaptive_origin = Some(origin);
+        state.admission = Admission::PeekedMedia;
+        endpoint.state.1.notify_all();
+        drop(state);
+        stream.admitted_hls = true;
+        Ok(SniffedRemote::Media(stream))
+    } else if archive_signature(&prefix[..available]) {
+        state.peek_origin = None;
         let wire_limit = max_extracted_bytes.saturating_add(ZIP_WIRE_OVERHEAD);
         if state.frontier > wire_limit || state.length.is_some_and(|total| total > wire_limit) {
             return Err("Remote archive wire budget exceeded".into());
@@ -4118,6 +4186,7 @@ pub(crate) fn sniff_remote(
     } else {
         // Ordinary media is still capped at one prefix page while waiting
         // for its first real decoder request; no second origin is created.
+        state.peek_origin = None;
         state.admission = Admission::PeekedMedia;
         endpoint.state.1.notify_all();
         drop(state);
@@ -4248,8 +4317,10 @@ impl CachedArchive {
 pub struct Progressive {
     pub url: String,
     endpoint: Arc<CacheEndpoint>,
+    admitted_hls: bool,
 }
 impl Progressive {
+    pub(crate) fn admitted_hls(&self) -> bool { self.admitted_hls }
     pub(crate) fn finish_consumed_zip_preview(&self) {
         if self.endpoint.file.is_none() {
             return;
@@ -5121,6 +5192,11 @@ enum Admission {
 #[derive(Default)]
 struct Transfer {
     admission: Admission,
+    // Only the active signature probe needs the actual final root URL.
+    // No cookie value or auth header is exported from libcurl.
+    peek_origin: Option<(CString, bool)>,
+    adaptive_origin: Option<CString>,
+    adaptive_protected: bool,
     // Unlike seek_generation, this changes only when playlist selection
     // retires this endpoint. An admitted request may not cross that boundary
     // even if the endpoint is already selected again when its headers arrive.
@@ -5204,6 +5280,8 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         stalled: bool,
         ready: bool,
         read_ahead: u64,
+        track_adaptive: bool,
+        protected_admission: bool,
     }
 
     unsafe extern "C" fn write(data: *const u8, size: usize, n: usize, user: *mut c_void) -> usize {
@@ -5312,6 +5390,21 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
             w.response_end = None;
             return len;
         }
+        // Track scoped auth/cookie presence through every redirect, retry
+        // and final trailer. No credential value enters the route receipt.
+        if let Some((name, value)) = w.track_adaptive.then(||line.split_once(':')).flatten() {
+            if ["set-cookie", "set-cookie2", "cookie", "authorization", "proxy-authorization",
+                "www-authenticate", "proxy-authenticate", "authentication-info"]
+                .iter().any(|key| name.eq_ignore_ascii_case(key))
+                || name.eq_ignore_ascii_case("location") && redirect_may_use_auth(value.trim())
+            {
+                w.protected_admission = true;
+                if let Ok(mut state) = w.state.0.lock() {
+                    if let Some((_, protected)) = state.peek_origin.as_mut() { *protected = true; }
+                    if state.adaptive_origin.is_some() { state.adaptive_protected = true; }
+                }
+            }
+        }
         if line == "\r\n" {
             w.header_block_complete=true;
             if matches!(w.status, 100..=199 | 300..=399) {
@@ -5367,6 +5460,10 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                         length,
                     });
                 }
+                if state.admission == Admission::Peek {
+                    let protected = w.protected_admission || !stateless_hls_url(url);
+                    state.peek_origin = Some((url.to_owned(), protected));
+                }
                 w.started = true;
                 state.length = w.length;
                 w.response_end = w.length;
@@ -5408,6 +5505,8 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         }
         0
     }
+    let protected_admission = admission == Admission::Peek
+        && CString::new(source.as_str()).ok().is_none_or(|url| !stateless_hls_url(&url));
     let mut writer = Writer {
         cache: cache.clone(),
         state: state.clone(),
@@ -5430,6 +5529,8 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
         stalled: false,
         ready: false,
         read_ahead: cache.read_ahead(),
+        track_adaptive: admission == Admission::Peek,
+        protected_admission,
     };
     let begin = Box::new(move || {
         let result: Result<(), String> = (|| {
@@ -5623,6 +5724,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
     Ok(Progressive {
         url: format!("http://{}/media/{id}", hub.address),
         endpoint,
+        admitted_hls: false,
     })
 }
 
@@ -5761,6 +5863,25 @@ pub(crate) fn select_playback_cache(path:Option<&str>)->bool {
         reclaimed
     }else{
         ByteCache::select_playback(route.as_ref().map(|route|route.cache.as_ref())).0
+    }
+}
+// A registered local route is still the sole owner of the admitted bytes.
+pub(crate) fn admitted_hls_origin(path: &str) -> Option<CString> {
+    let endpoint = live_cache_route(path)?;
+    let origin = endpoint.state.0.lock().ok()?.adaptive_origin.clone();
+    origin
+}
+// The local reader can deliver its last known byte just before libcurl
+// reports transfer completion. Do not open a child until the root is
+// wholly verified and no later scoped-auth header/trailer was observed.
+pub(crate) fn admitted_hls_complete(path: &str, cancel: impl Fn() -> bool) -> bool {
+    let Some(endpoint) = live_cache_route(path) else { return false; };
+    let mut state = endpoint.state.0.lock().unwrap();
+    loop {
+        if cancel() || endpoint.stop.load(Ordering::Acquire) || state.adaptive_origin.is_none()
+            || state.adaptive_protected || state.failed { return false; }
+        if state.done { return true; }
+        state = endpoint.state.1.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap().0;
     }
 }
 pub(crate) fn is_ram_cache_route(path:&str)->bool {

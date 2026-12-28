@@ -1309,7 +1309,7 @@ fn submit_urls(p: &mut Player, sources: Vec<String>, replace: bool) {
                     if remote && kind != Zip {
                         match admitted_media.map(Ok).unwrap_or_else(|| transport::progressive_ram(url.clone())) {
                             Ok(stream) => {
-                                let notice = serde_json::json!({"url":stream.url,"name":url,"origin":url});
+                                let notice = serde_json::json!({"url":stream.url,"name":url,"origin":url,"direct":stream.admitted_hls()});
                                 {
                                     let mut active = active.lock().unwrap();
                                     if cancel.load(Ordering::Acquire) { break; }

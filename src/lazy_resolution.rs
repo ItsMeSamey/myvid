@@ -56,6 +56,7 @@ impl ResolutionWorker {
                     match transport::sniff_remote(origin.to_string(), &stopped, ARCHIVE_BYTES)? {
                         transport::SniffedRemote::Media(stream) => {
                             let path = stream.url.clone();
+                            let adaptive = stream.admitted_hls();
                             {
                                 let mut slot = active.lock().unwrap();
                                 if stopped.load(Ordering::Acquire) {
@@ -63,7 +64,7 @@ impl ResolutionWorker {
                                 }
                                 *slot = Some(stream);
                             }
-                            direct(&path, false)
+                            direct(&path, adaptive)
                         }
                         transport::SniffedRemote::Archive(archive) => {
                             // Preserve the production first-playable ZIP
