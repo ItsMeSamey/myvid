@@ -2032,6 +2032,72 @@ mod tests {
     }
 
     #[test]
+    fn finite_range_interrupted_header_retries_only_exact_unadmitted_entity() {
+        use std::{io::Read,net::{TcpListener,TcpStream},time::{Duration,Instant}};
+        // Actual libcurl multi + loopback, not a mock of the origin state.
+        // A partial 206 (EOF before blank line) can report CURLE_OK.
+        let valid="HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 4088-4095/4096\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\nABCDEFGH";
+        let partial="HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nETag: \"fixed\"\r\n";
+        for (case,replies,expected) in [
+            ("partial-206",vec![partial,valid],true),
+            ("three-empty",vec![partial,partial,partial],false),
+            ("changed-partial",vec!["HTTP/1.1 206 Partial Content\r\nETag: \"other\"\r\n"],false),
+            ("weak-partial",vec!["HTTP/1.1 206 Partial Content\r\nETag: W/\"fixed\"\r\n"],false),
+            ("malformed-partial",vec!["HTTP/1.1 206 Partial Content\r\nContent-Range: malformed\r\n"],false),
+            ("wrong-range-partial",vec!["HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4089-4095/4096\r\n"],false),
+            ("completed-incomplete-206",vec!["HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nETag: \"fixed\"\r\n\r\n"],false),
+            ("completed-changed-206",vec!["HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 4088-4095/4096\r\nETag: \"other\"\r\n\r\nABCDEFGH"],false),
+        ] {
+            let start=4088u64;let end=4095u64;
+            let cache=ByteCache::new();
+            let stop=AtomicBool::new(false);
+            let generation=AtomicU64::new(1);
+            let unsupported=AtomicBool::new(false);
+            let transfer=(Mutex::new(Transfer::default()),std::sync::Condvar::new());
+            cache.begin_read(1,start);
+            let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let entity=SeekEntity{url:CString::new(format!("http://{}/header-cut",peer.local_addr().unwrap())).unwrap(),
+                validator:RangeValidator::Tag("\"fixed\"".into()),length:4096};
+            let origin=std::thread::spawn(move||{
+                for reply in replies {
+                    let (mut socket,request)=reconnect_fixture_request(&peer);
+                    assert!(request.contains("\r\nrange: bytes=4088-4095\r\n"),"{case}: {request}");
+                    assert!(request.contains("\r\nif-range: \"fixed\"\r\n"),"{case}: {request}");
+                    socket.write_all(reply.as_bytes()).unwrap();
+                }
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until {
+                    assert!(matches!(peer.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected extra GET: {case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut stream,_)=listener.accept().unwrap();
+            let header="HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nConnection: close\r\n\r\n";
+            assert!(matches!(relay_random_range(&entity,start,start,end,&mut stream,header,&stop,&generation,1,&unsupported,&cache,&transfer),RandomRead::Finished));
+            drop(stream);origin.join().unwrap();
+            let mut output=String::new();client.read_to_string(&mut output).unwrap();
+            let mut bytes=[0;8];
+            if expected {
+                assert_eq!(output,format!("{header}ABCDEFGH"),"{case}");
+                assert_eq!(cache.read(start,&mut bytes),8);
+                assert_eq!(&bytes,b"ABCDEFGH");
+                assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Ready));
+            } else {
+                assert!(output.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),"{case}: {output:?}");
+                assert_eq!(cache.contiguous_end(start),start);
+                assert_eq!(cache.read(start,&mut bytes),0);
+                assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Failed));
+            }
+            assert!(!unsupported.load(Ordering::Acquire));
+            assert_eq!(generation.load(Ordering::Acquire),1);
+        }
+    }
+
+    #[test]
     fn finite_range_reconnect_keeps_worker_cookie_and_progress_budget(){
         use std::{net::TcpListener,sync::mpsc,time::Duration};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3002,6 +3068,7 @@ extern "C" {
     fn curl_multi_add_handle(multi: *mut c_void, easy: *mut c_void) -> i32;
     fn curl_multi_remove_handle(multi: *mut c_void, easy: *mut c_void) -> i32;
     fn curl_multi_cleanup(multi: *mut c_void) -> i32;
+    fn curl_multi_info_read(multi: *mut c_void, queued: *mut i32) -> *mut CurlMessage;
     fn curl_multi_perform(multi: *mut c_void, running: *mut i32) -> i32;
     fn curl_multi_poll(
         multi: *mut c_void,
@@ -3038,6 +3105,13 @@ pub(crate) fn valid_http_source(url: &std::ffi::CStr) -> bool {
         valid
     }
 }
+// curl/multi.h: CURLMSG_DONE is 1. The result shares storage with a
+// pointer, so the C union (including its alignment) must be represented.
+#[repr(C)]
+union CurlMessageData { whatever: *mut c_void, result: i32 }
+#[repr(C)]
+struct CurlMessage { kind: i32, easy: *mut c_void, data: CurlMessageData }
+
 struct CurlHeaders(*mut c_void);
 impl Drop for CurlHeaders {
     fn drop(&mut self) {
@@ -4467,6 +4541,7 @@ fn relay_random_range(
         range: Option<(u64, u64, u64)>,
         validators: ResponseValidators,
         invalid: bool,
+        final_headers: bool,
         committed: bool,
         refused_range: bool,
         activity: std::time::Instant,
@@ -4507,10 +4582,12 @@ fn relay_random_range(
             relay.range = None;
             relay.validators = ResponseValidators::default();
             relay.invalid = false;
+            relay.final_headers = false;
         } else if line == "\r\n" {
             if (100..200).contains(&relay.status) || relay.committed {
                 return len;
             }
+            relay.final_headers = true;
             let response_end = finite_range_response_end(relay.range, relay.length, relay.expected);
             if relay.status != 206
                 || relay.invalid
@@ -4649,6 +4726,7 @@ fn relay_random_range(
         range: None,
         validators: ResponseValidators::default(),
         invalid: false,
+        final_headers: false,
         committed: false,
         refused_range: false,
         activity: std::time::Instant::now(),
@@ -4696,6 +4774,8 @@ fn relay_random_range(
         if multi.is_null() {
             return (Admission::Failed,false);
         }
+        let mut completed_code = None;
+        let mut stalled = false;
         unsafe {
             if curl_multi_add_handle(multi, curl.0) != 0 {
                 curl_multi_cleanup(multi);
@@ -4703,14 +4783,22 @@ fn relay_random_range(
             }
             let mut running = 0;
             while relay.current() {
-                if curl_multi_perform(multi, &mut running) != 0
-                    || running == 0
-                    || relay.activity.elapsed() >= std::time::Duration::from_secs(30)
-                    || curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut())
-                        != 0
-                {
-                    break;
+                if curl_multi_perform(multi, &mut running) != 0 { break; }
+                // The message belongs to this exact perform and must be
+                // consumed before removing its easy handle/multi owner.
+                let mut queued=0;
+                loop {
+                    let message=curl_multi_info_read(multi,&mut queued);
+                    if message.is_null() { break; }
+                    if (*message).kind==1 && (*message).easy==curl.0 {
+                        completed_code=Some((*message).data.result);
+                    }
                 }
+                if running==0 { break; }
+                if relay.activity.elapsed()>=std::time::Duration::from_secs(30) {
+                    stalled=true;break;
+                }
+                if curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut())!=0 { break; }
             }
             curl_multi_remove_handle(multi, curl.0);
             curl_multi_cleanup(multi);
@@ -4725,7 +4813,27 @@ fn relay_random_range(
         } else if relay.refused_range {
             (Admission::Refused,false)
         } else {
-            (Admission::Failed,(relay.status==0||relay.status>=500)&&relay.current())
+            // A closed connection can yield CURLE_OK even after a
+            // partial 206 header block. It has not admitted any bytes:
+            // retry the same validator and frontier, never a complete
+            // refused or malformed response. The same bounded empty
+            // attempt budget applies as for a body interruption.
+            let incomplete=!relay.final_headers&&!relay.invalid
+                && matches!(relay.status,0|100|102|103|206)
+                && relay.range.is_none_or(|(first,last,total)|first==relay.expected.0
+                    && last>=first&&last<=relay.expected.1&&last<total&&total==relay.expected.2
+                    && relay.length.is_none_or(|len|len==last-first+1))
+                && match &relay.entity.validator {
+                    RangeValidator::Tag(tag)=>matches!(&relay.validators.tag,HeaderValue::Missing)
+                        || relay.validators.tag.value()==Some(tag.as_str()),
+                    RangeValidator::Modified(modified)=>matches!(&relay.validators.tag,HeaderValue::Missing)
+                        && (matches!(&relay.validators.modified,HeaderValue::Missing)
+                            || relay.validators.modified.value()==Some(modified.as_str()))
+                        && relay.validators.strong().is_none_or(|v|v==relay.entity.validator),
+                };
+            let interrupted=stalled||completed_code.is_some_and(|code|code==0||transient_media_network_error(code,false));
+            let origin_error=(500..600).contains(&relay.status);
+            (Admission::Failed,relay.current()&&(origin_error||incomplete&&interrupted))
         }
     };
     let result = std::thread::scope(|scope| {
