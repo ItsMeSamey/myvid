@@ -2,16 +2,20 @@
 # New exact shader resource test; no playback, audio, user files or GPU.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-work=$(mktemp -d /dev/shm/myvid-compact-check.XXXXXX)
+mode=${1:-all}
+case "$mode" in all|--error-only) ;; *) exit 2 ;; esac
+work_root=${MYVID_TEST_WORK_ROOT:-"$root/target/qualification"}
+mkdir -p "$work_root"
+work=$(mktemp -d "$work_root/myvid-compact-check.XXXXXX")
 cleanup(){ rm -rf -- "$work"; };trap cleanup EXIT
 trap 'exit 143' TERM HUP;trap 'exit 130' INT
 mkdir -m700 "$work"/src "$work"/home "$work"/runtime "$work"/tmp "$work"/build
 mkdir -m700 "$work"/src/tests "$work"/src/ui "$work"/src/shaders "$work"/src/packaging
 cp "$root/tests/compact_effects.cpp" "$work/src/tests/"
-cp "$root/ui/compact_effects.hpp" "$work/src/ui/"
+cp "$root/ui/compact_effects.hpp" "$root/ui/effect_retry.hpp" "$work/src/ui/"
 cp "$root/shaders/native_video.vert" "$root/shaders/native_video.frag" "$work/src/shaders/"
 cp "$root/packaging/myvid.qrc" "$work/src/packaging/"
-local_weston="$root/.tmp/weston/usr"
+local_weston=${MYVID_TEST_WESTON_ROOT:-"$root/.tmp/weston/usr"}
 if command -v weston >/dev/null;then set --;else test -x "$local_weston/bin/weston";set -- --ro-bind "$local_weston" /fixture/weston;fi
 bwrap --unshare-all --die-with-parent --cap-drop ALL --clearenv --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
  --dir /etc --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
@@ -36,6 +40,11 @@ bwrap --unshare-all --die-with-parent --cap-drop ALL --clearenv --ro-bind /usr /
  pid=$!;trap "kill $pid 2>/dev/null || true;wait $pid 2>/dev/null || true" EXIT
  n=0;while [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]];do kill -0 "$pid";((n+=1));((n<200));sleep .05;done
  grep -Ei "GL renderer:.*llvmpipe" weston.log
- timeout 90s ./compact-probe
- MYVID_SHADER_GLES=1 timeout 90s ./compact-probe
- ' bash
+ if [[ $1 == --error-only ]];then
+  MYVID_COMPACT_ERROR_ONLY=1 timeout 90s ./compact-probe
+ else
+  timeout 90s ./compact-probe
+  MYVID_COMPACT_ERROR_ONLY=1 timeout 90s ./compact-probe
+  MYVID_SHADER_GLES=1 timeout 90s ./compact-probe
+ fi
+ ' bash "$mode"

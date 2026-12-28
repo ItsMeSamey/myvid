@@ -20,6 +20,40 @@ public:
     }
     void reset() { value.reset(); }
 };
+// Drain an owned pass's remaining GL error flags only when its operation
+// failed. A clean steady draw needs one query, and no inactive pass polls
+// GL. If the bounded queue cannot be cleared, the next independent pass
+// must not spend its own failure admission on these unowned errors.
+template<class ReadError>
+bool drainErrorBoundary(ReadError&& read) {
+    for (unsigned n=0; n<8; ++n) if (read()==0) return true;
+    return false;
+}
+class CompactErrorFence {
+    bool pending=false;
+public:
+    template<class ReadError>
+    bool afterFailure(ReadError&& read) {
+        pending=!drainErrorBoundary(read);
+        return !pending;
+    }
+    template<class ReadError>
+    bool beforeEffects(bool demanded,ReadError&& read) {
+        if(!pending)return true; // ordinary inactive or steady pass, no query
+        // An exceptionally uncleared queue still belongs to the previous
+        // compact failure. Never hand it to an edge pass on the next paint.
+        return demanded&&afterFailure(read);
+    }
+    void resetContext(){pending=false;}
+};
+struct CompactBoundary { bool committed, edgeSafe; };
+template<class ReadError, class RetireFailure>
+CompactBoundary finishCompactDraw(ReadError&& read, RetireFailure&& retire) {
+    if (read()==0) return {true,true};
+    // The owner clears its resources before draining, so cleanup errors
+    // are included in this boundary rather than the subsequent edge pass.
+    return {false,retire()};
+}
 // One delayed retry after an observed failure, then wait for a real source,
 // representation or explicit re-enable boundary. A paused/static paint never
 // retries the failed GL pass just because another paint was requested.

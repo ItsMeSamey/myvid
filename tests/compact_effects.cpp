@@ -1,5 +1,6 @@
 // Focused exact compact shader + geometry fixture, synthetic pixels only.
 #include "../ui/compact_effects.hpp"
+#include "../ui/effect_retry.hpp"
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
@@ -112,6 +113,62 @@ int main(int argc,char** argv){
   if(!draw(out,0,crop,packed,blur))return QImage();auto image=out.toImage();
   if(!p.bind())return QImage();p.setUniformValue("overlayStrength",0.f);p.setUniformValue("ambientStrength",0.f);p.setUniformValue("stripRect",QVector4D());p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.release();return image;
  };
+ if(qEnvironmentVariableIsSet("MYVID_COMPACT_ERROR_ONLY")){
+  // The actual compact/edge shaders, exact resource budget and real GL
+  // error flags. No media, renderer process, GPU or driver interference.
+  if(!source(0,7))return 80;
+  const QRect crop(0,0,GX,GY);
+  QOpenGLFramebufferObjectFormat fmt;fmt.setInternalTextureFormat(GL_RGB10_A2);
+  auto scene=std::make_unique<QOpenGLFramebufferObject>(crop.size()*2,fmt);
+  auto history=std::make_unique<QOpenGLFramebufferObject>(crop.size(),fmt);
+  QOpenGLFramebufferObject edge(82,4,fmt);
+  if(!configure(*scene,true)||!configure(*history,true)||!configure(edge,true))return 81;
+  auto compactDraw=[&](){
+   bind(7,0);bind(3,0);bind(0,tex[0]);
+   if(!draw(*scene,3,crop,true,true))return false;
+   bind(7,scene->texture());return draw(*history,1,crop,true,true);
+  };
+  auto edgeDraw=[&](){
+   if(!edge.bind()||!p.bind())return GLenum(GL_INVALID_OPERATION);
+   bind(0,tex[0]);bind(9,0);
+   p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",1);
+   p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("embeddedEnabled",0);
+   p.setUniformValue("embeddedSuppress",0);p.setUniformValue("embeddedReproject",0);
+   p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);p.setUniformValue("edgeHistoryLevels",1023.f);
+   p.setUniformValue("videoRect",QVector4D(0,96.f/(H+192),1,float(H)/(H+192)));
+   p.setUniformValue("targetPixels",QVector2D(W,H+192));
+   gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
+   return gl->glGetError();
+  };
+  auto edgePixel=[&](){GLuint pixel=0;gl->glReadPixels(4,0,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&pixel);return pixel;};
+  if(!compactDraw())return 82;
+  // The previous steady (validate=false) path omitted its owned error
+  // receipt. Inject a real invalid GL operation at that exact boundary.
+  gl->glEnable(0xffffffffu);
+  const bool validate=false;
+  if(validate&&gl->glGetError()!=GL_NO_ERROR)return 83;
+  const auto baselineError=edgeDraw();
+  const GLuint baselinePixel=edgePixel();
+  if(baselineError!=GL_INVALID_ENUM||!(baselinePixel&1023u)||gl->glGetError()!=GL_NO_ERROR)return 84;
+  std::printf("COMPACT_STEADY_BASELINE_EDGE_FALSE_FAILURE error=%u pixel=%u\n",unsigned(baselineError),baselinePixel);
+  if(!compactDraw())return 85;
+  gl->glEnable(0xffffffffu);
+  effect_retry::CompactErrorFence fence;
+  effect_retry::CompactGate compact;compact.setOwner(effect_retry::OverlayOwner::Popup,true);
+  effect_retry::Gate edgeGate;
+  unsigned reads=0,retirements=0;
+  auto readError=[&](){++reads;return gl->glGetError();};
+  const auto boundary=effect_retry::finishCompactDraw(readError,[&](){
+   ++retirements;history.reset();scene.reset();compact.fail(1);
+   return fence.afterFailure(readError);
+  });
+  if(boundary.committed||!boundary.edgeSafe||history||scene||retirements!=1||compact.admits(true,1)||!edgeGate.admits(1))return 86;
+  if(edgeDraw()!=GL_NO_ERROR||edgePixel()!=baselinePixel||gl->glGetError()!=GL_NO_ERROR)return 87;
+  edgeGate.success();
+  if(edgeGate.failures||!compact.admits(true,3))return 88;
+  std::printf("COMPACT_STEADY_FIXED_EDGE_SUCCESS retired=%u queries=%u pixel=%u\n",retirements,reads,baselinePixel);
+  return 0;
+ }
  if(qEnvironmentVariableIsSet("MYVID_RADIAL_AMBIENT_ONLY")){
 
   const bool remaining=qEnvironmentVariableIsSet("MYVID_RADIAL_GL_REMAINING");

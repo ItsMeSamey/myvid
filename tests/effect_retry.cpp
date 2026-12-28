@@ -106,7 +106,42 @@ static void compactDemandRetirement(){
  assert(compact.demanded()&&compact.admits(true,14));
  std::puts("EFFECT_COMPACT_DEMAND_RETIREMENT_PASS");
 }
+static void compactErrorAttribution(){
+ using effect_retry::CompactErrorFence;
+ using effect_retry::finishCompactDraw;
+ CompactErrorFence fence;
+ unsigned reads=0,retirements=0;
+ auto clean=[&]{++reads;return 0;};
+ assert(fence.beforeEffects(false,clean)&&reads==0);
+ auto boundary=finishCompactDraw(clean,[&]{++retirements;return true;});
+ assert(boundary.committed&&boundary.edgeSafe&&reads==1&&retirements==0);
+ // More than one real error flag can be pending, including cleanup's
+ // failure. Drain to the first clean receipt before the next edge draw.
+ unsigned errors=3;
+ auto queued=[&]{++reads;if(errors){--errors;return 1;}return 0;};
+ boundary=finishCompactDraw(queued,[&]{++retirements;return fence.afterFailure(queued);});
+ assert(!boundary.committed&&boundary.edgeSafe&&errors==0&&retirements==1);
+ const unsigned after=reads;
+ assert(fence.beforeEffects(true,clean)&&reads==after);
+ // Persistent or context-lost errors are bounded. A later edge-only
+ // paint cannot inherit the old compact error or consume an edge retry.
+ auto stuck=[&]{++reads;return 1;};
+ boundary=finishCompactDraw(stuck,[&]{++retirements;return fence.afterFailure(stuck);});
+ assert(!boundary.committed&&!boundary.edgeSafe&&reads==after+9&&retirements==2);
+ const auto pending=reads;
+ assert(!fence.beforeEffects(false,clean)&&reads==pending);
+ assert(!fence.beforeEffects(true,stuck)&&reads==pending+8);
+ assert(fence.beforeEffects(true,clean)&&reads==pending+9);
+ // A genuinely replaced context has no outstanding old GL error flags.
+ boundary=finishCompactDraw(stuck,[&]{return fence.afterFailure(stuck);});
+ assert(!boundary.edgeSafe);
+ fence.resetContext();const auto reset=reads;
+ assert(fence.beforeEffects(true,clean)&&reads==reset);
+ std::puts("EFFECT_COMPACT_ERROR_ATTRIBUTION_PASS");
+}
 int main(int argc,char** argv){
+ if(argc==2&&std::string_view(argv[1])=="--compact-error-only"){compactErrorAttribution();return 0;}
+ compactErrorAttribution();
  if(argc==2&&std::string_view(argv[1])=="--compact-demand-only"){
   compactDemandRetirement();
   return 0;

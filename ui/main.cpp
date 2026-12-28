@@ -326,7 +326,7 @@ public:
  int edgeMode=0;QElapsedTimer edgeClock;
  QSize embeddedSize,edgeTarget;QVector4D embeddedRect;
  bool embeddedReady=false,edgePacked=true,heldEncodedProof=false,edgeSuppressed=false;
- effect_retry::EdgeGate edgeRetry;effect_retry::CompactGate compactRetry;
+ effect_retry::EdgeGate edgeRetry;effect_retry::CompactGate compactRetry;effect_retry::CompactErrorFence compactErrors;
  bool testFailEdge=false;
  void invalidateEmbedded(){embeddedReady=false;embeddedEpoch=0;embeddedUpload=0;edgeSuppressed=false;edgeClock.invalidate();}
  void clearEmbedded(){embedded[0].reset();embedded[1].reset();heldEncodedProof=false;invalidateEmbedded();}
@@ -648,7 +648,7 @@ public:
   clearSubtitle(gl,true);clearEffects();haveFrame=false;
  }
  void cleanup(QOpenGLExtraFunctions* gl){
-  reclaimIdle(gl);resetEffectAdmission();compactPacked=true;edgePacked=true;
+  reclaimIdle(gl);resetEffectAdmission();compactPacked=true;edgePacked=true;compactErrors.resetContext();
   if(renderer){my_video_renderer_drop(renderer);renderer=nullptr;}
  }
  bool usableHistory()const{return historyReady&&history&&history->isValid()&&prefilter&&prefilter->isValid()&&historyEpoch==info.epoch&&!resetHistory;}
@@ -674,13 +674,15 @@ public:
   effect.setUniformValue("backdropTexel",QVector2D(1.f/compactGrid.width(),1.f/compactGrid.height()));
  }
  template<class Programs>
- void updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
+ bool updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
+  auto readError=[&]{return gl->glGetError();};
+  if(!compactErrors.beforeEffects(overlayVisible||embeddedCandidate,readError))return false;
   const bool geometryReady=overlayVisible&&!fitted.isEmpty();
   if(!compactRetry.admits(geometryReady,uploads)){
    // Clipped/invalid geometry may retire physical storage without
    // releasing its logical owner or renewing that owner's retry budget.
    if((!compactRetry.demanded()||!geometryReady)&&(history||prefilter))clearReduced();
-   return;
+   return true;
   }
   QSize grid=compact_effects::grid(QSize(info.width,info.height),physicalFit,embeddedCandidate?compact_effects::embeddedBytes:0);
   QRegion coverage;
@@ -694,20 +696,21 @@ public:
    if(!osdRegion.isEmpty())add(osdRegion,6);
    if(strip)add(QRectF(0,viewport.height()-strip,viewport.width(),strip),6);
   }
-  const QRect crop=coverage.boundingRect();if(crop.isEmpty()){clearReduced();return;}
+  const QRect crop=coverage.boundingRect();if(crop.isEmpty()){clearReduced();return true;}
   const bool changed=grid!=compactGrid||crop!=compactCrop||coverage!=historyCoverage||overlayVisible!=compactOverlay;
   const bool fresh=!history||!prefilter||history->size()!=crop.size();
   const bool reset=std::exchange(resetHistory,false);
   const bool validate=reset||changed||fresh||!historyReady||historyEpoch!=info.epoch;
-  if(!advanced&&!validate&&historyUpload==uploads)return;
+  if(!advanced&&!validate&&historyUpload==uploads)return true;
   compactGrid=grid;compactCrop=crop;historyCoverage=coverage;compactOverlay=overlayVisible;
   historyReady=false;historyEpoch=0;
   auto unavailable=[&](const char* reason){
    if(!historyFailureReported){qWarning()<<"MyVid: compact effects unavailable; direct ambient/tint fallback:"<<reason;historyFailureReported=true;}
    clearReduced();compactRetry.fail(uploads);
+   return compactErrors.afterFailure(readError);
   };
-  auto* sceneProgram=programs(RenderPass::Prefilter);if(!sceneProgram){unavailable("scene shader");return;}
-  auto* resultProgram=programs(RenderPass::Reduce);if(!resultProgram){unavailable("result shader");return;}
+  auto* sceneProgram=programs(RenderPass::Prefilter);if(!sceneProgram){return unavailable("scene shader");}
+  auto* resultProgram=programs(RenderPass::Reduce);if(!resultProgram){return unavailable("result shader");}
   auto& sceneEffect=*sceneProgram;auto& resultEffect=*resultProgram;
   auto bind=[&](int unit,GLuint texture){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,texture);};
   auto configure=[&](std::unique_ptr<QOpenGLFramebufferObject>& f,QSize size,GLenum format){
@@ -727,14 +730,14 @@ public:
    return gl->glGetError()==GL_NO_ERROR;
   };
   if(fresh){
-   if(!prepareEffectAllocation(gl,"compact backdrop")){unavailable("prior GL error queue");return;}
+   if(!prepareEffectAllocation(gl,"compact backdrop")){return unavailable("prior GL error queue");}
    history.reset();prefilter.reset();
    QSize scene(crop.width()*2,crop.height()*2);
    if(compactPacked&&(!configure(prefilter,scene,GL_RGB10_A2)||!configure(history,crop.size(),GL_RGB10_A2))){
     history.reset();prefilter.reset();compactPacked=false;for(int i=0;i<8&&gl->glGetError()!=GL_NO_ERROR;++i){}
    }
-   if(!compactPacked&&(!configure(prefilter,scene,GL_RGBA8)||!configure(history,crop.size(),GL_RGBA8))){unavailable("4-byte framebuffers");return;}
-   if(!history||!prefilter){unavailable("framebuffer allocation");return;}
+   if(!compactPacked&&(!configure(prefilter,scene,GL_RGBA8)||!configure(history,crop.size(),GL_RGBA8))){return unavailable("4-byte framebuffers");}
+   if(!history||!prefilter){return unavailable("framebuffer allocation");}
   }
   auto states=[&]{gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);
    gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);};
@@ -743,14 +746,14 @@ public:
    for(const auto& r:coverage){auto local=r.translated(-crop.topLeft());gl->glScissor(local.x()*factor,local.y()*factor,local.width()*factor,local.height()*factor);gl->glDrawArrays(GL_TRIANGLES,0,3);}
    gl->glDisable(GL_SCISSOR_TEST);vao.release();
   };
-  if(!prefilter->bind()||!sceneEffect.bind()){unavailable("scene bind");return;}
+  if(!prefilter->bind()||!sceneEffect.bind()){return unavailable("scene bind");}
   states();gl->glViewport(0,0,crop.width()*2,crop.height()*2);
   // No texture may sample the attachment it currently writes.
   bind(7,0);bind(3,0);bindVideo(sceneEffect,gl);compactUniforms(sceneEffect,gl);
   sceneEffect.setUniformValue("embeddedEnabled",0);
   drawRegions(2);sceneEffect.release();
-  if(validate&&gl->glGetError()!=GL_NO_ERROR){unavailable("scene draw");return;}
-  if(!history->bind()||!resultEffect.bind()){unavailable("result bind");return;}
+  if(validate&&gl->glGetError()!=GL_NO_ERROR){return unavailable("scene draw");}
+  if(!history->bind()||!resultEffect.bind()){return unavailable("result bind");}
   states();gl->glViewport(0,0,crop.width(),crop.height());bind(7,prefilter->texture());bind(3,0);
   bindVideo(resultEffect,gl);compactUniforms(resultEffect,gl);resultEffect.setUniformValue("embeddedEnabled",0);
   if(validate)ambientClock.invalidate();
@@ -760,10 +763,14 @@ public:
   if(alpha<1.f){gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
   resultEffect.setUniformValue("historyAlpha",alpha);
   drawRegions(1);resultEffect.release();gl->glDisable(GL_BLEND);
-  if(validate&&gl->glGetError()!=GL_NO_ERROR){unavailable("result draw");return;}
+  // Even a steady advanced frame owns the compact draw's result.
+  // Never publish stale history or carry its GL error into the edge pass.
+  const auto boundary=effect_retry::finishCompactDraw(readError,[&]{return unavailable("result draw");});
+  if(!boundary.committed)return boundary.edgeSafe;
   historySampled=info.dma_buf!=0;compactRetry.success();historyReady=true;historyFailureReported=false;historyEpoch=info.epoch;
   historyUpload=uploads;++historyUpdates;
   quint64 cells=0;for(const auto& r:coverage)cells+=quint64(r.width())*r.height();historyCells+=cells;prefilterCells+=cells*4;
+  return true;
  }
 
 };
@@ -1246,10 +1253,12 @@ public:
    const bool embeddedCandidate=seekEffectResume.painted(renderer.ambient,seekDemand,knownEdgeAxis);
    if(!embeddedCandidate&&(renderer.embedded[0]||renderer.embedded[1]))renderer.clearEmbedded(); // retire before expanding compact budget
    auto programs=[this](RenderPass pass){return effectProgram(pass);};
-   renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())));
+   const bool compactBoundaryClear=renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())));
    // Same tiny edge storage for known external margins or conservatively
    // detected encoded borders. Popup visibility never changes the strip.
-   const bool edgeReady=renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   // A context that did not clear its compact error flags cannot give
+   // an independent edge-failure receipt. Keep its retry budget intact.
+   const bool edgeReady=compactBoundaryClear&&renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
    const bool embeddedReady=edgeReady&&!seekDemand;
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
