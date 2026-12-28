@@ -58,6 +58,7 @@ int main(int argc,char** argv){
   const int cw=(sourceW+1)/2,ch=(sourceH+1)/2;
   if(!p.bind())return false;
   p.setUniformValue("pixelLayout",format?1:0);p.setUniformValue("sourceTenBit",format==2?1:0);
+  gl->glUniform2i(p.uniformLocation("framePixels"),sourceW,sourceH);
   constexpr float kr=.2126f,kb=.0722f,kg=1-kr-kb;
   const float matrix[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
   p.setUniformValue("yuvMatrix",QMatrix3x3(matrix));
@@ -113,6 +114,81 @@ int main(int argc,char** argv){
   if(!draw(out,0,crop,packed,blur))return QImage();auto image=out.toImage();
   if(!p.bind())return QImage();p.setUniformValue("overlayStrength",0.f);p.setUniformValue("ambientStrength",0.f);p.setUniformValue("stripRect",QVector4D());p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.release();return image;
  };
+ if(qEnvironmentVariableIsSet("MYVID_EDGE_CHROMA_ONLY")){
+  // Raw edge-strip oracle before color conversion: alternating chroma
+  // sites expose the midpoint alias of centered 4:2:0. Verify exact
+  // weighted luma-center integration independently of final ambience.
+  GLuint vPlane=0;gl->glGenTextures(1,&vPlane);
+  QOpenGLFramebufferObjectFormat ef;ef.setInternalTextureFormat(GL_RGB10_A2);
+  QOpenGLFramebufferObject edge(82,4,ef);
+  if(!configure(edge,true))return 90;
+  for(bool vertical:{true,false})for(bool odd:{false,true})for(int layout:{1,2,3}){
+   const bool ten=layout==3;const int along=160+int(odd),normal=128+int(odd);
+   const int sw=vertical?along:normal,sh=vertical?normal:along,cw=(sw+1)/2,ch=(sh+1)/2;
+   const int cn=vertical?cw:ch;
+   auto uvCode=[&](int k){return (k&1)?(ten?960:240):(ten?64:16);};
+   auto logicalSite=[&](int x,int y){return vertical?x:ch-1-y;};
+   filter(0,tex[0]);filter(1,tex[1]);
+   if(ten){
+    std::vector<unsigned short> y(sw*sh,512u*64u),uv(cw*ch*2);
+    filter(0,tex[0]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R16,sw,sh,0,GL_RED,GL_UNSIGNED_SHORT,y.data());
+    for(int yy=0;yy<ch;++yy)for(int xx=0;xx<cw;++xx){
+     const auto at=(yy*cw+xx)*2;uv[at]=unsigned(uvCode(logicalSite(xx,yy))*64);uv[at+1]=512u*64u;
+    }
+    filter(1,tex[1]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_RG16,cw,ch,0,GL_RG,GL_UNSIGNED_SHORT,uv.data());
+   }else{
+    std::vector<unsigned char> y(sw*sh,126),uv(cw*ch*(layout==1?2:1));
+    filter(0,tex[0]);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R8,sw,sh,0,GL_RED,GL_UNSIGNED_BYTE,y.data());
+    for(int yy=0;yy<ch;++yy)for(int xx=0;xx<cw;++xx){
+     const auto at=(yy*cw+xx)*(layout==1?2:1);uv[at]=unsigned(uvCode(logicalSite(xx,yy)));
+     if(layout==1)uv[at+1]=128;
+    }
+    filter(1,tex[1]);gl->glTexImage2D(GL_TEXTURE_2D,0,layout==1?GL_RG8:GL_R8,cw,ch,0,layout==1?GL_RG:GL_RED,GL_UNSIGNED_BYTE,uv.data());
+    if(layout==2){std::vector<unsigned char> v(cw*ch,128);filter(2,vPlane);gl->glTexImage2D(GL_TEXTURE_2D,0,GL_R8,cw,ch,0,GL_RED,GL_UNSIGNED_BYTE,v.data());}
+   }
+   if(gl->glGetError()!=GL_NO_ERROR||!edge.bind()||!p.bind())return 91;
+   bind(0,tex[0]);bind(1,tex[1]);if(layout==2)bind(2,vPlane);bind(9,0);
+   p.setUniformValue("pixelLayout",layout==2?2:1);p.setUniformValue("sourceTenBit",int(ten));
+   const float storage=ten?65535.f:255.f,unit=ten?256.f:1.f;
+   p.setUniformValue("yuvOffset",QVector3D(16*unit/storage,128*unit/storage,128*unit/storage));
+   p.setUniformValue("yuvScale",QVector3D(storage/(219*unit),storage/(224*unit),storage/(224*unit)));
+   constexpr float kr=.2126f,kb=.0722f,kg=1-kr-kb;const float m[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
+   p.setUniformValue("yuvMatrix",QMatrix3x3(m));
+   gl->glUniform2i(p.uniformLocation("framePixels"),sw,sh);
+   p.setUniformValue("historyPass",8);p.setUniformValue("externalEdgeAxis",vertical?1:2);
+   p.setUniformValue("embeddedPreviousValid",0);p.setUniformValue("embeddedEnabled",0);p.setUniformValue("embeddedSuppress",0);p.setUniformValue("embeddedReproject",0);
+   p.setUniformValue("edgeHistoryAlpha",1.f);p.setUniformValue("edgeHistoryFastAlpha",1.f);p.setUniformValue("edgeHistoryLevels",1023.f);
+   const QSize target(sw+(vertical?0:20),sh+(vertical?20:0));
+   p.setUniformValue("videoRect",vertical?QVector4D(0,10.f/target.height(),1,float(sh)/target.height()):QVector4D(10.f/target.width(),0,float(sw)/target.width(),1));
+   p.setUniformValue("targetPixels",QVector2D(target.width(),target.height()));
+   gl->glViewport(0,0,82,4);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();
+   if(gl->glGetError()!=GL_NO_ERROR)return 92;
+   const int n=std::min(along,std::min(80,int(std::floor(6.*along/10.+.0001))));
+   unsigned worst=0;
+   for(int k=0;k<n;++k){
+    const int lo=k*along/n,hi=(k+1)*along/n;
+    double sum=0.;
+    for(int i=lo;i<hi;++i){
+     const double z=std::clamp((i+.5)*cn/double(along)-.5,0.,double(cn-1));
+     const int first=int(std::floor(z)),last=std::min(first+1,cn-1);
+     sum+=uvCode(first)*(1.-(z-first))+uvCode(last)*(z-first);
+    }
+    const double normalized=(sum/(hi-lo))*(ten?64./65535.:1./255.);
+    const int expected=qRound(normalized*1023.);
+    GLuint raw=0;gl->glReadPixels(k+2,vertical?0:2,1,1,GL_RGBA,GL_UNSIGNED_INT_2_10_10_10_REV,&raw);
+    const unsigned actual=(raw>>10)&1023u;
+    const unsigned error=unsigned(std::abs(int(actual)-expected));
+    worst=std::max(worst,error);
+    if(error>1){
+     std::printf("EDGE_CHROMA_ORACLE_FAIL axis=%s odd=%d layout=%d bin=%d interval=%d:%d expected=%d actual=%u\n",vertical?"vertical":"horizontal",odd,layout,k,lo,hi,expected,actual);
+     return 93;
+    }
+   }
+   if(gl->glGetError()!=GL_NO_ERROR)return 94;
+   std::printf("EDGE_CHROMA_ORACLE_PASS axis=%s odd=%d layout=%d bins=%d max_code_error=%u\n",vertical?"vertical":"horizontal",odd,layout,n,worst);
+  }
+  gl->glDeleteTextures(1,&vPlane);return 0;
+ }
  if(qEnvironmentVariableIsSet("MYVID_COMPACT_ERROR_ONLY")){
   // The actual compact/edge shaders, exact resource budget and real GL
   // error flags. No media, renderer process, GPU or driver interference.

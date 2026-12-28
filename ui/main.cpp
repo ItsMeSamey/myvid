@@ -416,6 +416,7 @@ public:
   bindVideo(effect,gl);effect.setUniformValue("embeddedEnabled",0);effect.setUniformValue("embeddedPreviousValid",embeddedReady?1:0);
   effect.setUniformValue("embeddedReproject",reproject?1:0);effect.setUniformValue("embeddedSuppress",suppress?1:0);
   effect.setUniformValue("externalEdgeAxis",knownAxis);effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(physicalTarget.width(),physicalTarget.height()));
+  gl->glUniform2i(effect.uniformLocation("framePixels"),info.width,info.height);
   // Prior detector evidence is independent of viewport geometry; prior
   // colors are not. New geometry or a held-to-live transition must
   // never blend the old colors across the hidden interval.

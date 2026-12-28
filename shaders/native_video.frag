@@ -193,9 +193,23 @@ vec3 radialSourceLine(bool vertical,float along,float normal,float d,vec2 fitted
     return radialContentLine(vertical,along,normal,d,fitted,0);
 }
 // Exact line bins at a decoder row/column center; a one-pixel impulse
-// cannot vanish between sparse spatial downsample taps. Adjacent luma/RGB
-// sites use a bilinear pair; native YUV affine conversion is deferred.
+// cannot vanish between sparse spatial downsample taps. RGB sites use
+// a bilinear pair. Centered 4:2:0 chroma can have a knot BETWEEN the two
+// adjacent luma centers, so their midpoint does not integrate the line.
+// Reuse the existing exact native YUV area sum with one-row/column bins.
+#ifndef MYVID_AMBIENT_ATLAS_PROGRAM
+vec3 exactYuvComponents(ivec2 lo,ivec2 hi);
+#endif
 vec3 edgeBin(bool vertical,int lo,int hi,int n,float normal){
+#ifndef MYVID_AMBIENT_ATLAS_PROGRAM
+    if(pixelLayout!=0){
+        int normalN=vertical?framePixels.y:framePixels.x;
+        int row=clamp(int(floor(normal*float(normalN))),0,normalN-1);
+        ivec2 first=vertical?ivec2(lo,row):ivec2(row,lo);
+        ivec2 last=vertical?ivec2(hi,row+1):ivec2(row+1,hi);
+        return exactYuvComponents(first,last)/max(1.,float(hi-lo));
+    }
+#endif
     vec3 sum=vec3(0.);
     for(int i=lo;i<hi;i+=2){
         float count=float(min(2,hi-i));
