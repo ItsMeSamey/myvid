@@ -211,6 +211,7 @@ pub struct PlaybackRenderer {
     rgba: ffmpeg::frame::Video,
     scale: Option<ffmpeg::software::scaling::Context>,
     scale_color: Option<(i32, i32)>,
+    reuse_rgba: bool,
     registered: Option<crate::cuda_gl::Registered>,
     textures: [u32; 2],
     context: *mut c_void,
@@ -275,6 +276,7 @@ pub extern "C" fn my_video_renderer_new(
         rgba: ffmpeg::frame::Video::empty(),
         scale: None,
         scale_color: None,
+        reuse_rgba: true,
         registered: None,
         textures: [0; 2],
         context: std::ptr::null_mut(),
@@ -336,13 +338,17 @@ fn settle_native_rgba_cache(
 fn settle_discarded_cpu_rgba(
     published: bool,
     conversion_or_retry: bool,
+    reuse: bool,
     rgba: &mut ffmpeg::frame::Video,
     scale: &mut Option<ffmpeg::software::scaling::Context>,
     scale_color: &mut Option<(i32,i32)>,
 ) {
-    // A successfully published CPU conversion is reusable. A discarded
-    // RGB upload/retry has no owner even if no later frame arrives.
-    if !published && conversion_or_retry { retire_rgba_cache(rgba,scale,scale_color); }
+    // While playing a published conversion is reusable; paused/EOF pixels
+    // now live in GL, and the CPU scratch has no owner. A discarded RGB
+    // upload/retry has no owner even if no later frame arrives.
+    if (!published && conversion_or_retry) || (published && !reuse) {
+        retire_rgba_cache(rgba,scale,scale_color);
+    }
 }
 fn rgba_scratch_pitched_bytes(rgba: &ffmpeg::frame::Video) -> u64 {
     // Actual positive row magnitude × visible rows, not allocator/driver
@@ -357,6 +363,20 @@ fn rgba_scratch_pitched_bytes(rgba: &ffmpeg::frame::Video) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn my_video_cpu_rgba_scratch_pitched_bytes(renderer: *const PlaybackRenderer) -> u64 {
     renderer.as_ref().map_or(0, |r| rgba_scratch_pitched_bytes(&r.rgba))
+}
+
+/// Called only from the GUI thread, at an existing playback-demand
+/// transition (and context creation). No GL command or new timer is needed.
+/// A prepared upload/retry can still borrow this scratch. Retire it only
+/// after its synchronous completion or existing terminal failure.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_set_rgba_reuse(renderer: *mut PlaybackRenderer, reuse: bool) {
+    let Some(r) = renderer.as_mut() else { return; };
+    if r.reuse_rgba == reuse { return; }
+    r.reuse_rgba = reuse;
+    if !reuse && r.current.is_none() && r.cpu_upload.is_none() && !r.retry_transfer {
+        retire_rgba_cache(&mut r.rgba,&mut r.scale,&mut r.scale_color);
+    }
 }
 
 impl PlaybackRenderer {
@@ -829,7 +849,7 @@ pub unsafe extern "C" fn my_video_upload(
     if epoch != r.present_revision.load(std::sync::atomic::Ordering::Acquire) {
         r.clear_transfer();
         // Includes the first prepared RGB conversion, not only its retry.
-        settle_discarded_cpu_rgba(false,conversion_or_retry,&mut r.rgba,&mut r.scale,&mut r.scale_color);
+        settle_discarded_cpu_rgba(false,conversion_or_retry,r.reuse_rgba,&mut r.rgba,&mut r.scale,&mut r.scale_color);
         return -1;
     }
     if y == 0 {
@@ -847,7 +867,7 @@ pub unsafe extern "C" fn my_video_upload(
             return -1;
         }
         let current=epoch == r.present_revision.load(std::sync::atomic::Ordering::Acquire);
-        settle_discarded_cpu_rgba(current,conversion_or_retry,&mut r.rgba,&mut r.scale,&mut r.scale_color);
+        settle_discarded_cpu_rgba(current,conversion_or_retry,r.reuse_rgba,&mut r.rgba,&mut r.scale,&mut r.scale_color);
         return if current { 0 } else { -1 };
     }
     let import_kind = std::mem::take(&mut r.importing);
@@ -1147,7 +1167,7 @@ mod rgba_retirement_tests {
             frames:Arc::new(Mutex::new(Default::default())),present_revision:Arc::new(AtomicU64::new(7)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:Some(crate::playback::PresentedFrame{epoch:7,pts:3.25,sample_aspect:1.5,frame}),
-            transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,
+            transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,reuse_rgba:true,
             registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
@@ -1173,14 +1193,17 @@ mod rgba_retirement_tests {
         let bytes=rgba_scratch_pitched_bytes(&rgba);let ptr=unsafe{(*rgba.as_ptr()).data[0]};
         assert!(bytes>=65*33*4&&scale.is_some()&&color.is_some());
         // Current successful CPU upload preserves its reusable allocation.
-        settle_discarded_cpu_rgba(true,true,&mut rgba,&mut scale,&mut color);
+        settle_discarded_cpu_rgba(true,true,true,&mut rgba,&mut scale,&mut color);
         assert_eq!(unsafe{(*rgba.as_ptr()).data[0]},ptr);
         // A terminal stale native request which never owned this scratch
         // must not evict a previously successful CPU cache at early admission.
-        settle_discarded_cpu_rgba(false,false,&mut rgba,&mut scale,&mut color);
+        settle_discarded_cpu_rgba(false,false,true,&mut rgba,&mut scale,&mut color);
         assert_eq!(rgba_scratch_pitched_bytes(&rgba),bytes);
         // A completed but superseded CPU conversion cannot publish.
-        settle_discarded_cpu_rgba(false,true,&mut rgba,&mut scale,&mut color);
+        settle_discarded_cpu_rgba(false,true,true,&mut rgba,&mut scale,&mut color);
+        assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);assert!(scale.is_none()&&color.is_none());
+        (rgba,scale,color)=allocate();
+        settle_discarded_cpu_rgba(true,true,false,&mut rgba,&mut scale,&mut color);
         assert_eq!(rgba_scratch_pitched_bytes(&rgba),0);assert!(scale.is_none()&&color.is_none());
         (rgba,scale,color)=allocate();
         settle_native_rgba_cache(false,true,&mut rgba,&mut scale,&mut color);
@@ -1301,7 +1324,7 @@ mod render_queue_tests {
                 frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
                 bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
                 current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-                scale:None,scale_color:None,registered:None,textures:[0;2],context:null_mut(),
+                scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:null_mut(),
                 cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
                 importing:0,vaapi_dma_allowed:false,import_busy_at:None,
             };
@@ -1365,10 +1388,64 @@ mod render_queue_tests {
                 assert!(pixels.iter().all(|&v|v==code));
             }
             assert_eq!(glGetError(),0);
+            // Real RGB24 -> swscale -> GL_RGBA8, then pause with an exact
+            // prepared frame. Active reuse must preserve the allocation;
+            // paused successful upload must free it, not invalidate GL.
+            glBindBuffer(PBO,0);glBindTexture(TARGET,textures[0]);
+            glTexImage2D(TARGET,0,0x8058,16,16,0,0x1908,0x1401,std::ptr::null());
+            glBindTexture(TARGET,textures[3]);glBindBuffer(PBO,pbo);
+            let enqueue_rgb=|code:[u8;3]|{
+                let mut frame=ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB24,16,16);
+                let stride=frame.stride(0);
+                for row in frame.data_mut(0).chunks_exact_mut(stride).take(16){
+                    for pixel in row[..48].chunks_exact_mut(3){pixel.copy_from_slice(&code);}
+                }
+                frame.set_color_space(ffmpeg::color::Space::RGB);
+                frame.set_color_range(ffmpeg::color::Range::JPEG);
+                let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{
+                    epoch:9,pts:3.5,sample_aspect:1.,frame}),9);
+                assert!(retired.iter().all(Option::is_none));
+            };
+            let read_rgb=|code:[u8;3]|{
+                let mut pixels=vec![0u8;16*16*4];
+                glBindTexture(TARGET,textures[0]);
+                glGetTexImage(TARGET,0,0x1908,0x1401,pixels.as_mut_ptr().cast());
+                assert!(pixels.chunks_exact(4).all(|v|v==[code[0],code[1],code[2],255]));
+                glBindTexture(TARGET,textures[3]);check();
+            };
+            enqueue_rgb([18,52,86]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!(info.layout,0);
+            let scratch=(*renderer.rgba.as_ptr()).data[0];
+            assert!(!scratch.is_null()&&renderer.scale.is_some());
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            assert_eq!((*renderer.rgba.as_ptr()).data[0],scratch);read_rgb([18,52,86]);
+            enqueue_rgb([61,17,203]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!((*renderer.rgba.as_ptr()).data[0],scratch);
+            my_video_set_rgba_reuse(&mut renderer,false);
+            assert_eq!((*renderer.rgba.as_ptr()).data[0],scratch);
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+            assert!(renderer.scale.is_none()&&!my_video_pending(&renderer));
+            read_rgb([61,17,203]);
+            // A paused still/seek can upload another exact frame but may
+            // not retain its CPU scratch. Returning to play re-admits reuse.
+            enqueue_rgb([140,190,13]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);read_rgb([140,190,13]);
+            my_video_set_rgba_reuse(&mut renderer,true);
+            enqueue_rgb([7,22,123]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>0);read_rgb([7,22,123]);
+            my_video_set_rgba_reuse(&mut renderer,false);
+            assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);read_rgb([7,22,123]);
             glBindBuffer(PBO,0);glDeleteBuffers(1,&pbo);glDeleteTextures(4,textures.as_ptr());
             assert_eq!(glGetError(),0);
             drop(renderer);
-            println!("CPU_UPLOAD_SECOND_PLANE_REAL_GL_ERROR_RECOVERY_PASS");
+            println!("CPU_UPLOAD_SECOND_PLANE_REAL_GL_ERROR_RECOVERY_PASS; PAUSED_RGBA_REAL_GL_RELEASE_PASS");
         }
     }
     #[test]
@@ -1381,7 +1458,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1435,7 +1512,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1470,7 +1547,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1498,9 +1575,14 @@ mod render_queue_tests {
         assert!(bytes>=32*16*4&&renderer.scale.is_some());
         let rgba_ptr=unsafe{(*renderer.rgba.as_ptr()).data[0]};
         let exact=unsafe{renderer.current.as_ref().unwrap().frame.as_ptr()};
+        unsafe{my_video_set_rgba_reuse(&mut renderer,false)};
+        assert!(!renderer.reuse_rgba&&renderer.cpu_upload.is_some());
+        assert_eq!(scratch(&renderer),bytes);
+        assert_eq!(unsafe{(*renderer.rgba.as_ptr()).data[0]},rgba_ptr);
         // Zero texture means allocation failure before any GL call.
         assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
         assert!(renderer.retry_transfer&&renderer.gl_retry_used);
+        unsafe{my_video_set_rgba_reuse(&mut renderer,true);my_video_set_rgba_reuse(&mut renderer,false)};
         assert_eq!(unsafe{renderer.current.as_ref().unwrap().frame.as_ptr()},exact);
         assert_eq!(scratch(&renderer),bytes);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},1);
@@ -1510,6 +1592,19 @@ mod render_queue_tests {
         retired(&renderer);
         assert_eq!(unsafe{my_video_next(&mut renderer,&mut info)},0);
         retired(&renderer);
+
+        // A previously completed active conversion is retired on pause,
+        // without consuming any pending native/subtitle/GL owner.
+        unsafe{my_video_set_rgba_reuse(&mut renderer,true)};
+        renderer.rgba=ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA,32,16);
+        renderer.scale=Some(ffmpeg::software::scaling::Context::get(
+            ffmpeg::format::Pixel::RGB24,32,16,ffmpeg::format::Pixel::RGBA,32,16,
+            ffmpeg::software::scaling::Flags::BILINEAR).unwrap());
+        assert!(scratch(&renderer)>0);
+        unsafe{my_video_set_rgba_reuse(&mut renderer,false)};
+        retired(&renderer);
+        unsafe{my_video_set_rgba_reuse(&mut renderer,true)};
+        assert!(renderer.reuse_rgba);retired(&renderer);
 
         // Supersession can retire the exact retry before its next prepare.
         enqueue(9);
@@ -1546,7 +1641,7 @@ mod render_queue_tests {
             frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:bitmaps.clone(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1618,7 +1713,7 @@ mod render_queue_tests {
             frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:bitmaps.clone(),subtitle_viewport:demand.clone(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1662,7 +1757,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };

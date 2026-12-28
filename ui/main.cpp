@@ -74,6 +74,7 @@ int my_display_fd(void*); void my_display_drain(void*);
 int my_idle_ui_fd(void*); void my_idle_ui_drain(void*);
 bool my_video_memory_stats(void*,video_memory::CoreMemory*,size_t);
 uint64_t my_video_cpu_rgba_scratch_pitched_bytes(const void*);
+void my_video_set_rgba_reuse(void*,bool);
 struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift,dma_buf; double sample_aspect; };
 static_assert(sizeof(NativeFrameInfo)==80&&offsetof(NativeFrameInfo,sample_aspect)==72,"NativeFrameInfo ABI");
 void* my_video_renderer_new(void*,bool);
@@ -1062,7 +1063,7 @@ public:
   // cancel this idle retirement before allocations are destroyed.
   idleReclaim.start(300);
  }
- void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;refreshWatchdog();if(active&&nativePending())requestPaint();}}
+ void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;my_video_set_rgba_reuse(renderer.renderer,active);refreshWatchdog();if(active&&nativePending())requestPaint();}}
  void startSeekFrame(){seekEffectResume.clear();renderer.invalidateEmbedded();retirePresentationReceipt();seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
  void endSeekFrame(){
   if(!seekDemand)return;
@@ -1248,6 +1249,7 @@ public:
   if(!presentation)presentation=fusedProgram(context());
   if(presentation)presentationVao.create();
   renderer.renderer=my_video_renderer_new(player,!context()->isOpenGLES()||context()->hasExtension("GL_EXT_texture_norm16"));
+  my_video_set_rgba_reuse(renderer.renderer,playDemand);
   if(qEnvironmentVariableIntValue("MYVID_VAAPI_DMABUF")==1){
    if(context()->hasExtension("GL_OES_EGL_image")) my_video_enable_dmabuf(renderer.renderer);
    else fprintf(stderr,"MYVID_DMABUF rejected=GL_OES_EGL_image_missing; copy fallback\n");
@@ -2679,7 +2681,7 @@ class Window:public QMainWindow{
   }
   refreshMedia();
   if(video){
-   video->setPlaybackDemand(get("idle-active")!="yes"&&get("pause")!="yes"&&get("video-params/w").toInt()>0);
+   video->setPlaybackDemand(get("idle-active")!="yes"&&get("pause")!="yes"&&get("playback-eof")!="yes"&&get("video-params/w").toInt()>0);
    video->setNoVideo((seekView().explicitStop&&get("idle-active")=="yes")||
        (!get("path").isEmpty()&&get("vid")=="no"&&get("video-params/w").toInt()==0));
   }
