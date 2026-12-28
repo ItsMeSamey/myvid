@@ -83,8 +83,28 @@ struct LazyJob {
     preview_demand_released: bool,
     preview_revoked: bool,
 }
+// A user-authorized replacement manifest is resolved off the actor. The
+// receipt owns cancellation and is never reusable by another row/source.
+struct AdaptiveRestart {
+    epoch: u64,
+    serial: u64,
+    old: String,
+    origin: String,
+    target: f64,
+    cancelled: Arc<AtomicBool>,
+}
+impl AdaptiveRestart {
+    fn current(&self, engine: &Playback)->bool{
+        engine.source_current() && engine.source_epoch()==self.epoch
+            && engine.serial==self.serial && engine.current_entry_path()==Some(self.old.as_str())
+    }
+}
+impl Drop for AdaptiveRestart {
+    fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}
+}
 struct Player {
     engine: Playback,
+    adaptive_restart: Option<AdaptiveRestart>,
     lazy_mode: bool,
     lazy_jobs: Vec<LazyJob>,
     lazy_leases: Vec<Arc<TempLease>>,
@@ -103,7 +123,8 @@ struct Player {
 enum Work {
     Open(Vec<String>, bool, u64),
     Enqueue(Vec<String>, bool, u64),
-    Restart{epoch:u64,serial:u64,target:f64},
+    Restart{epoch:u64,serial:u64,target:f64,reply:mpsc::Sender<Work>},
+    AdaptiveRestartResolved{receipt:Arc<AtomicBool>,result:Result<transport::Progressive,String>},
     Command(String, String, String, Option<u64>),
     Loaded(u64),
     SubtitleAttach { path: String, serial: u64, epoch: u64 },
@@ -205,6 +226,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 out_presented_revision,
                 out_visible_renderer,
             ),
+            adaptive_restart: None,
             // Production candidates use the common stable-row selection
             // gate. No user/test environment setting is needed to admit it.
             lazy_mode: true,
@@ -261,9 +283,12 @@ pub extern "C" fn my_new() -> *mut c_void {
                     }
                     true
                 }
-                Ok(Work::Restart{epoch,serial,target}) => {
-                    if p.engine.source_epoch()==epoch&&p.engine.serial==serial&&p.engine.source_current(){restart_player(&mut p,target);}
+                Ok(Work::Restart{epoch,serial,target,reply}) => {
+                    if p.engine.source_epoch()==epoch&&p.engine.serial==serial&&p.engine.source_current(){restart_player(&mut p,target,reply);}
                     true
+                }
+                Ok(Work::AdaptiveRestartResolved{receipt,result}) => {
+                    apply_adaptive_restart(&mut p,receipt,result)
                 }
                 Ok(Work::Command(a, b, c, epoch)) => {
                     if let Some(epoch) = epoch {
@@ -319,6 +344,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             };
             poll_player(&mut p);
             if p.lazy_mode { poll_lazy_resolution(&mut p); }
+            cancel_stale_adaptive_restart(&mut p);
             let sought = if p.engine.has_media() || p.adapter.is_none() {
                 if let Some(request) = out_seeks.take(p.engine.source_epoch(),p.engine.serial) {
                     let _interrupt = out_seeks.enable_io();
@@ -340,6 +366,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             }
             // EOF may have selected an unresolved next row inside pump.
             if p.lazy_mode { poll_lazy_resolution(&mut p); }
+            cancel_stale_adaptive_restart(&mut p);
             // An exact hidden seek/source transition may have just settled.
             // Re-enter video-only hold before a new clock tick or snapshot.
             p.engine.sync_visibility();
@@ -382,6 +409,10 @@ pub extern "C" fn my_new() -> *mut c_void {
                 #[cfg(test)]
                 if verify_properties { properties.verify_with_fresh_map(); }
                 p.engine.write_properties(&mut properties);
+                #[cfg(test)]
+                if std::env::var_os("MYVID_TEST_ADAPTIVE_RESTART_ROW").is_some(){
+                    properties.put("test-adaptive-restart-pending",if p.adaptive_restart.is_some(){"yes"}else{"no"});
+                }
                 #[cfg(test)]
                 if let Some(probe) = &mut producer_probe { probe.checkpoint(0); }
                 if dormant_after {
@@ -806,7 +837,7 @@ pub extern "C" fn my_restart(p:*mut c_void)->c_int{
         snapshot.properties.get("restart-state").is_some_and(|v|v=="failed");
     if !failed||front.revision.load(Ordering::Acquire)!=snapshot.revision{return -1;}
     let target=snapshot.properties.get("time-pos").and_then(|s|s.parse::<f64>().ok()).unwrap_or(0.0);
-    front.tx.send(Work::Restart{epoch:snapshot.revision,serial:snapshot.serial,target}).map_or(-1,|_|0)
+    front.tx.send(Work::Restart{epoch:snapshot.revision,serial:snapshot.serial,target,reply:front.tx.clone()}).map_or(-1,|_|0)
 }
 fn cache_root() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("MYVID_CACHE_DIR") {
@@ -955,6 +986,7 @@ fn revoke_preview(p: &mut Player, url: &str, epoch: u64, follow: bool) -> bool {
 }
 
 fn retire_adapter(p: &mut Player) {
+    if p.adaptive_restart.take().is_some() && p.status==ADAPTIVE_RESTART_STATUS{p.status.clear();}
     p.lazy_jobs.clear();
     p.lazy_leases.clear();
     if let Some(adapter) = p.adapter.take() {
@@ -1413,12 +1445,65 @@ fn submit_urls(p: &mut Player, sources: Vec<String>, replace: bool) {
     }
 }
 
-fn restart_player(p:&mut Player,target:f64){
+const ADAPTIVE_RESTART_STATUS:&str="Opening adaptive manifest for restart…";
+fn cancel_stale_adaptive_restart(p:&mut Player){
+    if p.adaptive_restart.as_ref().is_some_and(|work|!work.current(&p.engine)){
+        p.adaptive_restart=None;
+        if p.status==ADAPTIVE_RESTART_STATUS{p.status.clear();}
+    }
+}
+fn restart_player(p:&mut Player,target:f64,reply:mpsc::Sender<Work>){
+    if !target.is_finite()||target<0.0{return;}
+    cancel_stale_adaptive_restart(p);
     let Some(old)=p.engine.current_entry_path().map(str::to_owned) else{return;};
     let Some(origin)=p.names.get(&old).cloned().filter(|s|s.starts_with("http://")||s.starts_with("https://")) else{return;};
-    let Some(adapter)=p.adapter.as_ref()else{return;};
+    if p.adapter.is_none(){return;}
+    if transport::admitted_hls_origin(&old).is_some(){
+        // The old adaptive root cannot go through the ordinary progressive
+        // restart path. Only explicit Restart may admit a fresh root GET.
+        if p.adaptive_restart.is_some(){return;}
+        let cancelled=Arc::new(AtomicBool::new(false));
+        let receipt=cancelled.clone();let source=origin.clone();
+        let spawn=thread::Builder::new().name("myvid-adaptive-restart".into()).spawn(move||{
+            const ARCHIVE_BYTES:u64=16*1024*1024*1024;
+            let result=match transport::sniff_remote(source,&receipt,ARCHIVE_BYTES){
+                Ok(transport::SniffedRemote::Media(stream)) if stream.admitted_hls()=>Ok(stream),
+                Ok(_)=>Err("Replacement source is not an admitted stateless HLS manifest".into()),
+                Err(error)=>Err(error),
+            };
+            if !receipt.load(Ordering::Acquire){
+                let _=reply.send(Work::AdaptiveRestartResolved{receipt,result});
+            }
+        });
+        if let Err(error)=spawn{p.status=format!("Restart failed: {error}");return;}
+        // Actor serial/path ownership is captured before the next queued
+        // command can run. The worker only publishes through this channel.
+        p.adaptive_restart=Some(AdaptiveRestart{epoch:p.engine.source_epoch(),serial:p.engine.serial,
+            old,origin,target,cancelled});
+        p.status=ADAPTIVE_RESTART_STATUS.into();
+        return;
+    }
     let fresh=match transport::progressive_ram(origin.clone()){Ok(stream)=>stream,Err(e)=>{p.status=format!("Restart failed: {e}");return;}};
-    let path=fresh.url.clone();
+    replace_restart_route(p,&old,origin,target,fresh);
+}
+fn apply_adaptive_restart(p:&mut Player,receipt:Arc<AtomicBool>,result:Result<transport::Progressive,String>)->bool{
+    if !p.adaptive_restart.as_ref().is_some_and(|pending|Arc::ptr_eq(&pending.cancelled,&receipt)){
+        return false;
+    }
+    let pending=p.adaptive_restart.take().unwrap();
+    if !pending.current(&p.engine){
+        if p.status==ADAPTIVE_RESTART_STATUS{p.status.clear();}
+        return false;
+    }
+    match result{
+        Ok(fresh)=>replace_restart_route(p,&pending.old,pending.origin.clone(),pending.target,fresh),
+        Err(error)=>p.status=format!("Restart failed: {error}"),
+    }
+    true
+}
+fn replace_restart_route(p:&mut Player,old:&str,origin:String,target:f64,fresh:transport::Progressive){
+    let Some(adapter)=p.adapter.as_ref()else{return;};
+    let path=fresh.url.clone();let direct=fresh.admitted_hls();
     // Preserve all queued routes, retiring only the failed current endpoint.
     let retired={
         let mut streams=adapter.streams.lock().unwrap();
@@ -1426,10 +1511,10 @@ fn restart_player(p:&mut Player,target:f64){
         let retired=found.map(|i|streams.swap_remove(i));streams.push(fresh);retired
     };
     drop(retired);
-    p.names.remove(&old);p.names.insert(path.clone(),origin);if let Some(root)=p.row_roots.remove(&old){p.row_roots.insert(path.clone(),root);}
-    if let Some(subs)=p.subtitles.remove(&old){p.subtitles.insert(path.clone(),subs);}
+    p.names.remove(old);p.names.insert(path.clone(),origin);if let Some(root)=p.row_roots.remove(old){p.row_roots.insert(path.clone(),root);}
+    if let Some(subs)=p.subtitles.remove(old){p.subtitles.insert(path.clone(),subs);}
     for entry in &mut p.pending{if *entry==old{*entry=path.clone();}}
-    p.loaded_subs.clear();p.status.clear();p.engine.restart_active_path(&path,target);
+    p.loaded_subs.clear();p.status.clear();p.engine.restart_active_path(&path,target,direct);
 }
 
 fn attach_subs(p: &mut Player) {

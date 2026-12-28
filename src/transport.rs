@@ -5884,6 +5884,26 @@ pub(crate) fn admitted_hls_complete(path: &str, cancel: impl Fn() -> bool) -> bo
         state = endpoint.state.1.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap().0;
     }
 }
+// Use the actual bounded cache allocator and normal selected-route park
+// rules in the private controller pressure test. No state flags are forged,
+// no origin is opened, and only the owned 16 MiB test pool is filled.
+#[cfg(test)]
+pub(crate) fn test_reclaim_parked_hls(path:&str)->bool{
+    assert_eq!(std::env::var("MYVID_COMPRESSED_CACHE_MIB").as_deref(),Ok("16"));
+    let old=live_cache_route(path).expect("admitted HLS route");
+    assert!(old.state.0.lock().unwrap().adaptive_origin.is_some());
+    assert!(old.cache.parked_or_reclaimed()&&!old.cache.reclaimed());
+    let filler=progressive_ram("http://127.0.0.1:9/myvid-fixture-never-opened".into()).unwrap();
+    assert!(!select_playback_cache(Some(&filler.url)));
+    let page=[0u8;64*1024];
+    for i in 0..16*1024*1024/page.len(){
+        assert!(filler.endpoint.cache.write_sequential((i*page.len()) as u64,&page,&filler.endpoint.stop));
+    }
+    let reclaimed=old.cache.reclaimed()&&!old.cache.has_byte(0);
+    drop(filler);
+    select_playback_cache(None);
+    reclaimed
+}
 pub(crate) fn is_ram_cache_route(path:&str)->bool {
     live_cache_route(path).is_some()
 }

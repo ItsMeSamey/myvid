@@ -569,10 +569,12 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum AdmissionCase { Octet, CrLf, HeadRefusalRedirect, RootCookie, RedirectCookie, Userinfo,
-        RootRefusal, Malformed, MalformedCr, ChildCookie, ChildRedirectCookie, ChildUserinfo, FileChild, Incomplete }
+        RootRefusal, Malformed, MalformedCr, ChildCookie, ChildRedirectCookie, ChildUserinfo, FileChild, Incomplete,
+        ExplicitRestart, SupersededRestart }
     struct AdmittedOrigin {
         url:String, events:Arc<Mutex<Vec<(String,String,u16,bool)>>>,
         stop:Arc<AtomicBool>, cross_poll:Arc<AtomicU64>, worker:Option<thread::JoinHandle<()>>,
+        release_restart:Arc<AtomicBool>, restart_written:Arc<AtomicBool>,
     }
     impl AdmittedOrigin {
         fn new(files:HashMap<String,Vec<u8>>, case:AdmissionCase)->Self{
@@ -590,9 +592,12 @@ mod tests {
             let stop=Arc::new(AtomicBool::new(false));
             let (out,done)=(events.clone(),stop.clone());
             let cross_poll=Arc::new(AtomicU64::new(0));let polled=cross_poll.clone();
+            let release_restart=Arc::new(AtomicBool::new(false));let released=release_restart.clone();
+            let restart_written=Arc::new(AtomicBool::new(false));let written=restart_written.clone();
             let worker=thread::spawn(move||{
                 let redirect=matches!(case,AdmissionCase::HeadRefusalRedirect|AdmissionCase::RedirectCookie);
-                let mut admitted=false;
+                let restart=matches!(case,AdmissionCase::ExplicitRestart|AdmissionCase::SupersededRestart);
+                let mut root_gets=0u8;
                 while !done.load(Ordering::Acquire){
                     // A different port is a distinct origin; a redirect
                     // must not make any request here, even anonymously.
@@ -630,9 +635,9 @@ mod tests {
                         status=302;headers.push_str("Location: /media/movie\r\n");
                         if case==AdmissionCase::RedirectCookie{headers.push_str("Set-Cookie: fixture=scope; Path=/other; HttpOnly\r\n");}
                     }else if path=="/entry"&&!redirect||path=="/media/movie"&&redirect{
-                        status=if case==AdmissionCase::RootRefusal{403}else if admitted&&method=="GET"{410}else{200};
+                        status=if case==AdmissionCase::RootRefusal{403}else if root_gets>=(if restart{2}else{1})&&method=="GET"{410}else{200};
                         if status==200 {
-                            if method=="GET"{admitted=true;}
+                            if method=="GET"{root_gets+=1;}
                             payload=files["movie.m3u8"].clone();
                             match case {
                                 AdmissionCase::RootCookie=>headers.push_str("Set-Cookie: fixture=scope; Path=/; HttpOnly\r\n"),
@@ -662,12 +667,19 @@ mod tests {
                         }
                     }
                     out.lock().unwrap().push((method.into(),path.into(),status,auth));
+                    let replacement=restart&&path=="/entry"&&method=="GET"&&root_gets==2&&status==200;
+                    if replacement {
+                        while !released.load(Ordering::Acquire)&&!done.load(Ordering::Acquire){
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                     let _=write!(peer,"HTTP/1.0 {status} Fixture\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
                         payload.len()+declared_extra);
                     if method=="GET"{let _=peer.write_all(&payload);}
+                    if replacement{written.store(true,Ordering::Release);}
                 }
             });
-            Self{url,events,stop,cross_poll,worker:Some(worker)}
+            Self{url,events,stop,cross_poll,worker:Some(worker),release_restart,restart_written}
         }
         fn cross_checked(&self){
             let before=self.cross_poll.load(Ordering::Acquire);
@@ -677,6 +689,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        fn root_gets(&self)->usize{self.gets().iter().filter(|e|e.0=="/entry").count()}
+        fn child_gets(&self)->usize{self.gets().iter().filter(|e|e.0.starts_with("/seg")).count()}
         fn gets(&self)->Vec<(String,u16,bool)>{
             self.events.lock().unwrap().iter().filter(|e|e.0=="GET").map(|e|(e.1.clone(),e.2,e.3)).collect()
         }
@@ -806,6 +820,104 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
             assert_eq!(protected.gets().len(),if case==AdmissionCase::RootCookie{1}else{2});
+        }
+    }
+
+    #[test]
+    #[ignore = "run alone with owned private HOME/network and 16 MiB cache"]
+    fn admitted_hls_reclaimed_row_explicit_restart_and_supersession(){
+        assert_eq!(std::env::var("MYVID_QUIET_TEST").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("MYVID_HWDEC").as_deref(),Ok("software"));
+        assert_eq!(std::env::var("MYVID_COMPRESSED_CACHE_MIB").as_deref(),Ok("16"));
+        assert_eq!(std::env::var("MYVID_TEST_ADAPTIVE_RESTART_ROW").as_deref(),Ok("1"));
+        struct Actor(*mut c_void);
+        impl Drop for Actor{fn drop(&mut self){crate::my_drop(self.0);}}
+        impl Actor{
+            fn prop(&self,key:&CStr)->String{
+                let raw=crate::my_prop(self.0,key.as_ptr());
+                let text=unsafe{CStr::from_ptr(raw)}.to_string_lossy().into_owned();
+                crate::my_free(raw);text
+            }
+            fn command(&self,a:&CStr,b:&CStr,c:&CStr){
+                assert_eq!(crate::my_cmd(self.0,a.as_ptr(),b.as_ptr(),c.as_ptr()),0);
+            }
+            fn wait(&self,description:&str,condition:impl Fn()->bool){
+                let deadline=Instant::now()+Duration::from_secs(8);
+                while !condition(){
+                    assert!(Instant::now()<deadline,"{description}; row {} restart {} path {} seek {}",
+                        self.prop(c"playlist-pos"),self.prop(c"restart-state"),self.prop(c"path"),self.prop(c"seek-outcome"));
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+            fn identity(&self)->[String;3]{[self.prop(c"test-active-row-id"),self.prop(c"test-active-group-row"),self.prop(c"test-active-group-selection")]}
+        }
+        for case in [AdmissionCase::ExplicitRestart,AdmissionCase::SupersededRestart]{
+            let fixture=Fixture::new();
+            let origin=AdmittedOrigin::new(fixture.files(),case);
+            let old_caption=fixture.0.join("owned.srt");
+            fs::write(&old_caption,"1\n00:00:00,000 --> 00:00:07,000\nOwned caption\n").unwrap();
+            let second=fixture.0.join("seg00.ts");
+            let actor=Actor(crate::my_new());assert!(!actor.0.is_null());
+            let source=CString::new(origin.url.clone()).unwrap();
+            assert_eq!(unsafe{crate::my_open_sources(actor.0,&source.as_ptr(),1,false)},0);
+            actor.wait("original adaptive video",||actor.prop(c"cache-kind")=="adaptive"&&
+                actor.prop(c"time-pos").parse::<f64>().is_ok_and(|t|t>=0.5));
+            actor.command(c"set",c"pause",c"yes");actor.wait("old paused",||actor.prop(c"pause")=="yes");
+            let caption=CString::new(old_caption.to_str().unwrap()).unwrap();
+            actor.command(c"sub-add",&caption,c"select");
+            actor.wait("external selected and settled",||actor.prop(c"sid").parse::<usize>().is_ok_and(|id|id>=1_000_000)
+                &&actor.prop(c"seek-pending")!="yes"&&actor.prop(c"time-pos").parse::<f64>().is_ok_and(|t|t>=0.5));
+            let sid=actor.prop(c"sid");
+            let identity=actor.identity();
+            assert!(identity.iter().all(|s|!s.is_empty()),"stable row and group receipts");
+            let old_path=actor.prop(c"path");
+            assert!(crate::transport::admitted_hls_origin(&old_path).is_some());
+            let local=CString::new(second.to_str().unwrap()).unwrap();
+            assert_eq!(crate::my_enqueue(actor.0,local.as_ptr(),false),0);
+            actor.wait("second queued",||actor.prop(c"playlist-count")=="2");
+            actor.command(c"playlist-next",c"",c"");
+            actor.wait("second local",||actor.prop(c"playlist-pos")=="1"&&actor.prop(c"path")==second.to_str().unwrap());
+            actor.command(c"set",c"pause",c"yes");
+            actor.wait("second paused",||actor.prop(c"pause")=="yes");
+            assert_eq!(actor.prop(c"sid"),"no","previous row controls differ");
+            assert!(crate::transport::test_reclaim_parked_hls(&old_path),"actual parked root lost its cache page under pressure");
+            actor.command(c"playlist-prev",c"",c"");
+            actor.wait("reclaimed row asks restart",||actor.prop(c"playlist-pos")=="0"&&actor.prop(c"restart-state")=="failed");
+            let target=actor.prop(c"time-pos").parse::<f64>().unwrap();
+            assert!(target>=0.5);assert_eq!(actor.identity(),identity);
+            assert_eq!(origin.root_gets(),1,"revisit must not replay the root");
+            let before_children=origin.child_gets();
+            assert_eq!(crate::my_restart(actor.0),0);
+            actor.wait("explicit restart root admitted",||origin.root_gets()==2&&actor.prop(c"test-adaptive-restart-pending")=="yes");
+            assert_eq!(crate::my_restart(actor.0),0,"duplicate click while one receipt owns restart");
+            if case==AdmissionCase::SupersededRestart {
+                actor.command(c"playlist-next",c"",c"");
+                actor.wait("superseding row cancels restart",||actor.prop(c"playlist-pos")=="1"&&
+                    actor.prop(c"path")==second.to_str().unwrap()&&actor.prop(c"test-adaptive-restart-pending")=="no");
+                origin.release_restart.store(true,Ordering::Release);
+                actor.wait("stale origin completed",||origin.restart_written.load(Ordering::Acquire));
+                // The old worker's cancellation wait is bounded to 100ms;
+                // give the late response its complete retirement interval.
+                thread::sleep(Duration::from_millis(150));
+                assert_eq!(actor.prop(c"playlist-pos"),"1");
+                assert_eq!(actor.prop(c"path"),second.to_str().unwrap());
+                assert_eq!(origin.root_gets(),2);
+                assert_eq!(origin.child_gets(),before_children,"superseded root cannot open any child");
+            }else{
+                origin.release_restart.store(true,Ordering::Release);
+                actor.wait("same row restart scanned to target",||actor.prop(c"playlist-pos")=="0"&&
+                    actor.prop(c"restart-state").is_empty()&&actor.prop(c"seek-outcome")=="presented");
+                assert_eq!(actor.identity(),identity,"stable row and group must survive replacement");
+                assert_ne!(actor.prop(c"path"),old_path);
+                assert_eq!(actor.prop(c"cache-kind"),"adaptive");
+                assert_eq!(actor.prop(c"sid"),sid,"preserve the selected external subtitle, not other row controls");
+                assert_eq!(actor.prop(c"pause"),"yes","explicit restart restores a paused target");
+                assert!((actor.prop(c"time-pos").parse::<f64>().unwrap()-target).abs()<0.13);
+                assert_eq!(origin.root_gets(),2,"exactly one additional explicit representation GET");
+            }
+            assert_eq!(actor.prop(c"playlist-count"),"2");
+            drop(actor);
+            crate::transport::select_playback_cache(None);
         }
     }
 

@@ -2093,18 +2093,21 @@ impl Playback {
     }
 
     pub(crate) fn current_entry_path(&self)->Option<&str>{self.list.get(self.index).map(|e|&*e.row.path)}
-    pub(crate) fn restart_active_path(&mut self,path:&str,target:f64) {
+    pub(crate) fn restart_active_path(&mut self,path:&str,target:f64,direct:bool) {
         if !target.is_finite()||target<0.0{return;}
         let index=self.index;
         let Some(entry)=self.list.get_mut(index) else{return;};
         if entry.row.provisional{return;}
         let selections=["vid","aid","sid"].map(|key|(key,self.controls.get(key).cloned()));
-        entry.row.path=path.into();entry.direct=false;
+        entry.row.path=path.into();entry.direct=direct;
         self.playlist.replace_at(index,entry.row.clone());
         self.load_index_fresh(index,false);
         self.paused=true;self.anchor=(Instant::now(),0.0);
-        // Restore selected tracks while the new demuxer is still at zero.
-        if self.file.is_some(){
+        // A reclaimed adaptive row has preserved its own choices/external
+        // tracks and load_index_fresh already restored those. Controls can
+        // still describe the previously selected row; never overwrite the
+        // recovered adaptive row with those stale selections.
+        if !direct && self.file.is_some(){
             for (key,value) in selections{
                 if let Some(value)=value {if self.controls.get(key)!=Some(&value){let _=self.select(key,&value);}}
             }
@@ -4097,6 +4100,16 @@ impl Playback {
     }
 
     pub(crate) fn write_properties(&self, p: &mut impl PropertySink) {
+        #[cfg(test)]
+        if std::env::var_os("MYVID_TEST_ADAPTIVE_RESTART_ROW").is_some(){
+            if let Some(entry)=self.list.get(self.index){
+                p.put("test-active-row-id",entry.row_id.0);
+                if let Some((row,selection))=entry.group{
+                    p.put("test-active-group-row",row.0);
+                    p.put("test-active-group-selection",selection);
+                }
+            }
+        }
         for (key, val) in &self.controls { p.put(key, val); }
         let active = self.file.is_some();
         for (k, v) in [
@@ -4726,7 +4739,7 @@ mod presentation_preroll_tests {
 
         let mut scanning = player();
         scanning.headless = true;
-        scanning.restart_active_path(path, 0.6);
+        scanning.restart_active_path(path, 0.6, false);
         assert!(scanning.restart_scan.is_some() && scanning.active_seek.is_some());
         scanning.command("set", "vid", "no").unwrap();
         assert!(scanning.restart_scan.is_some() && scanning.active_seek.is_some(), "forward-only scan cannot be reported complete before real audio PTS");
