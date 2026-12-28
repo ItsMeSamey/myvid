@@ -553,8 +553,8 @@ mod tests {
     }
     impl Drop for Fixture { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
 
-    #[derive(Clone,Copy)]
     const STALL_RESPONSE:u16=1; // test-only body pause, not an HTTP status
+    #[derive(Clone,Copy)]
     struct Fault { status:u16, remaining:Option<usize> }
     type Event=(String,u16);
     struct Origin {
