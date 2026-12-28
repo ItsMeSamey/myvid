@@ -202,6 +202,7 @@ pub struct PlaybackRenderer {
     frames: crate::playback::Frames,
     present_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     bitmaps: crate::playback::Bitmaps,
+    subtitle_viewport: std::sync::Arc<crate::native::ass::ViewportDemand>,
     bitmap: Option<std::sync::Arc<crate::playback::BitmapCue>>,
     rgba_fallback: std::sync::Arc<crate::render_fallback::RenderFallback>,
     row_receipt: Option<crate::render_fallback::Receipt>,
@@ -265,6 +266,7 @@ pub extern "C" fn my_video_renderer_new(
         frames: front.frames.clone(),
         present_revision: front.present_revision.clone(),
         bitmaps: front.bitmaps.clone(),
+        subtitle_viewport:front.subtitle_viewport.clone(),
         bitmap: None,
         rgba_fallback: front.force_rgba.clone(),
         row_receipt: None,
@@ -543,6 +545,7 @@ pub unsafe extern "C" fn my_video_pending(renderer: *const PlaybackRenderer) -> 
         .try_lock()
         .is_ok_and(|shown| match (&*shown, &renderer.bitmap) {
             (None, None) => false,
+            (Some(a), _) if !a.viewport_current(&renderer.subtitle_viewport)=>false,
             (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
             _ => true,
         })
@@ -1028,6 +1031,15 @@ pub struct NativeSubtitleInfo {
     pub h: f32,
     pub rgba: *const u8,
 }
+// Read-only receipt probe used by the explicit native resize selftest.
+// Unlike my_video_subtitle it cannot consume a new shared bitmap or change
+// readiness, so the actual paint remains the sole owner of new uploads.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_subtitle_receipt_current(renderer:*const PlaybackRenderer,id:u64)->bool {
+    renderer.as_ref().is_some_and(|r|r.bitmap.as_ref().is_some_and(|cue|
+        cue.id==id&&cue.viewport_current(&r.subtitle_viewport)))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn my_video_subtitle(
     renderer: *mut PlaybackRenderer,
@@ -1043,6 +1055,10 @@ pub unsafe extern "C" fn my_video_subtitle(
     let replacement = match renderer.bitmaps.try_lock() {
         Ok(shown) => match (&*shown, &renderer.bitmap) {
             (None, None) => None,
+            // An authored result for an older viewport cannot start a new
+            // upload. Preserve a previously displayed same-cue texture
+            // until an exact current result arrives on existing readiness.
+            (Some(a), _) if !a.viewport_current(&renderer.subtitle_viewport)=>return -3,
             (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => None,
             _ => Some(shown.clone()),
         },
@@ -1054,11 +1070,13 @@ pub unsafe extern "C" fn my_video_subtitle(
         }
     };
     if let Some(replacement) = replacement {
+        if replacement.as_ref().is_some_and(|cue|!cue.viewport_current(&renderer.subtitle_viewport)){return -3}
         renderer.bitmap = replacement;
     }
     let Some(cue) = renderer.bitmap.as_ref() else {
         return 0;
     };
+    if !cue.viewport_current(&renderer.subtitle_viewport){return -3}
     let [x, y, w, h] = cue.rect;
     *info = NativeSubtitleInfo {
         id: cue.id,
@@ -1127,7 +1145,7 @@ mod rgba_retirement_tests {
         let frame_ptr=unsafe{frame.as_ptr()};
         let mut renderer=PlaybackRenderer {
             frames:Arc::new(Mutex::new(Default::default())),present_revision:Arc::new(AtomicU64::new(7)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:Some(crate::playback::PresentedFrame{epoch:7,pts:3.25,sample_aspect:1.5,frame}),
             transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,
             registered:None,textures:[0;2],context:std::ptr::null_mut(),
@@ -1281,7 +1299,7 @@ mod render_queue_tests {
             let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
             let mut renderer=PlaybackRenderer {
                 frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-                bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+                bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
                 current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
                 scale:None,scale_color:None,registered:None,textures:[0;2],context:null_mut(),
                 cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1361,7 +1379,7 @@ mod render_queue_tests {
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1415,7 +1433,7 @@ mod render_queue_tests {
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1450,7 +1468,7 @@ mod render_queue_tests {
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1518,7 +1536,7 @@ mod render_queue_tests {
         use std::time::Duration;
         fn cue(id:u64)->Arc<crate::playback::BitmapCue>{
             Arc::new(crate::playback::BitmapCue{
-                id,width:1,height:1,rect:[0.1,0.2,0.3,0.4],rgba:vec![id as u8,0,0,255],
+                id,width:1,height:1,rect:[0.1,0.2,0.3,0.4],rgba:vec![id as u8,0,0,255],authored_viewport:None,
             })
         }
         let first=cue(17);
@@ -1526,7 +1544,7 @@ mod render_queue_tests {
         let bitmaps:crate::playback::Bitmaps=Arc::new(Mutex::new(Some(first.clone())));
         let mut renderer=PlaybackRenderer {
             frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:bitmaps.clone(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            bitmaps:bitmaps.clone(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1586,12 +1604,63 @@ mod render_queue_tests {
     }
 
     #[test]
+    fn authored_subtitle_viewport_rejects_stale_upload_and_accepts_current_arc(){
+        use std::sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}};
+        let demand=Arc::new(crate::native::ass::ViewportDemand::default());
+        assert!(demand.update(640,360));let one=demand.receipt();demand.consume_wake();
+        let cue=|id:u64,tag:Option<u64>|Arc::new(crate::playback::BitmapCue{
+            id,width:1,height:1,rect:[0.1,0.2,0.3,0.4],rgba:vec![id as u8,0,0,255],
+            authored_viewport:tag.map(AtomicU64::new),
+        });
+        let first=cue(17,Some(one.raw()));
+        let bitmaps:crate::playback::Bitmaps=Arc::new(Mutex::new(Some(first.clone())));
+        let mut renderer=PlaybackRenderer{
+            frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
+            bitmaps:bitmaps.clone(),subtitle_viewport:demand.clone(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let mut info=NativeSubtitleInfo{id:0,width:0,height:0,x:0.,y:0.,w:0.,h:0.,rgba:std::ptr::null()};
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!((info.id,info.rgba),(17,first.rgba.as_ptr()));
+        assert!(demand.update(800,450));let two=demand.receipt();demand.consume_wake();
+        let superseded=cue(23,Some(two.raw())); // prepared for an intermediate size
+        assert!(demand.update(1024,576));let three=demand.receipt();demand.consume_wake();
+        *bitmaps.lock().unwrap()=Some(superseded.clone());
+        assert!(!unsafe{my_video_pending(&renderer)},"stale result must not create repaint loop");
+        assert!(!unsafe{my_video_subtitle_receipt_current(&renderer,17)});
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},-3,"await exact actor readiness, not lock retry");
+        assert_eq!((info.id,info.rgba),(17,first.rgba.as_ptr()));
+        assert!(Arc::ptr_eq(renderer.bitmap.as_ref().unwrap(),&first));
+        // Same current geometry can retag an existing Arc, with no upload
+        // identity or allocation change.
+        first.authored_viewport.as_ref().unwrap().store(three.raw(),Ordering::Release);
+        *bitmaps.lock().unwrap()=Some(first.clone());
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!((info.id,info.rgba),(17,first.rgba.as_ptr()));
+        assert!(unsafe{my_video_subtitle_receipt_current(&renderer,17)});
+        let current=cue(29,Some(three.raw()));
+        *bitmaps.lock().unwrap()=Some(current.clone());
+        assert!(unsafe{my_video_pending(&renderer)});
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!((info.id,info.rgba),(29,current.rgba.as_ptr()));
+        // Native bitmap cues do not depend on the authored viewport size.
+        let native=cue(31,None);
+        *bitmaps.lock().unwrap()=Some(native.clone());
+        assert!(demand.update(320,180));demand.consume_wake();
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!((info.id,info.rgba),(31,native.rgba.as_ptr()));
+    }
+
+    #[test]
     fn render_busy_queue_preserves_frame_and_retries_without_waiting() {
         use std::sync::{Arc, Mutex, atomic::{AtomicU64}};
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,

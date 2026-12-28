@@ -110,6 +110,7 @@ enum Work {
     Pause { source: u64, ticket: u64, paused: bool },
     SeekWake,
     Visibility,
+    SubtitleViewport,
     Stop,
 }
 struct Frontend {
@@ -118,6 +119,7 @@ struct Frontend {
     present_revision: Arc<AtomicU64>,
     presented_revision: Arc<AtomicU64>,
     visible_renderer: Arc<AtomicBool>,
+    subtitle_viewport: Arc<native::ass::ViewportDemand>,
     revision: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     seeks: Arc<SeekControl>,
@@ -175,6 +177,8 @@ pub extern "C" fn my_new() -> *mut c_void {
     let out_present_revision = present_revision.clone();
     let presented_revision = Arc::new(AtomicU64::new(0));
     let visible_renderer = Arc::new(AtomicBool::new(false));
+    let subtitle_viewport=Arc::new(native::ass::ViewportDemand::default());
+    let out_subtitle_viewport=subtitle_viewport.clone();
     let out_presented_revision = presented_revision.clone();
     let out_visible_renderer = visible_renderer.clone();
     let revision = Arc::new(AtomicU64::new(0));
@@ -219,6 +223,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             cache_view: cache_view::CacheView::default(),
         };
         p.engine.set_frame_waker(frame_waker);
+        p.engine.use_subtitle_viewport(out_subtitle_viewport.clone());
         p.engine.use_seek_control(out_seeks.clone());
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
         let mut display_activity = p.engine.display_activity();
@@ -243,6 +248,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 rx.recv_timeout(Duration::from_millis(p.engine.pump_interval()))
             };
             initialized = true;
+            let mut subtitle_resize=false;
             let changed = match work {
                 Ok(Work::Open(raw, forward, epoch)) => {
                     p.engine.set_epoch(epoch);
@@ -307,6 +313,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 }
                 Ok(Work::SeekWake) => true,
                 Ok(Work::Visibility) => {p.engine.note_visibility();true},
+                Ok(Work::SubtitleViewport) => {out_subtitle_viewport.consume_wake();subtitle_resize=true;true},
                 Ok(Work::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => false,
             };
@@ -324,6 +331,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 false
             };
             p.engine.sync_visibility();
+            if subtitle_resize {p.engine.sync_subtitle_viewport();}
             {
                 let _interrupt = out_seeks.enable_io();
                 if let Err(e) = p.engine.pump() {
@@ -419,6 +427,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         present_revision,
         presented_revision,
         visible_renderer,
+        subtitle_viewport,
         revision,
         shutdown,
         seeks,
@@ -444,6 +453,18 @@ pub extern "C" fn my_video_expect(p: *mut c_void, visible: bool) {
         // Only actual UI transitions/open/hide call this, not paint or tick.
         // Wake parked video-only hold; initial headless actor remains unknown.
         let _=front.tx.send(Work::Visibility);
+    }
+}
+
+// Actual visible Qt physical surface size, not a decoder or media size.
+// Updating it never waits for the actor and repeated/queued resizes share
+// one wake. A disconnected actor cannot leave a live sender obligation.
+#[no_mangle]
+pub extern "C" fn my_video_subtitle_viewport(p:*mut c_void,width:u32,height:u32){
+    if let Some(front)=frontend(p){
+        if front.subtitle_viewport.update(width,height)&&front.tx.send(Work::SubtitleViewport).is_err(){
+            front.subtitle_viewport.consume_wake();
+        }
     }
 }
 
@@ -1562,6 +1583,7 @@ mod tests {
             present_revision:Arc::new(AtomicU64::new(11)),
             presented_revision:Arc::new(AtomicU64::new(11)),
             visible_renderer:Arc::new(AtomicBool::new(false)),
+            subtitle_viewport:Default::default(),
             revision:Arc::new(AtomicU64::new(7)),
             shutdown:Arc::new(AtomicBool::new(false)),seeks:Default::default(),
             force_rgba:Default::default(),tx,

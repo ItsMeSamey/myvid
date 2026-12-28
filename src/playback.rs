@@ -3,7 +3,7 @@ use crate::cache_time::{self,Bytes,IndexPoint,Observation,Observations,Projectio
 use crate::native::{
     decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
 };
-use crate::native::ass::{AssChange, AssFontSink, AssRenderer, MAX_EVENTS_BYTES, MAX_EVENT_COUNT};
+use crate::native::ass::{AssChange, AssFontSink, AssRenderer, ViewportDemand, ViewportReceipt, MAX_EVENTS_BYTES, MAX_EVENT_COUNT};
 use crate::seek_control::{Request as SeekRequest, SeekControl};
 use ffmpeg_next as ffmpeg;
 mod dash_io;
@@ -232,8 +232,35 @@ pub struct BitmapCue {
     pub height: u32,
     pub rect: [f32; 4],
     pub rgba: Vec<u8>,
+    // Only native authored ASS pixels depend on this physical viewport.
+    // A no-change libass projection may retag the same Arc and bytes.
+    pub(crate) authored_viewport: Option<AtomicU64>,
+}
+impl BitmapCue {
+    pub(crate) fn viewport_current(&self,demand:&ViewportDemand)->bool {
+        self.authored_viewport.as_ref().is_none_or(|v| v.load(Ordering::Acquire)==demand.receipt().raw())
+    }
+    fn viewport_receipt(&self)->u64 {
+        self.authored_viewport.as_ref().map_or(0,|v|v.load(Ordering::Acquire))
+    }
 }
 pub type Bitmaps = Arc<Mutex<Option<Arc<BitmapCue>>>>;
+fn publish_subtitle_bitmap(bitmaps:&Bitmaps,shown_id:&mut u64,shown_viewport:&mut u64,
+    demand:&ViewportDemand,bitmap:Option<Arc<BitmapCue>>){
+    if bitmap.as_ref().is_some_and(|b|!b.viewport_current(demand)){return}
+    let id=bitmap.as_ref().map_or(0,|b|b.id);
+    let viewport=bitmap.as_ref().map_or(0,|b|b.viewport_receipt());
+    if id!=*shown_id{
+        if let Ok(mut shown)=bitmaps.lock(){
+            if bitmap.as_ref().is_some_and(|b|!b.viewport_current(demand)){return}
+            let retired=std::mem::replace(&mut *shown,bitmap);
+            *shown_id=id;*shown_viewport=viewport;
+            drop(shown);drop(retired);
+        }
+    }else{
+        *shown_viewport=viewport;
+    }
+}
 static BITMAP_ID: AtomicU64 = AtomicU64::new(0);
 const BITMAP_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_CONSECUTIVE_BAD_CAPTIONS: u8 = 8;
@@ -1048,6 +1075,7 @@ fn combine_bitmaps(mut bitmaps: Vec<SubtitleBitmap>, viewport: (u32, u32)) -> Op
         width,
         height,
         rgba,
+        authored_viewport:None,
         rect: [
             x as f32 / cw as f32,
             y as f32 / ch as f32,
@@ -1169,7 +1197,7 @@ impl Subtitle {
     fn has_ass(&self) -> bool { self.ass_header.is_some() || self.ass_renderer.is_some() }
     fn clear_ass_picture(&mut self) { self.ass_active=0; self.ass_bitmap=None; self.ass_failed=false; }
 
-    fn projected(&mut self, time: f64, viewport: (u32,u32,f64), scale: f64,
+    fn projected(&mut self, time: f64, viewport: (u32,u32,f64), viewport_receipt:ViewportReceipt, scale: f64,
         override_style: bool, visible: bool, force: bool,
         input:&ffmpeg::format::context::Input) -> (String, Option<Arc<BitmapCue>>) {
         if !visible {
@@ -1200,8 +1228,12 @@ impl Subtitle {
                     cue.ass_events.iter().map(move |event|(cue.at,cue.until,event.as_str()))));
                 let active_changed=self.ass_active!=mask;
                 self.ass_active=mask;
-                match renderer.render(time,viewport,scale,true,force||active_changed,animated) {
-                    AssChange::Unchanged => {},
+                match renderer.render(time,viewport,viewport_receipt.limit(),scale,true,force||active_changed,animated) {
+                    AssChange::Unchanged => {
+                        if let Some(tag)=self.ass_bitmap.as_ref().and_then(|b|b.authored_viewport.as_ref()){
+                            tag.store(viewport_receipt.raw(),Ordering::Release);
+                        }
+                    },
                     AssChange::Empty => { self.ass_bitmap=None; self.ass_failed=false; },
                     AssChange::Failed => { self.ass_bitmap=None; self.ass_failed=true; },
                     AssChange::Raster(raster) => {
@@ -1209,6 +1241,7 @@ impl Subtitle {
                         self.ass_bitmap=Some(Arc::new(BitmapCue{
                             id:BITMAP_ID.fetch_add(1,Ordering::Relaxed).wrapping_add(1),
                             width:raster.width,height:raster.height,rect:raster.rect,rgba:raster.rgba,
+                            authored_viewport:Some(AtomicU64::new(viewport_receipt.raw())),
                         }));
                     }
                 }
@@ -1554,6 +1587,9 @@ pub struct Playback {
     frame_waker: Option<std::os::unix::net::UnixStream>,
     bitmaps: Bitmaps,
     shown_bitmap: u64,
+    shown_viewport: u64,
+    subtitle_viewport: Arc<ViewportDemand>,
+    last_subtitle_viewport: ViewportReceipt,
     present_revision: Arc<AtomicU64>,
     present_epoch: u64,
     presented_revision: Arc<AtomicU64>,
@@ -1666,6 +1702,9 @@ impl Playback {
             frame_waker: None,
             bitmaps,
             shown_bitmap: 0,
+            shown_viewport: 0,
+            subtitle_viewport:Default::default(),
+            last_subtitle_viewport:Default::default(),
             present_revision,
             present_epoch: 0,
             presented_revision,
@@ -3036,21 +3075,44 @@ impl Playback {
             self.refresh_subtitle_projection(true);
         }
     }
+    pub(crate) fn use_subtitle_viewport(&mut self,demand:Arc<ViewportDemand>){
+        self.subtitle_viewport=demand;
+    }
+    pub(crate) fn sync_subtitle_viewport(&mut self){
+        let receipt=self.subtitle_viewport.receipt();
+        if self.last_subtitle_viewport==receipt{return}
+        self.last_subtitle_viewport=receipt;
+        // No resize work for ordinary text, forced style or native bitmap.
+        // A hidden/empty authored track consumes the new limit when it
+        // next becomes visible/active, through existing projection paths.
+        if self.source_current()&&self.subtitle_projection_visible
+            &&self.controls.get("sub-visibility").is_none_or(|v|v!="no")
+            &&self.controls.get("sub-ass-override").is_none_or(|v|v!="force")
+            &&self.file.as_ref().and_then(|f|f.external_subtitle.as_ref().map(|s|&s.track).or(f.subtitle.as_ref()))
+                .is_some_and(|s|s.ass_active!=0&&s.has_ass()){
+            self.refresh_subtitle_projection(false);
+        }
+    }
     fn refresh_subtitle_projection(&mut self, force:bool) {
         let at=self.position()-self.num("sub-delay",0.0);
         let scale=self.num("sub-scale",1.0);
         let override_style=self.controls.get("sub-ass-override").is_some_and(|v|v=="force");
         let visible=self.controls.get("sub-visibility").is_none_or(|v|v!="no");
         let render_visible=self.subtitle_projection_visible;
-        let (text,bitmap)=self.file.as_mut().map_or((String::new(),None),|f|{
+        let receipt=self.subtitle_viewport.receipt();
+        let (text,bitmap,authored)=self.file.as_mut().map_or((String::new(),None,false),|f|{
             let viewport=subtitle_viewport(f);
             let track=if let Some(s)=f.external_subtitle.as_mut(){Some((&mut s.track,&s.input))}
                 else {f.subtitle.as_mut().map(|s|(s,&f.input))};
-            track.map_or((String::new(),None),|(s,input)|{
-                if visible {s.projected(at,viewport,scale,override_style,render_visible,force,input)}
-                else {s.clear_ass_picture();(String::new(),None)}
+            track.map_or((String::new(),None,false),|(s,input)|{
+                if visible {
+                    let authored=render_visible&&!override_style&&s.has_ass();
+                    let (text,bitmap)=s.projected(at,viewport,receipt,scale,override_style,render_visible,force,input);
+                    (text,bitmap,authored)
+                } else {s.clear_ass_picture();(String::new(),None,false)}
             })
         });
+        if authored&&!self.subtitle_viewport.current(receipt){return}
         self.subtitle=text;self.publish_bitmap(bitmap);
     }
     pub fn source_epoch(&self) -> u64 {
@@ -3771,6 +3833,10 @@ impl Playback {
             if !self.paused {track.prune(position,sub_position);}
         }
         let authored_viewport=subtitle_viewport(file);
+        let receipt=self.subtitle_viewport.receipt();
+        let authored=sub_render_visible&&!sub_override
+            &&self.controls.get("sub-visibility").is_none_or(|v|v!="no")
+            &&file.external_subtitle.as_ref().map(|s|&s.track).or(file.subtitle.as_ref()).is_some_and(Subtitle::has_ass);
         let (text, bitmap) = if self
             .controls
             .get("sub-visibility")
@@ -3778,21 +3844,15 @@ impl Playback {
         {
             (String::new(), None)
         } else if let Some(s) = file.external_subtitle.as_mut() {
-            s.track.projected(sub_position,authored_viewport,sub_scale,sub_override,sub_render_visible,false,&s.input)
+            s.track.projected(sub_position,authored_viewport,receipt,sub_scale,sub_override,sub_render_visible,false,&s.input)
         } else if let Some(s) = file.subtitle.as_mut() {
-            s.projected(sub_position,authored_viewport,sub_scale,sub_override,sub_render_visible,false,&file.input)
+            s.projected(sub_position,authored_viewport,receipt,sub_scale,sub_override,sub_render_visible,false,&file.input)
         } else {
             (String::new(), None)
         };
-        self.subtitle = text;
-        let bitmap_id = bitmap.as_ref().map_or(0, |b| b.id);
-        if self.shown_bitmap != bitmap_id {
-            if let Ok(mut shown) = self.bitmaps.lock() {
-                let retired=std::mem::replace(&mut *shown,bitmap);
-                self.shown_bitmap = bitmap_id;
-                drop(shown);
-                drop(retired);
-            }
+        if !authored||self.subtitle_viewport.current(receipt){
+            self.subtitle=text;
+            publish_subtitle_bitmap(&self.bitmaps,&mut self.shown_bitmap,&mut self.shown_viewport,&self.subtitle_viewport,bitmap);
         }
         if file.eof
             && file.pending.is_none()
@@ -3877,21 +3937,15 @@ impl Playback {
     }
     pub(crate) fn display_activity(&self) -> (u64, u64, u64) {
         (
-            0, // Frames wake the display immediately through the queue.
+            // A retagged same Arc may have been rejected by the renderer
+            // before it became current. Wake even without a new pixel id.
+            self.shown_viewport,
             self.shown_bitmap,
             self.present_revision.load(Ordering::Acquire),
         )
     }
     fn publish_bitmap(&mut self, bitmap: Option<Arc<BitmapCue>>) {
-        let id = bitmap.as_ref().map_or(0, |b| b.id);
-        if id != self.shown_bitmap {
-            if let Ok(mut shown) = self.bitmaps.lock() {
-                let retired=std::mem::replace(&mut *shown,bitmap);
-                self.shown_bitmap = id;
-                drop(shown);
-                drop(retired);
-            }
-        }
+        publish_subtitle_bitmap(&self.bitmaps,&mut self.shown_bitmap,&mut self.shown_viewport,&self.subtitle_viewport,bitmap);
     }
     fn begin_preroll(&mut self) {
         self.preroll_result = "bypassed";
@@ -4875,26 +4929,54 @@ mod authored_ass_projection_tests {
         assert!(track.has_ass(),"native FFmpeg ASS header required");
         assert_eq!(track.ass_count,2);
         let viewport=(640,360,1.);
-        let (plain,bitmap)=track.projected(1.,viewport,1.,false,true,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.,false,true,true,&input);
         assert!(plain.is_empty());let default=bitmap.expect("authored default");
-        let (plain,bitmap)=track.projected(1.,viewport,1.5,false,true,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input);
         assert!(plain.is_empty());let scaled=bitmap.expect("paused scale");
         assert!(scaled.width>default.width*13/10);assert_ne!(scaled.id,default.id);
-        let (plain,bitmap)=track.projected(3.,viewport,1.5,false,true,true,&input);
+        let (plain,bitmap)=track.projected(3.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input);
         assert!(plain.is_empty());assert!(bitmap.unwrap().width>scaled.width*14/10);
-        let (plain,bitmap)=track.projected(1.,viewport,1.5,true,true,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,true,&input);
         assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"explicit player style is plain text");
-        let (plain,bitmap)=track.projected(1.,viewport,1.5,true,false,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,false,true,&input);
         assert!(plain.is_empty()&&bitmap.is_none(),"hidden forced-style ASS must not project plain text");
-        let (plain,bitmap)=track.projected(1.,viewport,1.5,true,true,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,true,&input);
         assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"visible forced style restores exact text");
-        let (plain,bitmap)=track.projected(1.,viewport,1.5,false,false,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,false,true,&input);
         assert!(plain.is_empty()&&bitmap.is_none(),"no hidden native raster");
-        let (plain,bitmap)=track.projected(1.,viewport,1.5,false,true,true,&input);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input);
         assert!(plain.is_empty()&&bitmap.is_some(),"paused visibility restores authored style");
+        // The same real FFmpeg-authored cue at a paused timestamp. The
+        // viewport-only height change is entirely letterbox space.
+        let demand=ViewportDemand::default();
+        let source=(3840,2160,1.);
+        assert!(demand.update(320,180));let one=demand.receipt();demand.consume_wake();
+        let first=track.projected(1.,source,one,1.5,false,true,false,&input).1.unwrap();
+        let bitmaps:Bitmaps=Default::default();
+        let(mut shown_id,mut shown_viewport)=(0,0);
+        publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(first.clone()));
+        assert_eq!((shown_id,shown_viewport),(first.id,one.raw()));
+        assert!(demand.update(320,240));let two=demand.receipt();demand.consume_wake();
+        assert!(!first.viewport_current(&demand));
+        let second=track.projected(1.,source,two,1.5,false,true,false,&input).1.unwrap();
+        assert!(Arc::ptr_eq(&first,&second),"letterbox-only resize allocated new pixels");
+        assert!(second.viewport_current(&demand));
+        publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(second.clone()));
+        assert_eq!((shown_id,shown_viewport),(first.id,two.raw()),"same pixel id still has exact new receipt");
+        assert!(demand.update(640,360));let three=demand.receipt();demand.consume_wake();
+        let third=track.projected(1.,source,three,1.5,false,true,false,&input).1.unwrap();
+        assert!(third.rgba.len()>first.rgba.len()*3);
+        assert!(demand.update(400,225));let four=demand.receipt();demand.consume_wake();
+        publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(third.clone()));
+        assert_eq!((shown_id,shown_viewport),(first.id,two.raw()),"superseded result published");
+        assert!(Arc::ptr_eq(bitmaps.lock().unwrap().as_ref().unwrap(),&first));
+        let fourth=track.projected(1.,source,four,1.5,false,true,false,&input).1.unwrap();
+        publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(fourth.clone()));
+        assert_eq!((shown_id,shown_viewport),(fourth.id,four.raw()));
+        assert!(Arc::ptr_eq(bitmaps.lock().unwrap().as_ref().unwrap(),&fourth));
         track.reset();
         assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
-        assert!(track.projected(1.,viewport,1.5,false,true,true,&input).1.is_none());
+        assert!(track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input).1.is_none());
     }
 
     #[test]
@@ -4918,7 +5000,7 @@ mod authored_ass_projection_tests {
         // decoded pictures to test projection ownership, not a decoder.
         let picture=|value| Arc::new(BitmapCue {
             id:BITMAP_ID.fetch_add(1,Ordering::Relaxed).wrapping_add(1),
-            width:1,height:1,rect:[0.25,0.25,0.1,0.1],rgba:vec![value,0,0,255],
+            width:1,height:1,rect:[0.25,0.25,0.1,0.1],rgba:vec![value,0,0,255],authored_viewport:None,
         });
         let first=picture(42);let second=picture(99);
         track.cues[0].bitmap=Some(first.clone());track.cues[1].bitmap=Some(second.clone());

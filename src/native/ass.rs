@@ -1,6 +1,6 @@
 //! Native authored ASS presentation. Only one actor owns these handles;
 //! no libass pointer survives a render or crosses into the GUI.
-use std::{ffi::{c_char, c_int, c_longlong, c_void}, ptr::NonNull, time::{Duration,Instant}};
+use std::{ffi::{c_char, c_int, c_longlong, c_void}, ptr::NonNull, sync::atomic::{AtomicBool, AtomicU64, Ordering}, time::{Duration,Instant}};
 
 const MAX_HEADER: usize = 256 * 1024;
 pub(crate) const MAX_EVENTS_BYTES: usize = 1024 * 1024;
@@ -50,6 +50,45 @@ extern "C" {
         now: c_longlong, changed: *mut c_int) -> *const AssImage;
 }
 
+// Size changes carry one bounded wake, with a monotonic receipt so an
+// actor rendering an earlier size cannot publish it as the latest request.
+// Physical dimensions above libass's own limits do not affect the result.
+#[derive(Default)]
+pub(crate) struct ViewportDemand {
+    receipt: AtomicU64,
+    wake_pending: AtomicBool,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct ViewportReceipt(u64);
+impl ViewportReceipt {
+    pub(crate) fn raw(self)->u64 { self.0 }
+    pub(crate) fn limit(self) -> Option<(u32,u32)> {
+        (self.0!=0).then_some((((self.0>>16)&0xffff) as u32,(self.0&0xffff) as u32))
+    }
+}
+impl ViewportDemand {
+    pub(crate) fn receipt(&self)->ViewportReceipt { ViewportReceipt(self.receipt.load(Ordering::Acquire)) }
+    pub(crate) fn current(&self,receipt:ViewportReceipt)->bool { self.receipt()==receipt }
+    pub(crate) fn update(&self,width:u32,height:u32)->bool {
+        if width==0||height==0{return false}
+        let size=(u64::from(width.min(MAX_RENDER_WIDTH as u32))<<16)
+            |u64::from(height.min(MAX_RENDER_HEIGHT as u32));
+        let mut old=self.receipt.load(Ordering::Acquire);
+        loop {
+            if old&0xffffffff==size{return false}
+            let generation=((old>>32) as u32).wrapping_add(1).max(1);
+            let next=(u64::from(generation)<<32)|size;
+            match self.receipt.compare_exchange_weak(old,next,Ordering::AcqRel,Ordering::Acquire){
+                Ok(_)=>return !self.wake_pending.swap(true,Ordering::AcqRel),
+                Err(actual)=>old=actual,
+            }
+        }
+    }
+    // Clear before reading the latest receipt: a concurrent later update
+    // either appears in this sample or enqueues its own follow-up wake.
+    pub(crate) fn consume_wake(&self) { self.wake_pending.store(false,Ordering::Release); }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Geometry {
     storage: (i32, i32),
@@ -57,7 +96,7 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn new(width: u32, height: u32, sar: f64) -> Option<Self> {
+    fn new(width: u32, height: u32, sar: f64, limit:Option<(u32,u32)>) -> Option<Self> {
         if width == 0 || height == 0 { return None; }
         let storage = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
         let sar = if sar.is_finite() && (0.125..=8.0).contains(&sar) { sar } else { 1.0 };
@@ -67,9 +106,12 @@ impl Geometry {
         let h = f64::from(height);
         // Cap both axes with a common aspect-preserving scale. The two
         // dimension bounds also imply the 4096-by-2160 area bound.
-        let factor = (MAX_RENDER_WIDTH / w).min(MAX_RENDER_HEIGHT / h).min(1.0);
-        let frame = ((w * factor).round().clamp(1.0, MAX_RENDER_WIDTH) as i32,
-            (h * factor).round().clamp(1.0, MAX_RENDER_HEIGHT) as i32);
+        let (max_w,max_h)=limit.filter(|&(w,h)|w>0&&h>0).map_or(
+            (MAX_RENDER_WIDTH,MAX_RENDER_HEIGHT),|(w,h)|
+                (f64::from(w).min(MAX_RENDER_WIDTH),f64::from(h).min(MAX_RENDER_HEIGHT)));
+        let factor = (max_w / w).min(max_h / h).min(1.0);
+        let frame = ((w * factor).round().clamp(1.0, max_w) as i32,
+            (h * factor).round().clamp(1.0, max_h) as i32);
         Some(Self { storage, frame })
     }
 }
@@ -208,7 +250,7 @@ impl AssRenderer {
     /// No timer/worker is added. Sample an animated subtitle at most every
     /// 16 wall-ms even at accelerated playback; a seek, settings change or active-cue transition forces
     /// immediate projection, including on a paused video.
-    pub(crate) fn render(&mut self, at: f64, viewport: (u32, u32, f64), scale: f64,
+    pub(crate) fn render(&mut self, at: f64, viewport: (u32, u32, f64), limit:Option<(u32,u32)>, scale: f64,
         active: bool, force: bool, animated: bool) -> AssChange {
         let Some(now) = millis(at) else { return AssChange::Failed };
         if !active {
@@ -217,7 +259,7 @@ impl AssRenderer {
             self.failed = false;
             return AssChange::Empty;
         }
-        let Some(geometry) = Geometry::new(viewport.0, viewport.1, viewport.2) else {
+        let Some(geometry) = Geometry::new(viewport.0, viewport.1, viewport.2,limit) else {
             return AssChange::Failed;
         };
         let scale = if scale.is_finite() { scale.clamp(0.25, 4.0) } else { 1.0 };
@@ -381,42 +423,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let mut ass=AssRenderer::new(HEADER.as_bytes(),|_|{}).expect("native libass");
         ass.sync_events(1,[(0.,2.,DEFAULT),(2.,4.,LARGER)].into_iter());
         let viewport=(640,360,1.);
-        let default=raster(ass.render(1.,viewport,1.,true,true,false));
-        let scaled=raster(ass.render(1.,viewport,1.5,true,false,false));
+        let default=raster(ass.render(1.,viewport,None,1.,true,true,false));
+        let scaled=raster(ass.render(1.,viewport,None,1.5,true,false,false));
         central(&default);central(&scaled);
         assert!(scaled.width>default.width*13/10 && scaled.height>default.height*12/10);
-        assert!(matches!(ass.render(1.,viewport,1.5,true,false,false),AssChange::Unchanged));
-        let larger=raster(ass.render(3.,viewport,1.,true,true,false));
-        let larger_scaled=raster(ass.render(3.,viewport,1.5,true,false,false));
+        assert!(matches!(ass.render(1.,viewport,None,1.5,true,false,false),AssChange::Unchanged));
+        let larger=raster(ass.render(3.,viewport,None,1.,true,true,false));
+        let larger_scaled=raster(ass.render(3.,viewport,None,1.5,true,false,false));
         central(&larger);central(&larger_scaled);
         assert!(larger.width>default.width*14/10);
         assert!(larger_scaled.width>scaled.width*14/10);
         assert!(larger_scaled.width>larger.width*13/10);
         assert!(larger.rgba.chunks_exact(4).any(|p|p[1]>200&&p[0]<30&&p[2]<30&&p[3]>200));
-        assert!(matches!(ass.render(5.,viewport,1.5,false,true,false),AssChange::Empty));
+        assert!(matches!(ass.render(5.,viewport,None,1.5,false,true,false),AssChange::Empty));
         // Re-enable same paused position with the retained authored event window.
-        assert!(matches!(ass.render(3.,viewport,1.5,true,true,false),AssChange::Raster(_)));
+        assert!(matches!(ass.render(3.,viewport,None,1.5,true,true,false),AssChange::Raster(_)));
         ass.reset();
         ass.sync_events(2,[(0.,2.,DEFAULT)].into_iter());
-        assert!(matches!(ass.render(3.,viewport,1.,true,true,false),AssChange::Empty));
+        assert!(matches!(ass.render(3.,viewport,None,1.,true,true,false),AssChange::Empty));
     }
 
     #[test]
     fn bounds_and_straight_alpha_respect_clipped_unpadded_rows() {
         assert!(AssRenderer::new(&vec![b'x';MAX_HEADER+1],|_|{}).is_none());
-        assert!(Geometry::new(0,360,1.).is_none());
-        let g=Geometry::new(720,480,1.5).unwrap();
+        assert!(Geometry::new(0,360,1.,None).is_none());
+        let g=Geometry::new(720,480,1.5,None).unwrap();
         assert_eq!(g.storage,(720,480));assert_eq!(g.frame,(1080,480));
-        let hi=Geometry::new(7680,4320,1.).unwrap();
+        let hi=Geometry::new(7680,4320,1.,None).unwrap();
         assert!(hi.frame.0<=4096&&hi.frame.1<=2160);
         assert_eq!(hi.storage,(7680,4320));assert_eq!(hi.frame,(3840,2160));
-        let portrait=Geometry::new(4320,7680,1.).unwrap();
+        let portrait=Geometry::new(4320,7680,1.,None).unwrap();
         assert_eq!(portrait.storage,(4320,7680));assert_eq!(portrait.frame,(1215,2160));
-        let wide=Geometry::new(7680,2160,2.).unwrap();
+        let wide=Geometry::new(7680,2160,2.,None).unwrap();
         assert_eq!(wide.storage,(7680,2160));assert_eq!(wide.frame,(4096,576));
-        let narrow=Geometry::new(1,1_000_000,0.125).unwrap();
+        let narrow=Geometry::new(1,1_000_000,0.125,None).unwrap();
         assert_eq!(narrow.storage,(1,1_000_000));assert_eq!(narrow.frame,(1,2160));
-        assert_eq!(Geometry::new(640,360,1.).unwrap().frame,(640,360));
+        assert_eq!(Geometry::new(640,360,1.,None).unwrap().frame,(640,360));
         let mask=[255u8,0,17,128,255]; // stride=3, last row has only w=2 bytes.
         let image=AssImage{w:2,h:2,stride:3,bitmap:mask.as_ptr(),color:0xff000000,
             dst_x:1,dst_y:2,next:std::ptr::null(),image_type:0};
@@ -425,5 +467,62 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         assert_eq!(r.rgba,[255,0,0,255,0,0,0,0,255,0,0,128,255,0,0,255]);
         let bad=AssImage{dst_x:-1,..image};
         assert!(unsafe{compose(&bad,(10,10))}.is_none());
+    }
+    #[test]
+    fn fitted_physical_viewport_limits_native_ass_crop_without_changing_storage(){
+        let mut ass=AssRenderer::new(HEADER.as_bytes(),|_|{}).unwrap();
+        ass.sync_events(1,[(0.,2.,DEFAULT),(2.,4.,LARGER)].into_iter());
+        let source=(3840,2160,1.);
+        let full=raster(ass.render(1.,source,None,1.,true,true,false));
+        let small=raster(ass.render(1.,source,Some((640,360)),1.,true,false,false));
+        central(&full);central(&small);
+        assert_eq!(ass.geometry.unwrap().storage,(3840,2160));
+        assert_eq!(ass.geometry.unwrap().frame,(640,360));
+        assert!(small.rgba.len()*20<full.rgba.len(),"{} vs {}",small.rgba.len(),full.rgba.len());
+        for i in 0..4 {assert!((small.rect[i]-full.rect[i]).abs()<0.012);}
+        assert!(matches!(ass.render(1.,source,Some((640,360)),1.,true,false,false),AssChange::Unchanged));
+        // Upsizing re-renders the same paused cue, bounded by source.
+        let middle=raster(ass.render(1.,source,Some((1280,721)),1.,true,false,false));
+        assert_eq!(ass.geometry.unwrap().frame,(1280,720));
+        assert!(middle.rgba.len()>small.rgba.len()*3);
+        let no_upscale=raster(ass.render(1.,source,Some((7680,4320)),1.,true,false,false));
+        assert_eq!(no_upscale.rgba,full.rgba);
+        // Non-square pixels, odd bounds, portrait aspect and font scaling
+        // preserve authored position while storage stays source-original.
+        let anamorphic=(1440,1080,4./3.);
+        let a=raster(ass.render(3.,anamorphic,Some((641,359)),1.,true,true,false));
+        let b=raster(ass.render(3.,anamorphic,Some((641,359)),1.5,true,false,false));
+        central(&a);central(&b);
+        assert_eq!(ass.geometry.unwrap().storage,(1440,1080));
+        assert_eq!(ass.geometry.unwrap().frame,(638,359));
+        assert!(b.width>a.width*13/10&&b.height>a.height*12/10);
+        assert!(b.rgba.chunks_exact(4).any(|p|p[1]>200&&p[0]<30&&p[2]<30&&p[3]>200));
+        assert_eq!(Geometry::new(2160,3840,1.,Some((640,359))).unwrap().frame,(202,359));
+        assert_eq!(Geometry::new(320,180,1.,Some((640,360))).unwrap().frame,(320,180));
+        eprintln!("ASS_VIEWPORT_CROPS full={}x{} {}B small={}x{} {}B middle={}x{} {}B",
+            full.width,full.height,full.rgba.len(),small.width,small.height,small.rgba.len(),
+            middle.width,middle.height,middle.rgba.len());
+    }
+
+    #[test]
+    fn viewport_resize_wake_coalesces_and_rejects_superseded_receipts(){
+        let demand=ViewportDemand::default();
+        assert!(demand.receipt().limit().is_none());
+        assert!(!demand.update(0,360));
+        assert!(demand.update(640,360));
+        let first=demand.receipt();assert_eq!(first.limit(),Some((640,360)));
+        assert!(!demand.update(800,450)); // same pending wake owns latest
+        let second=demand.receipt();
+        assert!(!demand.current(first));assert_eq!(second.limit(),Some((800,450)));
+        demand.consume_wake();
+        assert!(!demand.update(800,450));
+        assert!(demand.update(640,360));
+        let third=demand.receipt();
+        assert_eq!(third.limit(),first.limit());assert_ne!(third,first);
+        assert!(!demand.current(second)&&demand.current(third));
+        demand.consume_wake();
+        assert!(demand.update(8192,4320));
+        assert_eq!(demand.receipt().limit(),Some((4096,2160)));
+        assert!(!demand.update(8200,4500));
     }
 }

@@ -67,7 +67,7 @@ using smallthingz::myvid::FrostHints;
 #endif
 extern "C" {
 void* my_new(); void my_drop(void*);
-void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*);
+void my_video_expect(void*,bool); void my_video_subtitle_viewport(void*,unsigned,unsigned); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*);
 uint64_t my_seek(void*,const char*,const char*);
 uint64_t my_seek_for_serial(void*,const char*,const char*,uint64_t);
 int my_display_fd(void*); void my_display_drain(void*);
@@ -86,7 +86,7 @@ void my_video_enable_dmabuf(void*); void my_video_sampled(void*);
 bool my_video_idle_current(void*); void my_video_reclaim_idle(void*);
 void my_video_renderer_drop(void*);
 struct NativeSubtitleInfo { uint64_t id; unsigned width,height; float x,y,w,h; const uint8_t* rgba; };
-int my_video_subtitle(void*,NativeSubtitleInfo*);
+int my_video_subtitle(void*,NativeSubtitleInfo*); bool my_video_subtitle_receipt_current(const void*,uint64_t);
 int my_cmd(void*,const char*,const char*,const char*);
 char* my_prop(void*,const char*); void my_free(char*);
 int my_open_sources(void*,const char* const*,size_t,bool); int my_enqueue_sources(void*,const char* const*,size_t,bool); int my_restart(void*); void my_loaded(void*);
@@ -599,11 +599,13 @@ public:
    advanced=haveFrame;
   }
   NativeSubtitleInfo nextSubtitle{};
-  if(renderer&&!clearing)subtitleBusy=my_video_subtitle(renderer,&nextSubtitle)==-2;
-  // Busy does not revoke the last same-epoch subtitle receipt. Epoch
-  // boundaries above explicitly retire old cues. A blank video does not
-  // draw a subtitle and must not allocate/upload its GL texture.
-  if(haveFrame&&!subtitleBusy){
+  const int subtitleStatus=renderer&&!clearing?my_video_subtitle(renderer,&nextSubtitle):0;
+  subtitleBusy=subtitleStatus==-2;
+  // Lock contention has the existing bounded retry; a superseded authored
+  // viewport (-3) instead waits for the actor's existing readiness wake.
+  // Neither revokes already displayed same-cue pixels. Epoch boundaries
+  // above explicitly retire old cues, and blank video never uploads them.
+  if(haveFrame&&!subtitleBusy&&subtitleStatus!=-3){
    if(!nextSubtitle.id){
     if(subtitleId||subtitleAttempt.seen()){clearSubtitle(gl,false);subtitleAttempt.reset();}
    }else if(nextSubtitle.id!=subtitleId&&subtitleAttempt.admits(nextSubtitle.id,uploads)){
@@ -799,7 +801,7 @@ class Video:public QOpenGLWidget{
  UploadRoute pendingSwapRoute=UploadRoute::Cpu;
  uint64_t cpuUploadSwaps=0,cudaCopySwaps=0,vaapiDmaSwaps=0;
  qint64 lastSwapSteadyNs=0;
- GLuint lastReportedFbo=0; QSize lastReportedTarget; float outputQuantization=1.f/255.f;
+ GLuint lastReportedFbo=0; QSize lastReportedTarget,subtitleViewport; float outputQuantization=1.f/255.f;
  int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;
  std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
  EffectProgram edgeProgram,prefilterProgram,reduceProgram;
@@ -852,6 +854,15 @@ class Video:public QOpenGLWidget{
   if(!canDemand()||(!playDemand&&!seekDemand)){videoTick.stop();return;}
   const int interval=displayEvents?(seekDemand?16:40):4;
   if(!videoTick.isActive()||videoTick.interval()!=interval)videoTick.start(interval);
+ }
+ void publishSubtitleViewport(){
+  if(!canDemand())return;
+  const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+  if(target.isEmpty()||target==subtitleViewport)return;
+  subtitleViewport=target;
+  // The actor fits the source display aspect inside these physical pixels,
+  // retaining original libass storage size. No GL query or decode needed.
+  my_video_subtitle_viewport(player,unsigned(target.width()),unsigned(target.height()));
  }
  void reportVideoTarget(QOpenGLExtraFunctions* gl){
   const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
@@ -907,6 +918,7 @@ class Video:public QOpenGLWidget{
   }else{
    if(hiddenReleasePending)releaseHiddenVisual();
    hiddenStillRetained=false;
+   publishSubtitleViewport();
    my_video_expect(player,true);
    if(displayEvents){my_display_drain(player);displayEvents->setEnabled(true);}
    requestPaint();refreshWatchdog();readmitIdleReclaim();
@@ -1119,6 +1131,17 @@ public:
   int outerRed=-1,outerGreen=-1,outerBlue=-1,descriptorDepth[2]={-1,-1},descriptorConfidence[2]={-1,-1};
   double margin=0;
  };
+ struct TestSubtitleViewportProbe {
+  QSize target,crop;QVector4D rect;uint64_t id=0,bytes=0;bool exact=false;
+ };
+ TestSubtitleViewportProbe testSubtitleViewportProbe(){
+  TestSubtitleViewportProbe out{subtitleViewport,QSize(int(renderer.subtitleWidth),int(renderer.subtitleHeight)),renderer.subtitleRect,
+    renderer.subtitleId,renderer.subtitleTexture?4ull*renderer.subtitleWidth*renderer.subtitleHeight:0,false};
+  // Explicit private selftest only: inspect, never acquire, the exact
+  // receipt already retained by paint. No new native bitmap or GL upload.
+  if(renderer.renderer&&out.id)out.exact=my_video_subtitle_receipt_current(renderer.renderer,out.id);
+  return out;
+ }
  quint64 testEdgeUploads()const{return renderer.uploads;}
  bool testHeldEncodedProof()const{return renderer.heldEncodedProof;}
  bool testOnlyHeldEncodedProof()const{return renderer.onlyHeldEncodedProof();}
@@ -1232,8 +1255,12 @@ public:
   refreshWatchdog();
   if(nativePending())requestPaint();
  }
+ void resizeGL(int,int)override{publishSubtitleViewport();}
  void paintGL()override{
   if(!canDemand())return;
+  // Also captures physical DPI changes not delivered as logical resizes,
+  // before admitting any new authored subtitle texture.
+  publishSubtitleViewport();
   MeasureStage measure(profile?&paintCost:nullptr);
   auto gl=context()->extraFunctions();
   if(hiddenReleasePending){renderer.suspendVisual(gl);hiddenReleasePending=false;hiddenStillRetained=false;restoringHidden=true;++hiddenReclaims;}
@@ -2399,13 +2426,18 @@ class Window:public QMainWindow{
   video=preparedVideo;
   if(video)video->setSurfaceExposed(visualExposed);
  }
+ void primeSubtitleViewport(){
+  if(!visualExposed||!videoHost->isVisible())return;
+  const int w=qRound(videoHost->width()*videoHost->devicePixelRatioF()),h=qRound(videoHost->height()*videoHost->devicePixelRatioF());
+  if(w>0&&h>0)my_video_subtitle_viewport(p,unsigned(w),unsigned(h));
+ }
  bool openSources(const QStringList& sources,bool forward=false){
   if(sources.isEmpty())return false;
   // First idle video may need demand before the actor receives Open.
   // Otherwise the existing surface owns its own exposure/demand state.
   const bool headless=qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST");
   const bool arm=!headless&&!video;
-  if(arm)my_video_expect(p,visualExposed&&videoHost->isVisible());
+  if(arm){primeSubtitleViewport();my_video_expect(p,visualExposed&&videoHost->isVisible());}
   if(dispatchSources(p,sources,forward,false)!=0){if(arm)my_video_expect(p,false);return false;}
   // Only a successful admission can discard the current UI transaction.
   discardSubtitleSearch();
@@ -2423,7 +2455,7 @@ class Window:public QMainWindow{
  bool enqueueSources(const QStringList& sources,bool forward=false){
   if(sources.isEmpty())return false;
   const bool headless=qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST");
-  if(!headless&&!video)my_video_expect(p,visualExposed&&videoHost->isVisible());
+  if(!headless&&!video){primeSubtitleViewport();my_video_expect(p,visualExposed&&videoHost->isVisible());}
   if(dispatchSources(p,sources,forward,true)!=0){
    if(!headless&&!video)my_video_expect(p,false);
    return false;
@@ -4584,6 +4616,74 @@ public:
    }
   });check->start(25);
  }
+ void authoredViewportSelftest(const QString& file){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
+     qEnvironmentVariable("MYVID_ASS_VIEWPORT_TEST")!="1"||QFileInfo(file).fileName()!="authored-viewport.mkv"){
+   QCoreApplication::exit(99);return;
+  }
+  open(file);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* check=new QTimer(this);
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,step=0,stable=qint64{},serial=quint64{},
+      uploads=uint64_t{},epoch=uint64_t{},swaps=uint64_t{},decoded=uint64_t{},seeks=uint64_t{},plane=GLuint{},
+      pos=0.,small=Video::TestSubtitleViewportProbe{},large=Video::TestSubtitleViewportProbe{}]()mutable{
+   const auto now=elapsed->elapsed();
+   const auto cue=video?video->testSubtitleViewportProbe():Video::TestSubtitleViewportProbe{};
+   auto finish=[&](bool ok,const char* reason){
+    fprintf(stderr,"ASS_NATIVE_VIEWPORT %s step=%d reason=%s target=%dx%d crop=%dx%d id=%llu bytes=%llu small=%llu larger=%llu uploads=%llu decoded=%llu seeks=%llu exact=%d\n",
+      ok?"PASS":"FAIL",step,reason,cue.target.width(),cue.target.height(),cue.crop.width(),cue.crop.height(),
+      static_cast<unsigned long long>(cue.id),static_cast<unsigned long long>(cue.bytes),
+      static_cast<unsigned long long>(small.bytes),static_cast<unsigned long long>(large.bytes),
+      static_cast<unsigned long long>(video?video->testEdgeUploads():0),
+      static_cast<unsigned long long>(get("decoded-video-frames").toULongLong()),
+      static_cast<unsigned long long>(get("seek-count").toULongLong()),cue.exact);
+    check->stop();QCoreApplication::exit(ok?0:99);
+   };
+   if(now>25000){finish(false,"timeout");return;}
+   if(!video||!loadedSerial())return;
+   if(serial&&loadedSerial()!=serial){finish(false,"row changed");return;}
+   auto centered=[&](const Video::TestSubtitleViewportProbe& a){
+    return qAbs(a.rect.x()+a.rect.z()/2-.5)<.03&&qAbs(a.rect.y()+a.rect.w()/2-.5)<.06;
+   };
+   if(step==0){
+    if(!video->actualSwaps()||!cue.exact||get("video-params/w")!="3840")return;
+    serial=loadedSerial();cmd("set","pause","yes");stable=now;step=1;return;
+   }
+   if(step==1){
+    if(get("pause")!="yes"||now-stable<350||!cue.exact)return;
+    uploads=video->testEdgeUploads();epoch=video->presentedEpoch();swaps=video->actualSwaps();plane=video->videoPlaneName();
+    decoded=get("decoded-video-frames").toULongLong();seeks=get("seek-count").toULongLong();pos=get("time-pos").toDouble();
+    video->setFixedSize(320,180);step=2;return;
+   }
+   if(get("pause")!="yes"||video->testEdgeUploads()!=uploads||video->presentedEpoch()!=epoch||video->actualSwaps()!=swaps||
+      video->videoPlaneName()!=plane||get("decoded-video-frames").toULongLong()!=decoded||get("seek-count").toULongLong()!=seeks||
+      qAbs(get("time-pos").toDouble()-pos)>.02){finish(false,"resize changed paused video identity or decoded/searched again");return;}
+   if(step==2){
+    if(cue.target!=QSize(320,180)||!cue.exact||!cue.bytes||cue.crop.width()>45)return;
+    if(!centered(cue)||cue.bytes>5000){finish(false,"small authored crop");return;}
+    small=cue;video->setFixedSize(480,270);step=3;return;
+   }
+   if(step==3){
+    if(cue.target!=QSize(480,270)||!cue.exact||cue.id==small.id)return;
+    if(!centered(cue)||cue.bytes<=small.bytes*1.5||cue.bytes>small.bytes*4||cue.crop.width()>80){
+     finish(false,"larger fitted authored crop");return;
+    }
+    large=cue;video->setFixedSize(480,340);stable=now;step=4;return;
+   }
+   if(step==4){
+    if(cue.target!=QSize(480,340)||!cue.exact||now-stable<350)return;
+    if(cue.id!=large.id||cue.crop!=large.crop||cue.rect!=large.rect||cue.bytes!=large.bytes){
+     finish(false,"letterbox-only resize changed same authored pixels");return;
+    }
+    video->setFixedSize(400,225);video->setFixedSize(320,180);step=5;return;
+   }
+   if(step==5){
+    if(cue.target!=QSize(320,180)||!cue.exact||cue.id==large.id)return;
+    if(cue.crop!=small.crop||cue.rect!=small.rect||cue.bytes!=small.bytes){
+     finish(false,"final coalesced small raster mismatch");return;
+    }
+    finish(true,"paused viewport resize only, same video and exact authored pixels");
+   }
+  });check->start(20);
+ }
  void presentationFailureSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
      qEnvironmentVariable("MYVID_PRESENTATION_FAILURE_TEST")!="1"||QFileInfo(file).fileName()!="encoded-red.mkv"){
@@ -4738,6 +4838,7 @@ public:
   if(qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1){blankStorageSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_MIXED_LIFECYCLE_TEST")=="1"){ambientHiddenQueueSelftest(file,true);return;}
   if(qEnvironmentVariable("MYVID_HIDDEN_QUEUE_TEST")=="1"){ambientHiddenQueueSelftest(file);return;}
+  if(qEnvironmentVariable("MYVID_ASS_VIEWPORT_TEST")=="1"){authoredViewportSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_PRESENTATION_FAILURE_TEST")=="1"){presentationFailureSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_AMBIENT_QUEUE_TEST")=="1"){ambientQueueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}

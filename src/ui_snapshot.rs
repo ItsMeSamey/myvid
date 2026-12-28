@@ -362,7 +362,7 @@ fn new_seek_is_not_projected_into_old_published_source() {
         bitmaps: Default::default(),
         present_revision: Arc::new(AtomicU64::new(1)),
         presented_revision: Arc::new(AtomicU64::new(1)),
-        visible_renderer: Arc::new(AtomicBool::new(false)),
+        visible_renderer: Arc::new(AtomicBool::new(false)),subtitle_viewport:Default::default(),
         revision: Arc::new(AtomicU64::new(1)),
         shutdown: Arc::new(AtomicBool::new(false)),
         seeks: Default::default(),
@@ -452,7 +452,7 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
     };
     let front=Box::new(Frontend{
         frames:Default::default(),bitmaps:Default::default(),present_revision:Arc::new(AtomicU64::new(1)),
-        presented_revision:Arc::new(AtomicU64::new(1)),visible_renderer:Arc::new(AtomicBool::new(false)),
+        presented_revision:Arc::new(AtomicU64::new(1)),visible_renderer:Arc::new(AtomicBool::new(false)),subtitle_viewport:Default::default(),
         revision:Arc::new(AtomicU64::new(1)),shutdown:Arc::new(AtomicBool::new(false)),seeks:Default::default(),
         force_rgba:Default::default(),tx,snapshot:Arc::new(Mutex::new(make(41,"120"))),worker:None,
         display_events:None,idle_ui_events:None,
