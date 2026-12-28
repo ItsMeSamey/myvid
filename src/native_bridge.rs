@@ -204,7 +204,7 @@ pub struct PlaybackRenderer {
     bitmaps: crate::playback::Bitmaps,
     bitmap: Option<std::sync::Arc<crate::playback::BitmapCue>>,
     rgba_fallback: std::sync::Arc<crate::render_fallback::RenderFallback>,
-    fallback_receipt: Option<crate::render_fallback::Receipt>,
+    row_receipt: Option<crate::render_fallback::Receipt>,
     current: Option<crate::playback::PresentedFrame>,
     transferred: ffmpeg::frame::Video,
     rgba: ffmpeg::frame::Video,
@@ -218,7 +218,7 @@ pub struct PlaybackRenderer {
     gl_retry_used: bool,
     norm16: bool,
     vaapi: Option<vaapi_dma::VaapiDma>,
-    vaapi_rejected: Option<(u32, u32, bool)>,
+    vaapi_rejected: Option<crate::render_fallback::RowRejection<(u32, u32, bool)>>,
     importing: u32,
     vaapi_dma_allowed: bool,
     import_busy_at: Option<std::time::Instant>,
@@ -267,7 +267,7 @@ pub extern "C" fn my_video_renderer_new(
         bitmaps: front.bitmaps.clone(),
         bitmap: None,
         rgba_fallback: front.force_rgba.clone(),
-        fallback_receipt: None,
+        row_receipt: None,
         current: None,
         transferred: ffmpeg::frame::Video::empty(),
         rgba: ffmpeg::frame::Video::empty(),
@@ -616,8 +616,8 @@ pub unsafe extern "C" fn my_video_next(
     // Acquire the row's fallback receipt BEFORE checking presentation
     // ownership. The actor invalidates the old presentation before reset;
     // a fresh frame cannot borrow a stale receipt, nor an old frame a new one.
-    let fallback_receipt=renderer.rgba_fallback.receipt();
-    renderer.fallback_receipt=None;
+    let row_receipt=renderer.rgba_fallback.receipt();
+    renderer.row_receipt=None;
     if !transfer_retry { renderer.gl_retry_used = false; }
     renderer.cpu_upload = None;
     if frame.epoch
@@ -653,9 +653,10 @@ pub unsafe extern "C" fn my_video_next(
             || (ten && renderer.norm16 && cfg!(target_endian = "little"));
         let key = (current.frame.width(), current.frame.height(), ten);
         if let Some((kr, kb, _)) =
-            frame_matrix(&current.frame).filter(|_| valid && renderer.vaapi_rejected != Some(key))
+            frame_matrix(&current.frame).filter(|_| valid && !renderer.vaapi_rejected.as_ref().is_some_and(|rejected|rejected.matches(row_receipt,&key)))
         {
             renderer.importing = 1;
+            renderer.row_receipt=Some(row_receipt);
             *info = PlaybackFrameInfo {
                 width: current.frame.width(),
                 height: current.frame.height(),
@@ -675,12 +676,12 @@ pub unsafe extern "C" fn my_video_next(
             return 1;
         }
     }
-    if fallback_receipt.native_allowed() {
+    if row_receipt.native_allowed() {
         if let Some((p, (kr, kb, _))) =
             CudaPlanes::from_frame(&current.frame).zip(frame_matrix(&current.frame))
         {
             if !p.ten_bit || renderer.norm16 {
-                renderer.fallback_receipt=Some(fallback_receipt);
+                renderer.row_receipt=Some(row_receipt);
                 *info = PlaybackFrameInfo {
                     width: p.width,
                     height: p.height,
@@ -819,7 +820,7 @@ pub unsafe extern "C" fn my_video_upload(
         return -1;
     };
     let cpu = r.cpu_upload.take();
-    let fallback_receipt=r.fallback_receipt.take();
+    let row_receipt=r.row_receipt.take();
     let conversion_or_retry = cpu.as_ref().is_some_and(|upload|upload.layout==0) || r.gl_retry_used;
     let epoch = frame.epoch;
     if epoch != r.present_revision.load(std::sync::atomic::Ordering::Acquire) {
@@ -871,8 +872,14 @@ pub unsafe extern "C" fn my_video_upload(
         settle_native_rgba_cache(okay,current,&mut r.rgba,&mut r.scale,&mut r.scale_color);
         if !okay {
             eprintln!("MYVID_DMABUF rejected=vaapi_import; software copy fallback");
-            r.vaapi_rejected = Some((frame.frame.width(), frame.frame.height(), ten));
             if current {
+                // A failed export/import can reflect this exact decoder's
+                // descriptor or a transient EGL condition. Suppress repeat
+                // attempts for this row/shape, not later queued sources.
+                if let Some(receipt)=row_receipt {
+                    r.vaapi_rejected=Some(crate::render_fallback::RowRejection::new(receipt,
+                        (frame.frame.width(),frame.frame.height(),ten)));
+                }
                 r.current = Some(frame);
                 r.retry_transfer = true;
                 return 1;
@@ -905,7 +912,7 @@ pub unsafe extern "C" fn my_video_upload(
         if current {
             // A row reset may still race after the epoch check above.
             // Only the original decoder-row admission can own this failure.
-            if let Some(receipt)=fallback_receipt { r.rgba_fallback.fail_native(receipt); }
+            if let Some(receipt)=row_receipt { r.rgba_fallback.fail_native(receipt); }
             // Exactly one transfer retry of the same retained frame also
             // makes a hardware interop failure recoverable on paused seek.
             r.current = Some(frame);
@@ -1074,7 +1081,7 @@ mod rgba_retirement_tests {
 
     #[test]
     fn explicit_full_rgb_rgba_upload_retains_exact_decoder_bytes_without_conversion() {
-        use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64}};
+        use std::sync::{Arc,Mutex,atomic::{AtomicU64}};
         let (w,h)=(17u32,9u32);
         let mut frame=ffmpeg::frame::Video::new(Pixel::RGBA,w,h);
         frame.set_color_space(ffmpeg::color::Space::RGB);
@@ -1120,7 +1127,7 @@ mod rgba_retirement_tests {
         let frame_ptr=unsafe{frame.as_ptr()};
         let mut renderer=PlaybackRenderer {
             frames:Arc::new(Mutex::new(Default::default())),present_revision:Arc::new(AtomicU64::new(7)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:Some(crate::playback::PresentedFrame{epoch:7,pts:3.25,sample_aspect:1.5,frame}),
             transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,
             registered:None,textures:[0;2],context:std::ptr::null_mut(),
@@ -1206,7 +1213,7 @@ mod render_queue_tests {
     #[ignore = "requires explicitly granted private surfaceless software EGL sandbox"]
     fn cpu_second_plane_upload_error_restores_state_and_retries_exact_frame() {
         use std::{ffi::{CStr,c_char},ptr::null_mut,
-            sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}}};
+            sync::{Arc, Mutex, atomic::{AtomicU64}}};
         assert_eq!(std::env::var("MYVID_PRIVATE_GL_UPLOAD_TEST").as_deref(),Ok("1"));
         assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(),Ok("1"));
         for path in ["/dev/dri","/dev/nvidia0","/dev/nvidiactl","/dev/nvidia-uvm","/run/user","/home/a"] {
@@ -1274,7 +1281,7 @@ mod render_queue_tests {
             let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
             let mut renderer=PlaybackRenderer {
                 frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-                bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+                bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
                 current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
                 scale:None,scale_color:None,registered:None,textures:[0;2],context:null_mut(),
                 cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1350,11 +1357,11 @@ mod render_queue_tests {
     fn failed_gl_allocation_retries_exact_frame_once_and_never_stale_epoch() {
         assert_eq!(std::mem::size_of::<PlaybackFrameInfo>(),80);
         assert_eq!(std::mem::offset_of!(PlaybackFrameInfo,sample_aspect),72);
-        use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64,Ordering}};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU64,Ordering}};
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1404,11 +1411,11 @@ mod render_queue_tests {
     }
     #[test]
     fn superseded_first_rgba_prepare_retires_scratch_before_any_gl_upload() {
-        use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
+        use std::sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}};
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1439,11 +1446,11 @@ mod render_queue_tests {
     }
     #[test]
     fn exhausted_or_superseded_rgba_retry_retires_conversion_scratch() {
-        use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
+        use std::sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}};
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1507,7 +1514,7 @@ mod render_queue_tests {
     }
     #[test]
     fn render_busy_subtitle_preserves_receipt_and_retries_without_waiting() {
-        use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}, mpsc};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU64}, mpsc};
         use std::time::Duration;
         fn cue(id:u64)->Arc<crate::playback::BitmapCue>{
             Arc::new(crate::playback::BitmapCue{
@@ -1519,7 +1526,7 @@ mod render_queue_tests {
         let bitmaps:crate::playback::Bitmaps=Arc::new(Mutex::new(Some(first.clone())));
         let mut renderer=PlaybackRenderer {
             frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:bitmaps.clone(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+            bitmaps:bitmaps.clone(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
@@ -1580,11 +1587,11 @@ mod render_queue_tests {
 
     #[test]
     fn render_busy_queue_preserves_frame_and_retries_without_waiting() {
-        use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU64}};
         let frames:crate::playback::Frames=Arc::new(Mutex::new(Default::default()));
         let mut renderer=PlaybackRenderer {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
-            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),fallback_receipt:None,
+            bitmaps:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
             scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
