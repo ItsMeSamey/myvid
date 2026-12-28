@@ -820,6 +820,7 @@ class Video:public QOpenGLWidget{
  EffectProgram edgeProgram,prefilterProgram,reduceProgram;
  unsigned testFailEdgeFactory=0;
  unsigned testEdgeFactoryAttempts=0,testStaticRetryPermits=0;
+ unsigned testFailCompactFactory=0,testCompactFactoryAttempts=0;
  QOpenGLShaderProgram* effectProgram(RenderPass pass){
   auto factory=[this,pass]{return fusedProgram(context(),true,pass);};
   switch(pass){
@@ -832,7 +833,15 @@ class Video:public QOpenGLWidget{
      if(testFailEdgeFactory){--testFailEdgeFactory;return {};}
      return factory();
     });
-   case RenderPass::Prefilter:return prefilterProgram.ensure(factory);
+   case RenderPass::Prefilter:
+    // Explicit isolated fixture only; the real program cache/failure
+    // path is exercised before any compact history allocation.
+    if(testFailCompactFactory)prefilterProgram.reset();
+    return prefilterProgram.ensure([this,&factory]() -> std::unique_ptr<QOpenGLShaderProgram>{
+     if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testCompactFactoryAttempts;
+     if(testFailCompactFactory){--testFailCompactFactory;return {};}
+     return factory();
+    });
    case RenderPass::Reduce:return reduceProgram.ensure(factory);
    default:return nullptr;
   }
@@ -1144,6 +1153,11 @@ public:
  // let QWidget's real resize, not a test-only stale epoch, demand a pass.
  void testFailEdgeProgramOnResize(unsigned failures=1){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=failures;}
  unsigned testEdgeStaticPermits()const{return testStaticRetryPermits;}
+ void testFailCompactProgramOnDemand(unsigned failures=1){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("MYVID_COMPACT_STATIC_RETRY_TEST")!="1")return;testFailCompactFactory=failures;}
+ unsigned testCompactProgramAttempts()const{return testCompactFactoryAttempts;}
+ unsigned testCompactFailures()const{return renderer.compactRetry.failureCount();}
+ bool testCompactDemanded()const{return renderer.compactRetry.demanded();}
+ bool testCompactReady()const{return renderer.usableHistory();}
  unsigned testEdgeProgramAttempts()const{return testEdgeFactoryAttempts;}
  bool testEdgeReady()const{return renderer.embeddedReady&&renderer.embeddedEpoch==renderer.info.epoch&&renderer.haveFrame;}
  bool testEdgeExhausted()const{return renderer.edgeRetry.current().exhausted();}
@@ -4201,6 +4215,35 @@ public:
   const bool ok=popupStack.size()==1&&popupStack.first()==lower&&!sampleSubtitle->isVisible()&&overlap().isEmpty();
   closeInline();finish(ok);
  }
+ void compactStaticRetrySelftest(const QString& first){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
+     QFileInfo(first).fileName()!="encoded-red.mkv"||QFileInfo(first).canonicalFilePath()!=first){QCoreApplication::exit(97);return;}
+  ambient=false;open(first);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* timer=new QTimer(this);
+  connect(timer,&QTimer::timeout,this,[this,timer,elapsed,phase=0,surface=QPointer<Video>(),panel=QPointer<QWidget>(),stamp=qint64{},stable=qint64{},
+      serial=quint64{},epoch=quint64{},uploads=quint64{},swaps=quint64{},history=quint64{},attempts=0u,decoded=QString(),seek=QString(),pts=QString(),sawFailure=false]()mutable{
+   const auto now=elapsed->elapsed();
+   auto finish=[&](bool ok,const char* reason){fprintf(stderr,"COMPACT_STATIC_RETRY %s phase=%d reason=%s\n",ok?"PASS":"FAIL",phase,reason);timer->stop();QCoreApplication::exit(ok?0:97);};
+   if(now>30000||now-stamp>18000){finish(false,"timeout");return;}
+   if(!video||!loadedSerial())return;if(phase&&(!surface||surface!=video)){finish(false,"renderer replaced");return;}
+   auto same=[&]{return loadedSerial()==serial&&video->presentedEpoch()==epoch&&video->testEdgeUploads()==uploads&&video->actualSwaps()==swaps&&
+       get("decoded-video-frames")==decoded&&get("seek-count")==seek&&get("time-pos")==pts&&get("pause")=="yes";};
+   if(phase==0){if(video->actualSwaps()<10)return;surface=video;ambient=false;video->setAmbient(false);controlModel.hover(false);hideTimer.stop();closeInline();clearOsd();bar->hide();positionBar();cmd("set","pause","yes");phase=1;stamp=now;return;}
+   if(phase==1){if(get("pause")!="yes")return;if(!same()){
+      serial=loadedSerial();epoch=video->presentedEpoch();uploads=video->testEdgeUploads();swaps=video->actualSwaps();decoded=get("decoded-video-frames");seek=get("seek-count");pts=get("time-pos");stable=now;return;}
+    if(now-stable<400||video->testCompactDemanded()||video->compactEffectBytes())return;
+    attempts=video->testCompactProgramAttempts();history=video->effectHistoryUpdates();
+    fprintf(stderr,"COMPACT_STATIC_BEFORE serial=%llu epoch=%llu uploads=%llu swaps=%llu decoded=%s seek=%s time=%s history=%llu\n",
+        (unsigned long long)serial,(unsigned long long)epoch,(unsigned long long)uploads,(unsigned long long)swaps,qPrintable(decoded),qPrintable(seek),qPrintable(pts),(unsigned long long)history);
+    video->testFailCompactProgramOnDemand();auto* lower=new QWidget(videoHost);lower->setAttribute(Qt::WA_DeleteOnClose);auto* layout=new QVBoxLayout(lower);for(int i=0;i<6;++i)layout->addWidget(new QLabel(QString("Compact static test %1").arg(i)));
+    panel=lower;placePopup(lower,controlAnchor(nullptr));phase=2;stamp=now;return;}
+   if(!same()){finish(false,"static media counters changed");return;}
+   if(!panel||!panel->isVisible()||popupStack.size()!=1||panel->graphicsEffect()||!video->testCompactDemanded()){finish(false,"popup ownership changed");return;}
+   const auto tries=video->testCompactProgramAttempts();const auto failures=video->testCompactFailures();const auto bytes=video->compactEffectBytes();const auto updates=video->effectHistoryUpdates();
+   if(failures==1&&tries==attempts+1&&!video->testCompactReady()&&!bytes&&updates==history&&!sawFailure){sawFailure=true;fprintf(stderr,"COMPACT_STATIC_FAILURE same=1 ready=0 attempts=%u bytes=0 history=%llu\n",tries,(unsigned long long)history);}
+   if(tries==attempts+2&&!failures&&video->testCompactReady()&&bytes&&bytes<=72000&&updates==history+1){fprintf(stderr,"COMPACT_STATIC_RECOVERED same=1 attempts=%u bytes=%llu history=%llu\n",tries,(unsigned long long)bytes,(unsigned long long)updates);finish(true,"same paused frame popup history recovered");return;}
+   if(now-stamp>=1500){fprintf(stderr,"COMPACT_STATIC_STUCK same=1 saw_failure=%d ready=%d failures=%u attempts=%u bytes=%llu history=%llu\n",sawFailure,video->testCompactReady(),failures,tries,(unsigned long long)bytes,(unsigned long long)updates);finish(false,"static popup blur did not recover");}
+  });timer->start(10);
+ }
  void blurSelftest(const QString& file){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(92);return;}
   changeVolume(5);open(file);auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
@@ -4956,6 +4999,7 @@ public:
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_SUBTITLE_TINT_TEST")=="1"){subtitleFootprintSelftest();return;}
+  if(qEnvironmentVariable("MYVID_COMPACT_STATIC_RETRY_TEST")=="1"){compactStaticRetrySelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_BLUR_TEST")){blurSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_PRESSURE_NEXT")){cachePressureSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_RECOVERY_GATE")){recoverySelftest(file);return;}

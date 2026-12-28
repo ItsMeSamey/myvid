@@ -120,6 +120,7 @@ public:
     // retirement resets retries but not the still-owned overlay demand.
     constexpr void reset() { retries.reset(); }
     constexpr bool exhausted() const { return retries.exhausted(); }
+    constexpr unsigned failureCount() const { return retries.failures; }
 };
 // A seek deliberately skips encoded-border classification for its actual
 // paints. A static retained frame needs one coalesced repaint when that
