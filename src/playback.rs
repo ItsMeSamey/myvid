@@ -2483,8 +2483,11 @@ impl Playback {
         };
         let abs = ((at + file.start) * 1_000_000.0) as i64;
         clear_interrupted_io(&mut file.input);
-        dash_io::begin(&file.input);
-        let demux_seek = if preview {
+        // An explicitly requested new seek realigns the old parser, not
+        // a silent continuation after the truncated child. A fresh failure
+        // during this operation still earns its own independent receipt.
+        dash_io::begin_seek(&file.input);
+        let demux_seek = (|| if preview {
             let v = file.video.as_ref().filter(|v| v.time_base.is_finite() && v.time_base > 0.0)
                 .ok_or(ffmpeg::Error::StreamNotFound)?;
             let ts = ((at + file.start) / v.time_base) as i64;
@@ -2495,7 +2498,8 @@ impl Playback {
             if result < 0 { Err(result.into()) } else { Ok(()) }
         } else {
             file.input.seek(abs, ..abs.saturating_add(1))
-        };
+        })();
+        dash_io::end_seek(&file.input);
         dash_io::finish(&file.input, demux_seek)?;
         self.pause_read_cut = None;
         self.seek_count = self.seek_count.saturating_add(1);
@@ -3231,8 +3235,8 @@ impl Playback {
                 // A refused seek must not leave an old preview generation
                 // active. Let the original timeline produce fresh frames.
                 self.invalidate_presented();
-                if self.file.as_ref().is_some_and(|f| dash_io::enabled(&f.input)) {
-                    // DASH may have partially moved its fragment state
+                if self.file.as_ref().is_some_and(|f| dash_io::enabled(&f.input)||dash_io::hls_child_cut(&f.input)) {
+                    // Adaptive demux may have partially moved its fragment state
                     // during a failed seek. Stop instead of publishing from
                     // the wrong timeline; the next seek/resume starts fresh.
                     self.playback_error(e);
@@ -4054,9 +4058,11 @@ impl Playback {
         self.retargetable_demux = false;
         self.scrub_preview = None;
         self.paused_target_ready = false;
+        let mut hls_cut=false;
         if let Some(file) = self.file.as_mut() {
             if let Some(v) = file.video.as_mut() { v.end_nonref_prefix(); }
-            if dash_io::enabled(&file.input) {
+            hls_cut=dash_io::take_hls_child_cut(&file.input);
+            if dash_io::enabled(&file.input) || hls_cut {
                 // A child error may be swallowed by the demuxer after
                 // incrementing its segment index. Do not resume that parser
                 // state until an explicit seek has realigned the timeline.
@@ -4072,6 +4078,7 @@ impl Playback {
         let cold=self.list.get(self.index).is_some_and(|entry|crate::transport::take_cold_range_refusal(&entry.row.path));
         self.status = if self.list.get(self.index).is_some_and(|entry|admitted_child_refused(&entry.row.path,e)){
             ADAPTIVE_CHILD_REFUSED.into()
+        }else if hls_cut{"Stream interrupted (incomplete response)".into()
         }else if cold&&pending_seek{UNVERIFIED_COLD_SEEK.into()}else{format!("Playback failed: {e}")};
         self.anchor = (Instant::now(), position);
         self.paused = true;
