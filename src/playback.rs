@@ -4078,7 +4078,10 @@ impl Playback {
         let cold=self.list.get(self.index).is_some_and(|entry|crate::transport::take_cold_range_refusal(&entry.row.path));
         self.status = if self.list.get(self.index).is_some_and(|entry|admitted_child_refused(&entry.row.path,e)){
             ADAPTIVE_CHILD_REFUSED.into()
-        }else if hls_cut{"Stream interrupted (incomplete response)".into()
+        }else if hls_cut{
+            if e==(ffmpeg::Error::Other{errno:ffmpeg::error::ETIMEDOUT}) {
+                "Stream interrupted (response timed out)".into()
+            } else { "Stream interrupted (incomplete response)".into() }
         }else if cold&&pending_seek{UNVERIFIED_COLD_SEEK.into()}else{format!("Playback failed: {e}")};
         self.anchor = (Instant::now(), position);
         self.paused = true;

@@ -30,7 +30,7 @@ struct DashIo {
     hls_children: Mutex<Vec<(usize,u64)>>,
     hls_seek_generation: AtomicU64,
     hls_seeking: AtomicBool,
-    hls_child_cut: AtomicBool,
+    hls_child_cut: AtomicI32, // first actual incomplete HTTP child error
     enabled: AtomicBool, // DASH-only fatal child tracking
     hls_http_source: bool,
     failed: AtomicI32,
@@ -185,7 +185,7 @@ fn io_error() -> c_int { ffmpeg::Error::Other { errno: ffmpeg::error::EIO }.into
 impl DashIo {
     fn child_failure(&self) -> c_int {
         let failed=self.failed.swap(0,Ordering::AcqRel);
-        if failed < 0 { failed } else if self.hls_child_cut.load(Ordering::Acquire) { io_error() } else { 0 }
+        if failed < 0 { failed } else { self.hls_child_cut.load(Ordering::Acquire) }
     }
     fn remember_hls_child(&self, pb: *mut ffi::AVIOContext) {
         if self.original_close.is_none() || pb.is_null() { return; }
@@ -214,17 +214,20 @@ unsafe extern "C" fn io_close(
     let retiring_seek_predecessor=receipt.is_some_and(|generation|
         state.hls_seeking.load(Ordering::Acquire) &&
         generation!=state.hls_seek_generation.load(Ordering::Acquire));
-    if receipt.is_some() && !retiring_seek_predecessor && !pb.is_null()
-        && (*pb).eof_reached!=0 && (*pb).error==io_error()
-    {
-        let interrupted=(*ctx).interrupt_callback.callback
-            .is_some_and(|callback|callback((*ctx).interrupt_callback.opaque)!=0);
-        if !interrupted {
-            // The HTTP protocol reported premature ending of this child.
-            // HLS may swallow it and advance to the next segment. Do not
-            // accept subsequent packets/EOF from that broken timeline.
-            // Normal end-of-child has error=0; seek/cancel is not a fault.
-            state.hls_child_cut.store(true,Ordering::Release);
+    if receipt.is_some() && !retiring_seek_predecessor && !pb.is_null() && (*pb).eof_reached!=0 {
+        let error=(*pb).error;
+        // Both premature ending and a finite body read timeout have been
+        // observed from actual owned HTTP children. HLS can swallow either
+        // and report normal EOF after advancing the segment index. Carry
+        // the original code, but never classify ordinary end, seek/cancel,
+        // authentication refusal, or unrelated protocol errors as a cut.
+        let timeout=i32::from(ffmpeg::Error::Other{errno:ffmpeg::error::ETIMEDOUT});
+        if error==io_error()||error==timeout {
+            let interrupted=(*ctx).interrupt_callback.callback
+                .is_some_and(|callback|callback((*ctx).interrupt_callback.opaque)!=0);
+            if !interrupted {
+                let _=state.hls_child_cut.compare_exchange(0,error,Ordering::AcqRel,Ordering::Acquire);
+            }
         }
     }
     original(ctx,pb)
@@ -406,7 +409,7 @@ where F: FnMut() -> bool + Send + 'static {
             hls_children:Mutex::new(Vec::new()),
             hls_seek_generation:AtomicU64::new(0),
             hls_seeking:AtomicBool::new(false),
-            hls_child_cut:AtomicBool::new(false),
+            hls_child_cut:AtomicI32::new(0),
             enabled: AtomicBool::new(!admitted && cpath.to_str().is_ok_and(dash_name)),
             hls_http_source: http_url(cpath.to_bytes()),
             failed: AtomicI32::new(0),
@@ -445,13 +448,14 @@ where F: FnMut() -> bool + Send + 'static {
         drop(ffmpeg::Dictionary::own(opts));
         if result < 0 {
             let child_failure=guard.child_failure();
-            return Err(if (admitted || guard.hls_child_cut.load(Ordering::Acquire)) && child_failure<0 {
+            return Err(if (admitted || guard.hls_child_cut.load(Ordering::Acquire)<0) && child_failure<0 {
                 child_failure.into()
             } else { result.into() });
         }
-        if guard.hls_child_cut.load(Ordering::Acquire) {
+        let cut=guard.hls_child_cut.load(Ordering::Acquire);
+        if cut<0 {
             ffi::avformat_close_input(&mut ctx);
-            return Err(io_error().into());
+            return Err(cut.into());
         }
         let result = ffi::avformat_find_stream_info(ctx, ptr::null_mut());
         let child_failure = guard.child_failure();
@@ -490,16 +494,16 @@ pub(super) fn finish<T>(input: &Input, result: Result<T, ffmpeg::Error>) -> Resu
 
 /// A close receipt survives demux operations until the actor handles it
 /// or explicitly establishes a new seek timeline. Never reset it simply
-/// because HLS swallowed the old child's EIO and returned another packet.
+/// because HLS swallowed the old child's error and returned another packet.
 pub(super) fn hls_child_cut(input:&Input)->bool {
-    state(input).is_some_and(|s|s.hls_child_cut.load(Ordering::Acquire))
+    state(input).is_some_and(|s|s.hls_child_cut.load(Ordering::Acquire)<0)
 }
 pub(super) fn take_hls_child_cut(input:&Input)->bool {
-    state(input).is_some_and(|s|s.hls_child_cut.swap(false,Ordering::AcqRel))
+    state(input).is_some_and(|s|s.hls_child_cut.swap(0,Ordering::AcqRel)<0)
 }
 pub(super) fn begin_seek(input:&Input) {
     if let Some(s)=state(input) {
-        s.hls_child_cut.store(false,Ordering::Release);
+        s.hls_child_cut.store(0,Ordering::Release);
         s.hls_seek_generation.fetch_add(1,Ordering::AcqRel);
         s.hls_seeking.store(true,Ordering::Release);
     }
@@ -558,32 +562,36 @@ mod tests {
     struct Fault { status:u16, remaining:Option<usize> }
     type Event=(String,u16);
     struct Origin {
-        url:String, events:Arc<Mutex<Vec<Event>>>,
+        url:String, events:Arc<Mutex<Vec<Event>>>, resume_offset:Arc<AtomicU64>,
         stop:Arc<AtomicBool>, worker:Option<thread::JoinHandle<()>>,
     }
     impl Origin {
-        fn new(files:HashMap<String,Vec<u8>>, path:&str, live:bool, mut fault:Option<Fault>)->Self {
+        fn new(files:HashMap<String,Vec<u8>>, path:&str, live:bool, fault:Option<Fault>)->Self {
+            Self::with_range(files,path,live,fault,false)
+        }
+        fn with_range(files:HashMap<String,Vec<u8>>, path:&str, live:bool, mut fault:Option<Fault>, range_supported:bool)->Self {
             let listener=TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let url=format!("http://{}/{}",listener.local_addr().unwrap(),path);
             let events=Arc::new(Mutex::new(Vec::new()));
             let stop=Arc::new(AtomicBool::new(false));
             let (out,done)=(events.clone(),stop.clone());
+            let resume_offset=Arc::new(AtomicU64::new(0));let resumed=resume_offset.clone();
             let path=path.to_owned();
             let worker=thread::spawn(move|| {
                 let mut manifest_reads=0;
                 while !done.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((peer,_))=>Self::serve(peer,&files,&path,live,&mut manifest_reads,&mut fault,&out),
+                        Ok((peer,_))=>Self::serve(peer,&files,&path,live,&mut manifest_reads,&mut fault,&out,range_supported,&resumed),
                         Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(1)),
                         Err(e)=>panic!("{e}"),
                     }
                 }
             });
-            Self{url,events,stop,worker:Some(worker)}
+            Self{url,events,resume_offset,stop,worker:Some(worker)}
         }
         fn serve(mut peer:TcpStream,files:&HashMap<String,Vec<u8>>,path:&str,live:bool,
-            manifest_reads:&mut usize,fault:&mut Option<Fault>,events:&Mutex<Vec<Event>>) {
+            manifest_reads:&mut usize,fault:&mut Option<Fault>,events:&Mutex<Vec<Event>>,range_supported:bool,resume_offset:&AtomicU64) {
             peer.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
             peer.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
             let(mut request,mut chunk)=(Vec::new(),[0;1024]);
@@ -622,9 +630,20 @@ mod tests {
                 if *manifest_reads==1{live_manifest=live_manifest.replace("#EXT-X-ENDLIST\n","");}
                 live_manifest.as_bytes()
             }else{bytes.as_slice()};
-            events.lock().unwrap().push((route.into(),200));
+            let mut response=200;let mut range_header=String::new();
+            let data=if range_supported&&!is_manifest {
+                if let Some(range)=request.lines().filter_map(|line|line.split_once(':')).find(|(key,_)|key.eq_ignore_ascii_case("range")).map(|(_,v)|v.trim()){
+                    let (start,end)=range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let lo=start.parse::<usize>().unwrap();let hi=if end.is_empty(){data.len()-1}else{end.parse().unwrap()};
+                    assert!(lo<=hi&&hi<data.len());response=206;
+                    range_header=format!("Accept-Ranges: bytes\r\nContent-Range: bytes {lo}-{hi}/{}\r\n",data.len());
+                    if route=="seg02.ts"&&lo>0{resume_offset.store(lo as u64,Ordering::Release);}
+                    &data[lo..=hi]
+                }else{data}
+            }else{data};
+            events.lock().unwrap().push((route.into(),response));
             let mime=if is_manifest{"application/vnd.apple.mpegurl"}else{"video/mp2t"};
-            if write!(peer,"HTTP/1.0 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).is_ok(){
+            if write!(peer,"HTTP/1.0 {response} Fixture\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{range_header}Connection: close\r\n\r\n",data.len()).is_ok(){
                 let _=peer.write_all(if cut {&data[..data.len()/2]}else{data});
                 if stall {
                     // Production HTTP child rw_timeout is five seconds.
@@ -1136,16 +1155,32 @@ mod tests {
     }
 
     #[test]
+    fn hls_verified_range_timeout_recovers_exact_packets_without_cut(){
+        let fixture=Fixture::new();let expected=packets(&Origin::new(fixture.files(),"movie.m3u8",false,None));
+        let ranged=Origin::with_range(fixture.files(),"movie.m3u8",false,Some(Fault{status:STALL_RESPONSE,remaining:Some(1)}),true);
+        assert_eq!(packets(&ranged),expected);
+        assert_eq!(segment_events(&ranged),[206,206]);
+        assert_eq!(ranged.resume_offset.load(Ordering::Acquire),fixture.files()["seg02.ts"].len() as u64/2);
+        println!("HLS_TIMEOUT_VERIFIED_RANGE_EXACT96 offset={}",ranged.resume_offset.load(Ordering::Acquire));
+    }
+
+    #[test]
     #[ignore = "requires private HOME/network and software-only decoder"]
-    fn hls_partial_actor_stops_on_current_row_with_real_status() {
+    fn hls_partial_actor_stops_on_current_row_with_real_status() {hls_incomplete_actor(false);}
+
+    #[test]
+    #[ignore = "requires private HOME/network and software-only decoder"]
+    fn hls_timeout_actor_stops_on_current_row_with_real_status() {hls_incomplete_actor(true);}
+
+    fn hls_incomplete_actor(timed_out:bool){
         assert_eq!(std::env::var("MYVID_QUIET_TEST").as_deref(),Ok("1"));
         assert_eq!(std::env::var("MYVID_HWDEC").as_deref(),Ok("software"));
         struct Player(*mut c_void);impl Drop for Player{fn drop(&mut self){crate::my_drop(self.0)}}
         struct Reader(*mut c_void);impl Drop for Reader{fn drop(&mut self){unsafe{crate::ui_snapshot::my_ui_snapshot_drop(self.0)}}}
         for admitted in [false,true] {
             let fixture=Fixture::new();
-            let direct=(!admitted).then(||Origin::new(fixture.files(),"movie.m3u8",false,Some(Fault{status:0,remaining:Some(1)})));
-            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildPartial));
+            let direct=(!admitted).then(||Origin::new(fixture.files(),"movie.m3u8",false,Some(Fault{status:if timed_out{STALL_RESPONSE}else{0},remaining:Some(1)})));
+            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),if timed_out{AdmissionCase::ChildTimeout}else{AdmissionCase::ChildPartial}));
             let source=CString::new(direct.as_ref().map(|o|o.url.as_str()).or_else(||unknown.as_ref().map(|o|o.url.as_str())).unwrap()).unwrap();
             let queued=CString::new(fixture.0.join("seg00.ts").to_str().unwrap()).unwrap();
             let items=[source.as_ptr(),queued.as_ptr()];
@@ -1156,10 +1191,10 @@ mod tests {
                 let raw=crate::my_prop(player.0,key.as_ptr());assert!(!raw.is_null());
                 let text=unsafe{CStr::from_ptr(raw)}.to_string_lossy().into_owned();crate::my_free(raw);text
             };
-            let deadline=Instant::now()+Duration::from_secs(12);
+            let deadline=Instant::now()+Duration::from_secs(if timed_out{20}else{12});
             loop{
                 let status=unsafe{crate::ui_snapshot::status_slice_for_test(player.0,reader.0)};
-                if status.as_deref().is_some_and(|s|s.contains("Stream interrupted (incomplete response)")){break;}
+                if status.as_deref().is_some_and(|s|s.contains(if timed_out{"Stream interrupted (response timed out)"}else{"Stream interrupted (incomplete response)"})){break;}
                 assert!(Instant::now()<deadline,"{admitted}: missing actual incomplete response status");
                 thread::sleep(Duration::from_millis(20));
             }
