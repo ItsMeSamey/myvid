@@ -4382,6 +4382,10 @@ mod lazy_queue_tests {
     #[test]
     fn reclaimed_row_ordinary_controls_keep_the_manual_restart_position() {
         let mut p=controller();
+        // Model an admitted source, not the reserved epoch-zero idle
+        // controller. SeekControl deliberately rejects source zero.
+        p.revision.store(1,Ordering::Release);
+        p.set_epoch(1);
         p.serial=1;
         p.seek_control.begin_row(p.epoch,p.serial);
         p.restart_failed=true;
