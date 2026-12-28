@@ -5,6 +5,7 @@ use ffmpeg_next as ffmpeg;
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const RGBA: u32 = 0x1908;
+const BGRA: u32 = 0x80e1;
 const U8: u32 = 0x1401;
 const U16: u32 = 0x1403;
 
@@ -62,6 +63,17 @@ impl Upload {
             shift,
             jpeg_range,
             planes,
+        })
+    }
+
+    // Desktop GL accepts this external byte order directly into the
+    // same RGBA8 texture. BGR0's unused alpha is not sampled by the RGB
+    // scene shader; BGRA's actual alpha remains in the texture.
+    pub(super) fn bgra(frame: &ffmpeg::frame::Video) -> Option<Self> {
+        if !matches!(frame.format(),Pixel::BGRZ|Pixel::BGRA) { return None; }
+        Some(Self {
+            layout:0,ten_bit:false,shift:0,jpeg_range:true,
+            planes:[Some(plane(frame,0,(frame.width(),frame.height()),4,BGRA,U8)?),None,None],
         })
     }
 

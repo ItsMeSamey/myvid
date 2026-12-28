@@ -186,16 +186,18 @@ fn frame_matrix(frame: &ffmpeg::frame::Video) -> Option<(f32, f32, i32)> {
     Some((kr, kb, sws as i32))
 }
 
-/// Decoder-owned full-range RGB RGBA is already the layout-0 GL input.
-/// Reject ambiguous range/matrix or unsafe storage; leave the old converter
-/// authoritative for every other format and metadata combination.
-fn direct_full_rgba(source: &ffmpeg::frame::Video) -> Option<cpu_planes::Upload> {
-    if source.format() != ffmpeg::format::Pixel::RGBA
-        || source.color_space() != ffmpeg::color::Space::RGB
-        || source.color_range() != ffmpeg::color::Range::JPEG {
-        return None;
+/// Decoder-owned full-range packed RGB can already be the layout-0 GL
+/// input. Desktop GL supports the BGRA external order into the existing
+/// RGBA8 texture as well. Reject ambiguous metadata or unsafe storage;
+/// retain the converter for all other layouts and GLES BGR order.
+fn direct_full_packed_rgb(source: &ffmpeg::frame::Video, desktop_bgr:bool) -> Option<cpu_planes::Upload> {
+    if source.color_space()!=ffmpeg::color::Space::RGB
+        || source.color_range()!=ffmpeg::color::Range::JPEG { return None; }
+    match source.format() {
+        ffmpeg::format::Pixel::RGBA=>cpu_planes::Upload::rgba(source),
+        ffmpeg::format::Pixel::BGRZ|ffmpeg::format::Pixel::BGRA if desktop_bgr=>cpu_planes::Upload::bgra(source),
+        _=>None,
     }
-    cpu_planes::Upload::rgba(source)
 }
 
 pub struct PlaybackRenderer {
@@ -212,6 +214,7 @@ pub struct PlaybackRenderer {
     scale: Option<ffmpeg::software::scaling::Context>,
     scale_color: Option<(i32, i32)>,
     reuse_rgba: bool,
+    desktop_bgr: bool,
     registered: Option<crate::cuda_gl::Registered>,
     textures: [u32; 2],
     context: *mut c_void,
@@ -277,6 +280,7 @@ pub extern "C" fn my_video_renderer_new(
         scale: None,
         scale_color: None,
         reuse_rgba: true,
+        desktop_bgr: false,
         registered: None,
         textures: [0; 2],
         context: std::ptr::null_mut(),
@@ -290,6 +294,13 @@ pub extern "C" fn my_video_renderer_new(
         vaapi_dma_allowed: std::env::var("MYVID_VAAPI_DMABUF").as_deref() == Ok("1"),
         import_busy_at: None,
     }))
+}
+
+/// GUI context creation is the sole authority for the desktop GL external
+/// BGRA order; test/headless callers default to the previous fallback.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_enable_desktop_bgr(renderer:*mut PlaybackRenderer) {
+    if let Some(r)=renderer.as_mut() { r.desktop_bgr=true; }
 }
 
 #[no_mangle]
@@ -426,7 +437,7 @@ impl PlaybackRenderer {
         } else {
             current
         };
-        let (upload, kr, kb) = if let Some(upload) = direct_full_rgba(source) {
+        let (upload, kr, kb) = if let Some(upload) = direct_full_packed_rgb(source,self.desktop_bgr) {
             // The current/native transfer owner pins these exact bytes
             // through synchronous GL upload. No converter or second frame.
             retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
@@ -1135,7 +1146,7 @@ mod rgba_retirement_tests {
             }
         }
         let data=frame.data(0).as_ptr();
-        let upload=direct_full_rgba(&frame).unwrap();
+        let upload=direct_full_packed_rgb(&frame,false).unwrap();
         let plane=upload.planes[0].unwrap();
         assert_eq!((upload.layout,upload.ten_bit,upload.shift,upload.jpeg_range),(0,false,0,true));
         assert_eq!((plane.data,plane.width,plane.height,plane.row_pixels),(data,w as i32,h as i32,(stride/4) as i32));
@@ -1154,20 +1165,20 @@ mod rgba_retirement_tests {
         // Ambiguous or non-identity metadata and unsafe pitch still go
         // through the original path, never through a direct upload.
         for range in [ffmpeg::color::Range::MPEG,ffmpeg::color::Range::Unspecified] {
-            frame.set_color_range(range);assert!(direct_full_rgba(&frame).is_none());
+            frame.set_color_range(range);assert!(direct_full_packed_rgb(&frame,false).is_none());
         }
         frame.set_color_range(ffmpeg::color::Range::JPEG);
-        frame.set_color_space(ffmpeg::color::Space::Unspecified);assert!(direct_full_rgba(&frame).is_none());
+        frame.set_color_space(ffmpeg::color::Space::Unspecified);assert!(direct_full_packed_rgb(&frame,false).is_none());
         frame.set_color_space(ffmpeg::color::Space::RGB);
         unsafe{(*frame.as_mut_ptr()).linesize[0]=-(stride as i32);}
-        assert!(direct_full_rgba(&frame).is_none());
+        assert!(direct_full_packed_rgb(&frame,false).is_none());
         unsafe{(*frame.as_mut_ptr()).linesize[0]=stride as i32;}
         let frame_ptr=unsafe{frame.as_ptr()};
         let mut renderer=PlaybackRenderer {
             frames:Arc::new(Mutex::new(Default::default())),present_revision:Arc::new(AtomicU64::new(7)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:Some(crate::playback::PresentedFrame{epoch:7,pts:3.25,sample_aspect:1.5,frame}),
-            transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,reuse_rgba:true,
+            transferred:ffmpeg::frame::Video::empty(),rgba,scale,scale_color:color,reuse_rgba:true,desktop_bgr:false,
             registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
@@ -1180,6 +1191,38 @@ mod rgba_retirement_tests {
         assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
         assert!(renderer.scale.is_none()&&renderer.scale_color.is_none());
         renderer.cpu_upload.take();
+    }
+
+    #[test]
+    fn desktop_full_packed_bgr_uses_decoder_bytes_only_with_exact_capability_and_metadata() {
+        for format in [Pixel::BGRZ,Pixel::BGRA] {
+            let mut frame=ffmpeg::frame::Video::new(format,17,9);
+            frame.set_color_space(ffmpeg::color::Space::RGB);
+            frame.set_color_range(ffmpeg::color::Range::JPEG);
+            let stride=frame.stride(0);
+            let original=unsafe{(*frame.as_ptr()).data[0]};
+            assert!(!original.is_null()&&stride>=17*4&&stride%4==0);
+            assert!(direct_full_packed_rgb(&frame,false).is_none(),"GLES/unknown context uses converter");
+            let upload=direct_full_packed_rgb(&frame,true).unwrap();
+            let plane=upload.planes[0].unwrap();
+            assert_eq!((upload.layout,plane.width,plane.height,plane.row_pixels,plane.format,plane.kind),
+                (0,17,9,(stride/4) as i32,0x80e1,0x1401));
+            assert_eq!(plane.data,original.cast_const());
+            assert!(upload.planes[1].is_none()&&upload.planes[2].is_none());
+            for range in [ffmpeg::color::Range::Unspecified,ffmpeg::color::Range::MPEG] {
+                frame.set_color_range(range);assert!(direct_full_packed_rgb(&frame,true).is_none());
+            }
+            frame.set_color_range(ffmpeg::color::Range::JPEG);
+            frame.set_color_space(ffmpeg::color::Space::Unspecified);
+            assert!(direct_full_packed_rgb(&frame,true).is_none());
+            frame.set_color_space(ffmpeg::color::Space::RGB);
+            for bad in [-(stride as i32),17*4-4,1<<20] {
+                unsafe{(*frame.as_mut_ptr()).linesize[0]=bad;}
+                assert!(direct_full_packed_rgb(&frame,true).is_none());
+            }
+            unsafe{(*frame.as_mut_ptr()).linesize[0]=stride as i32;}
+            assert!(direct_full_packed_rgb(&frame,true).is_some());
+        }
     }
 
     #[test]
@@ -1324,7 +1367,7 @@ mod render_queue_tests {
                 frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
                 bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
                 current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-                scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:null_mut(),
+                scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:null_mut(),
                 cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
                 importing:0,vaapi_dma_allowed:false,import_busy_at:None,
             };
@@ -1442,10 +1485,72 @@ mod render_queue_tests {
             assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>0);read_rgb([7,22,123]);
             my_video_set_rgba_reuse(&mut renderer,false);
             assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);read_rgb([7,22,123]);
+            // The same real desktop GL target accepts native BGR byte
+            // order. No scratch conversion or new texture is required.
+            my_video_enable_desktop_bgr(&mut renderer);
+            my_video_set_rgba_reuse(&mut renderer,true);
+            let enqueue_bgr=|format:ffmpeg::format::Pixel,code:[u8;4]|{
+                let mut frame=ffmpeg::frame::Video::new(format,16,16);
+                let stride=frame.stride(0);
+                for row in frame.data_mut(0).chunks_exact_mut(stride).take(16){
+                    for pixel in row[..64].chunks_exact_mut(4){pixel.copy_from_slice(&[code[2],code[1],code[0],code[3]]);}
+                }
+                frame.set_color_space(ffmpeg::color::Space::RGB);
+                frame.set_color_range(ffmpeg::color::Range::JPEG);
+                let data=(*frame.as_ptr()).data[0].cast_const();
+                let retired=frames.lock().unwrap().park_latest(Some(crate::playback::PresentedFrame{
+                    epoch:9,pts:4.5,sample_aspect:1.,frame}),9);
+                assert!(retired.iter().all(Option::is_none));data
+            };
+            let read_bgr=|code:[u8;4],alpha:bool|{
+                let mut pixels=vec![0u8;16*16*4];
+                glBindTexture(TARGET,textures[0]);
+                glGetTexImage(TARGET,0,0x1908,0x1401,pixels.as_mut_ptr().cast());
+                assert!(pixels.chunks_exact(4).all(|v|v[..3]==code[..3]&&(!alpha||v[3]==code[3])));
+                glBindTexture(TARGET,textures[3]);check();
+            };
+            for (format,code,alpha) in [
+                (ffmpeg::format::Pixel::BGRZ,[71,29,202,0x17],false),
+                (ffmpeg::format::Pixel::BGRA,[23,217,98,0x51],true),
+            ]{
+                let data=enqueue_bgr(format,code);
+                assert_eq!(my_video_next(&mut renderer,&mut info),1);
+                assert_eq!(info.layout,0);
+                let plane=renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap();
+                assert_eq!((plane.data,plane.format),(data,0x80e1));
+                assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+                assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+                assert!(renderer.scale.is_none());
+                read_bgr(code,alpha);
+            }
+            // Current active software conversion still works when another
+            // layout needs it, then direct BGR retires that backing.
+            enqueue_rgb([199,17,39]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>0);
+            read_rgb([199,17,39]);
+            let data=enqueue_bgr(ffmpeg::format::Pixel::BGRZ,[30,99,220,0]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert_eq!(renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap().data,data);
+            assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            read_bgr([30,99,220,0],false);
+            // A context without desktop BGRA support retains the exact
+            // previous conversion path, including paused scratch release.
+            renderer.desktop_bgr=false;
+            my_video_set_rgba_reuse(&mut renderer,false);
+            let _=enqueue_bgr(ffmpeg::format::Pixel::BGRZ,[41,89,197,0]);
+            assert_eq!(my_video_next(&mut renderer,&mut info),1);
+            assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>0);
+            assert_eq!(renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap().format,0x1908);
+            assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
+            assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+            read_rgb([41,89,197]);
             glBindBuffer(PBO,0);glDeleteBuffers(1,&pbo);glDeleteTextures(4,textures.as_ptr());
             assert_eq!(glGetError(),0);
             drop(renderer);
-            println!("CPU_UPLOAD_SECOND_PLANE_REAL_GL_ERROR_RECOVERY_PASS; PAUSED_RGBA_REAL_GL_RELEASE_PASS");
+            println!("CPU_UPLOAD_SECOND_PLANE_REAL_GL_ERROR_RECOVERY_PASS; PAUSED_RGBA_REAL_GL_RELEASE_PASS; DESKTOP_PACKED_BGR_REAL_GL_PASS");
         }
     }
     #[test]
@@ -1458,7 +1563,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1512,7 +1617,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1547,7 +1652,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1641,7 +1746,7 @@ mod render_queue_tests {
             frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:bitmaps.clone(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1713,7 +1818,7 @@ mod render_queue_tests {
             frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:bitmaps.clone(),subtitle_viewport:demand.clone(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
@@ -1757,7 +1862,7 @@ mod render_queue_tests {
             frames:frames.clone(),present_revision:Arc::new(AtomicU64::new(9)),
             bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
             current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
-            scale:None,scale_color:None,reuse_rgba:true,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            scale:None,scale_color:None,reuse_rgba:true,desktop_bgr:false,registered:None,textures:[0;2],context:std::ptr::null_mut(),
             cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
             importing:0,vaapi_dma_allowed:false,import_busy_at:None,
         };
