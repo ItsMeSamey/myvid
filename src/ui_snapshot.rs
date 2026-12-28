@@ -438,12 +438,14 @@ fn new_seek_is_not_projected_into_old_published_source() {
 #[cfg(test)]
 #[test]
 fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
-    use crate::{Frontend,Work,my_seek};
-    use std::{ffi::CString,sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,AtomicU64}}};
+    use crate::{Frontend,Work,my_seek,my_seek_for_serial};
+    use std::{ffi::CString,sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,AtomicU64,Ordering}}};
     let (tx,rx)=mpsc::channel();
     let make=|serial:u64,duration:&str| {
         let mut s=Snapshot::default();s.serial=serial;s.revision=1;
-        s.properties.insert("path".into(),format!("row{serial}.mp4"));
+        // Distinct selections can have exactly the same source path.
+        s.properties.insert("path".into(),"repeated.mp4".into());
+        s.properties.insert("idle-active".into(),"no".into());
         s.properties.insert("duration".into(),duration.into());
         s.properties.insert("time-pos".into(),"1".into());
         s
@@ -457,8 +459,11 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
     });
     let raw=(&*front as *const Frontend).cast_mut().cast::<c_void>();
     let seek=|n:&str,m:&str|my_seek(raw,CString::new(n).unwrap().as_ptr(),CString::new(m).unwrap().as_ptr());
+    let scoped=|serial:u64,n:&str|my_seek_for_serial(raw,CString::new(n).unwrap().as_ptr(),c"absolute+exact".as_ptr(),serial);
     front.seeks.begin_row(1,41);
-    let prior=seek("20","absolute+exact");
+    assert_eq!(scoped(0,"20"),0);
+    assert_eq!(scoped(40,"20"),0);
+    let prior=scoped(41,"20");
     assert!(prior>0);assert!(matches!(rx.recv().unwrap(),Work::SeekWake));
     let prior=front.seeks.take(1,41).unwrap();
     // Exact actor boundary before row open blocks. Preserve its own restore
@@ -468,6 +473,7 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
     assert!(front.seeks.take_row_restore(restore));
     assert_eq!(seek("50","absolute-percent+exact"),0);
     assert_eq!(seek("5","relative"),0);
+    assert_eq!(scoped(41,"5"),0);
     assert!(!front.seeks.newer_than(restore));
     assert!(!front.seeks.waiting(1));
     assert!(rx.try_recv().is_err());
@@ -475,6 +481,11 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
     front.seeks.project(1,41,&mut props);assert!(props.is_empty());
     front.seeks.settle(prior,Ok((Some(20.),1))); // cannot publish old receipt
     *front.snapshot.lock().unwrap()=make(42,"10");
+    // A delayed MPRIS client may still present the previous serial even
+    // after the new snapshot is visible to the Rust frontend.
+    assert_eq!(scoped(41,"5"),0);
+    assert!(rx.try_recv().is_err());
+    assert!(!front.seeks.newer_than(restore));
     front.seeks.project(1,42,&mut props);
     assert_eq!(props["seek-ticket"],restore.ticket.to_string());
     front.seeks.settle(restore,Ok((Some(3.),2)));
@@ -487,8 +498,15 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
     assert_eq!(seek("50","absolute-percent+exact"),0);
     front.seeks.settle(request,Ok((Some(5.),3)));
     *front.snapshot.lock().unwrap()=make(44,"8");
-    let ticket=seek("50","absolute-percent+exact");assert!(ticket>latest);
+    let previous_epoch=front.present_revision.load(Ordering::Acquire);
+    assert_eq!(scoped(42,"4"),0);
+    for invalid in ["-1","8.000001","NaN","Infinity"] { assert_eq!(scoped(44,invalid),0); }
+    assert_eq!(front.present_revision.load(Ordering::Acquire),previous_epoch);
+    assert!(rx.try_recv().is_err());
+    let ticket=scoped(44,"4");assert!(ticket>latest);
     assert!(matches!(rx.recv().unwrap(),Work::SeekWake));
     let request=front.seeks.take(1,44).unwrap();
     assert_eq!(request.at(8.),Some(4.));assert_eq!(request.serial,44);
+    front.snapshot.lock().unwrap().properties.insert("idle-active".into(),"yes".into());
+    assert_eq!(scoped(44,"3"),0);
 }

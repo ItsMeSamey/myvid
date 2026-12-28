@@ -68,6 +68,7 @@ extern "C" {
 void* my_new(); void my_drop(void*);
 void my_video_expect(void*,bool); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*);
 uint64_t my_seek(void*,const char*,const char*);
+uint64_t my_seek_for_serial(void*,const char*,const char*,uint64_t);
 int my_display_fd(void*); void my_display_drain(void*);
 int my_idle_ui_fd(void*); void my_idle_ui_drain(void*);
 bool my_video_memory_stats(void*,video_memory::CoreMemory*,size_t);
@@ -1679,10 +1680,13 @@ class Window:public QMainWindow{
   if(delay==0){scrubTimer.stop();offerScrub();}
   else if(delay==140||!scrubTimer.isActive())scrubTimer.start(delay);
  }
- uint64_t cmd(const char* a,const QString& b={},const QString& c={}){
+ uint64_t cmd(const char* a,const QString& b={},const QString& c={},uint64_t expectedSerial=0){
   const QByteArray command(a);
   if(command=="show-text"){showOsd(b);return 0;}
-  if(seekView().scrubbing&&(command=="seek"||command=="stop"||command=="playlist-next"||command=="playlist-prev"||command=="playlist-play-index"))stopScrub(false);
+  // A scoped external seek may race a newer backend row. Do not cancel a
+  // current scrub or repaint until the backend admits its exact serial.
+  if(expectedSerial&&(command!="seek"||loadedSerial()!=expectedSerial))return 0;
+  if(!expectedSerial&&seekView().scrubbing&&(command=="seek"||command=="stop"||command=="playlist-next"||command=="playlist-prev"||command=="playlist-play-index"))stopScrub(false);
   if(command=="seek"){
    bool valid=false;const double requested=b.toDouble(&valid);
    if(!valid||!std::isfinite(requested))return 0;
@@ -1692,8 +1696,10 @@ class Window:public QMainWindow{
    const auto target=my_ui_seek_target(seekModel,requested,targetMode,duration,get("time-pos").toDouble());
    if(!std::isfinite(target))return 0;
    if(targetMode==1){wire=QString::number(target,'f',6);mode="absolute+exact";}
-   const auto ticket=my_seek(p,wire.toUtf8().constData(),mode.toUtf8().constData());
+   const auto ticket=expectedSerial?my_seek_for_serial(p,wire.toUtf8().constData(),mode.toUtf8().constData(),expectedSerial):
+       my_seek(p,wire.toUtf8().constData(),mode.toUtf8().constData());
    if(!ticket)return 0;
+   if(expectedSerial)stopScrub(false);
    my_ui_seek_requested(seekModel,ticket,target,seekNow());
    if(video)video->startSeekFrame();
    if(duration>0)seek->setPositionSeconds(target);
@@ -2730,7 +2736,7 @@ public:
    connect(idleUiEvents,&QSocketNotifier::activated,this,[this]{my_idle_ui_drain(this->p);tick();});
   }
   timer.start(50);videoHost->setFocus();
-  if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return !visualExposed&&qstrcmp(k,"time-pos")==0?take(my_prop(this->p,k)):get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
+  if(!qEnvironmentVariableIsSet("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){return !visualExposed&&qstrcmp(k,"time-pos")==0?take(my_prop(this->p,k)):get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{return loadedSerial();},[this](quint64 serial,qlonglong micros){cmd("seek",QString::number(double(micros)/1000000.0,'f',6),"absolute+exact",serial);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
    mediaBus->enqueue=[this](const QStringList& urls){
     const auto sources=media_sources::remoteArguments(urls);
     return sources.empty()?-1:enqueueSources(sources.values)?0:-2;

@@ -523,6 +523,16 @@ pub extern "C" fn my_drop(p: *mut c_void) {
 }
 #[no_mangle]
 pub extern "C" fn my_seek(player: *mut c_void, amount: *const c_char, mode: *const c_char) -> u64 {
+    seek_request(player, amount, mode, None)
+}
+/// Scoped seek for a precise externally identified playback row. The caller's
+/// UI snapshot may lag the actor's newer published snapshot.
+#[no_mangle]
+pub extern "C" fn my_seek_for_serial(player: *mut c_void, amount: *const c_char, mode: *const c_char, serial: u64) -> u64 {
+    if serial == 0 { return 0; }
+    seek_request(player, amount, mode, Some(serial))
+}
+fn seek_request(player: *mut c_void, amount: *const c_char, mode: *const c_char, expected: Option<u64>) -> u64 {
     let Some(front) = frontend(player) else {
         return 0;
     };
@@ -531,7 +541,8 @@ pub extern "C" fn my_seek(player: *mut c_void, amount: *const c_char, mode: *con
     };
     let source = front.revision.load(Ordering::Acquire);
     let Some((serial,position,duration)) = front.snapshot.lock().ok()
-        .filter(|s|s.revision==source && s.serial!=0 && s.properties.get("path").is_some_and(|p|!p.is_empty()))
+        .filter(|s|s.revision==source && s.serial!=0 && s.properties.get("path").is_some_and(|p|!p.is_empty())
+            && expected.is_none_or(|serial| serial==s.serial && s.properties.get("idle-active").is_some_and(|v|v=="no")))
         .map(|s|{
             let number=|key|s.properties.get(key).and_then(|n|n.parse::<f64>().ok()).unwrap_or(0.0);
             (s.serial,number("time-pos"),number("duration"))
@@ -539,10 +550,15 @@ pub extern "C" fn my_seek(player: *mut c_void, amount: *const c_char, mode: *con
     // If a source replacement was queued while copying the published row,
     // don't establish any seek from its old duration/position.
     if front.revision.load(Ordering::Acquire)!=source { return 0; }
+    let mode = input(mode);
+    // MPRIS absolute positions outside the *current* track length are
+    // ignored, rather than clamped to a different boundary after an update.
+    if expected.is_some() && (mode!="absolute+exact" || !number.is_finite() || !duration.is_finite()
+        || duration<=0. || number<0. || number>duration) { return 0; }
     let Some((request, wake)) =
         front
             .seeks
-            .offer(source, serial, number, &input(mode), position, duration, || {
+            .offer(source, serial, number, &mode, position, duration, || {
                 front.present_revision.fetch_add(1, Ordering::AcqRel);
                 if let Ok(mut bitmap) = front.bitmaps.lock() {
                     bitmap.take();
