@@ -554,6 +554,7 @@ mod tests {
     impl Drop for Fixture { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
 
     #[derive(Clone,Copy)]
+    const STALL_RESPONSE:u16=1; // test-only body pause, not an HTTP status
     struct Fault { status:u16, remaining:Option<usize> }
     type Event=(String,u16);
     struct Origin {
@@ -598,8 +599,9 @@ mod tests {
                     Some(0)=>None,Some(n)=>{*n-=1;Some(f.status)},None=>Some(f.status)
                 })
             }else{None};
-            let cut=status==Some(0); // real finite body truncation after successful headers
-            if let Some(status)=status.filter(|&status|status!=0) {
+            let stall=status==Some(STALL_RESPONSE);
+            let cut=status==Some(0)||stall; // finite incomplete body after successful headers
+            if let Some(status)=status.filter(|&status|status!=0&&status!=STALL_RESPONSE) {
                 events.lock().unwrap().push((route.into(),status));
                 let reason=match status{401=>"Unauthorized",403=>"Forbidden",404=>"Not Found",503=>"Service Unavailable",_=>"Failure"};
                 let _=write!(peer,"HTTP/1.0 {status} {reason}\r\nContent-Length: 0\r\nRetry-After: 3600\r\nConnection: close\r\n\r\n");
@@ -624,6 +626,12 @@ mod tests {
             let mime=if is_manifest{"application/vnd.apple.mpegurl"}else{"video/mp2t"};
             if write!(peer,"HTTP/1.0 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).is_ok(){
                 let _=peer.write_all(if cut {&data[..data.len()/2]}else{data});
+                if stall {
+                    // Production HTTP child rw_timeout is five seconds.
+                    // The server remains open but cannot deliver the tail.
+                    thread::sleep(Duration::from_secs(7));
+                    let _=peer.write_all(&data[data.len()/2..]);
+                }
             }
         }
     }
@@ -666,7 +674,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum AdmissionCase { Octet, CrLf, HeadRefusalRedirect, RootCookie, RedirectCookie, Userinfo,
         RootRefusal, Malformed, MalformedCr, ChildCookie, ChildRedirectCookie, ChildUserinfo, FileChild, Incomplete,
-        ChildPartial, ExplicitRestart, SupersededRestart }
+        ChildPartial, ChildTimeout, ExplicitRestart, SupersededRestart }
     struct AdmittedOrigin {
         url:String, events:Arc<Mutex<Vec<(String,String,u16,bool)>>>,
         stop:Arc<AtomicBool>, cross_poll:Arc<AtomicU64>, worker:Option<thread::JoinHandle<()>>,
@@ -762,8 +770,9 @@ mod tests {
                             }
                         }
                     }
-                    let cut=case==AdmissionCase::ChildPartial&&path=="/seg02.ts"&&
+                    let cut=matches!(case,AdmissionCase::ChildPartial|AdmissionCase::ChildTimeout)&&path=="/seg02.ts"&&
                         !out.lock().unwrap().iter().any(|event|event.1==path);
+                    let stall=cut&&case==AdmissionCase::ChildTimeout;
                     out.lock().unwrap().push((method.into(),path.into(),status,auth));
                     let replacement=restart&&path=="/entry"&&method=="GET"&&root_gets==2&&status==200;
                     if replacement {
@@ -773,7 +782,10 @@ mod tests {
                     }
                     let _=write!(peer,"HTTP/1.0 {status} Fixture\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
                         payload.len()+declared_extra);
-                    if method=="GET"{let _=peer.write_all(if cut{&payload[..payload.len()/2]}else{&payload});}
+                    if method=="GET"{
+                        let _=peer.write_all(if cut{&payload[..payload.len()/2]}else{&payload});
+                        if stall {thread::sleep(Duration::from_secs(7));let _=peer.write_all(&payload[payload.len()/2..]);}
+                    }
                     if replacement{written.store(true,Ordering::Release);}
                 }
             });
@@ -1072,6 +1084,55 @@ mod tests {
         assert_eq!(admitted_packets(&stream).unwrap_err(),ffmpeg::Error::Other{errno:ffmpeg::error::EIO});
         assert_eq!(origin.gets().iter().filter(|event|event.0=="/seg02.ts").count(),1);
         assert!(origin.gets().iter().all(|event|!event.2));
+    }
+
+    #[test]
+    fn hls_timeout_child_preserves_exact_error_and_never_false_eof(){
+        let fixture=Fixture::new();
+        let healthy=Origin::new(fixture.files(),"movie.m3u8",false,None);
+        let expected=packets(&healthy);assert_eq!(expected.len(),96);drop(healthy);
+        let timed_out=ffmpeg::Error::Other{errno:ffmpeg::error::ETIMEDOUT};
+        let mut traces=Vec::new();
+        for admitted in [false,true]{
+            let direct=(!admitted).then(||Origin::new(fixture.files(),"movie.m3u8",false,Some(Fault{status:STALL_RESPONSE,remaining:Some(1)})));
+            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildTimeout));
+            let cache=unknown.as_ref().map(|origin|admitted_stream(origin).unwrap());
+            let path=direct.as_ref().map(|origin|origin.url.as_str()).or_else(||cache.as_ref().map(|stream|stream.url.as_str())).unwrap();
+            let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
+            let _io=seek.enable_io();let revision=Arc::new(AtomicU64::new(1));
+            let mut input=super::super::open_input(path,true,&revision,1,&seek).unwrap();
+            let stream=input.streams().best(ffmpeg::media::Type::Video).unwrap().index();
+            let mut actual=Vec::new();
+            let outcome=loop{
+                let mut packet=ffmpeg::Packet::empty();
+                let (result,interrupted)=super::super::read_pack(&mut packet,&mut input,&seek);
+                assert!(!interrupted);
+                match result{
+                    Ok(())=>if packet.stream()==stream{actual.push((packet.pts(),packet.dts(),packet.data().unwrap().to_vec()));},
+                    Err(error)=>break error,
+                }
+            };
+            let sticky=hls_child_cut(&input);
+            println!("HLS_TIMEOUT_TRACE admitted={admitted} packets={} error={} sticky={sticky}",actual.len(),i32::from(outcome));
+            // Observe both real routes before failing the old baseline.
+            traces.push((actual.len(),outcome,sticky));
+            if outcome==timed_out{
+                assert!(!actual.is_empty()&&actual.len()<72);
+                assert_eq!(actual,expected[..actual.len()],"no later packet or duplicate prefix");
+                begin(&input);assert_eq!(finish(&input,Ok(())).unwrap_err(),timed_out);
+                if let Some(origin)=direct.as_ref(){
+                    let next=expected[actual.len()].0.unwrap();begin_seek(&input);
+                    let result=unsafe{ffi::av_seek_frame(input.as_mut_ptr(),stream as i32,next,ffi::AVSEEK_FLAG_BACKWARD)};end_seek(&input);
+                    assert_eq!(finish(&input,if result<0{Err(result.into())}else{Ok(())}),Ok(()));
+                    assert!(!hls_child_cut(&input));
+                    let resumed=read_packets(input,&seek).unwrap().into_iter().filter(|p|p.0.is_some_and(|pts|pts>=next)).collect::<Vec<_>>();
+                    assert_eq!(resumed,expected[actual.len()..],"explicit new timeline does not duplicate the old prefix");
+                    assert_eq!(segment_events(origin),[200,200]);
+                }else{drop(input);}
+            }else{drop(input);}
+            if let Some(origin)=unknown.as_ref(){assert_eq!(origin.root_gets(),1);assert_eq!(origin.gets().iter().filter(|event|event.0=="/seg02.ts").count(),1);assert!(origin.gets().iter().all(|e|!e.2));}
+        }
+        assert!(traces.iter().all(|(count,error,sticky)|*count<72&&*error==timed_out&&*sticky),"actual HLS swallowed timeout: {traces:?}");
     }
 
     #[test]
