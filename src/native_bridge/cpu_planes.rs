@@ -4,6 +4,8 @@ use ffmpeg_next as ffmpeg;
 
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
+const RGB: u32 = 0x1907;
+const BGR: u32 = 0x80e0;
 const RGBA: u32 = 0x1908;
 const BGRA: u32 = 0x80e1;
 const U8: u32 = 0x1401;
@@ -15,6 +17,7 @@ pub(super) struct Plane {
     pub(super) width: i32,
     pub(super) height: i32,
     pub(super) row_pixels: i32,
+    pub(super) alignment: i32,
     pub(super) format: u32,
     pub(super) kind: u32,
 }
@@ -77,6 +80,17 @@ impl Upload {
         })
     }
 
+    // Desktop GL allows three-component external input into the existing
+    // RGBA8 storage, filling alpha with one. GLES requires the matching
+    // four-component input and is gated by the renderer.
+    pub(super) fn rgb24(frame: &ffmpeg::frame::Video) -> Option<Self> {
+        let format=match frame.format() { Pixel::RGB24=>RGB,Pixel::BGR24=>BGR,_=>return None };
+        Some(Self {
+            layout:0,ten_bit:false,shift:0,jpeg_range:true,
+            planes:[Some(plane(frame,0,(frame.width(),frame.height()),3,format,U8)?),None,None],
+        })
+    }
+
     pub(super) fn rgba(frame: &ffmpeg::frame::Video) -> Option<Self> {
         if frame.format() != Pixel::RGBA {
             return None;
@@ -119,9 +133,16 @@ fn plane(
         let data = (*frame).data[index];
         let stride = usize::try_from((*frame).linesize[index]).ok()?;
         let row_bytes = (width as usize).checked_mul(element)?;
-        if data.is_null() || stride < row_bytes || stride % element != 0 {
-            return None;
-        }
+        if data.is_null() || stride < row_bytes { return None; }
+        // GL's byte pitch is align_up(row_length * bytes_per_pixel,
+        // unpack_alignment). Existing 1/2/4-byte planes retain alignment1;
+        // packed24 can describe non-divisible padded rows exactly without
+        // repacking, but never round an unrepresentable decoder pitch.
+        let row_pixels=stride/element;
+        let alignment=if stride%element==0 { 1 } else if element==3 {
+            let bytes=row_pixels.checked_mul(element)?;
+            [2usize,4,8].into_iter().find(|&a|bytes.div_ceil(a).checked_mul(a)==Some(stride))?
+        } else { return None; };
         let owner =
             ffmpeg::ffi::av_frame_get_plane_buffer(frame.cast_mut(), index as i32).as_ref()?;
         if owner.data.is_null() {
@@ -138,7 +159,8 @@ fn plane(
             data,
             width,
             height,
-            row_pixels: i32::try_from(stride / element).ok()?,
+            row_pixels: i32::try_from(row_pixels).ok()?,
+            alignment: alignment as i32,
             format,
             kind,
         })

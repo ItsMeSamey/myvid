@@ -77,7 +77,7 @@ uint64_t my_video_cpu_rgba_scratch_pitched_bytes(const void*);
 void my_video_set_rgba_reuse(void*,bool);
 struct NativeFrameInfo { unsigned width,height,ten_bit; double pts; void* context; unsigned software,full_range; float kr,kb; uint64_t epoch; unsigned layout,shift,dma_buf; double sample_aspect; };
 static_assert(sizeof(NativeFrameInfo)==80&&offsetof(NativeFrameInfo,sample_aspect)==72,"NativeFrameInfo ABI");
-void* my_video_renderer_new(void*,bool); void my_video_enable_desktop_bgr(void*);
+void* my_video_renderer_new(void*,bool); void my_video_enable_desktop_packed_rgb(void*);
 int my_video_next(void*,NativeFrameInfo*);
 bool my_video_pending(void*);
 bool my_video_surface_current(void*,uint64_t);
@@ -1250,7 +1250,7 @@ public:
   if(presentation)presentationVao.create();
   const bool desktopGl=!context()->isOpenGLES();
   renderer.renderer=my_video_renderer_new(player,desktopGl||context()->hasExtension("GL_EXT_texture_norm16"));
-  if(desktopGl)my_video_enable_desktop_bgr(renderer.renderer);
+  if(desktopGl)my_video_enable_desktop_packed_rgb(renderer.renderer);
   my_video_set_rgba_reuse(renderer.renderer,playDemand);
   if(qEnvironmentVariableIntValue("MYVID_VAAPI_DMABUF")==1){
    if(context()->hasExtension("GL_OES_EGL_image")) my_video_enable_dmabuf(renderer.renderer);
