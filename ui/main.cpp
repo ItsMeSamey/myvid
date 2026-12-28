@@ -352,7 +352,7 @@ public:
   return false;
  }
  template<class Programs>
- bool updateEmbedded(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool enabled,bool suppress,QVector4D rect,int knownAxis,QSize physicalTarget){
+ bool updateEmbedded(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool enabled,bool suppress,bool staticFrame,QVector4D rect,int knownAxis,QSize physicalTarget){
   if(!enabled){clearEmbedded();return false;}
   const QSize dims(info.width,info.height);
   const bool geometryChanged=embeddedRect!=rect||edgeTarget!=physicalTarget||edgeMode!=knownAxis;
@@ -374,12 +374,23 @@ public:
   if(exactUpload&&geometryChanged&&!suppress&&!reproject){clearEmbedded();return false;}
   auto& retry=edgeRetry.select(knownAxis);
   if(embeddedReady&&!sameStream)invalidateEmbedded();
-  if(!retry.admits(uploads))return false;
-  if(!geometryChanged&&embeddedReady&&embeddedUpload==uploads)return true;
+  // A previously proven exact strip may already fit again if a static
+  // resize was cancelled. It is a real receipt, not a new retry budget.
+  if(!geometryChanged&&embeddedReady&&embeddedUpload==uploads){if(retry.failures)retry.success();return true;}
+  if(!retry.admits(uploads,staticFrame))return false;
   auto fail=[&]{
-   clearEmbedded();retry.fail(uploads);
-   // This optional pass owns its errors, not the main video draw.
-   effect_retry::drainErrorBoundary([&]{return gl->glGetError();});
+   // A paused reproject has the exact same decoder upload and a proven
+   // detector read slot. Retain that small read proof only for its single
+   // retry; never present it under mismatched geometry or invent another
+   // detector vote. The failed write slot is not authoritative.
+   const bool retain=staticFrame&&reproject&&retry.failures==0&&currentSurface&&currentEncodedProof();
+   if(retain)embedded[1-embeddedRead].reset();else clearEmbedded();
+   retry.fail(uploads);
+   // This optional pass owns its errors, not the main video draw. An
+   // uncleared error fence cannot preserve a trustworthy old read slot.
+   if(!effect_retry::drainErrorBoundary([&]{return gl->glGetError();})&&retain){
+    clearEmbedded();effect_retry::drainErrorBoundary([&]{return gl->glGetError();});
+   }
    return false;
   };
   if(std::exchange(testFailEdge,false))return fail();
@@ -444,7 +455,8 @@ public:
   // fall back to another precision, do not alternate different quantizers
   // on subsequent updates. Replace only this obsolete slot next time.
   const auto& old=embedded[1-embeddedRead];
-  if(ambient_temporal::retireOldSpare(heldEncodedProof,reproject,resumeHeld,old&&old->format().internalTextureFormat()!=writeFormat))embedded[1-embeddedRead].reset();
+  const bool formatChanged=old&&old->format().internalTextureFormat()!=writeFormat;
+  if((reproject&&formatChanged)||ambient_temporal::retireOldSpare(heldEncodedProof,reproject,resumeHeld,formatChanged))embedded[1-embeddedRead].reset();
   if(resumeHeld)heldEncodedProof=false;
   return true;
  }
@@ -806,8 +818,8 @@ class Video:public QOpenGLWidget{
  int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;
  std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
  EffectProgram edgeProgram,prefilterProgram,reduceProgram;
- bool testFailEdgeFactory=false;
- unsigned testEdgeFactoryAttempts=0;
+ unsigned testFailEdgeFactory=0;
+ unsigned testEdgeFactoryAttempts=0,testStaticRetryPermits=0;
  QOpenGLShaderProgram* effectProgram(RenderPass pass){
   auto factory=[this,pass]{return fusedProgram(context(),true,pass);};
   switch(pass){
@@ -817,7 +829,7 @@ class Video:public QOpenGLWidget{
     if(testFailEdgeFactory)edgeProgram.reset();
     return edgeProgram.ensure([this,&factory]() -> std::unique_ptr<QOpenGLShaderProgram>{
      if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testEdgeFactoryAttempts;
-     if(std::exchange(testFailEdgeFactory,false))return {};
+     if(testFailEdgeFactory){--testFailEdgeFactory;return {};}
      return factory();
     });
    case RenderPass::Prefilter:return prefilterProgram.ensure(factory);
@@ -897,6 +909,21 @@ class Video:public QOpenGLWidget{
   hiddenReleasePending=false;restoringHidden=true;++hiddenReclaims;
   doneCurrent();
  }
+ // Only a failed optional edge pass on a genuinely static exposure
+ // schedules a callback. Exact media/upload and failure-ticket ownership
+ // is rechecked on delivery; no active-frame retry cadence or idle poll.
+ void queueStaticEdgeRetry(){
+  if(playDemand||seekDemand||noVideo||retired||!canDemand()||!renderer.ambient||!renderer.renderer||!renderer.haveFrame||renderer.clearFrame)return;
+  auto* gate=&renderer.edgeRetry.current();const uint64_t epoch=renderer.info.epoch,upload=renderer.uploads;
+  const auto ticket=gate->queueStatic(upload);if(!ticket)return;
+  QTimer::singleShot(32,this,[this,gate,epoch,upload,ticket]{
+   if(playDemand||seekDemand||noVideo||retired||!canDemand()||!renderer.ambient||!renderer.renderer||!renderer.haveFrame||renderer.clearFrame||
+      &renderer.edgeRetry.current()!=gate||renderer.info.epoch!=epoch||renderer.uploads!=upload||!my_video_surface_current(renderer.renderer,epoch)){
+    gate->cancelStatic(ticket);return;
+   }
+   if(gate->permitStatic(ticket,upload)){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testStaticRetryPermits;requestPaint();}
+  });
+ }
  void readmitIdleReclaim(){
   // Only existing snapshot, exposure and display readiness/swap events
   // can re-admit a deferred obligation. If none arrives later there is no
@@ -911,7 +938,7 @@ class Video:public QOpenGLWidget{
   if(demandVisible==visible)return;
   demandVisible=visible;subtitleRetries=0;
   if(!visible){
-   seekEffectResume.clear();
+   renderer.edgeRetry.retireStatic();seekEffectResume.clear();
    my_video_expect(player,false);retirePresentationReceipt();videoTick.stop();importRetry.stop();idleReclaim.stop();
    if(noVideo)idleGate.defer();
    if(displayEvents)displayEvents->setEnabled(false);
@@ -1015,7 +1042,7 @@ public:
   });
  }
  ~Video(){retire();}
- void retire(){retired=true;idleReclaim.stop();my_video_expect(player,false);if(displayEvents)displayEvents->setEnabled(false);QObject::disconnect(aboutToDestroy);releaseGl();}
+ void retire(){retired=true;renderer.edgeRetry.retireStatic();idleReclaim.stop();my_video_expect(player,false);if(displayEvents)displayEvents->setEnabled(false);QObject::disconnect(aboutToDestroy);releaseGl();}
  void showEvent(QShowEvent* event)override{
   QOpenGLWidget::showEvent(event);if(!retired)applyAvailability(canDemand());
  }
@@ -1063,8 +1090,8 @@ public:
   // cancel this idle retirement before allocations are destroyed.
   idleReclaim.start(300);
  }
- void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;my_video_set_rgba_reuse(renderer.renderer,active);refreshWatchdog();if(active&&nativePending())requestPaint();}}
- void startSeekFrame(){seekEffectResume.clear();renderer.invalidateEmbedded();retirePresentationReceipt();seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
+ void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;if(active)renderer.edgeRetry.retireStatic();my_video_set_rgba_reuse(renderer.renderer,active);refreshWatchdog();if(active&&nativePending())requestPaint();else if(!active)queueStaticEdgeRetry();}}
+ void startSeekFrame(){renderer.edgeRetry.retireStatic();seekEffectResume.clear();renderer.invalidateEmbedded();retirePresentationReceipt();seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
  void endSeekFrame(){
   if(!seekDemand)return;
   seekDemand=false;refreshWatchdog();
@@ -1108,14 +1135,15 @@ public:
   if(value)adjustments.insert(key,value);else adjustments.remove(key);
   adjustmentsDirty=true;requestPaint();
  }
- void setAmbient(bool on){if(renderer.ambient!=on){seekEffectResume.clear();if(on)renderer.resetEffectAdmission();else renderer.invalidateEmbedded();renderer.ambient=on;requestPaint();}}
+ void setAmbient(bool on){if(renderer.ambient!=on){seekEffectResume.clear();if(on)renderer.resetEffectAdmission();else {renderer.edgeRetry.retireStatic();renderer.invalidateEmbedded();}renderer.ambient=on;requestPaint();}}
  // Isolated self-test only: exercise the very same failure admission path
  // as a real edge bind/draw error without touching a user frame or driver.
  void testFailNextEdge(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;renderer.testFailEdge=true;renderer.invalidateEmbedded();requestPaint();}
  void testFailNextEdgeProgram(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=true;renderer.invalidateEmbedded();requestPaint();}
  // Actual static reproject test: keep the exact read receipt intact and
  // let QWidget's real resize, not a test-only stale epoch, demand a pass.
- void testFailEdgeProgramOnResize(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=true;}
+ void testFailEdgeProgramOnResize(unsigned failures=1){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=failures;}
+ unsigned testEdgeStaticPermits()const{return testStaticRetryPermits;}
  unsigned testEdgeProgramAttempts()const{return testEdgeFactoryAttempts;}
  bool testEdgeReady()const{return renderer.embeddedReady&&renderer.embeddedEpoch==renderer.info.epoch&&renderer.haveFrame;}
  bool testEdgeExhausted()const{return renderer.edgeRetry.current().exhausted();}
@@ -1319,7 +1347,8 @@ public:
    // detected encoded borders. Popup visibility never changes the strip.
    // A context that did not clear its compact error flags cannot give
    // an independent edge-failure receipt. Keep its retry budget intact.
-   const bool edgeReady=compactBoundaryClear&&renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   const bool edgeReady=compactBoundaryClear&&renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,!playDemand&&!seekDemand,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   if(compactBoundaryClear&&embeddedCandidate&&!edgeReady)queueStaticEdgeRetry();
    const bool embeddedReady=edgeReady&&!seekDemand;
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
@@ -4757,10 +4786,12 @@ public:
  void ambientStaticRetrySelftest(const QString& first){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
      QFileInfo(first).fileName()!="encoded-red.mkv"||QFileInfo(first).canonicalFilePath()!=first){QCoreApplication::exit(97);return;}
+  const auto second=qEnvironmentVariable("MYVID_AMBIENT_STATIC_SECOND");
+  if(QFileInfo(second).fileName()!="encoded-green.mkv"||QFileInfo(second).canonicalFilePath()!=second||QFileInfo(second).absolutePath()!=QFileInfo(first).absolutePath()){QCoreApplication::exit(97);return;}
   ambient=true;resize(640,360);open(first);
   auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* timer=new QTimer(this);
-  connect(timer,&QTimer::timeout,this,[this,timer,elapsed,phase=0,surface=QPointer<Video>(),stamp=qint64{},stable=qint64{},lastProbe=qint64(-250),
-      serial=quint64{},epoch=quint64{},uploads=quint64{},swaps=quint64{},attempts=0u,decoded=QString(),seek=QString(),pts=QString(),target=QSize(),sawFailure=false]()mutable{
+  connect(timer,&QTimer::timeout,this,[this,timer,elapsed,second,phase=0,surface=QPointer<Video>(),stamp=qint64{},stable=qint64{},lastProbe=qint64(-250),
+      serial=quint64{},epoch=quint64{},uploads=quint64{},swaps=quint64{},attempts=0u,permits=0u,decoded=QString(),seek=QString(),pts=QString(),target=QSize(),sawFailure=false]()mutable{
    const auto now=elapsed->elapsed();
    auto finish=[&](bool ok,const char* reason){fprintf(stderr,"AMBIENT_STATIC_RETRY %s phase=%d reason=%s\n",ok?"PASS":"FAIL",phase,reason);timer->stop();QCoreApplication::exit(ok?0:97);};
    if(now>30000||now-stamp>18000){finish(false,"timeout");return;}
@@ -4769,21 +4800,47 @@ public:
    auto same=[&]{return loadedSerial()==serial&&video->presentedEpoch()==epoch&&video->testEdgeUploads()==uploads&&video->actualSwaps()==swaps&&
        get("decoded-video-frames")==decoded&&get("seek-count")==seek&&get("time-pos")==pts&&get("pause")=="yes";};
    if(phase==0){if(now-lastProbe<250)return;lastProbe=now;const auto probe=video->testEdgeProbe(false);if(!video->testEdgeReady()||!probe.read||!probe.glow)return;
-    surface=video;cmd("set","pause","yes");phase=1;stamp=now;stable=now;return;}
-   if(phase==1){if(get("pause")!="yes")return;if(!same()){
+    surface=video;if(!enqueueSources({second})){finish(false,"queue admission");return;}cmd("set","pause","yes");phase=1;stamp=now;stable=now;return;}
+   if(phase==1||phase==6){if(get("pause")!="yes")return;if(!same()){
       serial=loadedSerial();epoch=video->presentedEpoch();uploads=video->testEdgeUploads();swaps=video->actualSwaps();decoded=get("decoded-video-frames");seek=get("seek-count");pts=get("time-pos");stable=now;return;}
     if(now-stable<400||!video->testEdgeReady())return;const auto probe=video->testEdgeProbe(false);if(!probe.read||!probe.glow)return;
-    attempts=video->testEdgeProgramAttempts();target=video->size()==QSize(480,270)?QSize(320,180):QSize(480,270);
+    attempts=video->testEdgeProgramAttempts();permits=video->testEdgeStaticPermits();target=video->size()==QSize(480,270)?QSize(320,180):QSize(480,270);
     fprintf(stderr,"AMBIENT_STATIC_BEFORE serial=%llu epoch=%llu uploads=%llu swaps=%llu decoded=%s seek=%s time=%s target=%dx%d rgb=%d,%d,%d\n",
         (unsigned long long)serial,(unsigned long long)epoch,(unsigned long long)uploads,(unsigned long long)swaps,qPrintable(decoded),qPrintable(seek),qPrintable(pts),target.width(),target.height(),probe.red,probe.green,probe.blue);
-    video->testFailEdgeProgramOnResize();video->setFixedSize(target);phase=2;stamp=now;return;}
+    video->testFailEdgeProgramOnResize(phase==6?2:1);video->setFixedSize(target);phase=phase==6?7:2;stamp=now;return;}
+   if(phase==4){
+    // The original failure callback was queued before ambient disable,
+    // actual widget hide and a different queued source were requested.
+    // It cannot authorize a different frame or redraw when hidden.
+    if(video->testEdgeStaticPermits()!=permits||video->presentationDemand()){finish(false,"stale callback or hidden redraw");return;}
+    if(now-stamp<400)return;
+    puts("AMBIENT_STATIC_STALE_DISABLE_HIDE_QUEUE_DENIED");show();video->setAmbient(true);cmd("set","pause","no");phase=5;stamp=now;return;
+   }
+   if(phase==5){
+    if(now-lastProbe<250)return;lastProbe=now;const auto probe=video->testEdgeProbe(false);bool rowValid=false;const auto row=get("playlist-pos").toInt(&rowValid);
+    if(!rowValid||row!=1||loadedSerial()==serial||video->presentedEpoch()==epoch||!video->testEdgeReady()||!probe.read||!probe.glow)return;
+    cmd("set","pause","yes");phase=6;stamp=now;stable=now;return;
+   }
    if(!same()){finish(false,"static media counters changed");return;}
    if(video->size()!=target)return;const auto probe=video->testEdgeProbe(false);
    if(!probe.read)return;
    const auto tries=video->testEdgeProgramAttempts();const auto failures=video->testEdgeFailures();
    if(failures==1&&tries==attempts+1&&!probe.glow&&!sawFailure){sawFailure=true;fprintf(stderr,"AMBIENT_STATIC_FAILURE same=1 ready=%d attempts=%u rgb=%d,%d,%d\n",video->testEdgeReady(),tries,probe.red,probe.green,probe.blue);}
-   if(tries==attempts+2&&!failures&&video->testEdgeReady()&&probe.glow){
-    fprintf(stderr,"AMBIENT_STATIC_RECOVERED same=1 attempts=%u rgb=%d,%d,%d\n",tries,probe.red,probe.green,probe.blue);finish(true,"same paused frame reprojected");return;}
+   if(phase==2&&tries==attempts+2&&!failures&&video->testEdgeReady()&&probe.glow){
+    if(video->testEdgeStaticPermits()!=permits+1){finish(false,"static retry count");return;}
+    fprintf(stderr,"AMBIENT_STATIC_RECOVERED same=1 attempts=%u rgb=%d,%d,%d\n",tries,probe.red,probe.green,probe.blue);
+    permits=video->testEdgeStaticPermits();attempts=tries;target=target==QSize(480,270)?QSize(320,180):QSize(480,270);
+    video->testFailEdgeProgramOnResize();video->setFixedSize(target);phase=3;stamp=now;return;
+   }
+   if(phase==3&&failures==1&&tries==attempts+1&&!probe.glow){
+    if(video->testEdgeStaticPermits()!=permits||get("playlist-count")!="2"){finish(false,"stale cancellation setup");return;}
+    video->setAmbient(false);hide();cmd("playlist-play-index","1");cmd("set","pause","no");phase=4;stamp=now;return;
+   }
+   if(phase==7&&failures==2&&tries==attempts+2&&!video->testEdgeReady()&&!probe.glow){
+    if(video->testEdgeStaticPermits()!=permits+1){finish(false,"terminal retry count");return;}
+    if(now-stamp<400)return;
+    puts("AMBIENT_STATIC_TERMINAL_TWO_FAILURES_NO_LOOP");finish(true,"same paused frame, stale cancellation, terminal bounded retry");return;
+   }
    if(now-stamp>=1500){fprintf(stderr,"AMBIENT_STATIC_STUCK same=1 saw_failure=%d ready=%d failures=%u attempts=%u rgb=%d,%d,%d\n",sawFailure,video->testEdgeReady(),failures,tries,probe.red,probe.green,probe.blue);finish(false,"static edge did not recover");}
   });timer->start(10);
  }

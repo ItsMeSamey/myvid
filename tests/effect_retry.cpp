@@ -3,6 +3,22 @@
 #include <cstdio>
 #include <initializer_list>
 #include <string_view>
+static void staticRetryTicket(){
+ using effect_retry::Gate;using effect_retry::EdgeGate;
+ Gate gate;gate.fail(17);const auto first=gate.queueStatic(17);
+ assert(first&&!gate.queueStatic(17)&&!gate.queueStatic(18)&&!gate.admits(17)&&!gate.admits(18)&&gate.admits(19));
+ assert(!gate.permitStatic(first,18)&&gate.permitStatic(first,17)&&gate.admits(17,true)&&!gate.admits(17)&&!gate.admits(18));
+ assert(!gate.permitStatic(first,17)&&!gate.queueStatic(17));gate.fail(17);
+ assert(gate.exhausted()&&!gate.admits(17)&&!gate.admits(19)&&!gate.queueStatic(17));
+ gate.reset();gate.fail(17);const auto next=gate.queueStatic(17);assert(next&&next!=first&&!gate.permitStatic(first,17));
+ gate.cancelStatic(first);assert(!gate.queueStatic(17));gate.cancelStatic(next);const auto requeued=gate.queueStatic(17);assert(requeued&&requeued!=next&&!gate.permitStatic(next,17));
+ assert(gate.permitStatic(requeued,17));gate.retireStatic();assert(!gate.admits(17,true)&&!gate.permitStatic(requeued,17)&&gate.admits(19));
+ gate.success();assert(!gate.permitStatic(next,17)&&gate.admits(17));
+ EdgeGate edge;auto& encoded=edge.select(0);encoded.fail(1);const auto old=encoded.queueStatic(1);auto& external=edge.select(1);
+ external.fail(1);const auto ext=external.queueStatic(1);assert(ext&&!external.admits(1));
+ edge.reset();assert(!encoded.permitStatic(old,1)&&!external.permitStatic(ext,1));
+ puts("STATIC_EDGE_RETRY_EXACT_FAILURE_TICKET_PASS");
+}
 static void programFactoryRetry(){
  using effect_retry::ProgramSlot;
  // This is the same cache helper used by the production GL program slots.
@@ -140,6 +156,7 @@ static void compactErrorAttribution(){
  std::puts("EFFECT_COMPACT_ERROR_ATTRIBUTION_PASS");
 }
 int main(int argc,char** argv){
+ if(argc==2&&std::string_view(argv[1])=="--static-retry-only"){staticRetryTicket();return 0;}
  if(argc==2&&std::string_view(argv[1])=="--compact-error-only"){compactErrorAttribution();return 0;}
  compactErrorAttribution();
  if(argc==2&&std::string_view(argv[1])=="--compact-demand-only"){
@@ -148,6 +165,7 @@ int main(int argc,char** argv){
  }
  compactDemandRetirement();
  programFactoryRetry();
+ staticRetryTicket();
  effect_retry::Gate gate;
  assert(gate.admits(10));gate.fail(10);
  assert(!gate.admits(10)&&!gate.admits(11)&&gate.admits(12));

@@ -60,14 +60,37 @@ CompactBoundary finishCompactDraw(ReadError&& read, RetireFailure&& retire) {
 struct Gate {
     unsigned failures = 0;
     std::uint64_t failedUpload = 0;
-    constexpr bool admits(std::uint64_t upload) const {
-        return failures == 0 || (failures == 1 && upload > failedUpload && upload - failedUpload >= 2);
+private:
+    std::uint64_t failureTicket = 0;
+    bool staticQueued = false, staticPermitted = false;
+    constexpr void nextTicket(){if(++failureTicket==0)++failureTicket;}
+public:
+    constexpr bool admits(std::uint64_t upload,bool staticFrame=false) const {
+        return failures == 0 || (failures == 1 && ((upload > failedUpload && upload - failedUpload >= 2)||
+            (staticFrame&&staticPermitted&&upload==failedUpload)));
     }
     constexpr void fail(std::uint64_t upload) {
         if (failures < 2) ++failures;
-        failedUpload = upload;
+        failedUpload = upload;staticQueued=staticPermitted=false;nextTicket();
     }
-    constexpr void reset() { failures = 0; failedUpload = 0; }
+    // The ordinary active path still requires two newer uploads. Only an
+    // explicitly seated, still-current static surface may authorize the
+    // original failed upload once. A late callback cannot renew a reset
+    // or another failure even when that exact upload number is unchanged.
+    constexpr std::uint64_t queueStatic(std::uint64_t upload){
+        if(failures!=1||upload!=failedUpload||staticQueued||staticPermitted)return 0;
+        staticQueued=true;nextTicket();return failureTicket;
+    }
+    constexpr bool permitStatic(std::uint64_t ticket,std::uint64_t upload){
+        if(!ticket||ticket!=failureTicket||failures!=1||upload!=failedUpload||!staticQueued||staticPermitted)return false;
+        staticPermitted=true;return true;
+    }
+    constexpr void cancelStatic(std::uint64_t ticket){if(ticket&&ticket==failureTicket&&!staticPermitted){staticQueued=false;nextTicket();}}
+    constexpr void retireStatic(){if(staticQueued||staticPermitted){staticQueued=staticPermitted=false;nextTicket();}}
+    constexpr void reset() {
+        if(!failures&&!failedUpload&&!staticQueued&&!staticPermitted)return;
+        failures=0;failedUpload=0;staticQueued=staticPermitted=false;nextTicket();
+    }
     constexpr void success() { reset(); }
     constexpr bool exhausted() const { return failures >= 2; }
 };
@@ -154,7 +177,9 @@ public:
         active = knownAxis != 0;
         return modes[active];
     }
+    constexpr Gate& current() { return modes[active]; }
     constexpr const Gate& current() const { return modes[active]; }
+    constexpr void retireStatic(){modes[0].retireStatic();modes[1].retireStatic();}
     constexpr void reset() { modes[0].reset(); modes[1].reset(); }
 };
 }
