@@ -61,10 +61,6 @@ fn hls_signature(bytes: &[u8]) -> bool {
     bytes.starts_with(b"#EXTM3U\n") || bytes.starts_with(b"#EXTM3U\r\n")
 }
 
-fn archive_extension(ext: &str) -> bool {
-    ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("rar")
-}
-
 // Call this on the adapter worker, never the UI or playback actor. Do not
 // open non-regular paths (e.g. a pipe supplied as a local media source).
 pub(crate) fn local_archive(path: &Path) -> bool {
@@ -315,6 +311,57 @@ fn new_archive() -> Result<Archive, String> {
     Ok(a)
 }
 
+// Probe bytes from this exact member, not its extension or the enclosing
+// HTTP Content-Type. The existing reusable extraction block provides both
+// the bounded prefix and the zero padding required by libavformat.
+fn read_member_prefix(
+    archive: &Archive, buffer: &mut [u8; IO_BLOCK], mut read: usize, limit: usize,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<usize, String> {
+    use std::sync::atomic::Ordering;
+    while read < limit {
+        if cancelled.load(Ordering::Acquire) { return Err("Archive extraction cancelled".into()); }
+        let n = unsafe { archive_read_data(archive.0, buffer[read..limit].as_mut_ptr().cast(), limit-read) };
+        if n < 0 { return Err("Archive extraction failed".into()); }
+        if n == 0 { break; }
+        read += n as usize;
+    }
+    Ok(read)
+}
+
+/// An unknown or archive-like filename may identify real ordinary media.
+/// Do not use extension-biased probing, open a demuxer, or admit playlists,
+/// manifests, side references or arbitrary raw-data formats as members.
+fn probe_member_media(buffer: &mut [u8; IO_BLOCK], len: usize) -> Option<&'static str> {
+    use ffmpeg_next::ffi::*;
+    let padding = AVPROBE_PADDING_SIZE as usize;
+    if len == 0 || len > buffer.len().saturating_sub(padding) { return None; }
+    buffer[len..len+padding].fill(0);
+    let probe = AVProbeData {
+        filename: c"".as_ptr(), buf: buffer.as_mut_ptr(), buf_size: len as i32,
+        mime_type: std::ptr::null(),
+    };
+    let mut score = 0;
+    let format = unsafe { av_probe_input_format3(&probe, 1, &mut score).as_ref()? };
+    if score <= AVPROBE_SCORE_MAX / 4 || format.name.is_null() { return None; }
+    // Only existing ordinary playable container families, with a safe
+    // canonical local suffix. FFmpeg still verifies the actual streams.
+    match unsafe { CStr::from_ptr(format.name).to_bytes() } {
+        b"matroska,webm" => Some("mkv"),
+        b"mov,mp4,m4a,3gp,3g2,mj2" => Some("mp4"),
+        b"avi" => Some("avi"),
+        b"mpegts" => Some("ts"),
+        b"mpeg" => Some("mpg"),
+        b"mp3" => Some("mp3"),
+        b"flac" => Some("flac"),
+        b"ogg" => Some("ogg"),
+        b"wav" => Some("wav"),
+        b"asf" => Some("wmv"),
+        b"aac" => Some("aac"),
+        _ => None,
+    }
+}
+
 fn extract_entries(
     a: &Archive,
     dir: &Path,
@@ -357,42 +404,32 @@ fn extract_entries(
             return Err("Archive entry name exceeds limit".into());
         }
         let name = raw.to_string_lossy();
-        let Some((_, ext)) = name.rsplit_once('.') else {
-            continue;
-        };
-        let ext = ext.to_ascii_lowercase();
-        if !matches!(
-            ext.as_str(),
-            "zip"
-                | "rar"
-                | "mkv"
-                | "mp4"
-                | "webm"
-                | "avi"
-                | "mov"
-                | "m4v"
-                | "ts"
-                | "mpg"
-                | "mpeg"
-                | "mp3"
-                | "flac"
-                | "m4a"
-                | "ogg"
-                | "wav"
-                | "wmv"
-                | "vob"
-                | "srt"
-                | "ass"
-                | "ssa"
-                | "vtt"
-        ) {
-            continue;
+        let mut ext = name.rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase());
+        // Always examine the genuine nested archive signature, even for
+        // names previously skipped. For a recognized ordinary filename,
+        // keep its existing selection/preview policy; for other names,
+        // only a positively probed ordinary container earns extraction.
+        let mut prefetched = read_member_prefix(a,buffer,0,ARCHIVE_PROBE_BYTES,cancelled)?;
+        let nested = archive_signature(&buffer[..prefetched]);
+        if nested {
+            ext = if buffer[..prefetched].starts_with(b"Rar!") { "rar" } else { "zip" }.into();
+        } else if !matches!(ext.as_str(),
+            "mkv" | "mp4" | "webm" | "avi" | "mov" | "m4v" | "ts" | "mpg" | "mpeg" |
+            "mp3" | "flac" | "m4a" | "ogg" | "wav" | "wmv" | "vob" |
+            "srt" | "ass" | "ssa" | "vtt")
+        {
+            let limit = IO_BLOCK - ffmpeg_next::ffi::AVPROBE_PADDING_SIZE as usize;
+            // No extraction/file creation if this bounded, filename-free
+            // probe cannot establish an ordinary supported media container.
+            prefetched = read_member_prefix(a,buffer,prefetched,limit,cancelled)?;
+            let Some(detected) = probe_member_media(buffer,prefetched) else { continue; };
+            ext = detected.into();
         }
         index += 1;
         let target = dir.join(format!("{index}.{ext}"));
         // Keep the existing provisional ZIP CRC contract. RAR entries
         // are published only after extraction and integrity checks finish.
-        let known_len = if depth == 0
+        let known_len = if !nested && depth == 0
             && unsafe { archive_format(a.0) } & ARCHIVE_FORMAT_BASE_MASK == ARCHIVE_FORMAT_ZIP
             && matches!(ext.as_str(), "mkv" | "webm" | "mp4" | "mov" | "m4v" | "ts")
             && unsafe { archive_entry_size_is_set(entry) } != 0
@@ -403,36 +440,13 @@ fn extract_entries(
         } else {
             None
         };
-        // A large nested ZIP/RAR may be named like a video. The normal
-        // extraction path recognizes its bytes after CRC; a provisional
-        // video endpoint would bypass that recursion completely. Probe only
-        // an otherwise eligible first preview, on this same member stream.
         let preview_length = known_len.filter(|_| preview.as_ref().is_some_and(|p| !p.used));
-        let mut prefetched = 0;
-        if preview_length.is_some() {
-            while prefetched < ARCHIVE_PROBE_BYTES {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("Archive extraction cancelled".into());
-                }
-                let n = unsafe {
-                    archive_read_data(
-                        a.0,
-                        buffer[prefetched..ARCHIVE_PROBE_BYTES].as_mut_ptr().cast(),
-                        ARCHIVE_PROBE_BYTES - prefetched,
-                    )
-                };
-                if n < 0 {
-                    return Err("Archive extraction failed".into());
-                }
-                if n == 0 {
-                    // Eligible lengths exceed the read-ahead window. A short
-                    // entry cannot be a valid preview and was not announced.
-                    return Err("ZIP entry is shorter than declared".into());
-                }
-                prefetched += n as usize;
-            }
+        // A preview-ineligible short entry will be verified by libarchive
+        // normally. An eligible large declaration cannot be shorter than
+        // its initial signature, and no provisional endpoint was published.
+        if preview_length.is_some() && prefetched < ARCHIVE_PROBE_BYTES {
+            return Err("ZIP entry is shorter than declared".into());
         }
-        let preview_length = preview_length.filter(|_| !archive_signature(&buffer[..prefetched]));
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -512,7 +526,7 @@ fn extract_entries(
             result.push((name.into_owned(), target));
             continue;
         }
-        if archive_extension(&ext) || local_archive(&target) {
+        if nested {
             if let Some(preview) = preview.as_deref_mut() {
                 preview.used = true;
             }
@@ -939,6 +953,100 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    // A real PCM/WAVE container, not just magic bytes. Silence keeps the
+    // fixture small and independent of any media or external command.
+    fn owned_pcm_wave() -> Vec<u8> {
+        let samples = 800u32;
+        let bytes = samples * 2;
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(36 + bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&8000u32.to_le_bytes());
+        out.extend_from_slice(&16000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&bytes.to_le_bytes());
+        out.resize(44 + bytes as usize, 0);
+        out
+    }
+
+    #[test]
+    fn archive_member_signatures_override_missing_and_misleading_suffixes() {
+        let root = tmp_path("archive-member-byte-first");
+        std::fs::create_dir_all(&root).unwrap();
+        let source=root.join("collection.zip");
+        let wave=owned_pcm_wave();
+        let nested_zip=stored_zip(&[("inner-no-suffix",&wave)]);
+        let nested_rar=stored_rar(&[("inner-rar.wav",&wave)]);
+        let subtitle=b"1\n00:00:00,000 --> 00:00:01,000\nOwned cue\n";
+        let playlist=b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttps://example.invalid/forbidden\n#EXT-X-ENDLIST\n";
+        let outer=stored_zip(&[
+            ("misnamed.zip",&wave), ("extensionless",&wave),
+            ("nested.bin",&nested_zip), ("nested-no-suffix",&nested_rar),
+            ("../outside",&wave), ("not-media.rar",b"not an archive"),
+            ("unsupported.bin",playlist), ("short.bin",b"PK"),
+            ("last.wav",&wave), ("last.srt",subtitle),
+        ]);
+        std::fs::write(&source,outer).unwrap();
+        // Budget includes the verified nested archive spools and each
+        // accepted member exactly once. Unknown probes are not written.
+        let limit=(6*wave.len()+nested_zip.len()+nested_rar.len()+subtitle.len()) as u64;
+        let mut published=vec![];
+        let out=root.join("out");
+        let result=extract_local_streaming(&source,&out,0,&AtomicBool::new(false),limit,|name,path|{
+            let bytes=std::fs::read(path).unwrap();
+            assert!(path.starts_with(&out));
+            assert_eq!(path.extension().unwrap(),if name=="last.srt"{"srt"}else{"wav"});
+            published.push((name.to_owned(),bytes));
+            Ok(())
+        }).unwrap();
+        let expected=["misnamed.zip","extensionless","inner-no-suffix","inner-rar.wav","../outside","last.wav","last.srt"];
+        assert_eq!(result.iter().map(|(name,_)|name.as_str()).collect::<Vec<_>>(),expected);
+        assert_eq!(published.len(),expected.len());
+        for ((name,bytes),expect) in published.iter().zip(expected) {
+            assert_eq!(name,expect);
+            assert_eq!(bytes,if expect=="last.srt"{subtitle.as_slice()}else{wave.as_slice()});
+        }
+        assert!(!root.join("outside").exists());
+        assert!(!out.join("3.zip").exists()&&!out.join("4.rar").exists());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(),7); // five files, two nested directories
+        let under=extract_local_streaming(&source,&root.join("under"),0,&AtomicBool::new(false),limit-1,|_,_|Ok(()));
+        assert!(under.is_err_and(|e|e.contains("disk budget")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn archive_member_prefix_corruption_never_becomes_a_published_unknown_media() {
+        let root=tmp_path("archive-member-prefix-crc");
+        std::fs::create_dir_all(&root).unwrap();
+        let wave=owned_pcm_wave();
+        let source=root.join("outer.zip");
+        let name="unknown";
+        let mut body=stored_zip(&[(name,&wave),("after.wav",&wave)]);
+        // Change the stored first member's payload, not its header/CRC.
+        body[30+name.len()+100]^=1;
+        std::fs::write(&source,body).unwrap();
+        let out=root.join("out");
+        let mut published=0;
+        let result=extract_local_streaming(&source,&out,0,&AtomicBool::new(false),1024*1024,|_,_|{published+=1;Ok(())});
+        assert!(result.is_err_and(|e|e.contains("extraction failed")));
+        assert_eq!(published,0);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(),0);
+        // An exact but corrupt nested archive signature fails closed,
+        // rather than treating the corrupt payload as another media type.
+        std::fs::write(&source,stored_zip(&[("broken.bin",b"PK\x03\x04broken"),("after.wav",&wave)])).unwrap();
+        let malformed=root.join("malformed");
+        let result=extract_local_streaming(&source,&malformed,0,&AtomicBool::new(false),1024*1024,|_,_|{published+=1;Ok(())});
+        assert!(result.is_err());
+        assert_eq!(published,0);
+        assert!(!malformed.join("1.zip").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn opaque_remote_archive_signature_overrides_metadata_and_queues_entries() {
         use std::{net::TcpListener, time::Duration};
@@ -1153,7 +1261,7 @@ mod tests {
                 ("two.mp4".to_owned(), b"two".to_vec()), ("last.mkv".to_owned(), b"last".to_vec())]);
             assert_eq!(entries.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
                 ["one.mkv", "two.mp4", "last.mkv"]);
-            assert!(!root.join("1.mkv").exists(), "nested spool was retained");
+            assert!(!root.join(format!("1.{label}")).exists(), "nested spool was retained");
             std::fs::remove_dir_all(root).unwrap();
         }
     }
