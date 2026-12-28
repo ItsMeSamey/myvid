@@ -710,7 +710,7 @@ mod tests {
     enum AdmissionCase { Octet, CrLf, HeadRefusalRedirect, RootCookie, RedirectCookie, Userinfo,
         RootRefusal, Malformed, MalformedCr, ChildCookie, ChildRedirectCookie, ChildUserinfo, FileChild, Incomplete,
         ChildPartial, ChildTimeout, ChildChanged, ChildChangedTimeout, ChildReplayCookie,
-        ChildReplayRedirect, ChildReplaySlow, ChildQueryPartial, Nested, ExplicitRestart, SupersededRestart }
+        ChildReplayRedirect, ChildReplaySlow, ChildQueryPartial, ChildReplayCutTwice, ChildPrefixCap, Nested, ExplicitRestart, SupersededRestart }
     struct AdmittedOrigin {
         url:String, events:Arc<Mutex<Vec<(String,String,u16,bool)>>>,
         stop:Arc<AtomicBool>, cross_poll:Arc<AtomicU64>, worker:Option<thread::JoinHandle<()>>,
@@ -812,9 +812,11 @@ mod tests {
                     }
                     let prior=out.lock().unwrap().iter().filter(|event|event.1==path&&event.0=="GET").count();
                     let target=path=="/seg02.ts"||path=="/seg02.ts?fixture=owner";
-                    let cut=target&&prior==0&&matches!(case,AdmissionCase::ChildPartial|AdmissionCase::ChildTimeout
+                    let cut=target&&((prior==0&&matches!(case,AdmissionCase::ChildPartial|AdmissionCase::ChildTimeout
                         |AdmissionCase::ChildChanged|AdmissionCase::ChildChangedTimeout|AdmissionCase::ChildReplayCookie
-                        |AdmissionCase::ChildReplayRedirect|AdmissionCase::ChildReplaySlow|AdmissionCase::ChildQueryPartial);
+                        |AdmissionCase::ChildReplayRedirect|AdmissionCase::ChildReplaySlow|AdmissionCase::ChildQueryPartial
+                        |AdmissionCase::ChildReplayCutTwice|AdmissionCase::ChildPrefixCap))
+                        ||(prior==1&&case==AdmissionCase::ChildReplayCutTwice));
                     let stall=cut&&matches!(case,AdmissionCase::ChildTimeout|AdmissionCase::ChildChangedTimeout);
                     let slow_replay=target&&prior==1&&case==AdmissionCase::ChildReplaySlow;
                     if target&&matches!(case,AdmissionCase::ChildChanged|AdmissionCase::ChildChangedTimeout){
@@ -929,7 +931,7 @@ mod tests {
         let denied=ffmpeg::Error::Other{errno:ffmpeg::error::EACCES};
         for (case,replay,error) in [(AdmissionCase::ChildReplayCookie,true,denied),
             (AdmissionCase::ChildReplayRedirect,true,eio),(AdmissionCase::ChildReplaySlow,true,eio),
-            (AdmissionCase::ChildQueryPartial,false,eio)]{
+            (AdmissionCase::ChildQueryPartial,false,eio),(AdmissionCase::ChildReplayCutTwice,true,eio)]{
             let origin=AdmittedOrigin::new(fixture.files(),case);
             let stream=admitted_stream(&origin).unwrap();
             let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
@@ -958,6 +960,42 @@ mod tests {
             assert!(gets.iter().all(|e|!e.2&&e.0!="/cross-origin"&&e.0!="/seg03.ts"));
             println!("ADMITTED_PREFIX_DENIED {case:?} packets={}",actual.len());
         }
+    }
+
+    #[test]
+    fn admitted_hls_prefix_large_consumed_prefix_is_not_replayed(){
+        ffmpeg::init().unwrap();
+        let fixture=Fixture::new();
+        let expected=packets(&Origin::new(fixture.files(),"movie.m3u8",false,None));
+        let mut files=fixture.files();
+        let segment=files.get_mut("seg02.ts").unwrap();
+        // In-memory MPEG-TS null packets, not a large file. Half of this
+        // finite response really exceeds the eight-MiB prefix budget.
+        let mut null=[0xff;188];null[..4].copy_from_slice(&[0x47,0x1f,0xff,0x10]);
+        while segment.len()<=16*1024*1024+188{segment.extend_from_slice(&null);}
+        let origin=AdmittedOrigin::new(files,AdmissionCase::ChildPrefixCap);
+        let cache=admitted_stream(&origin).unwrap();
+        let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
+        let _io=seek.enable_io();let revision=Arc::new(AtomicU64::new(1));
+        let mut input=super::super::open_input(&cache.url,true,&revision,1,&seek).unwrap();
+        let index=input.streams().best(ffmpeg::media::Type::Video).unwrap().index();
+        let mut actual=Vec::new();
+        let outcome=loop{
+            let mut packet=ffmpeg::Packet::empty();
+            let (result,interrupted)=super::super::read_pack(&mut packet,&mut input,&seek);
+            assert!(!interrupted);
+            match result{
+                Ok(())=>if packet.stream()==index{actual.push((packet.pts(),packet.dts(),packet.data().unwrap().to_vec()));},
+                Err(error)=>break error,
+            }
+        };
+        assert_eq!(outcome,ffmpeg::Error::Other{errno:ffmpeg::error::EIO});
+        assert!(actual.len()<=72&&!actual.is_empty());
+        assert_eq!(actual,expected[..actual.len()]);
+        assert!(hls_child_cut(&input));
+        assert_eq!(origin.gets().iter().filter(|e|e.0=="/seg02.ts").count(),1);
+        assert!(origin.gets().iter().all(|e|!e.2&&e.0!="/seg03.ts"));
+        println!("ADMITTED_PREFIX_CAP_DENIED packets={}",actual.len());
     }
 
     #[test]
