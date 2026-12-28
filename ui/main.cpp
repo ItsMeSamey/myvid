@@ -1113,6 +1113,9 @@ public:
  // as a real edge bind/draw error without touching a user frame or driver.
  void testFailNextEdge(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;renderer.testFailEdge=true;renderer.invalidateEmbedded();requestPaint();}
  void testFailNextEdgeProgram(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=true;renderer.invalidateEmbedded();requestPaint();}
+ // Actual static reproject test: keep the exact read receipt intact and
+ // let QWidget's real resize, not a test-only stale epoch, demand a pass.
+ void testFailEdgeProgramOnResize(){if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1")return;testFailEdgeFactory=true;}
  unsigned testEdgeProgramAttempts()const{return testEdgeFactoryAttempts;}
  bool testEdgeReady()const{return renderer.embeddedReady&&renderer.embeddedEpoch==renderer.info.epoch&&renderer.haveFrame;}
  bool testEdgeExhausted()const{return renderer.edgeRetry.current().exhausted();}
@@ -4751,6 +4754,39 @@ public:
    if(now-stable>=300)finish(true,"same upload/epoch, one real swap");
   });check->start(15);
  }
+ void ambientStaticRetrySelftest(const QString& first){
+  if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"||
+     QFileInfo(first).fileName()!="encoded-red.mkv"||QFileInfo(first).canonicalFilePath()!=first){QCoreApplication::exit(97);return;}
+  ambient=true;resize(640,360);open(first);
+  auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* timer=new QTimer(this);
+  connect(timer,&QTimer::timeout,this,[this,timer,elapsed,phase=0,surface=QPointer<Video>(),stamp=qint64{},stable=qint64{},lastProbe=qint64(-250),
+      serial=quint64{},epoch=quint64{},uploads=quint64{},swaps=quint64{},attempts=0u,decoded=QString(),seek=QString(),pts=QString(),target=QSize(),sawFailure=false]()mutable{
+   const auto now=elapsed->elapsed();
+   auto finish=[&](bool ok,const char* reason){fprintf(stderr,"AMBIENT_STATIC_RETRY %s phase=%d reason=%s\n",ok?"PASS":"FAIL",phase,reason);timer->stop();QCoreApplication::exit(ok?0:97);};
+   if(now>30000||now-stamp>18000){finish(false,"timeout");return;}
+   if(!video||!loadedSerial())return;
+   if(phase&&(!surface||surface!=video)){finish(false,"renderer replaced");return;}
+   auto same=[&]{return loadedSerial()==serial&&video->presentedEpoch()==epoch&&video->testEdgeUploads()==uploads&&video->actualSwaps()==swaps&&
+       get("decoded-video-frames")==decoded&&get("seek-count")==seek&&get("time-pos")==pts&&get("pause")=="yes";};
+   if(phase==0){if(now-lastProbe<250)return;lastProbe=now;const auto probe=video->testEdgeProbe(false);if(!video->testEdgeReady()||!probe.read||!probe.glow)return;
+    surface=video;cmd("set","pause","yes");phase=1;stamp=now;stable=now;return;}
+   if(phase==1){if(get("pause")!="yes")return;if(!same()){
+      serial=loadedSerial();epoch=video->presentedEpoch();uploads=video->testEdgeUploads();swaps=video->actualSwaps();decoded=get("decoded-video-frames");seek=get("seek-count");pts=get("time-pos");stable=now;return;}
+    if(now-stable<400||!video->testEdgeReady())return;const auto probe=video->testEdgeProbe(false);if(!probe.read||!probe.glow)return;
+    attempts=video->testEdgeProgramAttempts();target=video->size()==QSize(480,270)?QSize(320,180):QSize(480,270);
+    fprintf(stderr,"AMBIENT_STATIC_BEFORE serial=%llu epoch=%llu uploads=%llu swaps=%llu decoded=%s seek=%s time=%s target=%dx%d rgb=%d,%d,%d\n",
+        (unsigned long long)serial,(unsigned long long)epoch,(unsigned long long)uploads,(unsigned long long)swaps,qPrintable(decoded),qPrintable(seek),qPrintable(pts),target.width(),target.height(),probe.red,probe.green,probe.blue);
+    video->testFailEdgeProgramOnResize();video->setFixedSize(target);phase=2;stamp=now;return;}
+   if(!same()){finish(false,"static media counters changed");return;}
+   if(video->size()!=target)return;const auto probe=video->testEdgeProbe(false);
+   if(!probe.read)return;
+   const auto tries=video->testEdgeProgramAttempts();const auto failures=video->testEdgeFailures();
+   if(failures==1&&tries==attempts+1&&!probe.glow&&!sawFailure){sawFailure=true;fprintf(stderr,"AMBIENT_STATIC_FAILURE same=1 ready=%d attempts=%u rgb=%d,%d,%d\n",video->testEdgeReady(),tries,probe.red,probe.green,probe.blue);}
+   if(tries==attempts+2&&!failures&&video->testEdgeReady()&&probe.glow){
+    fprintf(stderr,"AMBIENT_STATIC_RECOVERED same=1 attempts=%u rgb=%d,%d,%d\n",tries,probe.red,probe.green,probe.blue);finish(true,"same paused frame reprojected");return;}
+   if(now-stamp>=1500){fprintf(stderr,"AMBIENT_STATIC_STUCK same=1 saw_failure=%d ready=%d failures=%u attempts=%u rgb=%d,%d,%d\n",sawFailure,video->testEdgeReady(),failures,tries,probe.red,probe.green,probe.blue);finish(false,"static edge did not recover");}
+  });timer->start(10);
+ }
  void ambientQueueSelftest(const QString& first){
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(97);return;}
   const auto second=qEnvironmentVariable("MYVID_AMBIENT_QUEUE_SECOND"),external=qEnvironmentVariable("MYVID_AMBIENT_QUEUE_EXTERNAL");
@@ -4858,6 +4894,7 @@ public:
   if(qEnvironmentVariable("MYVID_HIDDEN_QUEUE_TEST")=="1"){ambientHiddenQueueSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_ASS_VIEWPORT_TEST")=="1"){authoredViewportSelftest(file);return;}
   if(qEnvironmentVariable("MYVID_PRESENTATION_FAILURE_TEST")=="1"){presentationFailureSelftest(file);return;}
+  if(qEnvironmentVariable("MYVID_AMBIENT_STATIC_RETRY_TEST")=="1"){ambientStaticRetrySelftest(file);return;}
   if(qEnvironmentVariable("MYVID_AMBIENT_QUEUE_TEST")=="1"){ambientQueueSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_ARCHIVE_DISPATCH_TEST")){archiveDispatchSelftest(file);return;}
   if(qEnvironmentVariableIsSet("MYVID_EXPOSURE_TEST")){exposureSelftest(file);return;}
