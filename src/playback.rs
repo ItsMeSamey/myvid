@@ -3788,8 +3788,10 @@ impl Playback {
         let bitmap_id = bitmap.as_ref().map_or(0, |b| b.id);
         if self.shown_bitmap != bitmap_id {
             if let Ok(mut shown) = self.bitmaps.lock() {
-                *shown = bitmap;
+                let retired=std::mem::replace(&mut *shown,bitmap);
                 self.shown_bitmap = bitmap_id;
+                drop(shown);
+                drop(retired);
             }
         }
         if file.eof
@@ -3884,8 +3886,10 @@ impl Playback {
         let id = bitmap.as_ref().map_or(0, |b| b.id);
         if id != self.shown_bitmap {
             if let Ok(mut shown) = self.bitmaps.lock() {
-                *shown = bitmap;
+                let retired=std::mem::replace(&mut *shown,bitmap);
                 self.shown_bitmap = id;
+                drop(shown);
+                drop(retired);
             }
         }
     }

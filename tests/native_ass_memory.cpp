@@ -29,7 +29,7 @@ struct Player {
  std::string get(const char* key){char* raw=my_prop(core,key);if(!raw)return {};std::string v(raw);my_free(raw);return v;}
  void set(const char* key,const char* value){require(my_cmd(core,"set",key,value)==0,"command admission");}
  double time(){try{return std::stod(get("time-pos"));}catch(...){return -1;}}
- Subtitle sub(){Subtitle b{};const int rc=my_video_subtitle(renderer,&b);require(rc>=0,"subtitle receipt");return rc==1?b:Subtitle{};}
+ Subtitle sub(){const auto deadline=std::chrono::steady_clock::now()+1s;for(;;){Subtitle b{};const int rc=my_video_subtitle(renderer,&b);if(rc!=-2){require(rc>=0,"subtitle receipt");return rc==1?b:Subtitle{};}require(std::chrono::steady_clock::now()<deadline,"subtitle publication stayed busy");std::this_thread::sleep_for(1ms);}}
  video_memory::CoreMemory stats(){video_memory::CoreMemory m{};require(my_video_memory_stats(core,&m,sizeof m),"numeric ABI");return m;}
 };
 template<class F> static void waitFor(const char* what,F ready){
@@ -97,15 +97,16 @@ int main(int argc,char** argv){
   waitFor("distinct positioned Default cue",[&]{auto q=p.sub();return p.time()>4.2&&p.time()<5.6&&q.id&&std::abs(q.y+q.h*.5f-.5f)<.05f;});
   p.set("pause","yes");waitFor("paused positioned cue",[&]{return p.get("pause")=="yes";});
   auto positioned=p.sub();central(positioned);const auto positionedPixels=copyPixels(positioned);const auto positionedAt=p.time();
-  // libass0.17.5 initializes SELECTIVE_FONT_SCALE: explicitly positioned
-  // artwork is deliberately exempt from the user dialogue scale. Actor
-  // sub-scale refresh is synchronous before the property snapshot.
-  p.set("sub-scale","1.5");waitFor("positioned cue scale command observed",[&]{return scaleAt(p,1.5);});
-  auto unchanged=p.sub();central(unchanged);require(sameGeometry(positioned,unchanged)&&copyPixels(unchanged)==positionedPixels,"positioned Default artwork must not scale");
+  // ASS_OVERRIDE_DEFAULT deliberately applies the font-scale setting to
+  // this positioned text too. Its authored anchor, style and paused time
+  // remain intact, and restoring scale must recover the exact pixels.
+  p.set("sub-scale","1.5");waitFor("positioned Default text scaling",[&]{auto q=p.sub();return scaleAt(p,1.5)&&q.id&&q.id!=positioned.id&&q.width>positioned.width*13/10&&q.height>positioned.height*12/10;});
+  auto enlarged=p.sub();central(enlarged);
+  require(std::abs(enlarged.x+enlarged.w*.5f-positioned.x-positioned.w*.5f)<.03f&&std::abs(enlarged.y+enlarged.h*.5f-positioned.y-positioned.h*.5f)<.05f,"positioned authored anchor preserved");
   require(std::abs(p.time()-positionedAt)<.12,"positioned paused time unchanged");
-  p.set("sub-scale","1");waitFor("positioned cue restoration observed",[&]{return scaleAt(p,1);});
-  unchanged=p.sub();require(sameGeometry(positioned,unchanged)&&copyPixels(unchanged)==positionedPixels,"positioned Default remains invariant");
-  std::puts("VID68_ASS_POSITIONED_DEFAULT_PRESERVED_PASS");
+  p.set("sub-scale","1");waitFor("positioned Default exact geometry and pixel restoration",[&]{auto q=p.sub();return scaleAt(p,1)&&sameGeometry(positioned,q)&&copyPixels(q)==positionedPixels;});
+  require(std::abs(p.time()-positionedAt)<.12,"positioned paused time unchanged after restoring scale");
+  std::puts("VID95_ASS_POSITIONED_DEFAULT_SCALE_RESTORE_PASS");
   require(my_cmd(p.core,"stop","","")==0,"stop admission");
   waitFor("retired actor memory metadata",[&]{auto stopped=p.stats();return stopped.actor_snapshot_known&&!stopped.decoder_present&&!stopped.last_frame.known&&!p.sub().id;});
   std::puts("VID68_EXACT_CORE_ASS_MEMORY_PASS");return 0;

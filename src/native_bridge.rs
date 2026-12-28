@@ -1022,21 +1022,26 @@ pub unsafe extern "C" fn my_video_subtitle(
     let (Some(renderer), Some(info)) = (renderer.as_mut(), info.as_mut()) else {
         return -1;
     };
-    let Ok(shown) = renderer.bitmaps.lock() else {
-        return -1;
-    };
-    if let Some(cue) = shown.as_ref() {
-        if renderer
-            .bitmap
-            .as_ref()
-            .is_none_or(|current| !std::sync::Arc::ptr_eq(current, cue))
-        {
-            renderer.bitmap = Some(cue.clone());
+    // The video paint callback must never wait for a subtitle publisher.
+    // Busy is neither an empty cue nor a successful replacement. Preserve
+    // the exact retained Arc and output receipt; the visible GUI can retry.
+    // Retire a superseded renderer-owned Arc only after releasing the lock.
+    let replacement = match renderer.bitmaps.try_lock() {
+        Ok(shown) => match (&*shown, &renderer.bitmap) {
+            (None, None) => None,
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => None,
+            _ => Some(shown.clone()),
+        },
+        Err(std::sync::TryLockError::WouldBlock) => return -2,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            drop(poisoned);
+            renderer.bitmap = None;
+            return -1;
         }
-    } else {
-        renderer.bitmap = None;
+    };
+    if let Some(replacement) = replacement {
+        renderer.bitmap = replacement;
     }
-    drop(shown);
     let Some(cue) = renderer.bitmap.as_ref() else {
         return 0;
     };
@@ -1493,6 +1498,79 @@ mod render_queue_tests {
         assert_eq!(unsafe{my_video_upload(&mut renderer,0,0,0)},-1);
         retired(&renderer);
     }
+    #[test]
+    fn render_busy_subtitle_preserves_receipt_and_retries_without_waiting() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}, mpsc};
+        use std::time::Duration;
+        fn cue(id:u64)->Arc<crate::playback::BitmapCue>{
+            Arc::new(crate::playback::BitmapCue{
+                id,width:1,height:1,rect:[0.1,0.2,0.3,0.4],rgba:vec![id as u8,0,0,255],
+            })
+        }
+        let first=cue(17);
+        let second=cue(23);
+        let bitmaps:crate::playback::Bitmaps=Arc::new(Mutex::new(Some(first.clone())));
+        let mut renderer=PlaybackRenderer {
+            frames:Default::default(),present_revision:Arc::new(AtomicU64::new(9)),
+            bitmaps:bitmaps.clone(),bitmap:None,rgba_fallback:Arc::new(AtomicBool::new(false)),
+            current:None,transferred:ffmpeg::frame::Video::empty(),rgba:ffmpeg::frame::Video::empty(),
+            scale:None,scale_color:None,registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        let mut info=NativeSubtitleInfo{id:0,width:0,height:0,x:0.,y:0.,w:0.,h:0.,rgba:std::ptr::null()};
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!((info.id,info.rgba),(17,first.rgba.as_ptr()));
+        // Keep the actual shared lock owned by a publisher until the GUI
+        // reports its observation. A two-second rescue turns a blocking
+        // implementation into a bounded, deterministic failure.
+        std::thread::scope(|scope|{
+            let (held_tx,held_rx)=mpsc::sync_channel(1);
+            let (release_tx,release_rx)=mpsc::sync_channel(1);
+            let bitmaps=&bitmaps;
+            let second=second.clone();
+            let holder=scope.spawn(move||{
+                let mut held=bitmaps.lock().unwrap();
+                *held=Some(second);
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+            });
+            held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let before=(info.id,info.width,info.height,info.x,info.y,info.w,info.h,info.rgba);
+            let status=unsafe{my_video_subtitle(&mut renderer,&mut info)};
+            let after=(info.id,info.width,info.height,info.x,info.y,info.w,info.h,info.rgba);
+            let kept=renderer.bitmap.as_ref().is_some_and(|b|Arc::ptr_eq(b,&first));
+            let released=release_tx.send(()).is_ok();
+            let held_until_release=holder.join().unwrap();
+            assert_eq!(status,-2,"subtitle receipt blocked or observed while publisher held its lock");
+            assert!(kept&&released&&held_until_release);
+            assert_eq!(before,after);
+        });
+        // The next read receives the exact current cue, not a cloned pixel
+        // allocation; a repeated read does not churn ownership.
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!((info.id,info.rgba),(23,second.rgba.as_ptr()));
+        assert_eq!(Arc::strong_count(&first),1);
+        let count=Arc::strong_count(&second);
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        assert_eq!(Arc::strong_count(&second),count);
+        bitmaps.lock().unwrap().take();
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},0);
+        assert!(renderer.bitmap.is_none());
+        assert_eq!(Arc::strong_count(&second),1);
+        *bitmaps.lock().unwrap()=Some(first.clone());
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},1);
+        let poisoned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let _held=bitmaps.lock().unwrap();
+            panic!("synthetic bitmap publisher poison");
+        }));
+        assert!(poisoned.is_err());
+        let before=(info.id,info.rgba);
+        assert_eq!(unsafe{my_video_subtitle(&mut renderer,&mut info)},-1);
+        assert_eq!((info.id,info.rgba),before);
+        assert!(renderer.bitmap.is_none());
+    }
+
     #[test]
     fn render_busy_queue_preserves_frame_and_retries_without_waiting() {
         use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64}};

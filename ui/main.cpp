@@ -441,7 +441,7 @@ public:
  }
  GLuint embeddedTexture()const{return embeddedReady&&embedded[embeddedRead]?embedded[embeddedRead]->texture():0;}
 
- bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, historySampled=false;
+ bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, subtitleBusy=false, historySampled=false;
  bool compactPacked=true,compactOverlay=false;
 
  bool historyReady=false,historyFailureReported=false;
@@ -549,9 +549,9 @@ public:
   subtitleId=next.id;subtitleRect=QVector4D(next.x,next.y,next.w,next.h);subtitleAttempt.finish();
  }
  bool updateTextures(QOpenGLExtraFunctions* gl,bool profile){
-  importBusy=false;historySampled=false;
+  importBusy=false;subtitleBusy=false;historySampled=false;
   const bool clearing=std::exchange(clearFrame,false);
-  if(clearing){haveFrame=false;resetHistory=true;}
+  if(clearing){haveFrame=false;resetHistory=true;clearSubtitle(gl,false);subtitleAttempt.reset();}
   bool advanced=false;
   NativeFrameInfo next{};
   int prepared=0;
@@ -565,7 +565,7 @@ public:
    MeasureStage measure(profile?&uploadCost:nullptr);
    const bool newEpoch=next.epoch!=info.epoch;
    const auto oldInfo=info;
-   if(newEpoch)resetEffectAdmission();
+   if(newEpoch){resetEffectAdmission();clearSubtitle(gl,false);subtitleAttempt.reset();}
    // Keep the existing native plane allocation/registration for seeks
    // on the same live decoder. Only the small visual history is reset.
    const bool allocated=preparePlanes(gl,next);info=next;
@@ -591,10 +591,11 @@ public:
    advanced=haveFrame;
   }
   NativeSubtitleInfo nextSubtitle{};
-  if(renderer&&!clearing)my_video_subtitle(renderer,&nextSubtitle);
-  // Keep the normal native bitmap receipt/ownership, but a blank video
-  // does not draw a subtitle and must not allocate/upload its GL texture.
-  if(haveFrame){
+  if(renderer&&!clearing)subtitleBusy=my_video_subtitle(renderer,&nextSubtitle)==-2;
+  // Busy does not revoke the last same-epoch subtitle receipt. Epoch
+  // boundaries above explicitly retire old cues. A blank video does not
+  // draw a subtitle and must not allocate/upload its GL texture.
+  if(haveFrame&&!subtitleBusy){
    if(!nextSubtitle.id){
     if(subtitleId||subtitleAttempt.seen()){clearSubtitle(gl,false);subtitleAttempt.reset();}
    }else if(nextSubtitle.id!=subtitleId&&subtitleAttempt.admits(nextSubtitle.id,uploads)){
@@ -773,7 +774,7 @@ class Video:public QOpenGLWidget{
  bool playDemand=false,seekDemand=false,paintPosted=false,retired=false,noVideo=false;
  bool surfaceExposed=true,demandVisible=false,hiddenReleasePending=false,hiddenStillRetained=false,restoringHidden=false;
  uint64_t lostStillEpoch=0;double lostStillPts=0;
- unsigned hiddenReclaims=0;
+ unsigned hiddenReclaims=0,subtitleRetries=0;
  idle_reclaim::Gate idleGate; unsigned idleReclaims=0;
  double pendingSwapPts=0,lastSwapPts=0;
  uint64_t lastSwapEpoch=0,rejectedSeekSwaps=0;
@@ -874,7 +875,7 @@ class Video:public QOpenGLWidget{
  }
  void applyAvailability(bool visible){
   if(demandVisible==visible)return;
-  demandVisible=visible;
+  demandVisible=visible;subtitleRetries=0;
   if(!visible){
    seekEffectResume.clear();
    my_video_expect(player,false);pendingSwapEpoch=0;videoTick.stop();importRetry.stop();idleReclaim.stop();
@@ -894,7 +895,7 @@ class Video:public QOpenGLWidget{
   // receipt, even if the replacement context presents the same epoch.
   pendingSwapEpoch=0;pendingSwapPts=0;pendingSwapRoute=UploadRoute::Cpu;
   seekEffectResume.clear();
-  videoTick.stop();importRetry.stop();
+  videoTick.stop();importRetry.stop();subtitleRetries=0;
   lastReportedFbo=0;lastReportedTarget={};lastReportedTargetBits=0;lastReportedTargetSamples=0;lastReportedTargetBytes=0;
   if(!context()||(!renderer.renderer&&!presentation))return;
   // A genuinely lost GL context is different from choosing to reclaim a
@@ -945,7 +946,7 @@ public:
    displayEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
    displayEvents->setEnabled(false);
    connect(displayEvents,&QSocketNotifier::activated,this,[this]{
-    my_display_drain(player);requestPaint();readmitIdleReclaim();
+    my_display_drain(player);subtitleRetries=0;requestPaint();readmitIdleReclaim();
    });
   }
   importRetry.setSingleShot(true);importRetry.setTimerType(Qt::PreciseTimer);
@@ -1207,7 +1208,12 @@ public:
    if(!importRetry.isActive())importRetry.start(2);
    return;
   }
-  importRetry.stop();
+  if(renderer.subtitleBusy){
+   // Do not hold back a decoded frame or its swap just for a bitmap
+   // publication. Bound retry work between real readiness/exposure events;
+   // a successful/empty/terminal receipt immediately resets this allowance.
+   if(subtitleRetries<3&&!importRetry.isActive()){++subtitleRetries;importRetry.start(8);}
+  }else{subtitleRetries=0;importRetry.stop();}
   if(advanced&&!my_video_surface_current(renderer.renderer,renderer.info.epoch)){
    renderer.haveFrame=false;renderer.resetHistory=true;advanced=false;
   }

@@ -2771,6 +2771,137 @@ mod tests {
     }
 
     #[test]
+    #[ignore="single process-wide selected route; run alone with 16MiB pool"]
+    fn advancing_frontier_rechecks_cold_range_at_reader_admission() {
+        use std::{io::{BufRead,BufReader,Read},net::TcpListener,sync::mpsc,time::Duration};
+        const TARGET:u64=4+DIRECT_GAP+1;
+        const TOTAL:u64=TARGET+1;
+        let deadline=Duration::from_secs(4);
+        for advance in [false,true] {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url=format!("http://{}/frontier",listener.local_addr().unwrap());
+            let (step,step_wait)=mpsc::channel();
+            let (finish,finish_wait)=mpsc::channel();
+            let origin=std::thread::spawn(move||{
+                let (mut stream,request)=reconnect_fixture_request(&listener);
+                assert!(request.starts_with("get /frontier "));
+                assert!(!request.contains("\r\nrange:"));
+                stream.set_write_timeout(Some(deadline)).unwrap();
+                // Known finite length, deliberately no representation validator.
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nConnection: close\r\n\r\nHEAD").unwrap();
+                let mut remaining=TOTAL-4;
+                if advance {
+                    step_wait.recv_timeout(deadline).unwrap();
+                    stream.write_all(b"A").unwrap();
+                    remaining-=1;
+                }
+                // Wait until the local range has sent its decision, so the
+                // requested target is not cached at either admission check.
+                finish_wait.recv_timeout(deadline).unwrap();
+                let fill=[b'x';IO_BLOCK];
+                while remaining>1 {
+                    let len=(remaining-1).min(fill.len() as u64) as usize;
+                    stream.write_all(&fill[..len]).unwrap();
+                    remaining-=len as u64;
+                }
+                stream.write_all(b"Z").unwrap();
+                assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"one origin GET only");
+            });
+            let cache=progressive_ram(url).unwrap();
+            assert!(!select_playback_cache(Some(&cache.url)));
+            let (host,path)=cache.url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+            let read_header=|reader:&mut BufReader<TcpStream>| {
+                let mut header=String::new();
+                while !header.ends_with("\r\n\r\n"){
+                    assert!(reader.read_line(&mut header).unwrap()>0);
+                }
+                header
+            };
+            let mut primary=TcpStream::connect(host).unwrap();
+            primary.set_read_timeout(Some(deadline)).unwrap();
+            write!(primary,"GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut primary=BufReader::new(primary);
+            assert!(read_header(&mut primary).starts_with("HTTP/1.1 200"));
+            let mut prefix=[0;4];
+            primary.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix,b"HEAD");
+            let generation=cache.endpoint.seek_generation.load(Ordering::Acquire);
+            assert_ne!(generation,0);
+            {
+                let s=cache.endpoint.state.0.lock().unwrap();
+                assert_eq!((s.frontier,s.selection_epoch),(4,0));
+                assert!(!s.header_prefetch&&!s.failed);
+                assert!(cache.endpoint.seek_entity.get().is_none());
+                assert!(!cache.endpoint.cache.has_byte(TARGET));
+                assert!(cache.endpoint.unavailable_unverified_cut(TARGET,s.frontier,s.identity_refused));
+            }
+
+            let (ready,snapshot)=mpsc::channel();
+            let (go,resume)=mpsc::channel();
+            {
+                let mut gate=READER_ADMISSION_GATE.lock().unwrap();
+                assert!(gate.is_none());
+                *gate=Some((cache.endpoint.cache.id(),ready,resume));
+            }
+            let mut range=TcpStream::connect(host).unwrap();
+            range.set_read_timeout(Some(deadline)).unwrap();
+            write!(range,"GET /{path} HTTP/1.1\r\nHost: {host}\r\nRange: bytes={TARGET}-{TARGET}\r\n\r\n").unwrap();
+            let mut range=BufReader::new(range);
+            snapshot.recv_timeout(deadline).unwrap();
+            assert_eq!(cache.endpoint.state.0.lock().unwrap().frontier,4);
+            if advance {
+                step.send(()).unwrap();
+            }
+            let expected_frontier=if advance {5}else{4};
+            {
+                let state=cache.endpoint.state.0.lock().unwrap();
+                let (state,timeout)=cache.endpoint.state.1.wait_timeout_while(state,deadline,|s|s.frontier<expected_frontier).unwrap();
+                assert!(!timeout.timed_out());
+                assert_eq!((state.frontier,state.selection_epoch),(expected_frontier,0));
+                assert!(!state.failed&&!state.identity_refused);
+                assert!(!cache.endpoint.cache.has_byte(TARGET));
+                if advance {
+                    let mut byte=[0];
+                    assert_eq!(cache.endpoint.cache.read(4,&mut byte),1);
+                    assert_eq!(&byte,b"A");
+                }
+                assert_eq!(cache.endpoint.unavailable_unverified_cut(TARGET,state.frontier,state.identity_refused),!advance);
+            }
+            assert_eq!(cache.endpoint.seek_generation.load(Ordering::Acquire),generation);
+            go.send(()).unwrap();
+            let header=read_header(&mut range);
+            let admitted_generation=cache.endpoint.seek_generation.load(Ordering::Acquire);
+            let cold=take_cold_range_refusal(&cache.url);
+            // Only after the decision release all remaining origin bytes.
+            finish.send(()).unwrap();
+            let mut body=Vec::new();
+            range.read_to_end(&mut body).unwrap();
+            let mut primary_tail=Vec::new();
+            primary.read_to_end(&mut primary_tail).unwrap();
+            origin.join().unwrap();
+            drop(cache);
+            select_playback_cache(None);
+
+            if advance {
+                assert!(header.starts_with("HTTP/1.1 206"),"advancing frontier rejected near range: {header:?}");
+                assert!(header.contains(&format!("Content-Range: bytes {TARGET}-{TARGET}/{TOTAL}\r\n")));
+                assert_eq!(&body,b"Z");
+                assert_eq!(admitted_generation,generation.wrapping_add(1));
+                assert!(!cold);
+            }else{
+                assert!(header.starts_with("HTTP/1.1 409"),"unchanged cold range admitted: {header:?}");
+                assert!(body.is_empty());
+                assert_eq!(admitted_generation,generation);
+                assert!(cold);
+                assert_eq!(primary_tail.len() as u64,TOTAL-4);
+                assert_eq!(primary_tail.last(),Some(&b'Z'));
+                assert!(primary_tail[..primary_tail.len()-1].iter().all(|&byte|byte==b'x'));
+            }
+        }
+    }
+
+    #[test]
     fn dropping_cache_wakes_waiting_reader() {
         use std::{
             io::Read,
@@ -5609,7 +5740,6 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
     if stop.load(Ordering::Acquire) {
         return;
     }
-    let (frontier, done, failed, identity_refused, header_prefetch) = (s.frontier, s.done, s.failed, s.identity_refused, s.header_prefetch);
     drop(s);
     #[cfg(test)]
     reader_admission_gate(id);
@@ -5626,20 +5756,6 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
                         total.map(|n| format!("Content-Range: bytes */{n}\r\n")).unwrap_or_default());
         return;
     };
-    // An unvalidated cold random range cannot safely attach to this
-    // representation. Matroska probes distant Chapters during open and
-    // deferred Cues during seek; scanning across the gap evicts the same
-    // origin's unread prefix, causes long stalls and can break normal
-    // playback. Refuse before generation/cursor mutation so FFmpeg retains
-    // its old connection. Cached/nearby sequential reads and validated
-    // sparse ranges remain available, without a second unverified GET.
-    // A HEAD-only prefetch has no primary reader to lose. Preserve the
-    // bounded first tail read when the remaining finite body is small.
-    // Actual demuxer probes follow its first GET and cannot use this path.
-    let prefetched_tail=header_prefetch&&seek_generation.load(Ordering::Acquire)==0
-        && frontier>0 && start>=frontier
-        && total.is_some_and(|n|n.saturating_sub(frontier)<=cache.read_ahead().min(CACHE_READ_AHEAD));
-    let unavailable=!head&&!failed&&endpoint.unavailable_unverified_cut(start,frontier,identity_refused);
     let mut response = format!(
         "HTTP/1.1 {}\r\nConnection: close\r\n",
         if partial {
@@ -5672,17 +5788,35 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         response.push_str(&format!("Content-Length: {}\r\n", e - start + 1));
     }
     response.push_str("\r\n");
-    let generation = {
+    let (generation, frontier, done, failed) = {
         let mut s = state.0.lock().unwrap();
         // A rapid park -> reselect can clear parked before this old GET
         // reaches admission. Its original epoch must still match. Never
         // publish a stale cold refusal or mutate the new reader's pins.
         if let Some(status)=admission_status(&s){drop(s);reject(&mut stream,status);return;}
+        // The origin or a range worker may have changed the frontier or
+        // identity policy since framing the response. Decide from the
+        // same transfer snapshot that admits the reader generation.
+        let (frontier, done, failed) = (s.frontier, s.done, s.failed);
+        // An unvalidated cold random range cannot safely attach to this
+        // representation. Matroska probes distant Chapters during open and
+        // deferred Cues during seek; scanning across the gap evicts the same
+        // origin's unread prefix, causes long stalls and can break normal
+        // playback. Refuse before generation/cursor mutation so FFmpeg retains
+        // its old connection. Cached/nearby sequential reads and validated
+        // sparse ranges remain available, without a second unverified GET.
+        // A HEAD-only prefetch has no primary reader to lose. Preserve the
+        // bounded first tail read when the remaining finite body is small.
+        // Actual demuxer probes follow its first GET and cannot use this path.
+        let prefetched_tail=s.header_prefetch&&seek_generation.load(Ordering::Acquire)==0
+            && frontier>0 && start>=frontier
+            && total.is_some_and(|n|n.saturating_sub(frontier)<=cache.read_ahead().min(CACHE_READ_AHEAD));
+        let unavailable=!head&&!failed&&endpoint.unavailable_unverified_cut(start,frontier,s.identity_refused);
         if unavailable&&!prefetched_tail {
             endpoint.cold_refused.store(true,Ordering::Release);
             drop(s);reject(&mut stream,"409 Conflict");return;
         }
-        if head {seek_generation.load(Ordering::Acquire)}else{
+        let generation = if head {seek_generation.load(Ordering::Acquire)}else{
         let generation = if unavailable {
             // Exactly one first reader may use the header-prefetch exception.
             if seek_generation.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){
@@ -5702,7 +5836,8 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         if file.is_none(){cache.begin_read(generation,start);}
         state.1.notify_all();
         generation
-        }
+        };
+        (generation, frontier, done, failed)
     };
     let current =
         || !stop.load(Ordering::Acquire) && seek_generation.load(Ordering::Acquire) == generation;
