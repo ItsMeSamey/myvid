@@ -7,10 +7,12 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
+
+mod prefix;
 
 type IoOpen = unsafe extern "C" fn(
     *mut ffi::AVFormatContext,
@@ -38,6 +40,7 @@ struct DashIo {
     cache_path: Option<CString>,
     root_complete: AtomicBool,
     admission_refused: AtomicBool,
+    replay_deadline: AtomicI64, // one admitted prefix verification, interrupt-owned
     // Input owns the interrupt guard through avformat_close_input;
     // the custom AVIO and its local reader are retired afterwards.
     initial: OnceLock<InitialIo>,
@@ -230,6 +233,7 @@ unsafe extern "C" fn io_close(
             }
         }
     }
+    if state.admitted { if let Some(result)=prefix::close(pb){return result;} }
     original(ctx,pb)
 }
 
@@ -267,6 +271,8 @@ unsafe extern "C" fn io_open(
     if state.admitted {
         let denied = i32::from(ffmpeg::Error::Other { errno: ffmpeg::error::EACCES });
         if state.admission_refused.load(Ordering::Acquire) { return denied; }
+        let cut=state.hls_child_cut.load(Ordering::Acquire);
+        if cut<0 { return cut; }
         let interrupted = || (*ctx).interrupt_callback.callback
             .is_some_and(|callback| callback((*ctx).interrupt_callback.opaque) != 0);
         // Do not silently strip a required credential or forward it through
@@ -300,7 +306,7 @@ unsafe extern "C" fn io_open(
     let mut result = 0;
     for (key, value, flags) in [
         (c"rw_timeout", c"5000000", ffi::AV_DICT_DONT_OVERWRITE as c_int),
-        (c"reconnect", c"1", 0),
+        (c"reconnect", if state.admitted&&hls { c"0" } else { c"1" }, 0),
         (c"reconnect_on_network_error", c"1", 0),
         (c"reconnect_on_http_error", c"5xx", 0),
         // Initial attempt, then immediate and one-second retries. Do not
@@ -321,6 +327,12 @@ unsafe extern "C" fn io_open(
         // the newly sniffed/stateless route refuses child redirects.
         result = ffi::av_dict_set(dict, c"max_redirects".as_ptr(), c"0".as_ptr(), 0);
     }
+    // Capture the exact anonymous request before the native open consumes
+    // its dictionary. Unknown/non-finite/credentialed byte ranges remain
+    // usable normally, but cannot silently reconnect unverified.
+    let replay=if result>=0&&state.admitted&&hls {
+        prefix::ReplayOptions::capture(*dict,CStr::from_ptr(url))
+    }else{None};
     if result >= 0 {
         // Preserve the original FFmpeg open/close pair, interrupt callback,
         // protocol whitelist/blacklist, and every unrelated child option.
@@ -349,6 +361,7 @@ unsafe extern "C" fn io_open(
         }
     }
     if hls && result>=0 && !pb.is_null() {
+        if let Some(request)=replay { prefix::wrap(ctx,pb,CStr::from_ptr(url),flags,request,state); }
         state.remember_hls_child(*pb);
     }
     if dash && result < 0 {
@@ -417,6 +430,7 @@ where F: FnMut() -> bool + Send + 'static {
             cache_path: cache.clone(),
             root_complete: AtomicBool::new(false),
             admission_refused: AtomicBool::new(false),
+            replay_deadline:AtomicI64::new(0),
             initial: OnceLock::new(),
         });
         (*ctx).opaque = Arc::as_ptr(&guard).cast_mut().cast();
@@ -424,8 +438,10 @@ where F: FnMut() -> bool + Send + 'static {
         if guard.original_close.is_some() { (*ctx).io_close2=Some(io_close); }
         let keep_alive = Arc::clone(&guard);
         let interrupt = ffmpeg::util::interrupt::new(Box::new(move || {
-            let _keep = &keep_alive;
-            closure()
+            if !keep_alive.admitted{return closure();}
+            if closure(){return true;}
+            let deadline=keep_alive.replay_deadline.load(Ordering::Acquire);
+            deadline!=0&&ffi::av_gettime_relative()>=deadline
         }));
         (*ctx).interrupt_callback = interrupt.interrupt;
         let mut format = ptr::null();
@@ -693,7 +709,8 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum AdmissionCase { Octet, CrLf, HeadRefusalRedirect, RootCookie, RedirectCookie, Userinfo,
         RootRefusal, Malformed, MalformedCr, ChildCookie, ChildRedirectCookie, ChildUserinfo, FileChild, Incomplete,
-        ChildPartial, ChildTimeout, ExplicitRestart, SupersededRestart }
+        ChildPartial, ChildTimeout, ChildChanged, ChildChangedTimeout, ChildReplayCookie,
+        ChildReplayRedirect, ChildReplaySlow, ChildQueryPartial, Nested, ExplicitRestart, SupersededRestart }
     struct AdmittedOrigin {
         url:String, events:Arc<Mutex<Vec<(String,String,u16,bool)>>>,
         stop:Arc<AtomicBool>, cross_poll:Arc<AtomicU64>, worker:Option<thread::JoinHandle<()>>,
@@ -704,7 +721,7 @@ mod tests {
             let listener=TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let address=listener.local_addr().unwrap();
-            let cross=if case==AdmissionCase::ChildRedirectCookie{
+            let cross=if matches!(case,AdmissionCase::ChildRedirectCookie|AdmissionCase::ChildReplayRedirect){
                 let peer=TcpListener::bind("127.0.0.1:0").unwrap();
                 peer.set_nonblocking(true).unwrap();Some(peer)
             }else{None};
@@ -763,6 +780,8 @@ mod tests {
                             if method=="GET"{root_gets+=1;}
                             payload=files["movie.m3u8"].clone();
                             match case {
+                                AdmissionCase::Nested=>payload=b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nnested/child.m3u8\n".to_vec(),
+                                AdmissionCase::ChildQueryPartial=>payload=String::from_utf8(payload).unwrap().replace("seg02.ts","seg02.ts?fixture=owner").into_bytes(),
                                 AdmissionCase::RootCookie=>headers.push_str("Set-Cookie: fixture=scope; Path=/; HttpOnly\r\n"),
                                 AdmissionCase::Malformed=>payload[7]=b'x',
                                 AdmissionCase::MalformedCr=>{payload[7]=b'\r';payload.insert(8,b'x');},
@@ -777,7 +796,9 @@ mod tests {
                                 _=>{},
                             }
                         }
-                    }else if let Some(name)=if redirect{path.strip_prefix("/media/")}else{path.strip_prefix('/')}{
+                    }else if case==AdmissionCase::Nested&&path=="/nested/child.m3u8"{
+                        status=200;payload=files["movie.m3u8"].clone();
+                    }else if let Some(name)=if redirect{path.strip_prefix("/media/")}else if case==AdmissionCase::Nested{path.strip_prefix("/nested/")}else{path.strip_prefix('/') .map(|v|v.split('?').next().unwrap())}{
                         if let Some(data)=files.get(name).filter(|_|name.starts_with("seg")){
                             status=200;payload=data.clone();
                             if matches!(case,AdmissionCase::ChildCookie|AdmissionCase::ChildRedirectCookie)&&name=="seg00.ts"{
@@ -789,9 +810,25 @@ mod tests {
                             }
                         }
                     }
-                    let cut=matches!(case,AdmissionCase::ChildPartial|AdmissionCase::ChildTimeout)&&path=="/seg02.ts"&&
-                        !out.lock().unwrap().iter().any(|event|event.1==path);
-                    let stall=cut&&case==AdmissionCase::ChildTimeout;
+                    let prior=out.lock().unwrap().iter().filter(|event|event.1==path&&event.0=="GET").count();
+                    let target=path=="/seg02.ts"||path=="/seg02.ts?fixture=owner";
+                    let cut=target&&prior==0&&matches!(case,AdmissionCase::ChildPartial|AdmissionCase::ChildTimeout
+                        |AdmissionCase::ChildChanged|AdmissionCase::ChildChangedTimeout|AdmissionCase::ChildReplayCookie
+                        |AdmissionCase::ChildReplayRedirect|AdmissionCase::ChildReplaySlow|AdmissionCase::ChildQueryPartial);
+                    let stall=cut&&matches!(case,AdmissionCase::ChildTimeout|AdmissionCase::ChildChangedTimeout);
+                    let slow_replay=target&&prior==1&&case==AdmissionCase::ChildReplaySlow;
+                    if target&&matches!(case,AdmissionCase::ChildChanged|AdmissionCase::ChildChangedTimeout){
+                        if prior==1{
+                            let length=payload.len();payload=files["seg01.ts"].clone();payload.resize(length,0);
+                            headers.push_str("ETag: \"changed\"\r\n");
+                        }else{headers.push_str("ETag: \"original\"\r\n");}
+                    }
+                    if target&&prior==1&&case==AdmissionCase::ChildReplayCookie{
+                        headers.push_str("Set-Cookie: fixture=scope; Path=/; HttpOnly\r\n");
+                    }
+                    if target&&prior==1&&case==AdmissionCase::ChildReplayRedirect{
+                        status=302;payload.clear();headers.push_str(&format!("Location: http://{}/cross-origin\r\n",cross_address.unwrap()));
+                    }
                     out.lock().unwrap().push((method.into(),path.into(),status,auth));
                     let replacement=restart&&path=="/entry"&&method=="GET"&&root_gets==2&&status==200;
                     if replacement {
@@ -802,8 +839,14 @@ mod tests {
                     let _=write!(peer,"HTTP/1.0 {status} Fixture\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
                         payload.len()+declared_extra);
                     if method=="GET"{
-                        let _=peer.write_all(if cut{&payload[..payload.len()/2]}else{&payload});
-                        if stall {thread::sleep(Duration::from_secs(7));let _=peer.write_all(&payload[payload.len()/2..]);}
+                        if slow_replay{
+                            let _=peer.write_all(&payload[..100]);thread::sleep(Duration::from_secs(3));let _=peer.write_all(&payload[100..]);
+                        }else{
+                            let _=peer.write_all(if cut{&payload[..payload.len()/2]}else{&payload});
+                            // Give the genuine five-second timeout a bounded
+                            // opportunity to reopen on this sequential fixture.
+                            if stall {thread::sleep(Duration::from_millis(5300));let _=peer.write_all(&payload[payload.len()/2..]);}
+                        }
                     }
                     if replacement{written.store(true,Ordering::Release);}
                 }
@@ -855,6 +898,98 @@ mod tests {
             assert_eq!(origin.gets(),gets,"{case:?}: no root replay or wrong relative base");
         }
     }
+    #[test]
+    fn admitted_hls_prefix_replays_exact_same_entity_and_nested_children(){
+        let fixture=Fixture::new();
+        let expected=packets(&Origin::new(fixture.files(),"movie.m3u8",false,None));
+        assert_eq!(expected.len(),96);
+        for case in [AdmissionCase::ChildPartial,AdmissionCase::ChildTimeout,AdmissionCase::Nested]{
+            let origin=AdmittedOrigin::new(fixture.files(),case);
+            let stream=admitted_stream(&origin).unwrap();
+            assert_eq!(admitted_packets(&stream).unwrap(),expected,"{case:?}: exact packets");
+            assert_eq!(origin.root_gets(),1,"no re-admission");
+            assert!(origin.gets().iter().all(|e|!e.2));
+            if case==AdmissionCase::Nested{
+                assert_eq!(origin.gets().iter().map(|e|e.0.as_str()).collect::<Vec<_>>(),
+                    ["/entry","/nested/child.m3u8","/nested/seg00.ts","/nested/seg01.ts","/nested/seg02.ts","/nested/seg03.ts"]);
+            }else{
+                assert_eq!(origin.gets().iter().map(|e|e.0.as_str()).collect::<Vec<_>>(),
+                    ["/entry","/seg00.ts","/seg01.ts","/seg02.ts","/seg02.ts","/seg03.ts"]);
+            }
+            println!("ADMITTED_PREFIX_EXACT96 {case:?}");
+        }
+    }
+
+    #[test]
+    fn admitted_hls_prefix_rejects_replay_cookie_redirect_deadline_and_capability_query(){
+        ffmpeg::init().unwrap();
+        let fixture=Fixture::new();
+        let expected=packets(&Origin::new(fixture.files(),"movie.m3u8",false,None));
+        let eio=ffmpeg::Error::Other{errno:ffmpeg::error::EIO};
+        let denied=ffmpeg::Error::Other{errno:ffmpeg::error::EACCES};
+        for (case,replay,error) in [(AdmissionCase::ChildReplayCookie,true,denied),
+            (AdmissionCase::ChildReplayRedirect,true,eio),(AdmissionCase::ChildReplaySlow,true,eio),
+            (AdmissionCase::ChildQueryPartial,false,eio)]{
+            let origin=AdmittedOrigin::new(fixture.files(),case);
+            let stream=admitted_stream(&origin).unwrap();
+            let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
+            let _io=seek.enable_io();let revision=Arc::new(AtomicU64::new(1));
+            let mut input=super::super::open_input(&stream.url,true,&revision,1,&seek).unwrap();
+            let stream_index=input.streams().best(ffmpeg::media::Type::Video).unwrap().index();
+            let mut actual=Vec::new();
+            let started=Instant::now();
+            let outcome=loop{
+                let mut packet=ffmpeg::Packet::empty();
+                let (result,interrupted)=super::super::read_pack(&mut packet,&mut input,&seek);
+                assert!(!interrupted);
+                match result{
+                    Ok(())=>if packet.stream()==stream_index{actual.push((packet.pts(),packet.dts(),packet.data().unwrap().to_vec()));},
+                    Err(error)=>break error,
+                }
+            };
+            assert_eq!(outcome,error,"{case:?}");
+            assert!(!actual.is_empty()&&actual.len()<72);
+            assert_eq!(actual,expected[..actual.len()],"{case:?}: no mixed bytes");
+            assert!(hls_child_cut(&input),"{case:?}: current row cut");
+            if case==AdmissionCase::ChildReplaySlow{assert!(started.elapsed()<Duration::from_millis(2900));}
+            if case==AdmissionCase::ChildReplayRedirect{origin.cross_checked();}
+            let gets=origin.gets();
+            assert_eq!(gets.iter().filter(|e|e.0.starts_with("/seg02.ts")).count(),if replay{2}else{1});
+            assert!(gets.iter().all(|e|!e.2&&e.0!="/cross-origin"&&e.0!="/seg03.ts"));
+            println!("ADMITTED_PREFIX_DENIED {case:?} packets={}",actual.len());
+        }
+    }
+
+    #[test]
+    fn admitted_hls_prefix_cancelled_reopen_has_no_stale_failure_or_next_child(){
+        ffmpeg::init().unwrap();
+        let fixture=Fixture::new();
+        let origin=AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildReplaySlow);
+        let stream=admitted_stream(&origin).unwrap();
+        let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
+        let _io=seek.enable_io();let revision=Arc::new(AtomicU64::new(1));
+        let mut input=super::super::open_input(&stream.url,true,&revision,1,&seek).unwrap();
+        let events=origin.events.clone();let newer=revision.clone();
+        let cancel=thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(3);
+            while events.lock().unwrap().iter().filter(|e|e.1=="/seg02.ts"&&e.0=="GET").count()<2{
+                assert!(Instant::now()<deadline,"no actual replay to cancel");
+                thread::sleep(Duration::from_millis(1));
+            }
+            newer.store(2,Ordering::Release);
+        });
+        let started=Instant::now();
+        loop{
+            let mut packet=ffmpeg::Packet::empty();
+            let (result,interrupted)=super::super::read_pack(&mut packet,&mut input,&seek);
+            if interrupted||result.is_err(){break;}
+        }
+        cancel.join().unwrap();
+        assert!(started.elapsed()<Duration::from_millis(1500));
+        assert!(!hls_child_cut(&input),"superseded owner cannot mark failure");
+        assert!(origin.gets().iter().all(|e|!e.2&&e.0!="/seg03.ts"));
+    }
+
     #[test]
     fn admitted_hls_protected_or_invalid_root_and_child_fail_closed(){
         let fixture=Fixture::new();
@@ -1098,10 +1233,10 @@ mod tests {
         assert_eq!(resumed,expected[actual.len()..],"explicit timeline seek suffix, no duplicate or changed packet");
         assert_eq!(segment_events(&origin),[200,200],"one explicit segment re-open, no blind read retry");
         drop(input);
-        let origin=AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildPartial);
+        let origin=AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildChanged);
         let stream=admitted_stream(&origin).unwrap();
-        assert_eq!(admitted_packets(&stream).unwrap_err(),ffmpeg::Error::Other{errno:ffmpeg::error::EIO});
-        assert_eq!(origin.gets().iter().filter(|event|event.0=="/seg02.ts").count(),1);
+        assert_eq!(admitted_packets(&stream).unwrap_err(),ffmpeg::Error::InvalidData);
+        assert_eq!(origin.gets().iter().filter(|event|event.0=="/seg02.ts").count(),2);
         assert!(origin.gets().iter().all(|event|!event.2));
     }
 
@@ -1114,7 +1249,7 @@ mod tests {
         let mut traces=Vec::new();
         for admitted in [false,true]{
             let direct=(!admitted).then(||Origin::new(fixture.files(),"movie.m3u8",false,Some(Fault{status:STALL_RESPONSE,remaining:Some(1)})));
-            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildTimeout));
+            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),AdmissionCase::ChildChangedTimeout));
             let cache=unknown.as_ref().map(|origin|admitted_stream(origin).unwrap());
             let path=direct.as_ref().map(|origin|origin.url.as_str()).or_else(||cache.as_ref().map(|stream|stream.url.as_str())).unwrap();
             let seek=Arc::new(crate::seek_control::SeekControl::default());seek.begin_row(1,1);
@@ -1134,24 +1269,25 @@ mod tests {
             let sticky=hls_child_cut(&input);
             println!("HLS_TIMEOUT_TRACE admitted={admitted} packets={} error={} sticky={sticky}",actual.len(),i32::from(outcome));
             // Observe both real routes before failing the old baseline.
-            traces.push((actual.len(),outcome,sticky));
-            if outcome==timed_out{
+            let wanted=if admitted{ffmpeg::Error::InvalidData}else{timed_out};
+            traces.push((actual.len(),outcome,sticky,wanted));
+            if outcome==wanted{
                 assert!(!actual.is_empty()&&actual.len()<72);
                 assert_eq!(actual,expected[..actual.len()],"no later packet or duplicate prefix");
-                begin(&input);assert_eq!(finish(&input,Ok(())).unwrap_err(),timed_out);
-                if let Some(origin)=direct.as_ref(){
+                begin(&input);assert_eq!(finish(&input,Ok(())).unwrap_err(),wanted);
+                {
                     let next=expected[actual.len()].0.unwrap();begin_seek(&input);
                     let result=unsafe{ffi::av_seek_frame(input.as_mut_ptr(),stream as i32,next,ffi::AVSEEK_FLAG_BACKWARD)};end_seek(&input);
                     assert_eq!(finish(&input,if result<0{Err(result.into())}else{Ok(())}),Ok(()));
                     assert!(!hls_child_cut(&input));
                     let resumed=read_packets(input,&seek).unwrap().into_iter().filter(|p|p.0.is_some_and(|pts|pts>=next)).collect::<Vec<_>>();
                     assert_eq!(resumed,expected[actual.len()..],"explicit new timeline does not duplicate the old prefix");
-                    assert_eq!(segment_events(origin),[200,200]);
-                }else{drop(input);}
+                    if let Some(origin)=direct.as_ref(){assert_eq!(segment_events(origin),[200,200]);}
+                }
             }else{drop(input);}
-            if let Some(origin)=unknown.as_ref(){assert_eq!(origin.root_gets(),1);assert_eq!(origin.gets().iter().filter(|event|event.0=="/seg02.ts").count(),1);assert!(origin.gets().iter().all(|e|!e.2));}
+            if let Some(origin)=unknown.as_ref(){assert_eq!(origin.root_gets(),1);assert_eq!(origin.gets().iter().filter(|event|event.0=="/seg02.ts").count(),3);assert!(origin.gets().iter().all(|e|!e.2));}
         }
-        assert!(traces.iter().all(|(count,error,sticky)|*count<72&&*error==timed_out&&*sticky),"actual HLS swallowed timeout: {traces:?}");
+        assert!(traces.iter().all(|(count,error,sticky,wanted)|*count<72&&error==wanted&&*sticky),"actual HLS swallowed timeout: {traces:?}");
     }
 
     #[test]
@@ -1180,7 +1316,7 @@ mod tests {
         for admitted in [false,true] {
             let fixture=Fixture::new();
             let direct=(!admitted).then(||Origin::new(fixture.files(),"movie.m3u8",false,Some(Fault{status:if timed_out{STALL_RESPONSE}else{0},remaining:Some(1)})));
-            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),if timed_out{AdmissionCase::ChildTimeout}else{AdmissionCase::ChildPartial}));
+            let unknown=admitted.then(||AdmittedOrigin::new(fixture.files(),if timed_out{AdmissionCase::ChildChangedTimeout}else{AdmissionCase::ChildChanged}));
             let source=CString::new(direct.as_ref().map(|o|o.url.as_str()).or_else(||unknown.as_ref().map(|o|o.url.as_str())).unwrap()).unwrap();
             let queued=CString::new(fixture.0.join("seg00.ts").to_str().unwrap()).unwrap();
             let items=[source.as_ptr(),queued.as_ptr()];
@@ -1194,7 +1330,7 @@ mod tests {
             let deadline=Instant::now()+Duration::from_secs(if timed_out{20}else{12});
             loop{
                 let status=unsafe{crate::ui_snapshot::status_slice_for_test(player.0,reader.0)};
-                if status.as_deref().is_some_and(|s|s.contains(if timed_out{"Stream interrupted (response timed out)"}else{"Stream interrupted (incomplete response)"})){break;}
+                if status.as_deref().is_some_and(|s|s.contains(if admitted{"Stream interrupted (response changed)"}else if timed_out{"Stream interrupted (response timed out)"}else{"Stream interrupted (incomplete response)"})){break;}
                 assert!(Instant::now()<deadline,"{admitted}: missing actual incomplete response status");
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1210,7 +1346,7 @@ mod tests {
             assert_eq!(prop(c"decoded-video-frames"),count.to_string());
             assert_eq!(prop(c"playlist-pos"),"0");
             if let Some(origin)=direct.as_ref(){assert_eq!(segment_events(origin),[200]);}
-            if let Some(origin)=unknown.as_ref(){assert_eq!(origin.gets().iter().filter(|e|e.0=="/seg02.ts").count(),1);}
+            if let Some(origin)=unknown.as_ref(){assert_eq!(origin.gets().iter().filter(|e|e.0=="/seg02.ts").count(),2);}
         }
     }
 

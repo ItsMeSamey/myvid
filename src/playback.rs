@@ -4081,6 +4081,8 @@ impl Playback {
         }else if hls_cut{
             if e==(ffmpeg::Error::Other{errno:ffmpeg::error::ETIMEDOUT}) {
                 "Stream interrupted (response timed out)".into()
+            } else if e==ffmpeg::Error::InvalidData {
+                "Stream interrupted (response changed)".into()
             } else { "Stream interrupted (incomplete response)".into() }
         }else if cold&&pending_seek{UNVERIFIED_COLD_SEEK.into()}else{format!("Playback failed: {e}")};
         self.anchor = (Instant::now(), position);
