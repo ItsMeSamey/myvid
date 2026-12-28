@@ -1,6 +1,7 @@
 // Focused exact compact shader + geometry fixture, synthetic pixels only.
 #include "../ui/compact_effects.hpp"
 #include "../ui/effect_retry.hpp"
+#include "../ui/presentation_receipt.hpp"
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
@@ -114,6 +115,66 @@ int main(int argc,char** argv){
   if(!draw(out,0,crop,packed,blur))return QImage();auto image=out.toImage();
   if(!p.bind())return QImage();p.setUniformValue("overlayStrength",0.f);p.setUniformValue("ambientStrength",0.f);p.setUniformValue("stripRect",QVector4D());p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.release();return image;
  };
+ if(qEnvironmentVariableIsSet("MYVID_PRESENTATION_RECEIPT_ONLY")){
+  // Real main presentation shader and client texture; deliberately fail
+  // its GL draw while keeping the already uploaded texture authoritative.
+  if(!source(0,7))return 100;
+  QOpenGLFramebufferObject target(160,120);
+  if(!target.isValid()||!target.bind())return 101;
+  gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);
+  auto pixel=[&](){std::array<unsigned char,4> rgba{};gl->glReadPixels(80,60,1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());return rgba;};
+  const auto blank=pixel();
+  auto paint=[&](bool bad){
+   if(!target.bind()||!p.bind())return GLenum(GL_INVALID_OPERATION);
+   bind(0,tex[0]);bind(3,0);bind(7,0);bind(9,0);
+   p.setUniformValue("historyPass",0);p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.setUniformValue("targetPixels",QVector2D(160,120));
+   p.setUniformValue("embeddedEnabled",0);p.setUniformValue("externalEdgeReady",0);
+   p.setUniformValue("ambientStrength",0.f);p.setUniformValue("overlayStrength",0.f);p.setUniformValue("subtitleVisible",0);
+   gl->glViewport(0,0,160,120);vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,bad?-1:3);vao.release();p.release();
+   return gl->glGetError();
+  };
+  // Baseline's unconditional pending epoch would mark this real failed
+  // draw presented even though the framebuffer still contains black.
+  const auto baselineError=paint(true);
+  if(baselineError!=GL_INVALID_VALUE||pixel()!=blank||gl->glGetError()!=GL_NO_ERROR)return 102;
+  std::printf("PRESENTATION_BASELINE_FALSE_RECEIPT error=%u blank=%u,%u,%u\n",unsigned(baselineError),blank[0],blank[1],blank[2]);
+  using namespace presentation_receipt;
+  Gate gate;std::uint64_t pending=0;unsigned retries=0,firstPaints=0;
+  auto fail=[&](std::uint64_t upload,std::uint64_t epoch,bool current){
+   pending=0;effect_retry::drainErrorBoundary([&]{return gl->glGetError();});
+   if(gate.failed(upload,epoch,current)){++retries;return true;}return false;
+  };
+  auto commit=[&](std::uint64_t upload,std::uint64_t epoch,bool current){
+   const auto receipt=gate.drawn(upload,epoch,current);
+   if(receipt==Drawn::First)++firstPaints;
+   if(receipt!=Drawn::None)pending=epoch;
+   return receipt;
+  };
+  gate.candidate(1,7);
+  if(paint(true)==GL_NO_ERROR||!fail(1,7,true)||pending||pixel()!=blank||retries!=1)return 103;
+  if(paint(false)!=GL_NO_ERROR||commit(1,7,true)!=Drawn::First||pending!=7||firstPaints!=1)return 104;
+  const auto shown=pixel();if(shown==blank||shown[0]<100||shown[1]<40||shown[2]<16)return 105;
+  // Failure after a valid draw but before composition cannot keep its
+  // pending epoch; only a successful same-texture retry may reissue it.
+  gate.composed(1,7);pending=0;
+  gate.candidate(2,7);
+  if(paint(false)!=GL_NO_ERROR||commit(2,7,true)!=Drawn::First||pending!=7)return 106;
+  if(paint(true)==GL_NO_ERROR||!fail(2,7,true)||pending)return 107;
+  if(paint(false)!=GL_NO_ERROR||commit(2,7,true)!=Drawn::Again||pending!=7||firstPaints!=2)return 108;
+  gate.composed(2,7);pending=0;
+  gate.candidate(3,7);
+  if(paint(true)==GL_NO_ERROR||!fail(3,7,true)||pending)return 109;
+  gate.candidate(4,8);
+  if(commit(3,7,false)!=Drawn::None||pending||paint(false)!=GL_NO_ERROR||commit(4,8,true)!=Drawn::First||pending!=8)return 110;
+  gate.composed(4,8);pending=0;
+  gate.candidate(5,8);
+  if(paint(true)==GL_NO_ERROR||!fail(5,8,true)||paint(true)==GL_NO_ERROR||fail(5,8,true)||pending||commit(5,8,true)!=Drawn::None)return 111;
+  gate.candidate(6,8);QOpenGLShaderProgram unlinked;
+  if(unlinked.bind()||!fail(6,8,true)||pending||paint(false)!=GL_NO_ERROR||commit(6,8,true)!=Drawn::First||pending!=8)return 112;
+  if(gl->glGetError()!=GL_NO_ERROR)return 113;
+  std::printf("PRESENTATION_FIXED_EXACT_RETRY_PASS firstPaints=%u retries=%u shown=%u,%u,%u\n",firstPaints,retries,shown[0],shown[1],shown[2]);
+  return 0;
+ }
  const bool directChromaOnly=qEnvironmentVariableIsSet("MYVID_DIRECT_CHROMA_ONLY");
  if(qEnvironmentVariableIsSet("MYVID_EDGE_CHROMA_ONLY")||directChromaOnly){
   // Raw edge-strip oracle before color conversion: alternating chroma

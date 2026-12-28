@@ -3,7 +3,7 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 mode=${1:-all}
-case "$mode" in all|--error-only|--edge-chroma-only|--edge-chroma-gles-only|--direct-chroma-only|--direct-chroma-gles-only) ;; *) exit 2 ;; esac
+case "$mode" in all|--error-only|--edge-chroma-only|--edge-chroma-gles-only|--direct-chroma-only|--direct-chroma-gles-only|--presentation-receipt-only) ;; *) exit 2 ;; esac
 work_root=${MYVID_TEST_WORK_ROOT:-"$root/target/qualification"}
 mkdir -p "$work_root"
 work=$(mktemp -d "$work_root/myvid-compact-check.XXXXXX")
@@ -12,7 +12,7 @@ trap 'exit 143' TERM HUP;trap 'exit 130' INT
 mkdir -m700 "$work"/src "$work"/home "$work"/runtime "$work"/tmp "$work"/build
 mkdir -m700 "$work"/src/tests "$work"/src/ui "$work"/src/shaders "$work"/src/packaging
 cp "$root/tests/compact_effects.cpp" "$work/src/tests/"
-cp "$root/ui/compact_effects.hpp" "$root/ui/effect_retry.hpp" "$work/src/ui/"
+cp "$root/ui/compact_effects.hpp" "$root/ui/effect_retry.hpp" "$root/ui/presentation_receipt.hpp" "$work/src/ui/"
 cp "$root/shaders/native_video.vert" "$root/shaders/native_video.frag" "$work/src/shaders/"
 cp "$root/packaging/myvid.qrc" "$work/src/packaging/"
 local_weston=${MYVID_TEST_WESTON_ROOT:-"$root/.tmp/weston/usr"}
@@ -50,11 +50,14 @@ bwrap --unshare-all --die-with-parent --cap-drop ALL --clearenv --ro-bind /usr /
   MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
  elif [[ $1 == --direct-chroma-gles-only ]];then
   MYVID_SHADER_GLES=1 MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
+ elif [[ $1 == --presentation-receipt-only ]];then
+  MYVID_PRESENTATION_RECEIPT_ONLY=1 timeout 90s ./compact-probe
  else
   timeout 90s ./compact-probe
   MYVID_COMPACT_ERROR_ONLY=1 timeout 90s ./compact-probe
   MYVID_EDGE_CHROMA_ONLY=1 timeout 90s ./compact-probe
   MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe
+  MYVID_PRESENTATION_RECEIPT_ONLY=1 timeout 90s ./compact-probe
   MYVID_SHADER_GLES=1 timeout 90s ./compact-probe
   MYVID_SHADER_GLES=1 MYVID_EDGE_CHROMA_ONLY=1 timeout 90s ./compact-probe
   MYVID_SHADER_GLES=1 MYVID_DIRECT_CHROMA_ONLY=1 timeout 90s ./compact-probe

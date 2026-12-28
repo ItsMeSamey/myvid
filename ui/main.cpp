@@ -35,6 +35,7 @@
 #include "compact_effects.hpp"
 #include "ambient_temporal.hpp"
 #include "effect_retry.hpp"
+#include "presentation_receipt.hpp"
 #include "subtitle_upload.hpp"
 #include "video_memory.hpp"
 #include "idle_reclaim.hpp"
@@ -374,7 +375,12 @@ public:
   if(embeddedReady&&!sameStream)invalidateEmbedded();
   if(!retry.admits(uploads))return false;
   if(!geometryChanged&&embeddedReady&&embeddedUpload==uploads)return true;
-  auto fail=[&]{clearEmbedded();retry.fail(uploads);return false;};
+  auto fail=[&]{
+   clearEmbedded();retry.fail(uploads);
+   // This optional pass owns its errors, not the main video draw.
+   effect_retry::drainErrorBoundary([&]{return gl->glGetError();});
+   return false;
+  };
   if(std::exchange(testFailEdge,false))return fail();
   auto* program=programs(RenderPass::Edge);if(!program)return fail();
   auto& effect=*program;
@@ -820,7 +826,8 @@ class Video:public QOpenGLWidget{
  int activeAdjustments=0;
  QOpenGLVertexArrayObject presentationVao; QHash<QByteArray,int> adjustments;
  QMetaObject::Connection aboutToDestroy;
- uint64_t uniquePaints=0,uniqueSwaps=0,hardwareSurfacePaints=0,pendingSwapEpoch=0; qint64 firstPaintNs=0,uniqueSwapGapNs=0,lastUniqueSwapNs=0;
+ uint64_t uniquePaints=0,uniqueSwaps=0,hardwareSurfacePaints=0,pendingSwapEpoch=0,pendingSwapUpload=0; qint64 firstPaintNs=0,uniqueSwapGapNs=0,lastUniqueSwapNs=0;
+ presentation_receipt::Gate drawReceipt;
  const bool profile=qEnvironmentVariableIsSet("MYVID_PERF_TEST");
  const bool testBlankStorage=qEnvironmentVariableIntValue("MYVID_BLANK_STORAGE_TEST")==1&&qEnvironmentVariableIntValue("MYVID_ISOLATED_TEST")==1;
  quint64 testBlankPaintCount=0;
@@ -828,6 +835,8 @@ class Video:public QOpenGLWidget{
  std::chrono::steady_clock::time_point lastSwap{}; quint64 swaps=0;
  bool canDemand()const{return !retired&&surfaceExposed&&isVisible()&&window()&&!window()->isMinimized();}
  bool nativePending()const{return renderer.renderer&&my_video_pending(renderer.renderer);}
+ void clearPendingSwap(){pendingSwapEpoch=0;pendingSwapUpload=0;pendingSwapPts=0;pendingSwapRoute=UploadRoute::Cpu;}
+ void retirePresentationReceipt(){clearPendingSwap();drawReceipt.reset();}
  void requestPaint(){
   if(!canDemand()||paintPosted)return;
   paintPosted=true;
@@ -887,7 +896,7 @@ class Video:public QOpenGLWidget{
   demandVisible=visible;subtitleRetries=0;
   if(!visible){
    seekEffectResume.clear();
-   my_video_expect(player,false);pendingSwapEpoch=0;videoTick.stop();importRetry.stop();idleReclaim.stop();
+   my_video_expect(player,false);retirePresentationReceipt();videoTick.stop();importRetry.stop();idleReclaim.stop();
    if(noVideo)idleGate.defer();
    if(displayEvents)displayEvents->setEnabled(false);
    releaseHiddenVisual();
@@ -902,7 +911,7 @@ class Video:public QOpenGLWidget{
  void releaseGl(){
   // A destroyed GL backing target cannot earn a later composition swap
   // receipt, even if the replacement context presents the same epoch.
-  pendingSwapEpoch=0;pendingSwapPts=0;pendingSwapRoute=UploadRoute::Cpu;
+  retirePresentationReceipt();
   seekEffectResume.clear();
   videoTick.stop();importRetry.stop();subtitleRetries=0;
   lastReportedFbo=0;lastReportedTarget={};lastReportedTargetBits=0;lastReportedTargetSamples=0;lastReportedTargetBytes=0;
@@ -925,12 +934,16 @@ public:
   setMinimumSize(320,180);setFocusPolicy(Qt::StrongFocus);setUpdateBehavior(QOpenGLWidget::PartialUpdate);
   connect(this,&QOpenGLWidget::frameSwapped,this,[this]{
    if(const auto epoch=std::exchange(pendingSwapEpoch,uint64_t{0})){
+    const auto upload=std::exchange(pendingSwapUpload,uint64_t{0});
+    const auto pts=std::exchange(pendingSwapPts,0.);
+    const auto route=std::exchange(pendingSwapRoute,UploadRoute::Cpu);
+    drawReceipt.composed(upload,epoch);
     if(my_video_presented(player,epoch)){
      ++uniqueSwaps;
      const auto stamp=myvidPerfMonotonicNs();
      if(lastSwapEpoch!=epoch)uniqueSwapGapNs=0;else if(lastUniqueSwapNs)uniqueSwapGapNs=qMax(uniqueSwapGapNs,stamp-lastUniqueSwapNs);
-     lastUniqueSwapNs=stamp;lastSwapEpoch=epoch;lastSwapPts=pendingSwapPts;
-     switch(pendingSwapRoute){
+     lastUniqueSwapNs=stamp;lastSwapEpoch=epoch;lastSwapPts=pts;
+     switch(route){
       case UploadRoute::Cpu: ++cpuUploadSwaps;break;
       case UploadRoute::CudaCopy: ++cudaCopySwaps;break;
       case UploadRoute::VaapiImport: ++vaapiDmaSwaps;break;
@@ -1034,7 +1047,7 @@ public:
   idleReclaim.start(300);
  }
  void setPlaybackDemand(bool active){if(playDemand!=active){if(!active)lastUniqueSwapNs=0;playDemand=active;refreshWatchdog();if(active&&nativePending())requestPaint();}}
- void startSeekFrame(){seekEffectResume.clear();renderer.invalidateEmbedded();pendingSwapEpoch=0;seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
+ void startSeekFrame(){seekEffectResume.clear();renderer.invalidateEmbedded();retirePresentationReceipt();seekDemand=true;seekFrameDeadline.start();refreshWatchdog();requestPaint();}
  void endSeekFrame(){
   if(!seekDemand)return;
   seekDemand=false;refreshWatchdog();
@@ -1070,7 +1083,7 @@ public:
  bool hasCurrentSwap()const{
   return lastSwapEpoch&&renderer.renderer&&my_video_surface_current(renderer.renderer,lastSwapEpoch);
  }
- void clearVideo(){seekEffectResume.clear();renderer.resetEffectAdmission();pendingSwapEpoch=0;renderer.clearFrame=true;requestPaint();}
+ void clearVideo(){seekEffectResume.clear();renderer.resetEffectAdmission();retirePresentationReceipt();renderer.clearFrame=true;requestPaint();}
  void setAdjustment(const QByteArray& key,int value){
   const int old=adjustments.value(key);
   if(old==value)return;
@@ -1233,8 +1246,9 @@ public:
    // second decoded/presented frame or a duplicate seek receipt.
    if(renderer.info.epoch==lastSwapEpoch&&renderer.info.pts==lastSwapPts)advanced=false;
   }
+  if(advanced){clearPendingSwap();drawReceipt.candidate(renderer.uploads,renderer.info.epoch);}
   if(nativePending())requestPaint();
-  if(!renderer.haveFrame||!presentation){seekEffectResume.clear();gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);pendingSwapEpoch=0;if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;return;}
+  if(!renderer.haveFrame||!presentation){seekEffectResume.clear();gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);retirePresentationReceipt();if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    const double ar=frameAspect();
@@ -1274,7 +1288,15 @@ public:
    }
    auto* drawProgram=activeAdjustments&&adjustedPresentation?adjustedPresentation.get():presentation.get();
    const bool drawsAdjustments=!presentationNeutral||drawProgram==adjustedPresentation.get();
-   drawProgram->bind();renderer.bindVideo(*drawProgram,gl);
+   const auto currentDraw=[&]{return renderer.renderer&&my_video_surface_current(renderer.renderer,renderer.info.epoch);};
+   auto sampled=[&]{if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);};
+   auto failDraw=[&]{
+    clearPendingSwap();
+    effect_retry::drainErrorBoundary([&]{return gl->glGetError();});
+    if(drawReceipt.failed(renderer.uploads,renderer.info.epoch,currentDraw()))requestPaint();
+   };
+   if(!drawProgram->bind()){sampled();failDraw();return;}
+   renderer.bindVideo(*drawProgram,gl);
    drawProgram->setUniformValue("embeddedEnabled",embeddedReady?1:0);drawProgram->setUniformValue("externalEdgeAxis",knownEdgeAxis);drawProgram->setUniformValue("externalEdgeReady",edgeReady&&knownEdgeAxis!=0?1:0);drawProgram->setUniformValue("backdropPhase",0);drawProgram->setUniformValue("ambientGridEnabled",0);drawProgram->setUniformValue("videoRect",rect);
    drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
    if(renderer.subtitleId){
@@ -1293,23 +1315,33 @@ public:
    drawProgram->setUniformValue("compactMode",history?1:0);
    if(history)renderer.compactUniforms(*drawProgram,gl);
    drawProgram->setUniformValue("compactAmbientScene",0);
-   if(drawsAdjustments&&adjustmentsDirty){
+   const bool applyAdjustments=drawsAdjustments&&adjustmentsDirty;
+   if(applyAdjustments){
     drawProgram->setUniformValue("brightness",adjustments.value("brightness")/100.f);
     drawProgram->setUniformValue("contrast",1.f+adjustments.value("contrast")/100.f);
     drawProgram->setUniformValue("saturation",1.f+adjustments.value("saturation")/100.f);
     drawProgram->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));
     drawProgram->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));
-    adjustmentsDirty=false;
    }
    drawProgram->setUniformValue("ambientStrength",marginVisible?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
 
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
-   if(renderer.info.dma_buf||renderer.historySampled)my_video_sampled(renderer.renderer);
-   if(advanced){
-    pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;
+   // The actual draw owns this receipt. A successful decoded upload is
+   // not enough, and a failed draw cannot earn a stale Qt swap receipt.
+   const bool drawSucceeded=gl->glGetError()==GL_NO_ERROR;
+   sampled(); // optional effects may already have sampled a DMA image
+   if(!drawSucceeded){failDraw();return;}
+   if(applyAdjustments)adjustmentsDirty=false;
+   const bool current=currentDraw();
+   if(!current)clearPendingSwap();
+   const auto drawn=drawReceipt.drawn(renderer.uploads,renderer.info.epoch,current);
+   if(drawn!=presentation_receipt::Drawn::None){
+    pendingSwapEpoch=renderer.info.epoch;pendingSwapPts=renderer.info.pts;pendingSwapUpload=renderer.uploads;
     pendingSwapRoute=renderer.info.software?UploadRoute::Cpu:
         renderer.info.dma_buf?UploadRoute::VaapiImport:UploadRoute::CudaCopy;
+   }
+   if(drawn==presentation_receipt::Drawn::First){
     ++uniquePaints;
     if(!renderer.info.software)++hardwareSurfacePaints;
     if(!firstPaintNs)firstPaintNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
