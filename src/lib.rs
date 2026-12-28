@@ -16,6 +16,7 @@ mod native_bridge;
 mod video_memory;
 mod playback;
 mod frame_publication;
+mod render_fallback;
 mod seek_control;
 mod snapshot;
 mod transport;
@@ -120,7 +121,7 @@ struct Frontend {
     revision: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     seeks: Arc<SeekControl>,
-    force_rgba: Arc<AtomicBool>,
+    force_rgba: Arc<render_fallback::RenderFallback>,
     tx: Sender<Work>,
     snapshot: Arc<Mutex<Snapshot>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -181,7 +182,7 @@ pub extern "C" fn my_new() -> *mut c_void {
     let out_seeks = seeks.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let out_shutdown = shutdown.clone();
-    let force_rgba = Arc::new(AtomicBool::new(false));
+    let force_rgba = Arc::new(render_fallback::RenderFallback::default());
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let (out_frames, out_revision, out_rgba, output) = (
         frames.clone(),
@@ -1563,7 +1564,7 @@ mod tests {
             visible_renderer:Arc::new(AtomicBool::new(false)),
             revision:Arc::new(AtomicU64::new(7)),
             shutdown:Arc::new(AtomicBool::new(false)),seeks:Default::default(),
-            force_rgba:Arc::new(AtomicBool::new(false)),tx,
+            force_rgba:Default::default(),tx,
             snapshot:Arc::new(Mutex::new(Snapshot::default())),
             worker:None,display_events:None,idle_ui_events:None,
         };

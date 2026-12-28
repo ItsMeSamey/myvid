@@ -366,7 +366,7 @@ fn new_seek_is_not_projected_into_old_published_source() {
         revision: Arc::new(AtomicU64::new(1)),
         shutdown: Arc::new(AtomicBool::new(false)),
         seeks: Default::default(),
-        force_rgba: Arc::new(AtomicBool::new(false)),
+        force_rgba: Default::default(),
         tx,
         snapshot: Arc::new(Mutex::new(snapshot(1, 41, "old.mp4", "120"))),
         worker: None,
@@ -454,7 +454,7 @@ fn old_row_seek_cannot_override_upcoming_row_restore_or_compose_on_other_row() {
         frames:Default::default(),bitmaps:Default::default(),present_revision:Arc::new(AtomicU64::new(1)),
         presented_revision:Arc::new(AtomicU64::new(1)),visible_renderer:Arc::new(AtomicBool::new(false)),
         revision:Arc::new(AtomicU64::new(1)),shutdown:Arc::new(AtomicBool::new(false)),seeks:Default::default(),
-        force_rgba:Arc::new(AtomicBool::new(false)),tx,snapshot:Arc::new(Mutex::new(make(41,"120"))),worker:None,
+        force_rgba:Default::default(),tx,snapshot:Arc::new(Mutex::new(make(41,"120"))),worker:None,
         display_events:None,idle_ui_events:None,
     });
     let raw=(&*front as *const Frontend).cast_mut().cast::<c_void>();

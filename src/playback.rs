@@ -1611,7 +1611,7 @@ pub struct Playback {
     pub status: String,
     subtitle_warning: String,
     subtitle: String,
-    force_rgba: Arc<AtomicBool>,
+    force_rgba: Arc<crate::render_fallback::RenderFallback>,
 }
 impl Playback {
     pub fn new(
@@ -1619,7 +1619,7 @@ impl Playback {
         bitmaps: Bitmaps,
         present_revision: Arc<AtomicU64>,
         revision: Arc<AtomicU64>,
-        force_rgba: Arc<AtomicBool>,
+        force_rgba: Arc<crate::render_fallback::RenderFallback>,
         presented_revision: Arc<AtomicU64>,
         visible_renderer: Arc<AtomicBool>,
     ) -> Self {
@@ -2138,7 +2138,7 @@ impl Playback {
             })
         }else{None};
         self.resume_ticket=resume.map(|r|r.ticket);
-        self.force_rgba.store(false, Ordering::Relaxed);
+        self.force_rgba.reset_row();
         crate::transport::take_cold_range_refusal(&self.list[index].row.path);
         let result = self.open(index);
         let cold=crate::transport::take_cold_range_refusal(&self.list[index].row.path);
