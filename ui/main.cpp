@@ -4621,8 +4621,20 @@ public:
      qEnvironmentVariable("MYVID_ASS_VIEWPORT_TEST")!="1"||QFileInfo(file).fileName()!="authored-viewport.mkv"){
    QCoreApplication::exit(99);return;
   }
+  // The isolated harness supplies independent libass crop dimensions for
+  // this font installation: small hinted glyphs are not area-linear.
+  auto oracle=[](const char* key){
+   const auto parts=qEnvironmentVariable(key).split('x');bool w=false,h=false;
+   if(parts.size()!=2)return QSize();
+   const auto width=parts[0].toInt(&w),height=parts[1].toInt(&h);
+   return w&&h&&width>0&&height>0?QSize(width,height):QSize();
+  };
+  const auto expectedSmall=oracle("MYVID_ASS_VIEWPORT_EXPECT_SMALL"),expectedLarge=oracle("MYVID_ASS_VIEWPORT_EXPECT_LARGE");
+  if(expectedSmall.isEmpty()||expectedLarge.width()<=expectedSmall.width()||expectedLarge.height()<expectedSmall.height()){
+   QCoreApplication::exit(99);return;
+  }
   open(file);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto* check=new QTimer(this);
-  connect(check,&QTimer::timeout,this,[this,check,elapsed,step=0,stable=qint64{},serial=quint64{},
+  connect(check,&QTimer::timeout,this,[this,check,elapsed,expectedSmall,expectedLarge,step=0,stable=qint64{},serial=quint64{},
       uploads=uint64_t{},epoch=uint64_t{},swaps=uint64_t{},decoded=uint64_t{},seeks=uint64_t{},plane=GLuint{},
       pos=0.,small=Video::TestSubtitleViewportProbe{},large=Video::TestSubtitleViewportProbe{}]()mutable{
    const auto now=elapsed->elapsed();
@@ -4657,14 +4669,16 @@ public:
       video->videoPlaneName()!=plane||get("decoded-video-frames").toULongLong()!=decoded||get("seek-count").toULongLong()!=seeks||
       qAbs(get("time-pos").toDouble()-pos)>.02){finish(false,"resize changed paused video identity or decoded/searched again");return;}
    if(step==2){
-    if(cue.target!=QSize(320,180)||!cue.exact||!cue.bytes||cue.crop.width()>45)return;
-    if(!centered(cue)||cue.bytes>5000){finish(false,"small authored crop");return;}
+    if(cue.target!=QSize(320,180)||!cue.exact||!cue.bytes)return;
+    if(!centered(cue)||cue.crop!=expectedSmall||cue.bytes!=4ull*expectedSmall.width()*expectedSmall.height()){
+     finish(false,"small authored crop differs from independent libass oracle");return;
+    }
     small=cue;video->setFixedSize(480,270);step=3;return;
    }
    if(step==3){
     if(cue.target!=QSize(480,270)||!cue.exact||cue.id==small.id)return;
-    if(!centered(cue)||cue.bytes<=small.bytes*1.5||cue.bytes>small.bytes*4||cue.crop.width()>80){
-     finish(false,"larger fitted authored crop");return;
+    if(!centered(cue)||cue.crop!=expectedLarge||cue.bytes!=4ull*expectedLarge.width()*expectedLarge.height()||cue.bytes<=small.bytes){
+     finish(false,"larger fitted authored crop differs from independent libass oracle");return;
     }
     large=cue;video->setFixedSize(480,340);stable=now;step=4;return;
    }
