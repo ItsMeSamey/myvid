@@ -27,6 +27,10 @@ struct Pool {
     limit: usize,
     tick: u64,
     active_playback: Option<u64>,
+    coverage_revision: u64,
+    sample: Option<StatsMemo>,
+    #[cfg(test)]
+    sample_scans: usize,
 }
 
 #[derive(Default)]
@@ -50,7 +54,21 @@ struct Cursor {
     reclaimed: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SampleKey {
+    revision: u64,
+    source: u64,
+    cursor: u64,
+    probe: Option<u64>,
+    recoverable: bool,
+}
+
+struct StatsMemo {
+    key: SampleKey,
+    value: (CacheStats, Option<(u64, u64)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CacheStats {
     pub(crate) allocated_bytes: u64,
     pub(crate) limit_bytes: u64,
@@ -81,6 +99,10 @@ fn pool() -> &'static (Mutex<Pool>, Condvar) {
                 limit: mib * 1024 * 1024 / PAGE,
                 tick: 0,
                 active_playback: None,
+                coverage_revision: 0,
+                sample: None,
+                #[cfg(test)]
+                sample_scans: 0,
             }),
             Condvar::new(),
         )
@@ -88,6 +110,103 @@ fn pool() -> &'static (Mutex<Pool>, Condvar) {
 }
 
 impl Pool {
+    // A read/touch or rewriting the same valid byte interval cannot alter
+    // coverage telemetry. Invalidate only at actual ownership/extent
+    // changes while the existing pool guard owns the mutation.
+    fn coverage_changed(&mut self) {
+        self.coverage_revision = self.coverage_revision.wrapping_add(1);
+        self.sample = None;
+    }
+
+    fn install_page(&mut self, i:usize, page:Page) {
+        let key=page.key;
+        self.pages[i]=Some(page);
+        self.index.insert(key,i);
+        self.coverage_changed();
+    }
+
+    fn remove_source(&mut self, id:u64) {
+        self.cursors.remove(&id);
+        if self.active_playback==Some(id){self.active_playback=None;}
+        let before=self.index.len();
+        self.index.retain(|(source,_),i|{
+            if *source==id { self.pages[*i]=None; false } else {true}
+        });
+        if self.index.len()!=before {self.coverage_changed();}
+    }
+
+    fn fill_page(&mut self, i: usize, start: usize, bytes: &[u8], tick: u64) {
+        let end = start + bytes.len();
+        let page = self.pages[i].as_mut().unwrap();
+        let old = (page.start, page.end);
+        // Never claim a disjoint hole is valid.
+        if start <= page.end && end >= page.start {
+            page.start = start.min(page.start);
+            page.end = end.max(page.end);
+        } else {
+            page.start = start;
+            page.end = end;
+        }
+        page.data[start..end].copy_from_slice(bytes);
+        page.touched = tick;
+        if old != (page.start, page.end) {
+            self.coverage_changed();
+        }
+    }
+
+    fn sample_stats(&mut self, id: u64, cursor: u64, probe: Option<u64>) -> (CacheStats, Option<(u64,u64)>) {
+        // Exact current cursor and media probe have different interval
+        // semantics at an exclusive end. Never conflate or round them.
+        let recoverable = self.cursors.get(&id).is_some_and(|c| c.recoverable);
+        let key = SampleKey { revision: self.coverage_revision, source: id, cursor, probe, recoverable };
+        if let Some(sample) = self.sample.as_ref().filter(|s| s.key == key) {
+            return sample.value;
+        }
+        #[cfg(test)]
+        { self.sample_scans += 1; }
+        let mut global = 0;
+        let mut local = 0;
+        let mut valid = 0;
+        for page in self.pages.iter().flatten() {
+            global += PAGE as u64;
+            if page.key.0 == id {
+                local += PAGE as u64;
+                valid += (page.end - page.start) as u64;
+            }
+        }
+        let lookup = |at| {
+            let base = at / PAGE as u64 * PAGE as u64;
+            let page = self.pages[*self.index.get(&(id, base))?].as_ref()?;
+            let (lo, hi) = (base + page.start as u64, base + page.end as u64);
+            (lo..hi).contains(&at).then_some((lo, hi))
+        };
+        let expand=|(mut lo, mut hi):(u64,u64)| {
+            while let Some((previous, _)) = lo.checked_sub(1).and_then(lookup) {lo = previous;}
+            while let Some((_, next)) = lookup(hi) {hi = next;}
+            (lo, hi)
+        };
+        let interval = lookup(cursor).or_else(||cursor.checked_sub(1).and_then(lookup)).map(expand);
+        let media=probe.and_then(|at|{
+            if let Some(window)=interval.filter(|&(lo,hi)|lo<=at&&at<hi){Some(window)}
+            else{lookup(at).map(expand)}
+        });
+        let value = (CacheStats {
+            allocated_bytes: global,
+            limit_bytes: (self.limit * PAGE) as u64,
+            reserve_bytes: global.saturating_sub((self.limit * PAGE) as u64),
+            reserve_limit_bytes: (RESERVE_PAGES * PAGE) as u64,
+            source_allocated_bytes: local,
+            source_valid_bytes: valid,
+            cursor,
+            interval,
+            source_length: None,
+            range_verified: recoverable,
+            strong_validator: false,
+        },media);
+        self.sample = Some(StatsMemo { key, value });
+        value
+    }
+
     fn future(&self) -> u64 {
         ((self.limit * 3 / 4) * PAGE) as u64
     }
@@ -161,6 +280,7 @@ impl Pool {
     fn evict(&mut self,i:usize)->(Page,bool) {
         let page=self.pages[i].take().unwrap();
         self.index.remove(&page.key);
+        self.coverage_changed();
         let mut lost=false;
         if let Some(cursor)=self.cursors.get_mut(&page.key.0) {
             // An unverified previous stream cannot recreate a missing
@@ -536,28 +656,16 @@ impl ByteCache {
                 } else {
                     Box::new([0; PAGE])
                 };
-                p.pages[i] = Some(Page {
+                p.install_page(i,Page {
                     key,
                     data,
                     start,
                     end,
                     touched: tick,
                 });
-                p.index.insert(key, i);
                 i
             };
-            let page = p.pages[i].as_mut().unwrap();
-            // One contiguous interval per page: never imply bytes in a disjoint
-            // hole are present. Adjacent/overlapping valid fills are merged.
-            if start <= page.end && end >= page.start {
-                page.start = start.min(page.start);
-                page.end = end.max(page.end);
-            } else {
-                page.start = start;
-                page.end = end;
-            }
-            page.data[start..end].copy_from_slice(&bytes[..count]);
-            page.touched = tick;
+            p.fill_page(i, start, &bytes[..count], tick);
             bytes = &bytes[count..];
             offset += count as u64;
         }
@@ -612,67 +720,16 @@ impl ByteCache {
     // both under the same pool guard; only a positive byte hit can anchor
     // the packet interval (unlike the cursor's exclusive-end fallback).
     pub(super) fn stats_with_probe(&self,probe:Option<u64>)->Option<(CacheStats,Option<(u64,u64)>)>{
-        let p = pool().0.try_lock().ok()?;
-        let mut global = 0;
-        let mut local = 0;
-        let mut valid = 0;
-        for page in p.pages.iter().flatten() {
-            global += PAGE as u64;
-            if page.key.0 == self.id {
-                local += PAGE as u64;
-                valid += (page.end - page.start) as u64;
-            }
-        }
+        let mut p = pool().0.try_lock().ok()?;
         let cursor = self.cursor.load(Ordering::Relaxed);
-        let lookup = |at| {
-            let base = at / PAGE as u64 * PAGE as u64;
-            let page = p.pages[*p.index.get(&(self.id, base))?].as_ref()?;
-            let (lo, hi) = (base + page.start as u64, base + page.end as u64);
-            (lo..hi).contains(&at).then_some((lo, hi))
-        };
-        let expand=|(mut lo, mut hi):(u64,u64)| {
-            while let Some((previous, _)) = lo.checked_sub(1).and_then(lookup) {lo = previous;}
-            while let Some((_, next)) = lookup(hi) {hi = next;}
-            (lo, hi)
-        };
-        let interval = lookup(cursor).or_else(||cursor.checked_sub(1).and_then(lookup)).map(expand);
-        let media=probe.and_then(|at|{
-            if let Some(window)=interval.filter(|&(lo,hi)|lo<=at&&at<hi){Some(window)}
-            else{lookup(at).map(expand)}
-        });
-        Some((CacheStats {
-            allocated_bytes: global,
-            limit_bytes: (p.limit * PAGE) as u64,
-            reserve_bytes: global.saturating_sub((p.limit * PAGE) as u64),
-            reserve_limit_bytes: (RESERVE_PAGES * PAGE) as u64,
-            source_allocated_bytes: local,
-            source_valid_bytes: valid,
-            cursor,
-            interval,
-            source_length: None,
-            range_verified: p
-                .cursors
-                .get(&self.id)
-                .is_some_and(|cursor| cursor.recoverable),
-            strong_validator: false,
-        },media))
+        Some(p.sample_stats(self.id,cursor,probe))
     }
 }
 
 impl Drop for ByteCache {
     fn drop(&mut self) {
         let mut p = pool().0.lock().unwrap();
-        let p = &mut *p;
-        p.cursors.remove(&self.id);
-        if p.active_playback==Some(self.id){p.active_playback=None;}
-        p.index.retain(|(source, _), i| {
-            if *source == self.id {
-                p.pages[*i] = None;
-                false
-            } else {
-                true
-            }
-        });
+        p.remove_source(self.id);
         pool().1.notify_all();
     }
 }
@@ -680,6 +737,62 @@ impl Drop for ByteCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_sample_avoids_all_page_and_interval_walks_until_exact_change() {
+        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
+            tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0};
+        let add=|p:&mut Pool,id:u64,base:u64,start:usize,end:usize|{
+            let i=p.free_slot();let key=(id,base);
+            p.install_page(i,Page{key,data:Box::new([0;PAGE]),start,end,touched:0});i
+        };
+        let a=add(&mut p,1,0,0,PAGE);
+        let b=add(&mut p,1,PAGE as u64,0,20);
+        let island=add(&mut p,1,3*PAGE as u64,10,20);
+        let foreign=add(&mut p,2,0,0,1);
+        let cursor=PAGE as u64+20;
+        let probe=Some(3*PAGE as u64+12);
+        let first=p.sample_stats(1,cursor,probe);
+        assert_eq!(first.0.interval,Some((0,cursor)));
+        assert_eq!(first.1,Some((3*PAGE as u64+10,3*PAGE as u64+20)));
+        assert_eq!(first.0.source_valid_bytes,PAGE as u64+30);
+        assert_eq!(first.0.allocated_bytes,4*PAGE as u64);
+        for tick in 1..101 {
+            p.fill_page(a,0,&[5;4],tick);
+            assert_eq!(p.sample_stats(1,cursor,probe),first);
+        }
+        assert_eq!(p.sample_scans,1);
+        p.fill_page(b,20,&[6;2],101);
+        let grown=p.sample_stats(1,cursor,probe);
+        assert_eq!(grown.0.interval,Some((0,cursor+2)));
+        assert_eq!(grown.0.source_valid_bytes,first.0.source_valid_bytes+2);
+        assert_eq!(p.sample_scans,2);
+        assert_eq!(p.sample_stats(1,cursor,Some(cursor+2)).1,None); // positive probe excludes endpoint
+        assert_eq!(p.sample_scans,3);
+        assert_eq!(p.sample_stats(1,cursor+2,Some(cursor+2)).0.interval,Some((0,cursor+2))); // cursor fallback includes endpoint
+        assert_eq!(p.sample_scans,4);
+        p.fill_page(island,30,&[9;4],102); // disjoint replacement, not merged hole
+        assert_eq!(p.sample_stats(1,cursor,probe).1,None);
+        assert_eq!(p.sample_scans,5);
+        p.evict(foreign);
+        assert_eq!(p.sample_stats(1,cursor,probe).0.allocated_bytes,3*PAGE as u64);
+        assert_eq!(p.sample_scans,6);
+        p.cursors.entry(1).or_default().recoverable=true;
+        assert!(p.sample_stats(1,cursor,probe).0.range_verified);
+        assert_eq!(p.sample_scans,7);
+        assert_eq!(p.sample_stats(2,cursor,probe).0.source_valid_bytes,0);
+        assert_eq!(p.sample_scans,8);
+        // The actual drop path changes global counts even for another route.
+        add(&mut p,2,0,0,1);
+        let before_drop=p.sample_stats(1,cursor,probe);
+        assert_eq!(before_drop.0.allocated_bytes,4*PAGE as u64);
+        p.remove_source(2);
+        assert_eq!(p.sample_stats(1,cursor,probe).0.allocated_bytes,3*PAGE as u64);
+        assert_eq!(p.sample_scans,10);
+        p.remove_source(1);
+        assert_eq!(p.sample_stats(1,cursor,probe).0.source_allocated_bytes,0);
+        assert_eq!(p.sample_scans,11);
+    }
 
     #[test]
     fn superseded_reader_cannot_move_cursor_or_clear_new_pin() {
@@ -768,7 +881,7 @@ mod tests {
 
     #[test]
     fn selected_queue_can_reclaim_parked_nonresumable_bytes_without_silent_resume() {
-        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None};
+        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0};
         let page_for=|p:&mut Pool,id:u64| {
             let slot=p.free_slot();let key=(id,0);
             p.pages[slot]=Some(Page{key,data:Box::new([0;PAGE]),start:0,end:PAGE,touched:id});
@@ -907,7 +1020,7 @@ mod tests {
             cursors: HashMap::new(),
             limit: 2,
             tick: 0,
-            active_playback: None,
+            active_playback: None,coverage_revision:0,sample:None,sample_scans:0,
         };
         for id in 1..=3 {
             p.cursors.insert(id, Cursor::default());
