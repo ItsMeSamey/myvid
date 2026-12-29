@@ -121,7 +121,7 @@ fn demuxed_unsupported_decoder_reports_track_cause_not_missing_stream() {
     f.ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24", "-t", "0.5",
         "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", video.to_str().unwrap()]);
     change_first_codec_id(&video, b"V_MPEG4/ISO/AVC", b"V_FAKE4/ISO/AVC", 1);
-    let player = Player::new();
+    let mut receipts = Vec::new();
     for (path, kind, name) in [(&audio, ffmpeg::media::Type::Audio, "audio"),
                                (&video, ffmpeg::media::Type::Video, "video")] {
         let input = ffmpeg::format::input(path).expect("fixture demux must succeed");
@@ -138,11 +138,19 @@ fn demuxed_unsupported_decoder_reports_track_cause_not_missing_stream() {
         let expected = format!("Cannot open media: {name} stream {} ({}) decoder: {cause}",
             stream.index() + 1, id.name());
         drop(input);
+        // Each independently admitted source has a fresh controller. Await its
+        // actual terminal error, not the expected text: the baseline must log
+        // both wrong decoder statuses instead of timing out on its first one.
+        let player = Player::new();
         player.open(path.to_str().unwrap());
         player.wait("actual decoder admission error", |s| {
-            prop(s, "idle-active") == "yes" && displayed_status(&player) == expected
+            prop(s, "idle-active") == "yes"
+                && s["playlist"][0]["filename"].as_str() == path.to_str()
+                && displayed_status(&player).starts_with("Cannot open media:")
         });
-        player.command("stop", "", "");
+        let actual = displayed_status(&player);
+        eprintln!("decoder admission {name}: expected={expected:?} actual={actual:?}");
+        receipts.push((name, expected, actual));
     }
     // A real subtitle-only source is not a failed audio/video decoder.
     let text = f.0.join("only.srt");
@@ -153,11 +161,19 @@ fn demuxed_unsupported_decoder_reports_track_cause_not_missing_stream() {
     assert!(input.streams().all(|s| !matches!(s.parameters().medium(),
         ffmpeg::media::Type::Audio | ffmpeg::media::Type::Video)));
     drop(input);
+    let player = Player::new();
     player.open(captions.to_str().unwrap());
     let expected = format!("Cannot open media: {}", ffmpeg::Error::StreamNotFound);
     player.wait("actual source has no playable AV tracks", |s| {
-        prop(s, "idle-active") == "yes" && displayed_status(&player) == expected
+        prop(s, "idle-active") == "yes"
+            && s["playlist"][0]["filename"].as_str() == captions.to_str()
+            && displayed_status(&player).starts_with("Cannot open media:")
     });
+    let actual = displayed_status(&player);
+    eprintln!("decoder admission no AV: expected={expected:?} actual={actual:?}");
+    receipts.push(("no AV", expected, actual));
+    assert!(receipts.iter().all(|(_, expected, actual)| expected == actual),
+        "actual independent decoder admission receipts: {receipts:?}");
 }
 
 #[test]
