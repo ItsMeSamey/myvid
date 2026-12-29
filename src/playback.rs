@@ -496,6 +496,12 @@ fn open_input(
             ("reconnect_on_http_error", "5xx"),
             ("reconnect_delay_max", "5"),
             ("reconnect_max_retries", "3"),
+            // The actual top-level HTTP open owns the same interactive 5xx
+            // retry policy as adaptive children. A large Retry-After would
+            // otherwise reject an otherwise retryable transient response.
+            // 429 and authentication responses are not in the retry class.
+            ("reconnect_delay_total_max", "5"),
+            ("respect_retry_after", "0"),
         ] {
             options.set(k, v);
         }

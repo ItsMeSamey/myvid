@@ -193,7 +193,15 @@ fn dash_transient_fragment_retry_and_persistent_exact_seek_failure() {
 fn dash_extensionless_adaptive_endpoint_retries_children() {
     adaptive_vod("dash", 0, "1", "0", true, true);
 }
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and FFmpeg"]
+fn hls_root_transient_retry_then_persistent_failure_is_bounded() {
+    adaptive_vod_with_root_fault("ts", 0, "1", "0", false, false, true);
+}
 fn adaptive_vod(format: &str, latency_ms: u64, segment: &str, bframes: &str, faults: bool, extensionless: bool) {
+    adaptive_vod_with_root_fault(format, latency_ms, segment, bframes, faults, extensionless, false);
+}
+fn adaptive_vod_with_root_fault(format: &str, latency_ms: u64, segment: &str, bframes: &str, faults: bool, extensionless: bool, root_fault: bool) {
     use crate::native_bridge::{
         my_video_next, my_video_renderer_drop, my_video_renderer_new, PlaybackFrameInfo,
         PlaybackRenderer,
@@ -295,6 +303,10 @@ fn adaptive_vod(format: &str, latency_ms: u64, segment: &str, bframes: &str, fau
         manifest.file_name().unwrap().to_str().unwrap()
     };
     let origin = Origin::new(&output, latency_ms);
+    let root_route = format!("/{route}");
+    if root_fault {
+        *origin.fault.lock().unwrap() = Some(Fault { route: root_route.clone(), remaining: Some(1) });
+    }
     let url = format!("{}/{route}?fixture=1",origin.root);
     let player = Player::new();
     struct Renderer(*mut PlaybackRenderer);
@@ -321,6 +333,38 @@ fn adaptive_vod(format: &str, latency_ms: u64, segment: &str, bframes: &str, fau
                         && count(s, played) * 100 >= count(s, "decoded-audio-frames") * 85))
         },
     );
+    if root_fault {
+        let hits: Vec<_> = origin.requests.lock().unwrap().iter()
+            .filter(|(m,r,_)| m=="GET" && r==&root_route)
+            .map(|(_,_,status)| *status).collect();
+        assert_eq!(hits.first(),Some(&503),"root, not a child, must fail first: {hits:?}");
+        assert!(hits.get(1).is_some_and(|s| *s<300),"root must retry and admit healthy representation: {hits:?}");
+        // These are production controller snapshots, not just successful
+        // transport bytes: the original wait proved decoded video and PCM.
+        player.command("set", "pause", "yes");
+        player.wait("root retry played then paused", |s| prop(s,"pause")=="yes");
+        drop(renderer);
+        drop(player);
+
+        *origin.fault.lock().unwrap()=Some(Fault {route:root_route.clone(),remaining:None});
+        let start_requests=origin.requests.lock().unwrap().len();
+        let failed=Player::new();
+        let started=Instant::now();
+        failed.open(&url);
+        loop {
+            let terminal=crate::frontend(failed.0).unwrap().snapshot.lock().unwrap().status.starts_with("Cannot open media:");
+            if terminal {break;}
+            assert!(started.elapsed()<Duration::from_secs(8),"persistent root failure was not bounded");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let state=failed.snapshot();
+        assert_eq!(count(&state,"decoded-video-frames"),0);
+        assert_eq!(count(&state,played),0);
+        let hits: Vec<_>=origin.requests.lock().unwrap()[start_requests..].iter()
+            .filter(|(m,r,_)|m=="GET"&&r==&root_route).map(|(_,_,status)|*status).collect();
+        assert_eq!(hits,vec![503;4],"exact root initial attempt + three retries");
+        return;
+    }
     if format == "fmp4" {
         let queued = count(&first, "hls-video-queue-peak-bytes");
         eprintln!(
