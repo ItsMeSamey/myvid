@@ -14,6 +14,8 @@ wm=P('/inputs/mywm')
 weston=P('/weston')
 mode=os.environ['MYVID_QUEUE_PRODUCT_MODE']
 assert mode in ('product','qa-memory')
+fault=os.environ['MYVID_QUEUE_INITIAL_5XX'];assert fault in ('0','1')
+initial_5xx=fault=='1'
 parent_mnt=os.environ['MYWM_TEST_PARENT_MNT_NS']
 parent_pid=os.environ['MYWM_TEST_PARENT_PID_NS']
 require_isolation(root,parent_mnt,parent_pid)
@@ -39,7 +41,7 @@ for name,color,height,flt in [('encoded-red','red',120,'pad=320:180:0:30:black')
     assert streams==[dict(codec_name='ffv1',codec_type='video',width=320,height=180 if name.startswith('encoded') else 90)],streams
     assert p.stat().st_size<4*1024*1024
     fixtures.append(dict(name=name,path=p,sha256=digest(p),bytes=p.stat().st_size,streams=streams))
-receipts={'mode':mode,'artifact_pins':pins,'private_software_output':[W,H],
+receipts={'mode':mode,'initial_5xx':initial_5xx,'artifact_pins':pins,'private_software_output':[W,H],
           'fixtures':[{k:v for k,v in f.items() if k!='path'} for f in fixtures],'phases':[],
           'measurement_scope':'owned PID RAM only; no GPU exposed; QA mode nominal admitted attachments, not physical VRAM'}
 s=PrivateHeadlessSession(root,weston,wm,parent_mnt=parent_mnt,parent_pid=parent_pid,
@@ -50,6 +52,7 @@ s=PrivateHeadlessSession(root,weston,wm,parent_mnt=parent_mnt,parent_pid=parent_
 # never a user path or external host. This is the genuine ordinary route.
 wire=fixtures[1]['path'].read_bytes()
 requests=[]
+responses=[]
 class Origin(http.server.BaseHTTPRequestHandler):
     def log_message(self,*_):pass
     def respond(self,head):
@@ -57,12 +60,26 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_error(404);return
         rng=self.headers.get('Range')
         requests.append((self.command,rng))
+        if initial_5xx and requests==[('GET',None)]:
+            # Complete transient status before any media admission. The
+            # actual player must not treat the error body as media or
+            # honor the hostile unbounded Retry-After delay.
+            responses.append(503)
+            self.send_response(503)
+            self.send_header('Content-Length','4')
+            self.send_header('Retry-After','600')
+            self.send_header('Connection','close')
+            self.end_headers()
+            try:self.wfile.write(b'FAIL')
+            except (BrokenPipeError,ConnectionResetError):pass
+            return
         start,end=0,len(wire)-1
         if rng:
             m=re.fullmatch(r'bytes=(\d+)-(\d*)',rng)
             if not m:self.send_error(416);return
             start=int(m[1]);end=min(end,int(m[2])) if m[2] else end
             if start>end:self.send_error(416);return
+        responses.append(206 if rng else 200)
         self.send_response(206 if rng else 200)
         self.send_header('Content-Type','video/x-matroska')
         self.send_header('Accept-Ranges','bytes')
@@ -221,7 +238,10 @@ try:
         arm(False,fixtures[1]['path'],'off')
 finally:
     origin.shutdown();origin.server_close();origin_thread.join(timeout=3)
+assert requests==[('GET',None)]*(2 if initial_5xx else 1),requests
+assert responses==([503,200] if initial_5xx else [200]),responses
 receipts['origin_requests']=requests
+receipts['origin_statuses']=responses
 receipts['pass']=True
 (root/'ambient-product-result.json').write_text(json.dumps(receipts,indent=2)+'\n')
 print('MYVID_PRIVATE_AMBIENT_QUEUE_PASS',mode)
