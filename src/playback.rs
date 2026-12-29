@@ -154,6 +154,115 @@ impl FrameQueue {
 }
 pub type Frames = Arc<Mutex<FrameQueue>>;
 
+// Visibility withdrawal may race a source or seek generation change.
+// Capture the epoch only after owning the queue; never drain a replacement
+// published by the producer while the GUI was waiting for the old epoch.
+fn park_withdrawn_locked(mut queue: std::sync::MutexGuard<'_, FrameQueue>,
+    revision: &AtomicU64, current: &mut Option<PresentedFrame>) -> bool {
+    let epoch = revision.load(Ordering::Acquire);
+    let retired = queue.park_latest(current.take(), epoch);
+    let parked = queue.has_epoch(epoch);
+    drop(queue);
+    drop(retired);
+    parked
+}
+
+pub(crate) fn try_park_withdrawn(frames: &Frames, revision: &AtomicU64,
+    current: &mut Option<PresentedFrame>) -> bool {
+    if let Ok(queue) = frames.try_lock() {
+        return park_withdrawn_locked(queue, revision, current);
+    }
+    // A busy producer owns the queue. Keep the exact renderer-owned frame
+    // (if any) for the next hidden snapshot/exposure, but never retain stale
+    // decoder storage. The existing visibility event compacts the queue.
+    let epoch = revision.load(Ordering::Acquire);
+    if current.as_ref().is_some_and(|frame| frame.epoch != epoch) {
+        drop(current.take());
+    }
+    current.is_some()
+}
+
+fn park_hidden_actor(frames: &Frames, revision: &AtomicU64, visible: &AtomicBool) {
+    if !visible.load(Ordering::Acquire) {
+        if let Ok(queue) = frames.lock() {
+            if !visible.load(Ordering::Acquire) {
+                park_withdrawn_locked(queue, revision, &mut None);
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod withdrawn_tests {
+    use super::*;
+    fn frame(epoch:u64, pts:f64) -> PresentedFrame {
+        PresentedFrame { epoch, pts, sample_aspect:1.0,
+            frame:ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P,16,16) }
+    }
+    #[test]
+    fn withdrawn_busy_preserves_new_generation_and_drops_only_stale_current() {
+        let frames:Frames = Arc::new(Mutex::new(FrameQueue::default()));
+        let revision = AtomicU64::new(8);
+        let mut current = Some(frame(8, 1.0));
+        let mut producer = frames.lock().unwrap();
+        assert!(producer.submit(frame(8, 2.0)).is_none());
+        assert!(producer.submit(frame(8, 3.0)).is_none());
+        // Same-thread held lock: the production GUI helper must never wait.
+        assert!(try_park_withdrawn(&frames, &revision, &mut current));
+        assert_eq!((producer.due.len(),producer.dequeued,producer.invalidated),(2,0,0));
+        revision.store(9,Ordering::Release);
+        let retired=producer.park_latest(Some(frame(9,4.0)),9);
+        let address=producer.due[0].frame.data(0).as_ptr();
+        assert!(!try_park_withdrawn(&frames,&revision,&mut current));
+        assert!(current.is_none());
+        assert_eq!((producer.due.len(),producer.due[0].epoch,producer.dequeued,producer.invalidated),(1,9,0,0));
+        drop(producer);drop(retired);
+        assert!(try_park_withdrawn(&frames,&revision,&mut current));
+        let mut queue=frames.lock().unwrap();
+        assert_eq!((queue.due.len(),queue.dequeued,queue.invalidated),(1,0,0));
+        let exact=queue.take().unwrap();
+        assert_eq!((exact.epoch,exact.pts,exact.frame.data(0).as_ptr()),(9,4.0,address));
+    }
+    #[test]
+    fn withdrawn_actor_then_existing_hidden_retry_keeps_one_exact_latest_frame() {
+        let frames:Frames = Arc::new(Mutex::new(FrameQueue::default()));
+        let revision = AtomicU64::new(9);
+        let visible = AtomicBool::new(false);
+        let mut current=Some(frame(9,4.0));
+        let address=current.as_ref().unwrap().frame.data(0).as_ptr();
+        let mut producer=frames.lock().unwrap();
+        assert!(producer.submit(frame(9,2.0)).is_none());
+        assert!(producer.submit(frame(9,3.0)).is_none());
+        assert!(!try_park_withdrawn(&frames,&revision,&mut None)); // no known replacement while locked
+        assert!(try_park_withdrawn(&frames,&revision,&mut current));
+        assert_eq!(producer.due.len(),2);
+        drop(producer);
+        park_hidden_actor(&frames,&revision,&visible);
+        { let queue=frames.lock().unwrap();
+          assert_eq!((queue.due.len(),queue.due[0].pts,queue.dequeued,queue.invalidated),(1,3.0,0,0)); }
+        // Existing hidden state delivery, without re-exposure.
+        assert!(try_park_withdrawn(&frames,&revision,&mut current));
+        assert!(current.is_none());
+        let mut queue=frames.lock().unwrap();
+        assert_eq!((queue.due.len(),queue.dequeued,queue.invalidated),(1,0,0));
+        let exact=queue.take().unwrap();
+        assert_eq!((exact.pts,exact.frame.data(0).as_ptr()),(4.0,address));
+    }
+    #[test]
+    fn delayed_hidden_actor_event_does_not_compact_visible_queue() {
+        let frames:Frames = Arc::new(Mutex::new(FrameQueue::default()));
+        let revision = AtomicU64::new(9);
+        let visible = AtomicBool::new(true);
+        { let mut queue=frames.lock().unwrap();
+          assert!(queue.submit(frame(9,2.0)).is_none());
+          assert!(queue.submit(frame(9,3.0)).is_none()); }
+        park_hidden_actor(&frames,&revision,&visible);
+        let queue=frames.lock().unwrap();
+        assert_eq!((queue.due.len(),queue.dequeued,queue.invalidated),(2,0,0));
+    }
+}
+
 const MAX_CONSECUTIVE_CORRUPT_VIDEO_ERRORS: u8 = 32;
 
 #[derive(Default)]
@@ -3189,7 +3298,12 @@ impl Playback {
     /// Only video-only sources are held while genuinely unexposed. Audio
     /// (including muted audio) keeps its existing clock; explicit pause and
     /// the seek/recovery machinery remain independent of the internal hold.
-    pub(crate) fn note_visibility(&mut self){self.visibility_seen=true;}
+    pub(crate) fn note_visibility(&mut self){
+        self.visibility_seen=true;
+        // The existing Work::Visibility delivery is the producer-side cleanup
+        // when either GUI try-lock was busy, including a dormant paused source.
+        park_hidden_actor(&self.frames, &self.present_revision, &self.visible_renderer);
+    }
     pub(crate) fn sync_visibility(&mut self){
         let hold=self.visibility_seen&&!qa_bool!(self.headless)&&!self.visible_renderer.load(Ordering::Acquire)
             &&!self.paused&&!self.ended

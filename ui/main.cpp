@@ -74,7 +74,7 @@ using smallthingz::myvid::FrostHints;
 #endif
 extern "C" {
 void* my_new(); void my_drop(void*);
-void my_video_expect(void*,bool); void my_video_subtitle_viewport(void*,unsigned,unsigned); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*);
+void my_video_expect(void*,bool); void my_video_subtitle_viewport(void*,unsigned,unsigned); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*); bool my_video_hidden_park_ready(void*);
 uint64_t my_seek(void*,const char*,const char*);
 uint64_t my_seek_for_serial(void*,const char*,const char*,uint64_t);
 int my_display_fd(void*); void my_display_drain(void*);
@@ -1133,8 +1133,9 @@ public:
       (edgeStorage&&!(hiddenStillRetained&&renderer.onlyHeldEncodedProof()));
  }
  void retireHiddenStillIfReady(){
-  if(demandVisible||!hiddenStillRetained||!renderer.renderer)return;
-  if(!my_video_surface_current(renderer.renderer,renderer.info.epoch)||my_video_parked_frame(renderer.renderer))releaseHiddenVisual();
+  if(demandVisible||!renderer.renderer)return;
+  if(my_video_hidden_park_ready(renderer.renderer)||(hiddenStillRetained&&
+      (!my_video_surface_current(renderer.renderer,renderer.info.epoch)||my_video_parked_frame(renderer.renderer))))releaseHiddenVisual();
  }
 #ifdef MYVID_QA
  // Test-only deliberate loss of the sole retained texture, equivalent to

@@ -988,18 +988,20 @@ pub unsafe extern "C" fn my_video_release_textures(renderer: *mut PlaybackRender
 pub unsafe extern "C" fn my_video_suspend(renderer:*mut PlaybackRenderer)->bool{
     let Some(r)=renderer.as_mut()else{return false;};
     r.cpu_upload.take();
-    let epoch=r.present_revision.load(std::sync::atomic::Ordering::Acquire);
-    let parked=if let Ok(mut frames)=r.frames.lock(){
-        let retired=frames.park_latest(r.current.take(),epoch);
-        let parked=frames.has_epoch(epoch);
-        drop(frames);drop(retired);parked
-    }else{false};
-    r.retry_transfer=r.current.is_some(); // poison fallback: keep exact owned frame
+    let parked=crate::playback::try_park_withdrawn(&r.frames, &r.present_revision, &mut r.current);
+    r.retry_transfer=r.current.is_some(); // contention/poison: retain exact owned frame
     r.import_busy_at=None;
     r.bitmap.take();
     r.clear_transfer();
     retire_rgba_cache(&mut r.rgba,&mut r.scale,&mut r.scale_color);
-    parked||r.current.as_ref().is_some_and(|f|f.epoch==epoch)
+    parked
+}
+/// A hidden renderer may still own the exact native frame after contention.
+/// Retry only on existing hidden state delivery and only if the queue is
+/// currently available; a poisoned queue must not create an idle retry loop.
+#[no_mangle]
+pub unsafe extern "C" fn my_video_hidden_park_ready(renderer:*const PlaybackRenderer)->bool{
+    renderer.as_ref().is_some_and(|r|r.retry_transfer&&r.current.is_some()&&r.frames.try_lock().is_ok())
 }
 /// Only a real native frame (not a changed subtitle bitmap) permits
 /// retiring the last authoritative GL picture on a hidden surface.

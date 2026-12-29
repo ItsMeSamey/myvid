@@ -480,10 +480,7 @@ pub extern "C" fn my_video_expect(p: *mut c_void, visible: bool) {
     if let Some(front) = frontend(p) {
         front.visible_renderer.store(visible,Ordering::Release);
         if !visible{
-            if let Ok(mut frames)=front.frames.lock(){
-                let retired=frames.park_latest(None,front.present_revision.load(Ordering::Acquire));
-                drop(frames);drop(retired);
-            }
+            playback::try_park_withdrawn(&front.frames, &front.present_revision, &mut None);
         }
         // Only actual UI transitions/open/hide call this, not paint or tick.
         // Wake parked video-only hold; initial headless actor remains unknown.
