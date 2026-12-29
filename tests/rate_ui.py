@@ -7,7 +7,7 @@ regression additionally checks every adjacent decoded/presented frame.
 import argparse,json,os,pathlib,re,subprocess,tempfile,time
 R=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
-p.add_argument("--binary",type=pathlib.Path,default=R/"build/myvid")
+p.add_argument("--binary",type=pathlib.Path,default=R/"build/qa/myvid")
 p.add_argument("--fps",type=int,choices=[24,60],nargs="+",default=[24,60])
 a=p.parse_args()
 assert os.getenv("MYVID_ISOLATED_TEST")=="1" and os.getenv("PULSE_SINK")=="myvid_null"

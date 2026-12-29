@@ -5,7 +5,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 first=$(realpath "${1:?first private test media}")
 second=$(realpath "${2:?second private test media}")
-bin=$(realpath "${MYVID_TEST_BIN:-$root/build/myvid}")
+bin=$(realpath "${MYVID_TEST_BIN:-$root/build/qa/myvid}")
 exec "$root/tests/sandbox.sh" wayland sh -c '
  set -eu
  mkdir -p "$XDG_CONFIG_HOME/myvid"

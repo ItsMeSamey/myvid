@@ -2,7 +2,7 @@
 # Exact binary UI acceptance; all rendering and audio isolated.
 set -eu
 cd "$(dirname "$0")/.."
-binary=$(realpath "${1:-build/myvid}")
+binary=$(realpath "${1:-build/qa/myvid}")
 mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/ui-migration.XXXXXX")
 echo "UI migration evidence: $tmp"

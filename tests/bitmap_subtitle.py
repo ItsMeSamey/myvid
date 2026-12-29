@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-BINARY = Path(os.environ.get("MYVID_TEST_BINARY", ROOT / "build/myvid")).resolve()
+BINARY = Path(os.environ.get("MYVID_TEST_BINARY", ROOT / "build/qa/myvid")).resolve()
 
 
 def pgs(path):

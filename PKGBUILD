@@ -41,7 +41,7 @@ sha256sums=("$_ui_sha256" "$_ui_helper_sha256")
 build() {
   cd "$startdir"
   rm -f build/main.o build/qrc_myvid.o
-  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache-selective" MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
+  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache-selective" MYVID_QA=0 MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
 }
 check() {
   cd "$startdir"
@@ -55,6 +55,9 @@ check() {
   MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::paused_local_reader_keeps_exact_single_origin_and_parks_prefetch -- --ignored --test-threads=1
   bash packaging/check-linkage.sh build/myvid
   test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel"
+  packaging/check-release.sh build/myvid
+  MYVID_QA=1 MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
+  test "$(build/qa/myvid --version)" = "myvid $pkgver-$pkgrel"
   python tests/native_decode.py
   python tests/streams.py
   tests/controller.sh
@@ -63,20 +66,21 @@ check() {
   tests/mpris.sh
   tests/scroll_style.sh
   tests/subtitle_outline.sh
-  tests/subtitle_outline_prefs.sh build/myvid
-  tests/subtitle_panel.sh build/myvid
+  tests/subtitle_outline_prefs.sh build/qa/myvid
+  tests/subtitle_panel.sh build/qa/myvid
   tests/ui_bridge.sh
   tests/wheel_peer.sh
-  tests/wheel_ui.sh build/myvid
-  LIBGL_ALWAYS_SOFTWARE=1 MYVID_HWDEC=software CUDA_VISIBLE_DEVICES=-1 LP_NUM_THREADS=1 MYVID_TEST_WESTON_SIZE=640x480 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json tests/sandbox.sh wayland python tests/rate_ui.py --binary build/myvid --fps 24
+  tests/wheel_ui.sh build/qa/myvid
+  LIBGL_ALWAYS_SOFTWARE=1 MYVID_HWDEC=software CUDA_VISIBLE_DEVICES=-1 LP_NUM_THREADS=1 MYVID_TEST_WESTON_SIZE=640x480 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json tests/sandbox.sh wayland python tests/rate_ui.py --binary build/qa/myvid --fps 24
   tests/compact_effects.sh
   tests/ambient_shader.sh
   tests/area_yuv.sh software
-  MYVID_TEST_BIN="$startdir/build/myvid" tests/sandbox.sh offscreen python tests/playback.py
+  MYVID_TEST_BIN="$startdir/build/qa/myvid" tests/sandbox.sh offscreen python tests/playback.py
 }
 package() {
   cd "$startdir"
   bash packaging/check-linkage.sh build/myvid
+  packaging/check-release.sh build/myvid
   test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel" || return 1
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"

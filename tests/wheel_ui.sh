@@ -2,7 +2,7 @@
 # Isolated software Qt input regression; no device or user config access.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-binary=$(realpath "${1:-$root/build/myvid}")
+binary=$(realpath "${1:-$root/build/qa/myvid}")
 mkdir -p "$root/.tmp"
 work=$(mktemp -d "$root/.tmp/wheel-ui.XXXXXX")
 ffmpeg -nostdin -v error -threads 1 -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i anullsrc=r=48000:cl=stereo -t 24 -c:v libx264 -preset ultrafast -threads 1 -c:a aac "$work/source.mp4"

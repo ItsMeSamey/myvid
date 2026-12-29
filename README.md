@@ -58,6 +58,8 @@ cache directory if needed.
 
 ```sh
 ./build.sh
+# Optional: explicit uninstalled developer/QA binary (for tests only)
+MYVID_QA=1 ./build.sh
 tests/controller.sh
 python3 tests/streams.py
 ```

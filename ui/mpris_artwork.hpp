@@ -118,7 +118,11 @@ class MprisArtwork {
  QString installedFallback()const{
   return QDir::isAbsolutePath(installedIcon)&&regularReadable(installedIcon)?QUrl::fromLocalFile(installedIcon).toString():QString();
  }
- Record publish(const QByteArray& name,const QImage& image,const char* format,Fence fence=nullptr,void* data=nullptr){
+ Record publish(const QByteArray& name,const QImage& image,const char* format
+#ifdef MYVID_QA
+ ,Fence fence=nullptr,void* data=nullptr
+#endif
+ ){
   if(disabled||image.isNull()||!namedDirectory()||!retire(blocked)||!absent(name))return {};
   Record temporary;
   int fd=-1;
@@ -146,9 +150,11 @@ class MprisArtwork {
   }
   if(::close(fd)!=0)encoded=false;
   if(!encoded){discard(std::move(temporary));return {};}
+#ifdef MYVID_QA
   // The fixture can simulate loss of destination admission here, after
   // real image encoding and before the atomic no-replace rename.
   if(fence)fence(data);
+#endif
   if(!namedDirectory()||!valid(temporary)||::syscall(SYS_renameat2,dirFd,temporary.name.constData(),dirFd,name.constData(),RENAME_NOREPLACE)!=0){
    discard(std::move(temporary));return {};
   }
@@ -156,12 +162,20 @@ class MprisArtwork {
   if(!namedDirectory()||!valid(candidate)){discard(std::move(candidate));return {};}
   return candidate;
  }
- QString previewImpl(quint64 generation,const QImage& image,Fence fence=nullptr,void* data=nullptr){
+ QString previewImpl(quint64 generation,const QImage& image
+#ifdef MYVID_QA
+ ,Fence fence=nullptr,void* data=nullptr
+#endif
+ ){
   if(!generation||image.isNull()||!namedDirectory())return {};
   const auto name=QByteArray::number(generation)+".jpg";
   if(name==current.name){const auto existing=url(current);if(!existing.isEmpty())return existing;}
   if(name==previous.name){const auto existing=url(previous);if(!existing.isEmpty()){std::swap(current,previous);return existing;}}
-  auto candidate=publish(name,image,"JPG",fence,data);
+  auto candidate=publish(name,image,"JPG"
+#ifdef MYVID_QA
+  ,fence,data
+#endif
+  );
   if(candidate.empty())return {};
   // Only after a complete new image exists may the older of the two
   // advertised previews retire. On failure, roll back the new candidate.
@@ -202,6 +216,8 @@ public:
  }
  bool canPreview()const{return !disabled&&namedDirectory();}
  QString preview(quint64 generation,const QImage& image){return previewImpl(generation,image);}
+ #ifdef MYVID_QA
  // Only invoked from the explicit isolated artwork fixture.
  QString previewForTest(quint64 generation,const QImage& image,Fence fence,void* data){return previewImpl(generation,image,fence,data);}
+ #endif
 };

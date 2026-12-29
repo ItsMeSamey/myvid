@@ -16,7 +16,7 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--binary", type=Path, default=ROOT / "build/myvid")
+parser.add_argument("--binary", type=Path, default=ROOT / "build/qa/myvid")
 args = parser.parse_args()
 if os.environ.get("MYVID_ISOLATED_TEST") != "1":
     launcher = str(ROOT / "tests/sandbox.sh")

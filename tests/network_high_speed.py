@@ -7,7 +7,7 @@ serves exact ranges and strong validators; deliberate delays are reproducible.
 import argparse, http.server, json, os, pathlib, re, subprocess, tempfile, threading, time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--binary',type=pathlib.Path,default=ROOT/'build/myvid');ap.add_argument('--rate',type=float,default=2.2);ap.add_argument('--slow',action='store_true');ap.add_argument('--backend',choices=['software','cuda'],default='software');ap.add_argument('--source',type=pathlib.Path);ap.add_argument('--assert-min',type=float,default=0.85);a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--binary',type=pathlib.Path,default=ROOT/'build/qa/myvid');ap.add_argument('--rate',type=float,default=2.2);ap.add_argument('--slow',action='store_true');ap.add_argument('--backend',choices=['software','cuda'],default='software');ap.add_argument('--source',type=pathlib.Path);ap.add_argument('--assert-min',type=float,default=0.85);a=ap.parse_args()
     if os.getenv('MYVID_ISOLATED_TEST')!='1' or os.getenv('PULSE_SINK')!='myvid_null':raise SystemExit('Run inside private Wayland test sandbox')
     if a.backend=='cuda':
         for p in pathlib.Path('/proc').glob('[0-9]*/exe'):

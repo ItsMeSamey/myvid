@@ -190,6 +190,7 @@ pub struct Snapshot {
     pub playlist: List<PlaylistRow>,
     pub serial: u64,
     pub revision: u64,
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) video_memory: crate::video_memory::CoreMemory,
 }
 

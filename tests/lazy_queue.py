@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if os.environ.get("MYVID_ISOLATED_TEST") != "1":
     launcher = str(ROOT / "tests/sandbox.sh")
     os.execv(launcher, [launcher, "wayland", sys.executable, *sys.argv])
-BINARY = Path(os.environ.get("MYVID_TEST_BIN", str(ROOT / "build/myvid")))
+BINARY = Path(os.environ.get("MYVID_TEST_BIN", str(ROOT / "build/qa/myvid")))
 
 with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
     tmp = Path(directory)

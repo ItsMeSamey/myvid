@@ -20,7 +20,7 @@ if os.environ.get("MYVID_ISOLATED_TEST") != "1":
     os.execv(launcher, [launcher, mode, sys.executable, *sys.argv])
 ENV = dict(os.environ)
 
-BINARY=Path(os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/myvid")))
+BINARY=Path(os.environ.get("MYVID_TEST_BIN",str(ROOT/"build/qa/myvid")))
 linkage=subprocess.run(["ldd",str(BINARY)],capture_output=True,text=True,check=True).stdout
 assert "libmpv" not in linkage and "not found" not in linkage,linkage
 

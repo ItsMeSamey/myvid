@@ -427,6 +427,7 @@ fn read(path: &Path) -> HashMap<Key, Position> {
     read_state(path).0.positions
 }
 fn path() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "qa"))]
     if std::env::var_os("MYVID_ISOLATED_TEST").is_some()
         || std::env::var_os("MYVID_TEST_NO_PREFS").is_some()
     {

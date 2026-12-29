@@ -257,10 +257,12 @@ pub fn open_decoder_for_rate(
 
 /// Opt-in first-frame/format-change snapshot. The private decoder pool and
 /// the consumer's exported frame pool are separate on NVDEC.
+#[cfg(any(test, feature = "qa"))]
 pub struct HwMemoryProfile {
     previous: Option<HwMemorySignature>,
 }
 
+#[cfg(any(test, feature = "qa"))]
 #[derive(PartialEq, Eq)]
 struct HwMemorySignature {
     device: usize,
@@ -270,6 +272,7 @@ struct HwMemorySignature {
     strides: [i32; 2],
 }
 
+#[cfg(any(test, feature = "qa"))]
 impl HwMemoryProfile {
     pub fn from_env() -> Option<Self> {
         (std::env::var("MYVID_HW_MEMORY_PROFILE").as_deref() == Ok("1"))

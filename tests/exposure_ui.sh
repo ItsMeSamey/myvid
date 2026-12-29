@@ -3,7 +3,7 @@
 # Run under an approved isolated software test lane, never user's desktop.
 set -eu
 cd "$(dirname "$0")/.."
-binary=$(realpath "${1:-build/myvid}")
+binary=$(realpath "${1:-build/qa/myvid}")
 mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/exposure.XXXXXX")
 echo "Exposure evidence: $tmp"

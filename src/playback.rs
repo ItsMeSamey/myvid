@@ -1,10 +1,16 @@
 use crate::snapshot::{List, PlaylistRow, Snapshot, PropertySink, replace_text};
 use crate::cache_time::{self,Bytes,IndexPoint,Observation,Observations,Projection};
 use crate::native::{
-    decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, HwMemoryProfile, SubtitleBitmap, SubtitleDecoder,
+    decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, SubtitleBitmap, SubtitleDecoder,
 };
 use crate::native::ass::{AssChange, AssFontSink, AssRenderer, ViewportDemand, ViewportReceipt, MAX_EVENTS_BYTES, MAX_EVENT_COUNT};
 use crate::seek_control::{Request as SeekRequest, SeekControl};
+#[cfg(any(test, feature = "qa"))]
+use crate::native::HwMemoryProfile;
+#[cfg(any(test, feature = "qa"))]
+macro_rules! qa_bool { ($value:expr) => { $value }; }
+#[cfg(not(any(test, feature = "qa")))]
+macro_rules! qa_bool { ($value:expr) => { false }; }
 use ffmpeg_next as ffmpeg;
 mod dash_io;
 mod video_choice;
@@ -82,6 +88,7 @@ pub struct FrameQueue {
     due: VecDeque<PresentedFrame>,
     dequeued: u64,
     invalidated: u64,
+    #[cfg(any(test, feature = "qa"))]
     one_frame_probe: bool,
 }
 impl FrameQueue {
@@ -125,9 +132,12 @@ impl FrameQueue {
         debug_assert!(self.due.is_empty());
         retired
     }
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn memory_counts(&self) -> (usize, usize) { (self.due.len(), self.limit()) }
     fn limit(&self) -> usize {
-        if self.one_frame_probe { 1 } else { 2 }
+        #[cfg(any(test, feature = "qa"))]
+        if self.one_frame_probe { return 1; }
+        2
     }
     fn full(&self) -> bool {
         self.due.len() >= self.limit()
@@ -174,7 +184,9 @@ struct Video {
     progressive_nonref_codec: bool,
     nonref_prefix_open: bool,
     nonref_decoder_active: bool,
+    #[cfg(any(test, feature = "qa"))]
     hw_memory: Option<HwMemoryProfile>,
+    #[cfg(any(test, feature = "qa"))]
     frame_memory: crate::video_memory::FrameMemory,
     corruption: VideoCorruption,
     next: Option<(ffmpeg::frame::Video, f64)>,
@@ -632,7 +644,9 @@ impl Video {
             progressive_nonref_codec,
             nonref_prefix_open: false,
             nonref_decoder_active: false,
+            #[cfg(any(test, feature = "qa"))]
             hw_memory: HwMemoryProfile::from_env(),
+            #[cfg(any(test, feature = "qa"))]
             frame_memory: Default::default(),
             corruption: VideoCorruption::default(),
             next: None,
@@ -688,9 +702,12 @@ impl Video {
         match self.decoder.receive_frame(&mut frame) {
             Ok(()) => {
                 self.corruption.consecutive = 0;
-                self.frame_memory.observe(&self.decoder, &frame);
-                if let Some(profile) = &mut self.hw_memory {
-                    profile.observe(&self.decoder, &frame);
+                #[cfg(any(test, feature = "qa"))]
+                {
+                    self.frame_memory.observe(&self.decoder, &frame);
+                    if let Some(profile) = &mut self.hw_memory {
+                        profile.observe(&self.decoder, &frame);
+                    }
                 }
                 let pts = frame
                     .timestamp()
@@ -1431,12 +1448,14 @@ fn track(stream: ffmpeg::Stream, id: usize, external: Option<&str>) -> Option<Va
     )
 }
 
+#[cfg(any(test, feature = "qa"))]
 #[derive(Default)]
 struct Loss {
     count: u64,
     first: Option<f64>,
     last: Option<f64>,
 }
+#[cfg(any(test, feature = "qa"))]
 impl Loss {
     fn at(&mut self, pts: f64) {
         self.count = self.count.saturating_add(1);
@@ -1444,11 +1463,13 @@ impl Loss {
         self.last = Some(pts);
     }
 }
+#[cfg(any(test, feature = "qa"))]
 #[derive(Default)]
 struct WorkTime {
     total_us: u64,
     max_us: u64,
 }
+#[cfg(any(test, feature = "qa"))]
 impl WorkTime {
     fn record(&mut self, since: Instant) {
         let us = since.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -1459,6 +1480,7 @@ impl WorkTime {
 
 /// Passive diagnostic only. Sampling Pulse is enabled expressly on the
 /// isolated test sink; it never rebases the production scheduling clock.
+#[cfg(any(test, feature = "qa"))]
 #[derive(Default)]
 struct AudioClockProbe {
     enabled: bool,
@@ -1470,6 +1492,7 @@ struct AudioClockProbe {
     last_ms: f64,
     latency_ms: f64,
 }
+#[cfg(any(test, feature = "qa"))]
 impl AudioClockProbe {
     fn observe(&mut self, audio: Option<&Audio>, anchor: (Instant, f64), speed: f64, delay: f64) {
         if !self.enabled {
@@ -1669,17 +1692,24 @@ pub struct Playback {
     seek_nonref_prefix_packets: u64,
     video_packets: u64,
     preroll_frames: u64,
+    #[cfg(any(test, feature = "qa"))]
     late_frames: Loss,
+    #[cfg(any(test, feature = "qa"))]
     overwritten_frames: Loss,
+    #[cfg(any(test, feature = "qa"))]
     send_time: WorkTime,
+    #[cfg(any(test, feature = "qa"))]
     read_time: WorkTime,
     rebuffer_events: u64,
     rebuffer_wall_ms: f64,
+    #[cfg(any(test, feature = "qa"))]
     receive_time: WorkTime,
     audio_frames: u64,
     decoded_audio_frames: u64,
     discarded_caption_packets: u64,
+    #[cfg(any(test, feature = "qa"))]
     audio_clock_probe: AudioClockProbe,
+    #[cfg(any(test, feature = "qa"))]
     buffer_diagnostics: bool,
     paused: bool,
     hidden_hold:bool,
@@ -1689,8 +1719,11 @@ pub struct Playback {
     anchor: (Instant, f64),
     rate_clock: RateClock,
     floor: f64,
+    #[cfg(any(test, feature = "qa"))]
     headless: bool,
+    #[cfg(any(test, feature = "qa"))]
     silent: bool,
+    #[cfg(any(test, feature = "qa"))]
     quiet: bool,
     revision: Arc<AtomicU64>,
     epoch: u64,
@@ -1709,16 +1742,26 @@ impl Playback {
         presented_revision: Arc<AtomicU64>,
         visible_renderer: Arc<AtomicBool>,
     ) -> Self {
+        #[cfg(any(test, feature = "qa"))]
         let headless = std::env::var_os("MYVID_HEADLESS_TEST").is_some();
+        #[cfg(any(test, feature = "qa"))]
         let isolated = std::env::var("MYVID_ISOLATED_TEST").as_deref() == Ok("1")
             && std::env::var("PULSE_SERVER").is_ok_and(|v| v.starts_with("unix:"))
             && std::env::var_os("PULSE_SINK").is_some_and(|v| !v.is_empty());
+        #[cfg(any(test, feature = "qa"))]
         if isolated && std::env::var("MYVID_TEST_PRESENT_QUEUE").as_deref() == Ok("1") {
             if let Ok(mut queue) = frames.lock() {
                 queue.one_frame_probe = true;
             }
         }
+        #[cfg(any(test, feature = "qa"))]
         let quiet = isolated || std::env::var_os("MYVID_QUIET_TEST").is_some();
+        #[cfg(not(any(test, feature = "qa")))]
+        let quiet = false;
+        #[cfg(any(test, feature = "qa"))]
+        let buffer_diagnostics = std::env::var("MYVID_HW_MEMORY_PROFILE").as_deref() == Ok("1");
+        #[cfg(any(test, feature = "qa"))]
+        let clock_diagnostics = isolated && std::env::var("MYVID_AUDIO_CLOCK_DIAGNOSTICS").as_deref() == Ok("1");
         let controls = [
             ("speed", "1"),
             ("volume", if quiet { "5" } else { "100" }),
@@ -1783,20 +1826,26 @@ impl Playback {
             seek_nonref_prefix_packets: 0,
             video_packets: 0,
             preroll_frames: 0,
+            #[cfg(any(test, feature = "qa"))]
             late_frames: Loss::default(),
+            #[cfg(any(test, feature = "qa"))]
             overwritten_frames: Loss::default(),
+            #[cfg(any(test, feature = "qa"))]
             send_time: WorkTime::default(),
+            #[cfg(any(test, feature = "qa"))]
             read_time: WorkTime::default(),
             rebuffer_events: 0,
             rebuffer_wall_ms: 0.0,
+            #[cfg(any(test, feature = "qa"))]
             receive_time: WorkTime::default(),
             audio_frames: 0,
             decoded_audio_frames: 0,
             discarded_caption_packets: 0,
-            buffer_diagnostics: std::env::var("MYVID_HW_MEMORY_PROFILE").as_deref() == Ok("1"),
+            #[cfg(any(test, feature = "qa"))]
+            buffer_diagnostics,
+            #[cfg(any(test, feature = "qa"))]
             audio_clock_probe: AudioClockProbe {
-                enabled: isolated
-                    && std::env::var("MYVID_AUDIO_CLOCK_DIAGNOSTICS").as_deref() == Ok("1"),
+                enabled: clock_diagnostics,
                 ..AudioClockProbe::default()
             },
             paused: true,
@@ -1807,8 +1856,11 @@ impl Playback {
             anchor: (Instant::now(), 0.0),
             rate_clock: RateClock::default(),
             floor: 0.0,
+            #[cfg(any(test, feature = "qa"))]
             headless,
+            #[cfg(any(test, feature = "qa"))]
             silent: (headless || quiet) && !isolated,
+            #[cfg(any(test, feature = "qa"))]
             quiet,
             revision,
             epoch: 0,
@@ -1847,7 +1899,7 @@ impl Playback {
     }
 
     fn hw(&self) -> String {
-        if self.headless {
+        if qa_bool!(self.headless) {
             return "software".into();
         }
         match std::env::var("MYVID_HWDEC").as_deref() {
@@ -2248,12 +2300,17 @@ impl Playback {
                 self.network_pause_interrupts = 0;
                 self.video_packets = 0;
                 self.preroll_frames = 0;
-                self.late_frames = Loss::default();
-                self.overwritten_frames = Loss::default();
-                self.send_time = WorkTime::default();
-                self.read_time = WorkTime::default();
+                #[cfg(any(test, feature = "qa"))]
+                { self.late_frames = Loss::default(); }
+                #[cfg(any(test, feature = "qa"))]
+                { self.overwritten_frames = Loss::default(); }
+                #[cfg(any(test, feature = "qa"))]
+                { self.send_time = WorkTime::default(); }
+                #[cfg(any(test, feature = "qa"))]
+                { self.read_time = WorkTime::default(); }
                 self.rebuffer_events=0;self.rebuffer_wall_ms=0.0;
-                self.receive_time = WorkTime::default();
+                #[cfg(any(test, feature = "qa"))]
+                { self.receive_time = WorkTime::default(); }
                 if let Ok(mut frames) = self.frames.lock() {
                     frames.dequeued = 0;
                     frames.invalidated = 0;
@@ -2261,10 +2318,13 @@ impl Playback {
                 self.audio_frames = 0;
                 self.decoded_audio_frames = 0;
                 self.discarded_caption_packets = 0;
-                self.audio_clock_probe = AudioClockProbe {
-                    enabled: self.audio_clock_probe.enabled,
-                    ..AudioClockProbe::default()
-                };
+                #[cfg(any(test, feature = "qa"))]
+                {
+                    self.audio_clock_probe = AudioClockProbe {
+                        enabled: self.audio_clock_probe.enabled,
+                        ..AudioClockProbe::default()
+                    };
+                }
                 self.controls.insert(
                     "vid".into(),
                     file.video
@@ -3038,7 +3098,7 @@ impl Playback {
                     self.controls.insert(
                         b.into(),
                         value
-                            .clamp(0.0, if self.quiet { 5.0 } else { 200.0 })
+                            .clamp(0.0, if qa_bool!(self.quiet) { 5.0 } else { 200.0 })
                             .to_string(),
                     );
                 }
@@ -3053,7 +3113,7 @@ impl Playback {
                         return Ok(());
                     }
                     let position = self.position();
-                    let old_audio = !self.silent && !self.ended && self.active_seek.is_none()
+                    let old_audio = !qa_bool!(self.silent) && !self.ended && self.active_seek.is_none()
                         && self.preroll.is_none()
                         && self.file.as_ref().and_then(|f| f.external_audio.as_ref().map(|a| &a.track).or(f.audio.as_ref()))
                             .is_some_and(|a| a.processor.is_some() || a.next.is_some() || a.last_write.is_some());
@@ -3131,7 +3191,7 @@ impl Playback {
     /// the seek/recovery machinery remain independent of the internal hold.
     pub(crate) fn note_visibility(&mut self){self.visibility_seen=true;}
     pub(crate) fn sync_visibility(&mut self){
-        let hold=self.visibility_seen&&!self.headless&&!self.visible_renderer.load(Ordering::Acquire)
+        let hold=self.visibility_seen&&!qa_bool!(self.headless)&&!self.visible_renderer.load(Ordering::Acquire)
             &&!self.paused&&!self.ended
             &&self.file.as_ref().is_some_and(|f|f.video.is_some()&&f.audio.is_none()&&f.external_audio.is_none())
             &&self.preroll.is_none()&&self.active_seek.is_none()
@@ -3395,8 +3455,10 @@ impl Playback {
             }
             let mut activity = false;
             if let Some(v) = file.video.as_mut() {
+                #[cfg(any(test, feature = "qa"))]
                 let before = Instant::now();
                 let decoded = v.receive(file.start)?;
+                #[cfg(any(test, feature = "qa"))]
                 self.receive_time.record(before);
                 if decoded {
                     self.frame_id = self.frame_id.saturating_add(1);
@@ -3442,7 +3504,10 @@ impl Playback {
                                     let evicted=crate::frame_publication::publish_then_wake(out,
                                         |queue|queue.submit(candidate),
                                         ||{if let Some(waker)=writer.as_mut(){crate::signal_readiness(waker);}});
+                                    #[cfg(any(test, feature = "qa"))]
                                     if let Some(evicted)=evicted{self.overwritten_frames.at(evicted.pts);}
+                                    #[cfg(not(any(test, feature = "qa")))]
+                                    drop(evicted);
                                 }else{let retired=out.park_latest(Some(candidate),self.present_epoch);drop(out);drop(retired);}
                                 if let Some(preroll) = self.preroll.as_mut() {
                                     preroll.submitted = true;
@@ -3479,7 +3544,7 @@ impl Playback {
                         v.next.take();
                         self.preroll_frames = self.preroll_frames.saturating_add(1);
                         activity = true;
-                    } else if self.headless {
+                    } else if qa_bool!(self.headless) {
                         v.next.take();
                         activity = true;
                     } else if self.present_revision.load(Ordering::Acquire) == self.present_epoch
@@ -3495,6 +3560,7 @@ impl Playback {
                             }else if position-pts>=0.160{
                                 drop(out);
                                 v.next.take();
+                                #[cfg(any(test, feature = "qa"))]
                                 self.late_frames.at(pts);
                                 activity=true;
                             }else{
@@ -3514,9 +3580,12 @@ impl Playback {
                                 let evicted=crate::frame_publication::publish_then_wake(out,
                                     |queue|queue.submit(candidate),
                                     ||{if let Some(waker)=writer.as_mut(){crate::signal_readiness(waker);}});
+                                #[cfg(any(test, feature = "qa"))]
                                 if let Some(evicted)=evicted {
                                     self.overwritten_frames.at(evicted.pts);
                                 }
+                                #[cfg(not(any(test, feature = "qa")))]
+                                drop(evicted);
                                 activity = true;
                             }
                             }
@@ -3527,8 +3596,10 @@ impl Playback {
             if !warming && !file.deferred_video.is_empty() {
                 if let Some(v)=file.video.as_mut().filter(|v|v.next.is_none()) {
                     let (packet,bytes)=file.deferred_video.pop_front().unwrap();
+                    #[cfg(any(test, feature = "qa"))]
                     let before=Instant::now();
                     let result=v.decoder.send_packet(&packet);
+                    #[cfg(any(test, feature = "qa"))]
                     self.send_time.record(before);
                     match result {
                         Ok(())=>{self.video_packets=self.video_packets.saturating_add(1);file.deferred_video_bytes-=bytes;activity=true;}
@@ -3545,15 +3616,15 @@ impl Playback {
                     if restart_audio{
                         if let Some((_,pts))=a.next.as_ref(){seek_result=Some(Ok(*pts));break;}
                         if a.drained{seek_result=Some(Err(()));break;}
-                    }else if self.silent || self.rate_clock.can_admit(a.next_rate) {
-                        if let Some(write) = a.write(!self.silent, position-audio_delay, 0.055,
-                            self.audio_clock_probe.enabled)? {
+                    }else if qa_bool!(self.silent) || self.rate_clock.can_admit(a.next_rate) {
+                        if let Some(write) = a.write(!qa_bool!(self.silent), position-audio_delay, 0.055,
+                            qa_bool!(self.audio_clock_probe.enabled))? {
                             self.audio_frames += write.played;
                             self.decoded_audio_frames += write.decoded;
                             if write.played != 0 {
                                 self.rate_clock.admit(&mut self.anchor, write.start+audio_delay,
                                     write.rate, Instant::now());
-                            } else if !self.silent && a.sink.is_none() {
+                            } else if !qa_bool!(self.silent) && a.sink.is_none() {
                                 let (at, _) = self.rate_clock.advance(&mut self.anchor, Instant::now());
                                 self.anchor = (Instant::now(), at);
                                 self.rate_clock.reset(requested_speed);
@@ -3567,15 +3638,15 @@ impl Playback {
                     if restart_audio{
                         if let Some((_,pts))=a.track.next.as_ref(){seek_result=Some(Ok(*pts));break;}
                         if a.track.drained{seek_result=Some(Err(()));break;}
-                    }else if self.silent || self.rate_clock.can_admit(a.track.next_rate) {
-                        if let Some(write) = a.track.write(!self.silent, position-audio_delay, 0.055,
-                            self.audio_clock_probe.enabled)? {
+                    }else if qa_bool!(self.silent) || self.rate_clock.can_admit(a.track.next_rate) {
+                        if let Some(write) = a.track.write(!qa_bool!(self.silent), position-audio_delay, 0.055,
+                            qa_bool!(self.audio_clock_probe.enabled))? {
                             self.audio_frames += write.played;
                             self.decoded_audio_frames += write.decoded;
                             if write.played != 0 {
                                 self.rate_clock.admit(&mut self.anchor, write.start+audio_delay,
                                     write.rate, Instant::now());
-                            } else if !self.silent && a.track.sink.is_none() {
+                            } else if !qa_bool!(self.silent) && a.track.sink.is_none() {
                                 let (at, _) = self.rate_clock.advance(&mut self.anchor, Instant::now());
                                 self.anchor = (Instant::now(), at);
                                 self.rate_clock.reset(requested_speed);
@@ -3712,6 +3783,7 @@ impl Playback {
                 let mut packet = ffmpeg::Packet::empty();
                 let before=Instant::now();
                 let (read, interrupted) = read_pack(&mut packet, &mut file.input, &self.seek_control);
+                #[cfg(any(test, feature = "qa"))]
                 self.read_time.record(before);
                 if !interrupted && !warming && !self.paused && !file.regular_local && file.duration>0.0 && before.elapsed()>=Duration::from_millis(50) {
                     // A VOD transport cannot deliver frames while blocked. Let
@@ -3817,8 +3889,10 @@ impl Playback {
                         true
                     } else {
                         let nonref = v.prepare_nonref(&packet, nonref_cut);
+                        #[cfg(any(test, feature = "qa"))]
                         let before = Instant::now();
                         let result = v.decoder.send_packet(&packet);
+                        #[cfg(any(test, feature = "qa"))]
                         self.send_time.record(before);
                         match result {
                             Ok(()) => {
@@ -3902,6 +3976,7 @@ impl Playback {
         }
         // A single-rate Pulse latency estimate is valid only when no mixed
         // rate boundary is queued. Diagnostics stay passive.
+        #[cfg(any(test, feature = "qa"))]
         if self.rate_clock.cuts.is_empty() && (self.rate_clock.rate-requested_speed).abs()<1e-8 {
             self.audio_clock_probe.observe(audio,self.anchor,self.rate_clock.rate,audio_delay);
         }
@@ -4026,7 +4101,7 @@ impl Playback {
     fn begin_preroll(&mut self) {
         self.preroll_result = "bypassed";
         self.preroll_wait_ms = 0.0;
-        if !self.headless
+        if !qa_bool!(self.headless)
             && self.visible_renderer.load(Ordering::Acquire)
             && self.file.as_ref().is_some_and(|file| {
                 file.video
@@ -4210,7 +4285,7 @@ impl Playback {
             p.put("corrupt-video-errors", v.corruption.discarded);
         }
         p.put("seek-count", self.seek_count);
-        if self.buffer_diagnostics {
+        if qa_bool!(self.buffer_diagnostics) {
             p.put("video-hidden-hold", if self.hidden_hold{"yes"}else{"no"});
             p.put("seek-forward-reused", self.seek_forward_reused);
             p.put("seek-nonref-prefix-packets", self.seek_nonref_prefix_packets);
@@ -4218,6 +4293,8 @@ impl Playback {
         p.put("network-pause-interrupts", self.network_pause_interrupts);
         p.put("rebuffer-events", self.rebuffer_events);
         p.put("rebuffer-wall-ms", self.rebuffer_wall_ms);
+        #[cfg(any(test, feature = "qa"))]
+        {
         let probe = &self.audio_clock_probe;
         if probe.enabled {
             p.put("effective-speed", self.rate_clock.sample(self.anchor.1,
@@ -4250,7 +4327,10 @@ impl Playback {
                 }
             }
         }
+        }
         p.put("played-audio-frames", self.audio_frames);
+        #[cfg(any(test, feature = "qa"))]
+        {
         p.put("dropped-video-frames", self.late_frames
                 .count
                 .saturating_add(self.overwritten_frames.count)
@@ -4271,9 +4351,10 @@ impl Playback {
             p.put(total, work.total_us);
             p.put(max, work.max_us);
         }
+        }
         if let Ok(frames) = self.frames.lock() {
             p.put("dequeued-video-frames", frames.dequeued);
-            if self.buffer_diagnostics {
+            if qa_bool!(self.buffer_diagnostics) {
                 p.put("video-present-queued", frames.due.len());
                 p.put("video-present-queue-limit", if self.visibility_seen&&!self.visible_renderer.load(Ordering::Acquire){1}else{frames.limit()});
             }
@@ -4304,7 +4385,7 @@ impl Playback {
                 }
             }
             p.put("track-list/count", f.tracks.len());
-            if self.buffer_diagnostics {
+            if qa_bool!(self.buffer_diagnostics) {
                 p.put("video-compressed-queued-bytes", f.deferred_video_bytes);
                 p.put("audio-compressed-queued-bytes", f.deferred_audio_bytes);
                 p.put("video-compressed-queued-count", f.deferred_video.len());
@@ -4318,7 +4399,7 @@ impl Playback {
                 .audio
                 .as_ref()
                 .or_else(|| f.external_audio.as_ref().map(|a| &a.track));
-            if self.buffer_diagnostics {
+            if qa_bool!(self.buffer_diagnostics) {
                 let pcm_capacity = a.map_or(0, |a| {
                     let resample = match a.processor.as_ref() {
                         Some(AudioProcessor::Resample(pcm)) => pcm.buffer_capacity(),
@@ -4339,7 +4420,7 @@ impl Playback {
                 p.put("audio-codec", a.decoder.id().name());
             }
             if let Some(v) = f.video.as_ref() {
-                if self.buffer_diagnostics {
+                if qa_bool!(self.buffer_diagnostics) {
                     p.put("video-decoder-workers", decoder_worker_count(&v.decoder));
                 }
                 let width = v.decoder.width();
@@ -4367,6 +4448,8 @@ impl Playback {
         let changed = snapshot.serial != self.serial || snapshot.revision != self.epoch;
         snapshot.serial = self.serial;
         snapshot.revision = self.epoch;
+        #[cfg(any(test, feature = "qa"))]
+        {
         snapshot.video_memory = self.file.as_ref().and_then(|file| file.video.as_ref().map(|v| (file,v)))
             .map_or_else(|| crate::video_memory::CoreMemory {
                 actor_snapshot_known: 1, ..Default::default()
@@ -4377,6 +4460,7 @@ impl Playback {
                 m.actor_compressed_bytes = file.deferred_video_bytes as u64;
                 m
             });
+        }
         replace_text(&mut snapshot.source, source, changed);
         replace_text(&mut snapshot.status, if !status.is_empty() {
             status

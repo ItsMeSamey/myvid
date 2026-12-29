@@ -13,6 +13,7 @@ mod bookmarks;
 mod cuda_gl;
 mod native;
 mod native_bridge;
+#[cfg(any(test, feature = "qa"))]
 mod video_memory;
 mod playback;
 mod frame_publication;
@@ -181,11 +182,14 @@ pub extern "C" fn my_new() -> *mut c_void {
     // segment-opening messages can reveal complete signed media URLs.
     ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Warning);
     let (tx, rx) = mpsc::channel();
+    #[cfg(any(test, feature = "qa"))]
     let (display_events, mut display_waker) = if std::env::var_os("MYVID_HEADLESS_TEST").is_none() {
         readiness_pair()
     } else {
         (None, None)
     };
+    #[cfg(not(any(test, feature = "qa")))]
+    let (display_events, mut display_waker) = readiness_pair();
     // This readiness belongs to Window, not to the optionally hidden Video.
     let (idle_ui_events, mut idle_ui_waker) = readiness_pair();
     let frames: Frames = Default::default();
@@ -516,6 +520,7 @@ pub extern "C" fn my_video_presented(p: *mut c_void, epoch: u64) -> bool {
 
 // No waiting, actor wake or user/media strings. The actor fields are
 // from the latest existing publication; the due queue is sampled now.
+#[cfg(any(test, feature = "qa"))]
 #[no_mangle]
 pub unsafe extern "C" fn my_video_memory_stats(p: *mut c_void, out: *mut video_memory::CoreMemory, size: usize) -> bool {
     if out.is_null() || size != std::mem::size_of::<video_memory::CoreMemory>() { return false; }

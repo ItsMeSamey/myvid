@@ -163,6 +163,7 @@ pub unsafe extern "C" fn my_ui_snapshot_read(
             properties: Default::default(),
             serial: s.serial,
             revision: s.revision,
+            #[cfg(any(test, feature = "qa"))]
             video_memory: Default::default(),
         });
         (s.serial, s.revision, duration, changed)

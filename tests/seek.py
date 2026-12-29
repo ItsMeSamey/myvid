@@ -88,7 +88,7 @@ def remapped_surface_generations(lines):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--binary", type=Path, default=ROOT / "build/myvid")
+    p.add_argument("--binary", type=Path, default=ROOT / "build/qa/myvid")
     p.add_argument("--expect-sha256")
     p.add_argument("--backend", choices=["software", "cuda"], default="software")
     p.add_argument("--format", action="append", choices=FORMATS)

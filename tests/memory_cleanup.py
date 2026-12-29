@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(os.environ.get("MYVID_TEST_BINARY", ROOT / "build/myvid")).resolve()
+BIN = Path(os.environ.get("MYVID_TEST_BINARY", ROOT / "build/qa/myvid")).resolve()
 
 
 def main():

@@ -11,7 +11,7 @@ import threading
 
 root = pathlib.Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--binary", type=pathlib.Path, default=root / "build/myvid")
+parser.add_argument("--binary", type=pathlib.Path, default=root / "build/qa/myvid")
 args = parser.parse_args()
 binary = args.binary.resolve()
 (root / ".tmp").mkdir(exist_ok=True)

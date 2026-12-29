@@ -1,6 +1,8 @@
 QT += widgets openglwidgets concurrent dbus
 CONFIG += c++17 release
 CONFIG -= debug
+# Test-only code is absent by default, including optimized release builds.
+equals(MYVID_QA, 1): DEFINES += MYVID_QA
 TEMPLATE = app
 TARGET = myvid
 isEmpty(MYVID_BUILD_VERSION): MYVID_BUILD_VERSION = dev

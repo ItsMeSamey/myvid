@@ -4,7 +4,7 @@ import argparse, http.server, os, pathlib, subprocess, tempfile, threading, time
 
 root = pathlib.Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument("--binary", type=pathlib.Path, default=root/"build/myvid")
+p.add_argument("--binary", type=pathlib.Path, default=root/"build/qa/myvid")
 args = p.parse_args()
 (root/".tmp").mkdir(exist_ok=True)
 

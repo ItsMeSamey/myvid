@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as d:
     env.update(MYVID_EFFECT_PROFILE="1", MYVID_UI_PROFILE="1",
                MYVID_TEST_POPUP=str(tmp / "popup.png"), MYVID_TEST_SUB_DIALOG=str(tmp / "subtitle.png"),
                MYVID_TEST_FRAME=str(tmp / "frame.png"), MYVID_TEST_FILE_PANEL=str(tmp / "file.png"))
-    result = subprocess.run([env.get("MYVID_TEST_BIN", str(ROOT / "build/myvid")),
+    result = subprocess.run([env.get("MYVID_TEST_BIN", str(ROOT / "build/qa/myvid")),
                              "--self-test", str(clip)], env=env,
                             capture_output=True, text=True, timeout=30)
     print(result.stderr)

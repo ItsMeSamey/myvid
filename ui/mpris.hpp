@@ -12,7 +12,9 @@ public:
  using ScopedPosition=std::function<void(quint64,qlonglong)>;
  Read read; Command command; TrackSerial trackSerial; ScopedPosition scopedPosition; std::function<void()> raise,quit;
  static constexpr double minRate=.3,maxRate=4.; // matches the UI control's supported range
+#ifdef MYVID_QA
  std::function<QVariantMap()> diagnostics,memoryDiagnostics;
+#endif
  QDBusConnection bus=QDBusConnection::sessionBus();
  QString service="org.mpris.MediaPlayer2.myvid.instance"+QString::number(QCoreApplication::applicationPid());
  bool ownsQueue=false,ownsMpris=false;
@@ -39,7 +41,11 @@ public:
  <property name="CanControl" type="b" access="read"/><property name="CanPlay" type="b" access="read"/><property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/><property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/>
  </interface>
  <interface name="org.myvid.Queue"><method name="Enqueue"><arg name="urls" type="as" direction="in"/></method></interface>
- <interface name="org.myvid.Diagnostics"><method name="GetPlaybackStats"><arg name="stats" type="a{sv}" direction="out"/></method><method name="GetVideoMemoryStats"><arg name="stats" type="a{sv}" direction="out"/></method></interface>)");}
+)")
+#ifdef MYVID_QA
+ + QStringLiteral(R"(<interface name="org.myvid.Diagnostics"><method name="GetPlaybackStats"><arg name="stats" type="a{sv}" direction="out"/></method><method name="GetVideoMemoryStats"><arg name="stats" type="a{sv}" direction="out"/></method></interface>)")
+#endif
+ ;}
  quint64 activeSerial()const{return !read("path").isEmpty()&&read("idle-active")=="no"?trackSerial():0;}
  static QDBusObjectPath trackId(quint64 serial){return QDBusObjectPath("/org/itsmesamey/myvid/track/t"+QString::number(serial));}
  qlonglong durationUs()const{
@@ -75,8 +81,10 @@ public:
   };
   if(iface=="org.myvid.Queue"&&method=="Enqueue"&&a.size()==1&&enqueue)return admitted(enqueue(qdbus_cast<QStringList>(a[0])));
   if(iface=="org.mpris.MediaPlayer2.Player"&&method=="OpenUri")return admitted(a.size()==1&&a[0].metaType()==QMetaType::fromType<QString>()&&openUri?openUri(a[0].toString()):-1);
+#ifdef MYVID_QA
   if(iface=="org.myvid.Diagnostics"&&method=="GetPlaybackStats"&&a.isEmpty()&&diagnostics){c.send(m.createReply(QVariant::fromValue(diagnostics())));return true;}
   if(iface=="org.myvid.Diagnostics"&&method=="GetVideoMemoryStats"&&a.isEmpty()&&memoryDiagnostics){c.send(m.createReply(QVariant::fromValue(memoryDiagnostics())));return true;}
+#endif
   if(iface=="org.freedesktop.DBus.Properties"){
    if(method=="GetAll"&&a.size()==1){c.send(m.createReply(QVariant::fromValue(values(a[0].toString()))));return true;}
    if(method=="Get"&&a.size()==2){auto v=values(a[0].toString());if(v.contains(a[1].toString())){c.send(m.createReply(QVariant::fromValue(QDBusVariant(v.value(a[1].toString())))));return true;}}

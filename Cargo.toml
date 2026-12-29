@@ -13,6 +13,8 @@ ffmpeg-next = { version = "9.1", default-features = false, features = ["format",
 [features]
 default = ["native-decoder"]
 native-decoder = ["dep:ffmpeg-next"]
+# Explicit non-installed QA executable; unit/controller tests use cfg(test).
+qa = []
 
 [[bin]]
 name = "myvid-decode"

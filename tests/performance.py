@@ -65,7 +65,7 @@ def upload_route_issues(metrics, backend, minimum_swaps):
 
 def args_for_run():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--binary", type=Path, default=Path(os.environ.get("MYVID_TEST_BIN", ROOT / "build/myvid")))
+    p.add_argument("--binary", type=Path, default=Path(os.environ.get("MYVID_TEST_BIN", ROOT / "build/qa/myvid")))
     p.add_argument("--backend", action="append", choices=["auto", "cuda", "software"],
                    help="Repeat for comparison. Default: auto.")
     p.add_argument("--format", action="append", choices=FORMATS, help="Repeat for selection. Default: both.")

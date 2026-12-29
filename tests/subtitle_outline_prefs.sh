@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-binary=$(realpath "${1:-build/myvid}")
+binary=$(realpath "${1:-build/qa/myvid}")
 mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/subtitle-outline-prefs.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
