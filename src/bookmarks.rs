@@ -543,3 +543,30 @@ mod journal_tests {
         let _ = fs::remove_dir_all(root);
     }
 }
+#[cfg(test)]
+mod conflict_probe {
+    use super::*;
+    #[test]
+    fn delayed_older_same_key_never_overwrites_latest_position() {
+        let root=std::env::temp_dir().join(format!("myvid-stale-live-{}",std::process::id()));
+        fs::create_dir_all(&root).unwrap();let path=root.join("positions.bin");let key=[21;32];
+        let mut old=Changes::new();old.insert(key,Some(Position{micros:4_000_000,stamp:100}));
+        let mut new=Changes::new();new.insert(key,Some(Position{micros:22_000_000,stamp:200}));
+        write_changes(&path,&new).unwrap();let bytes=fs::read(&path).unwrap();
+        write_changes(&path,&old).unwrap();let persisted=read(&path)[&key].micros;
+        println!("STALE_LIVE persisted={persisted} old-bytes={} current-bytes={}",bytes.len(),fs::metadata(&path).unwrap().len());
+        assert_eq!(persisted,22_000_000);assert_eq!(fs::read(&path).unwrap(),bytes);
+    }
+    #[test]
+    fn delayed_old_clear_never_removes_newer_position() {
+        let root=std::env::temp_dir().join(format!("myvid-stale-clear-{}",std::process::id()));
+        fs::create_dir_all(&root).unwrap();let path=root.join("positions.bin");let key=[22;32];
+        let mut initial=Bookmarks::at(Some(path.clone()));initial.record(Some(key),3.);drop(initial);
+        let mut old=Bookmarks::at(Some(path.clone()));let mut newer=Bookmarks::at(Some(path.clone()));
+        old.record(Some(key),0.);thread::sleep(std::time::Duration::from_millis(5));
+        newer.record(Some(key),31.);drop(newer);let bytes=fs::read(&path).unwrap();
+        drop(old);let persisted=read(&path).get(&key).map(|v|v.micros);
+        println!("STALE_CLEAR persisted={persisted:?} old-bytes={} current-bytes={}",bytes.len(),fs::metadata(&path).unwrap().len());
+        assert_eq!(persisted,Some(31_000_000));assert_eq!(fs::read(&path).unwrap(),bytes);
+    }
+}
