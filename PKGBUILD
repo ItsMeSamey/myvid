@@ -88,6 +88,14 @@ package() {
   ui_root=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper" --cache "$srcdir/ui-cache-selective") || return 1
   install -Dm644 packaging/myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid.svg"
   ln -s myvid.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myvid-player.svg"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
+      install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
   install -Dm644 THIRD-PARTY-NOTICES "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES"
+  if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+      python3 packaging/local_notice_store.py \
+          --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+          --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" \
+          --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
+  fi
 }
