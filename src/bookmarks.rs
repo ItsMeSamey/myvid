@@ -172,6 +172,15 @@ fn encode(buf: &mut Vec<u8>, key: &Key, value: Position) {
 struct Boot {
     id: BootId,
     generation: u16,
+    repaired: bool,
+}
+impl Boot {
+    fn marker(self) -> Position {
+        Position {
+            micros: 0,
+            stamp: ordered(self.generation, u64::from(self.repaired)).unwrap(),
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Receipt {
@@ -289,6 +298,10 @@ impl Journal {
                 // cannot join a repaired domain without a fresh receipt.
                 let allowed = match admission {
                     Admission::Domain(old) if old.id == id => old == current,
+                    // A repaired domain is not an ordinary new boot. Even
+                    // a previous clean-domain observer may predate legacy
+                    // interference, so it must obtain a fresh receipt.
+                    _ if current.repaired => false,
                     Admission::Domain(old) => {
                         old.generation.checked_add(1) == Some(current.generation)
                     }
@@ -324,7 +337,14 @@ impl Journal {
                             "Resume journal generation exhausted",
                         )
                     })?;
-                Ok((Boot { id, generation }, true))
+                Ok((
+                    Boot {
+                        id,
+                        generation,
+                        repaired: matches!(observed, Admission::Uncertain { .. }),
+                    },
+                    true,
+                ))
             }
         }
     }
@@ -363,20 +383,18 @@ fn read_state(path: &Path) -> (Journal, usize) {
         journal.max_generation = journal.max_generation.max(tag);
         if key == FLOOR_KEY && micros == 0 {
             journal.floor = journal.floor.max(stamp);
-        } else if key.starts_with(BOOT_PREFIX) && micros == 0 && tag != 0 && stamp & TICK_MAX == 0 {
+        } else if key.starts_with(BOOT_PREFIX) && micros == 0 && tag != 0 && (stamp & TICK_MAX) <= 1
+        {
             let id = key[16..].try_into().unwrap();
+            let boot = Boot {
+                id,
+                generation: tag,
+                repaired: stamp & TICK_MAX == 1,
+            };
             if journal.boot.is_none_or(|old| tag > old.generation) {
-                journal.boot = Some(Boot {
-                    id,
-                    generation: tag,
-                });
+                journal.boot = Some(boot);
                 journal.tainted = false;
-            } else if journal.boot
-                != Some(Boot {
-                    id,
-                    generation: tag,
-                })
-            {
+            } else if journal.boot != Some(boot) {
                 journal.tainted = true;
             }
         } else if reserved(&key) {
@@ -505,10 +523,7 @@ fn write_changes(
     }
     if new_domain {
         journal.boot = Some(boot);
-        let value = Position {
-            micros: 0,
-            stamp: ordered(boot.generation, 0).unwrap(),
-        };
+        let value = boot.marker();
         let mut with_boot = Vec::with_capacity(RECORD + appended.len());
         encode(&mut with_boot, &boot_key(boot.id), value);
         with_boot.extend_from_slice(&appended);
@@ -565,14 +580,7 @@ fn write_changes(
         }
         // The boot receipt follows the compacted legacy/current snapshots.
         // Every live value above remains readable by the original v2 parser.
-        encode(
-            &mut buf,
-            &boot_key(boot.id),
-            Position {
-                micros: 0,
-                stamp: ordered(boot.generation, 0).unwrap(),
-            },
-        );
+        encode(&mut buf, &boot_key(boot.id), boot.marker());
         file.write_all(&buf)?;
         file.sync_data()?;
         fs::rename(&tmp, path)?;
@@ -1162,7 +1170,8 @@ mod ordered_journal_tests {
             journal.boot,
             Some(Boot {
                 id: second,
-                generation: 2
+                generation: 2,
+                repaired: false,
             })
         );
         let bytes = fs::read(&path).unwrap();
@@ -1303,11 +1312,64 @@ mod ordered_journal_tests {
         let repaired = read_state(&path).0;
         assert_eq!(repaired.positions[&a].micros, 13_000_000);
         assert_eq!(repaired.positions[&b].micros, 16_000_000);
-        assert_eq!(repaired.boot, Some(Boot { id, generation: 2 }));
+        assert_eq!(
+            repaired.boot,
+            Some(Boot {
+                id,
+                generation: 2,
+                repaired: true
+            })
+        );
         let bytes = fs::read(&path).unwrap();
         assert!(change(&path, id, &mut old, b, 17_000_000, 160).is_err());
         assert!(change(&path, id, &mut concurrent_uncertain, b, 18_000_000, 170).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_boot_observer_cannot_join_repaired_new_boot_domain() {
+        let (root, path) = fixture("repaired-new-boot");
+        let previous = [9; 16];
+        let current = [10; 16];
+        let a = [81; 32];
+        let b = [82; 32];
+        let c = [83; 32];
+        let mut writer = Admission::Legacy;
+        change(&path, previous, &mut writer, a, 11_000_000, 100).unwrap();
+        change(&path, previous, &mut writer, b, 12_000_000, 110).unwrap();
+        // A current-boot instance observed the previous clean domain
+        // before any current-boot writer established it.
+        let mut stale = read_state(&path).0.admission();
+        // A legacy writer interferes before the fresh re-anchor.
+        append_raw(
+            &path,
+            b,
+            Position {
+                micros: 13_000_000,
+                stamp: 999,
+            },
+        );
+        let mut repair = read_state(&path).0.admission();
+        change(&path, current, &mut repair, c, 14_000_000, 200).unwrap();
+        let journal = read_state(&path).0;
+        assert_eq!(
+            journal.boot,
+            Some(Boot {
+                id: current,
+                generation: 2,
+                repaired: true
+            })
+        );
+        let bytes = fs::read(&path).unwrap();
+        assert!(change(&path, current, &mut stale, b, 15_000_000, 100).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(read(&path)[&b].micros, 13_000_000);
+        // A genuinely fresh receipt in the repaired domain remains usable.
+        let mut fresh = journal.admission();
+        change(&path, current, &mut fresh, b, 16_000_000, 300).unwrap();
+        assert_eq!(read(&path)[&b].micros, 16_000_000);
+        assert_eq!(legacy_read(&fs::read(&path).unwrap()).len(), 3);
         fs::remove_dir_all(root).unwrap();
     }
 
