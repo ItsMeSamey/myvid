@@ -19,7 +19,8 @@ qa = []
 [[bin]]
 name = "myvid-decode"
 path = "src/bin/decode.rs"
-required-features = ["native-decoder"]
+# The standalone decoder drives test-only hardware/audio instrumentation.
+required-features = ["native-decoder", "qa"]
 [profile.release]
 opt-level = 3
 lto = "fat"

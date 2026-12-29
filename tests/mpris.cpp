@@ -2,6 +2,7 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QHash>
+#include <QXmlStreamReader>
 #include "../ui/mpris.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,29 @@ int main(int argc,char** argv){
  require(media.ownsMpris,"private service registered");
  const auto peer=QDBusConnection::connectToBus(QDBusConnection::SessionBus,"myvid-mpris-test-peer");
  require(peer.isConnected()&&peer.baseService()!=media.bus.baseService(),"separate real D-Bus client");
+ const auto description=call(peer,media.service,"org.freedesktop.DBus.Introspectable","Introspect");
+ require(description.type()==QDBusMessage::ReplyMessage&&description.arguments().size()==1,"normal Introspectable reply");
+ QXmlStreamReader xml(description.arguments()[0].toString());
+ bool node=false,playerInterface=false,typedSeek=false,queueInterface=false,propertiesInterface=false,introspectInterface=false,qaInterface=false;
+ QString currentInterface,currentMethod;
+ QStringList seekArgs;
+ while(!xml.atEnd()){
+  xml.readNext();
+  if(xml.isStartElement()){
+   if(xml.name()==u"node")node=true;
+   else if(xml.name()==u"interface"){
+    currentInterface=xml.attributes().value("name").toString();
+    playerInterface|=currentInterface==player;queueInterface|=currentInterface=="org.myvid.Queue";
+    propertiesInterface|=currentInterface==props;introspectInterface|=currentInterface=="org.freedesktop.DBus.Introspectable";
+    qaInterface|=currentInterface=="org.myvid.Diagnostics";
+   }else if(xml.name()==u"method")currentMethod=xml.attributes().value("name").toString();
+   else if(xml.name()==u"arg"&&currentInterface==player&&currentMethod=="SetPosition")seekArgs.append(xml.attributes().value("type").toString());
+  }else if(xml.isEndElement()){
+   if(xml.name()==u"method"){if(currentInterface==player&&currentMethod=="SetPosition")typedSeek=seekArgs==QStringList{"o","x"};currentMethod.clear();}
+   else if(xml.name()==u"interface")currentInterface.clear();
+  }
+ }
+ require(!xml.hasError()&&node&&playerInterface&&typedSeek&&queueInterface&&propertiesInterface&&introspectInterface&&!qaInterface,"well-formed public interfaces and typed SetPosition without QA");
  auto value=[&](const char* key){
   auto reply=call(peer,media.service,props,"Get",{QString(player),QString(key)});
   require(reply.type()==QDBusMessage::ReplyMessage&&reply.arguments().size()==1,"Get property reply");

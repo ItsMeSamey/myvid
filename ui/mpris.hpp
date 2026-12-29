@@ -73,6 +73,8 @@ public:
   auto now=values("org.mpris.MediaPlayer2.Player");now.remove("Position");QVariantMap changed;for(auto i=now.begin();i!=now.end();++i)if(previous.value(i.key())!=i.value())changed.insert(i.key(),i.value());if(changed.isEmpty())return;previous=now;auto signal=QDBusMessage::createSignal("/org/mpris/MediaPlayer2","org.freedesktop.DBus.Properties","PropertiesChanged");signal<<QString("org.mpris.MediaPlayer2.Player")<<changed<<QStringList{};bus.send(signal);}
  bool handleMessage(const QDBusMessage& m,const QDBusConnection& c)override{
   auto a=m.arguments();auto method=m.member();auto iface=m.interface();
+  // Let Qt's virtual-object dispatcher answer its standard introspection.
+  if(iface=="org.freedesktop.DBus.Introspectable"&&method=="Introspect")return false;
   auto admitted=[&](int result){
    if(result==0)c.send(m.createReply());
    else if(result==-1)c.send(m.createErrorReply(QDBusError::InvalidArgs,"No valid media URLs"));
