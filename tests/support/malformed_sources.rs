@@ -87,6 +87,100 @@ fn repeated_invalid_open_reports_error_then_actual_media_recovers() {
     });
 }
 
+// Mutate only a known container codec identifier. Payload and timing stay
+// valid, and the tests independently verify that FFmpeg demuxed the stream.
+fn change_first_codec_id(path: &Path, original: &[u8], invalid: &[u8], occurrences: usize) {
+    assert_eq!(original.len(), invalid.len());
+    let mut data = std::fs::read(path).unwrap();
+    assert_eq!(data.windows(original.len()).filter(|w| *w == original).count(), occurrences);
+    let at = data.windows(original.len()).position(|w| w == original).unwrap();
+    data[at..at + original.len()].copy_from_slice(invalid);
+    std::fs::write(path, data).unwrap();
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn demuxed_unsupported_decoder_reports_track_cause_not_missing_stream() {
+    use ffmpeg_next as ffmpeg;
+    secure_test_audio();
+    ffmpeg::init().unwrap();
+    let f = Fixtures::new();
+    let audio = f.0.join("unsupported.wav");
+    // A valid RIFF/WAVE stream with an unregistered non-PCM format tag.
+    let size = 3200u32;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF"); wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt "); wav.extend(16u32.to_le_bytes());
+    wav.extend(0xa123u16.to_le_bytes()); wav.extend(1u16.to_le_bytes());
+    wav.extend(8000u32.to_le_bytes()); wav.extend(16000u32.to_le_bytes());
+    wav.extend(2u16.to_le_bytes()); wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data"); wav.extend(size.to_le_bytes());
+    wav.resize(wav.len() + size as usize, 0);
+    std::fs::write(&audio, wav).unwrap();
+    let video = f.0.join("unsupported.mkv");
+    f.ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24", "-t", "0.5",
+        "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", video.to_str().unwrap()]);
+    change_first_codec_id(&video, b"V_MPEG4/ISO/AVC", b"V_FAKE4/ISO/AVC", 1);
+    let player = Player::new();
+    for (path, kind, name) in [(&audio, ffmpeg::media::Type::Audio, "audio"),
+                               (&video, ffmpeg::media::Type::Video, "video")] {
+        let input = ffmpeg::format::input(path).expect("fixture demux must succeed");
+        let stream = input.streams().find(|s| s.parameters().medium() == kind)
+            .expect("actual eligible track must exist");
+        let id = stream.parameters().id();
+        let cause = if kind == ffmpeg::media::Type::Audio {
+            ffmpeg::codec::context::Context::from_parameters(stream.parameters()).unwrap()
+                .decoder().audio().err().expect("actual decoder must fail")
+        } else {
+            crate::native::open_decoder_for_rate(stream.parameters(), "software", 24.0)
+                .err().expect("actual decoder must fail")
+        };
+        let expected = format!("Cannot open media: {name} stream {} ({}) decoder: {cause}",
+            stream.index() + 1, id.name());
+        drop(input);
+        player.open(path.to_str().unwrap());
+        player.wait("actual decoder admission error", |s| {
+            prop(s, "idle-active") == "yes" && displayed_status(&player) == expected
+        });
+        player.command("stop", "", "");
+    }
+    // A real subtitle-only source is not a failed audio/video decoder.
+    let text = f.0.join("only.srt");
+    let captions = f.0.join("only.mkv");
+    std::fs::write(&text, b"1\n00:00:00,000 --> 00:00:01,000\nfixture\n").unwrap();
+    f.ffmpeg(["-i", text.to_str().unwrap(), "-c:s", "srt", captions.to_str().unwrap()]);
+    let input = ffmpeg::format::input(&captions).unwrap();
+    assert!(input.streams().all(|s| !matches!(s.parameters().medium(),
+        ffmpeg::media::Type::Audio | ffmpeg::media::Type::Video)));
+    drop(input);
+    player.open(captions.to_str().unwrap());
+    let expected = format!("Cannot open media: {}", ffmpeg::Error::StreamNotFound);
+    player.wait("actual source has no playable AV tracks", |s| {
+        prop(s, "idle-active") == "yes" && displayed_status(&player) == expected
+    });
+}
+
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
+fn failed_preferred_decoder_preserves_healthy_default_fallback() {
+    secure_test_audio();
+    let f = Fixtures::new();
+    let clips = f.0.join("fallback.mkv");
+    f.ffmpeg(["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+        "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1.0",
+        "-map", "0:a", "-map", "1:a", "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "language=jpn", "-disposition:a:0", "0",
+        "-disposition:a:1", "default", "-c:a", "pcm_s16le", clips.to_str().unwrap()]);
+    change_first_codec_id(&clips, b"A_PCM/INT/LIT", b"A_INVALID/LIT", 2);
+    let player = Player::new();
+    player.open(clips.to_str().unwrap());
+    let playing = player.wait("healthy second audio decoder selected", |s| {
+        prop(s, "aid") == "2" && count(s, "played-audio-frames") > 1000
+    });
+    assert!(displayed_status(&player).is_empty(), "{playing}");
+    player.wait("fallback real EOF", |s| prop(s, "playback-eof") == "yes");
+}
+
 #[test]
 #[ignore = "requires tests/controller.sh private muted audio and headless sandbox"]
 fn persistently_broken_external_captions_are_retired_without_stopping_av() {

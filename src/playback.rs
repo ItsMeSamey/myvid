@@ -294,6 +294,43 @@ struct External<T> {
     end: bool,
     pending: Option<ffmpeg::Packet>,
 }
+/// Decoder admission is distinct from input/demux failure. Keep only the
+/// first actual attempted track failure; no source URL or metadata is retained.
+struct DecoderOpenFailure {
+    kind: &'static str,
+    stream: usize,
+    codec: &'static str,
+    cause: ffmpeg::Error,
+}
+impl std::fmt::Display for DecoderOpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} stream {} ({}) decoder: {}", self.kind, self.stream, self.codec, self.cause)
+    }
+}
+enum MediaOpenFailure {
+    Input(ffmpeg::Error),
+    Decoder(DecoderOpenFailure),
+}
+impl From<ffmpeg::Error> for MediaOpenFailure {
+    fn from(error: ffmpeg::Error) -> Self { Self::Input(error) }
+}
+fn attempt_initial_decoder<'a, T>(
+    stream: ffmpeg::Stream<'a>, kind: &'static str,
+    first_failure: &mut Option<DecoderOpenFailure>,
+    decoder: impl FnOnce(ffmpeg::Stream<'a>) -> Result<T, ffmpeg::Error>,
+) -> Option<T> {
+    let index = stream.index() + 1; // Same one-based ID as the track picker.
+    let codec = stream.parameters().id().name();
+    match decoder(stream) {
+        Ok(value) => Some(value),
+        Err(cause) => {
+            if first_failure.is_none() {
+                *first_failure = Some(DecoderOpenFailure { kind, stream: index, codec, cause });
+            }
+            None
+        }
+    }
+}
 struct File {
     input: ffmpeg::format::context::Input,
     duration: f64,
@@ -2332,14 +2369,19 @@ impl Playback {
                 }
             }
             Err(e) => {
-                self.status = if admitted_child_refused(&self.list[index].row.path,e) {
-                    ADAPTIVE_CHILD_REFUSED.into()
-                } else if cold{"Cannot open media: required metadata is outside the buffer and the server does not verify byte ranges".into()}else{format!("Cannot open media: {e}")};
+                self.status = match e {
+                    MediaOpenFailure::Input(e) if admitted_child_refused(&self.list[index].row.path,e) =>
+                        ADAPTIVE_CHILD_REFUSED.into(),
+                    MediaOpenFailure::Input(_) if cold =>
+                        "Cannot open media: required metadata is outside the buffer and the server does not verify byte ranges".into(),
+                    MediaOpenFailure::Input(e) => format!("Cannot open media: {e}"),
+                    MediaOpenFailure::Decoder(e) => format!("Cannot open media: {e}"),
+                };
                 if let Some(request)=resume{self.seek_control.settle(request,Err(()));}
             },
         }
     }
-    fn open(&self, index: usize) -> Result<File, ffmpeg::Error> {
+    fn open(&self, index: usize) -> Result<File, MediaOpenFailure> {
         ffmpeg::init()?;
         let entry = &self.list[index];
         let input = open_input(
@@ -2356,25 +2398,37 @@ impl Playback {
         } else {
             start as f64 / 1_000_000.0
         };
+        let mut first_failure = None;
         let explicit_audio = entry.track_choices[1].as_deref();
         let audio = explicit_audio.and_then(|id| id.parse::<usize>().ok())
             .and_then(|n| n.checked_sub(1)).and_then(|n| input.stream(n))
             .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
-            .and_then(|s| Audio::new(s).ok())
-            .or_else(|| preferred_track(&input, ffmpeg::media::Type::Audio).and_then(|s| Audio::new(s).ok()))
-            .or_else(|| input.streams().best(ffmpeg::media::Type::Audio).and_then(|s| Audio::new(s).ok()));
+            .and_then(|s| attempt_initial_decoder(s, "audio", &mut first_failure, Audio::new))
+            .or_else(|| preferred_track(&input, ffmpeg::media::Type::Audio)
+                .and_then(|s| attempt_initial_decoder(s, "audio", &mut first_failure, Audio::new)))
+            .or_else(|| input.streams().best(ffmpeg::media::Type::Audio)
+                .and_then(|s| attempt_initial_decoder(s, "audio", &mut first_failure, Audio::new)));
         let hw = self.hw();
         let video = video_choice::open_initial_video(
             entry.track_choices[0].as_deref(),
             audio.is_some(),
             |index| input.stream(index)
                 .is_some_and(|s| s.parameters().medium() == ffmpeg::media::Type::Video),
-            || input.streams().best(ffmpeg::media::Type::Video).map(|s| s.index()),
-            |index| input.stream(index).and_then(|s| Video::new(s, &hw).ok()),
+            || input.streams().best(ffmpeg::media::Type::Video).map(|s| s.index())
+                // A demuxer can identify video without ranking a usable
+                // default. If no audio can admit the row, try that real track
+                // rather than misreporting that it does not exist.
+                .or_else(|| audio.is_none().then(|| input.streams()
+                    .find(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+                    .map(|s| s.index())).flatten()),
+            |index| input.stream(index).and_then(|s|
+                attempt_initial_decoder(s, "video", &mut first_failure, |s| Video::new(s, &hw))),
         );
         if video.is_none() && audio.is_none() {
-            return Err(ffmpeg::Error::StreamNotFound);
+            return Err(first_failure.map_or_else(|| ffmpeg::Error::StreamNotFound.into(), MediaOpenFailure::Decoder));
         }
+        // A successful independently usable track keeps the row playable;
+        // a failed preferred decoder does not become a fatal open error.
         let explicit_sub = entry.track_choices[2].as_deref();
         let subtitle = if explicit_sub == Some("no")
             || self.controls.get("sub-visibility").is_some_and(|v| v == "no") {
