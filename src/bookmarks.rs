@@ -1072,6 +1072,67 @@ mod ordered_journal_tests {
     }
 
     #[test]
+    fn absent_zero_is_still_no_checkpoint_or_background_write() {
+        let (root, path) = fixture("absent-zero");
+        let key = [30; 32];
+        let mut empty = Bookmarks::at(Some(path.clone()));
+        let mut other = Bookmarks::at(Some(path.clone()));
+        // A separate instance has local progress but not yet published it.
+        // Existing absent-zero semantics must not invent a clear record.
+        other.record(Some(key), 9.);
+        empty.record(Some(key), 0.);
+        empty.flush();
+        assert!(empty.dirty.is_empty() && empty.writer.is_none());
+        assert!(!path.exists() && !path.with_extension("lock").exists());
+        drop(empty);
+        assert!(!path.exists());
+        drop(other);
+        assert_eq!(read(&path)[&key].micros, 9_000_000);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_future_wall_stamp_does_not_reject_fresh_boot_event() {
+        let (root, path) = fixture("legacy-clock");
+        let key = [32; 32];
+        let id = [8; 16];
+        let mut bytes = Vec::from(MAGIC);
+        // A legacy wall time far ahead of the current wall clock.
+        encode(
+            &mut bytes,
+            &key,
+            Position {
+                micros: 4_000_000,
+                stamp: 4_000_000_000_000,
+            },
+        );
+        fs::write(&path, &bytes).unwrap();
+        let mut admission = read_state(&path).0.admission();
+        change(&path, id, &mut admission, key, 7_000_000, 1).unwrap();
+        assert_eq!(read(&path)[&key].micros, 7_000_000);
+        assert_eq!(
+            legacy_read(&fs::read(&path).unwrap())[&key].micros,
+            7_000_000
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn unavailable_boot_receipt_keeps_memory_position_without_unsafe_write() {
+        let (root, path) = fixture("no-clock");
+        let key = [33; 32];
+        let mut bookmarks = Bookmarks::at(Some(path.clone()));
+        bookmarks.id = None;
+        bookmarks.record(Some(key), 8.);
+        bookmarks.flush();
+        assert_eq!(bookmarks.get(Some(key)), 8.);
+        assert!(bookmarks.failed());
+        assert!(
+            bookmarks.writer.is_none() && !path.exists() && !path.with_extension("lock").exists()
+        );
+        drop(bookmarks);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn same_boot_monotonic_order_new_boot_and_ties_do_not_need_wall_clock() {
         let (root, path) = fixture("clock");
         let key = [31; 32];
