@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,6 +18,73 @@ const MAGIC: &[u8; 8] = b"MYVPOS2\0";
 const MAX: usize = 1024;
 const RECORD: usize = 56;
 const COMPACT: usize = MAX * 2;
+const TOMBSTONES: usize = 256;
+// Same legacy record format: old readers ignore these zero-position keys.
+// Never generate a media identity in the reserved metadata namespace.
+const FLOOR_KEY: Key = [0; 32];
+const BOOT_PREFIX: &[u8; 16] = b"MYVID-BOOT-V3\0\0\0";
+const ORDERED: u64 = 1 << 63;
+const TICK_BITS: u32 = 48;
+const TICK_MAX: u64 = (1 << TICK_BITS) - 1;
+const GENERATION_MAX: u16 = 0x7fff;
+type BootId = [u8; 16];
+
+fn reserved(key: &Key) -> bool {
+    *key == FLOOR_KEY || key.starts_with(BOOT_PREFIX)
+}
+fn boot_key(id: BootId) -> Key {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(BOOT_PREFIX);
+    key[16..].copy_from_slice(&id);
+    key
+}
+fn boot_id() -> Option<BootId> {
+    let text = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let text = text.trim().replace('-', "");
+    if text.len() != 32 {
+        return None;
+    }
+    let mut id = [0; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+fn boot_tick() -> Option<u64> {
+    // Linux CLOCK_BOOTTIME is shared across processes and unaffected by
+    // wall-clock changes, including time synchronization and suspend.
+    use std::ffi::{c_int, c_long};
+    #[repr(C)]
+    struct Timespec {
+        sec: c_long,
+        nsec: c_long,
+    }
+    extern "C" {
+        fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    }
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    if unsafe { clock_gettime(7, &mut t) } != 0
+        || t.sec < 0
+        || !(0..1_000_000_000).contains(&t.nsec)
+    {
+        return None;
+    }
+    let tick = (t.sec as u64)
+        .checked_mul(1_000_000)?
+        .checked_add(t.nsec as u64 / 1000)?;
+    (tick <= TICK_MAX).then_some(tick)
+}
+fn generation(stamp: u64) -> u16 {
+    if stamp & ORDERED != 0 {
+        ((stamp >> TICK_BITS) & u64::from(GENERATION_MAX)) as u16
+    } else {
+        0
+    }
+}
+fn ordered(generation: u16, tick: u64) -> Option<u64> {
+    (generation > 0 && generation <= GENERATION_MAX && tick <= TICK_MAX)
+        .then_some(ORDERED | (u64::from(generation) << TICK_BITS) | tick)
+}
 pub fn canonical_source(s: &str) -> String {
     if s.starts_with("http://") || s.starts_with("https://") {
         s.to_owned()
@@ -47,7 +114,7 @@ fn digest(parts: &[&[u8]]) -> Option<Key> {
         let mut out = [0; 32];
         av_sha_final(ctx, out.as_mut_ptr());
         av_free(ctx.cast());
-        Some(out)
+        (!reserved(&out)).then_some(out)
     }
 }
 pub fn source_key(s: &str) -> Option<Key> {
@@ -101,12 +168,173 @@ fn encode(buf: &mut Vec<u8>, key: &Key, value: Position) {
     let sum = checksum(&buf[start..]);
     buf.extend_from_slice(&sum.to_le_bytes());
 }
-fn read_state(path: &Path) -> (HashMap<Key, Position>, usize) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Boot {
+    id: BootId,
+    generation: u16,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Receipt {
+    dev: u64,
+    ino: u64,
+    good: usize,
+    hash: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admission {
+    Legacy,
+    Domain(Boot),
+    Uncertain {
+        generation: u16,
+        receipt: Option<Receipt>,
+    },
+}
+#[derive(Default)]
+struct Journal {
+    positions: HashMap<Key, Position>,
+    deleted: HashMap<Key, u64>,
+    floor: u64,
+    boot: Option<Boot>,
+    max_generation: u16,
+    tainted: bool,
+    receipt: Option<Receipt>,
+}
+impl Journal {
+    fn admission(&self) -> Admission {
+        if self.tainted || (self.boot.is_none() && self.max_generation != 0) {
+            Admission::Uncertain {
+                generation: self.max_generation,
+                receipt: self.receipt,
+            }
+        } else if let Some(boot) = self.boot {
+            Admission::Domain(boot)
+        } else {
+            Admission::Legacy
+        }
+    }
+    fn latest(&self, key: &Key) -> Option<Position> {
+        self.positions.get(key).copied().or_else(|| {
+            self.deleted
+                .get(key)
+                .map(|&stamp| Position { micros: 0, stamp })
+        })
+    }
+    fn physical(&mut self, key: Key, value: Position) {
+        // Preserve the legacy reader's physical last record. Modern writes
+        // are admitted below; old-version concurrent writes cannot be
+        // ordered against a boot clock and taint that domain instead.
+        if value.micros == 0 {
+            self.positions.remove(&key);
+            self.deleted.insert(key, value.stamp);
+        } else {
+            self.deleted.remove(&key);
+            self.positions.insert(key, value);
+        }
+    }
+    fn apply(&mut self, key: Key, value: Position) -> bool {
+        if reserved(&key) {
+            return false;
+        }
+        if let Some(old) = self.latest(&key) {
+            if value.stamp < old.stamp
+                || (value.stamp == old.stamp && (value.micros == old.micros || old.micros == 0))
+            {
+                return false;
+            }
+        } else if self.floor != 0 && value.stamp <= self.floor {
+            return false;
+        }
+        self.physical(key, value);
+        true
+    }
+    fn trim(&mut self) {
+        while self.positions.len() > MAX {
+            let Some(key) = self
+                .positions
+                .iter()
+                .min_by_key(|(k, v)| (v.stamp, **k))
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(value) = self.positions.remove(&key) {
+                self.deleted.insert(key, value.stamp);
+            }
+        }
+        while self.deleted.len() > TOMBSTONES {
+            let Some(key) = self
+                .deleted
+                .iter()
+                .min_by_key(|(k, v)| (**v, **k))
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(stamp) = self.deleted.remove(&key) {
+                self.floor = self.floor.max(stamp);
+            }
+        }
+    }
+    fn domain(&self, id: BootId, admission: Admission) -> std::io::Result<(Boot, bool)> {
+        let uncertain = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Resume journal ordering changed; reopen the player",
+            )
+        };
+        match self.admission() {
+            Admission::Domain(current) if current.id == id => {
+                // Independent first writers may have observed the previous
+                // boot/legacy state. Ambiguous cross-version observations
+                // cannot join a repaired domain without a fresh receipt.
+                let allowed = match admission {
+                    Admission::Domain(old) if old.id == id => old == current,
+                    Admission::Domain(old) => {
+                        old.generation.checked_add(1) == Some(current.generation)
+                    }
+                    Admission::Legacy => current.generation == 1,
+                    Admission::Uncertain { .. } => false,
+                };
+                if allowed {
+                    Ok((current, false))
+                } else {
+                    Err(uncertain())
+                }
+            }
+            observed => {
+                // A running old receipt may not re-anchor after another
+                // writer erased/tainted it. A freshly opened player which
+                // saw the exact ambiguous file can establish a new domain
+                // without changing any unrelated live position.
+                if observed != admission
+                    || matches!(observed, Admission::Uncertain { receipt: None, .. })
+                {
+                    return Err(uncertain());
+                }
+                if matches!(observed,Admission::Domain(old) if old.id==id) {
+                    return Err(uncertain());
+                }
+                let generation = self
+                    .max_generation
+                    .checked_add(1)
+                    .filter(|g| *g <= GENERATION_MAX)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Resume journal generation exhausted",
+                        )
+                    })?;
+                Ok((Boot { id, generation }, true))
+            }
+        }
+    }
+}
+fn read_state(path: &Path) -> (Journal, usize) {
     let mut buf = Vec::new();
     let Ok(file) = fs::File::open(path) else {
-        return (HashMap::new(), 0);
+        return (Journal::default(), 0);
     };
-    if file
+    if (&file)
         .take((MAGIC.len() + (COMPACT + MAX) * RECORD + 1) as u64)
         .read_to_end(&mut buf)
         .is_err()
@@ -114,32 +342,71 @@ fn read_state(path: &Path) -> (HashMap<Key, Position>, usize) {
         || &buf[..8] != MAGIC
         || buf.len() > 8 + (COMPACT + MAX) * RECORD
     {
-        return (HashMap::new(), 0);
+        return (Journal::default(), 0);
     }
-    let mut map = HashMap::new();
+    let mut journal = Journal::default();
     let mut good = 8;
     for row in buf[8..].chunks_exact(RECORD) {
         if checksum(&row[..48]) != u64::from_le_bytes(row[48..56].try_into().unwrap()) {
             break;
         }
-        let key = row[..32].try_into().unwrap();
+        let key: Key = row[..32].try_into().unwrap();
         let micros = u64::from_le_bytes(row[32..40].try_into().unwrap());
         let stamp = u64::from_le_bytes(row[40..48].try_into().unwrap());
         if micros > 365 * 24 * 3600 * 1_000_000 {
             break;
         }
-        if micros == 0 {
-            map.remove(&key);
+        let tag = generation(stamp);
+        if stamp & ORDERED != 0 && tag == 0 {
+            break;
+        }
+        journal.max_generation = journal.max_generation.max(tag);
+        if key == FLOOR_KEY && micros == 0 {
+            journal.floor = journal.floor.max(stamp);
+        } else if key.starts_with(BOOT_PREFIX) && micros == 0 && tag != 0 && stamp & TICK_MAX == 0 {
+            let id = key[16..].try_into().unwrap();
+            if journal.boot.is_none_or(|old| tag > old.generation) {
+                journal.boot = Some(Boot {
+                    id,
+                    generation: tag,
+                });
+                journal.tainted = false;
+            } else if journal.boot
+                != Some(Boot {
+                    id,
+                    generation: tag,
+                })
+            {
+                journal.tainted = true;
+            }
+        } else if reserved(&key) {
+            break;
         } else {
-            map.insert(key, Position { micros, stamp });
+            if tag == 0 && journal.boot.is_some() {
+                journal.tainted = true;
+            }
+            journal.physical(key, Position { micros, stamp });
         }
         good += RECORD;
     }
-    trim(&mut map);
-    (map, good)
+    if journal
+        .boot
+        .is_some_and(|boot| boot.generation != journal.max_generation)
+    {
+        journal.tainted = true;
+    }
+    journal.trim();
+    journal.receipt = file.metadata().ok().map(|m| Receipt {
+        dev: m.dev(),
+        ino: m.ino(),
+        good,
+        hash: checksum(&buf[..good]),
+    });
+    (journal, good)
 }
+#[cfg(test)]
 fn read(path: &Path) -> HashMap<Key, Position> {
-    read_state(path).0
+    read_state(path).0.positions
 }
 fn path() -> Option<PathBuf> {
     if std::env::var_os("MYVID_ISOLATED_TEST").is_some()
@@ -153,20 +420,12 @@ fn path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))?;
     Some(root.join("myvid/positions.bin"))
 }
-fn trim(map: &mut HashMap<Key, Position>) {
-    while map.len() > MAX {
-        if let Some(key) = map
-            .iter()
-            .min_by_key(|(k, v)| (v.stamp, **k))
-            .map(|(k, _)| *k)
-        {
-            map.remove(&key);
-        } else {
-            break;
-        }
-    }
+#[derive(Clone, Copy)]
+struct Change {
+    micros: u64,
+    tick: u64,
 }
-type Changes = HashMap<Key, Option<Position>>;
+type Changes = HashMap<Key, Change>;
 #[derive(Default)]
 struct Pending {
     changes: Changes,
@@ -178,7 +437,24 @@ struct Writer {
     worker: Option<JoinHandle<()>>,
     failed: Arc<AtomicBool>,
 }
-fn write_changes(path: &Path, dirty: &Changes) -> std::io::Result<()> {
+fn write_changes(
+    path: &Path,
+    dirty: &Changes,
+    id: BootId,
+    admission: &mut Admission,
+    retry: bool,
+) -> std::io::Result<()> {
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    if dirty.iter().any(|(key, v)| {
+        reserved(key) || v.tick > TICK_MAX || v.micros > 365 * 24 * 3600 * 1_000_000
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid resume event",
+        ));
+    }
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -192,43 +468,75 @@ fn write_changes(path: &Path, dirty: &Changes) -> std::io::Result<()> {
         .mode(0o600)
         .open(path.with_extension("lock"))?;
     lock.lock()?;
-    let (mut merged, good) = read_state(path);
+    let (mut journal, good) = read_state(path);
+    let (boot, new_domain) = journal.domain(id, *admission)?;
     let mut appended = Vec::with_capacity(dirty.len() * RECORD);
-    for (&key, &value) in dirty {
-        match value {
-            Some(v) => {
-                if merged.get(&key).is_none_or(|old| old.micros != v.micros) {
-                    merged.insert(key, v);
-                    encode(&mut appended, &key, v);
-                }
-            }
-            None => {
-                if merged.remove(&key).is_some() {
-                    encode(
-                        &mut appended,
-                        &key,
-                        Position {
-                            micros: 0,
-                            stamp: now(),
-                        },
-                    );
-                }
-            }
+    let mut durable_match = false;
+    for (&key, &change) in dirty {
+        let stamp = ordered(boot.generation, change.tick).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Resume journal clock exhausted",
+            )
+        })?;
+        let value = Position {
+            micros: change.micros,
+            stamp,
+        };
+        if journal.latest(&key) == Some(value) {
+            durable_match = true;
+        }
+        if journal.apply(key, value) {
+            encode(&mut appended, &key, value);
         }
     }
     if appended.is_empty() {
+        // A previous write may have reached the journal before sync failed.
+        // Only explicit failed-write recovery of that exact event needs
+        // another durability receipt; stale/unchanged ordinary work does not.
+        if retry && durable_match {
+            OpenOptions::new().write(true).open(path)?.sync_data()?;
+            fs::File::open(parent)?.sync_all()?;
+        }
+        if !new_domain {
+            *admission = Admission::Domain(boot);
+        }
         return Ok(());
     }
-    trim(&mut merged);
+    if new_domain {
+        journal.boot = Some(boot);
+        let value = Position {
+            micros: 0,
+            stamp: ordered(boot.generation, 0).unwrap(),
+        };
+        let mut with_boot = Vec::with_capacity(RECORD + appended.len());
+        encode(&mut with_boot, &boot_key(boot.id), value);
+        with_boot.extend_from_slice(&appended);
+        appended = with_boot;
+    }
+    journal.trim();
     if good >= 8 && good + appended.len() <= 8 + COMPACT * RECORD {
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(good as u64)?;
-        file.seek(SeekFrom::Start(good as u64))?;
-        file.write_all(&appended)?;
-        file.sync_data()?;
-        return Ok(());
+        let result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new().write(true).open(path)?;
+            if file.metadata()?.len() != good as u64 {
+                file.set_len(good as u64)?;
+            }
+            file.seek(SeekFrom::Start(good as u64))?;
+            file.write_all(&appended)?;
+            file.sync_data()?;
+            Ok(())
+        })();
+        // A short write can leave our leading boot marker complete while
+        // the following event is torn. The lock still excludes all other
+        // writers, so adopt only our exact visible domain for explicit retry.
+        if result.is_ok() || read_state(path).0.admission() == Admission::Domain(boot) {
+            *admission = Admission::Domain(boot);
+        }
+        return result;
     }
-    // Initial create, recovery from bad header, or occasional compaction only.
+    // Initial create, torn header recovery or bounded compaction only.
+    // Keep live values, recent delete receipts and the discarded-history
+    // floor; metadata records are ignored by old v2 readers.
     let tmp = parent.join(format!(".positions-{}-{}.tmp", std::process::id(), now()));
     let result = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
@@ -236,11 +544,35 @@ fn write_changes(path: &Path, dirty: &Changes) -> std::io::Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        let mut buf = Vec::with_capacity(8 + merged.len() * RECORD);
+        let mut buf =
+            Vec::with_capacity(8 + (journal.positions.len() + journal.deleted.len() + 2) * RECORD);
         buf.extend_from_slice(MAGIC);
-        for (key, v) in &merged {
+        for (key, v) in &journal.positions {
             encode(&mut buf, key, *v);
         }
+        for (key, &stamp) in &journal.deleted {
+            encode(&mut buf, key, Position { micros: 0, stamp });
+        }
+        if journal.floor != 0 {
+            encode(
+                &mut buf,
+                &FLOOR_KEY,
+                Position {
+                    micros: 0,
+                    stamp: journal.floor,
+                },
+            );
+        }
+        // The boot receipt follows the compacted legacy/current snapshots.
+        // Every live value above remains readable by the original v2 parser.
+        encode(
+            &mut buf,
+            &boot_key(boot.id),
+            Position {
+                micros: 0,
+                stamp: ordered(boot.generation, 0).unwrap(),
+            },
+        );
         file.write_all(&buf)?;
         file.sync_data()?;
         fs::rename(&tmp, path)?;
@@ -250,10 +582,13 @@ fn write_changes(path: &Path, dirty: &Changes) -> std::io::Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
+    if result.is_ok() || read_state(path).0.admission() == Admission::Domain(boot) {
+        *admission = Admission::Domain(boot);
+    }
     result
 }
 impl Writer {
-    fn new(path: PathBuf) -> Option<Self> {
+    fn new(path: PathBuf, id: BootId, mut admission: Admission) -> Option<Self> {
         let state = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let other = state.clone();
         let failed = Arc::new(AtomicBool::new(false));
@@ -273,7 +608,13 @@ impl Writer {
                     s.requested = false;
                     drop(s);
                     if !changes.is_empty() {
-                        match write_changes(&path, &changes) {
+                        match write_changes(
+                            &path,
+                            &changes,
+                            id,
+                            &mut admission,
+                            write_failed.load(Ordering::Acquire),
+                        ) {
                             Ok(()) => write_failed.store(false, Ordering::Release),
                             Err(_) if !stop => {
                                 let mut s = lock.lock().unwrap();
@@ -338,18 +679,28 @@ pub struct Bookmarks {
     positions: HashMap<Key, Position>,
     dirty: Changes,
     writer: Option<Writer>,
+    id: Option<BootId>,
+    admission: Admission,
+    clock_failed: bool,
+    last_tick: u64,
 }
 impl Bookmarks {
     pub fn new() -> Self {
         Self::at(path())
     }
     fn at(path: Option<PathBuf>) -> Self {
-        let positions = path.as_deref().map(read).unwrap_or_default();
+        let journal = path.as_deref().map(|p| read_state(p).0).unwrap_or_default();
+        let admission = journal.admission();
+        let id = path.as_ref().and_then(|_| boot_id());
         Self {
             path,
-            positions,
+            positions: journal.positions,
             dirty: HashMap::new(),
             writer: None,
+            id,
+            admission,
+            clock_failed: false,
+            last_tick: 0,
         }
     }
     pub fn get(&self, key: Option<Key>) -> f64 {
@@ -357,36 +708,74 @@ impl Bookmarks {
             .map_or(0.0, |v| v.micros as f64 / 1e6)
     }
     pub fn record(&mut self, key: Option<Key>, seconds: f64) {
-        let Some(key) = key else {
+        let Some(key) = key.filter(|key| !reserved(key)) else {
             return;
         };
-        if !seconds.is_finite() || seconds < 0.0 || seconds > 365.0 * 24.0 * 3600.0 {
+        if !seconds.is_finite() || seconds < 0. || seconds > 365. * 24. * 3600. {
             return;
         }
         let micros = (seconds * 1e6).round() as u64;
-        if micros <= 50_000 {
-            if self.positions.remove(&key).is_some() && self.path.is_some() {
-                self.dirty.insert(key, None);
+        let micros = if micros <= 50_000 { 0 } else { micros };
+        if self.positions.get(&key).map_or(0, |v| v.micros) == micros {
+            return;
+        }
+        // Capture event time now, never when an asynchronous flush finally
+        // runs. Within one instance equal clock ticks retain its own order;
+        // cross-process equal ticks are inherently ties.
+        let tick = boot_tick()
+            .map(|tick| tick.max(self.last_tick.saturating_add(1)))
+            .filter(|tick| *tick <= TICK_MAX);
+        let local_generation = match self.admission {
+            Admission::Domain(boot) if self.id == Some(boot.id) => boot.generation,
+            Admission::Domain(boot) => boot.generation.saturating_add(1).min(GENERATION_MAX),
+            Admission::Uncertain { generation, .. } => {
+                generation.saturating_add(1).min(GENERATION_MAX)
             }
-            return;
-        }
-        if self.positions.get(&key).is_some_and(|v| v.micros == micros) {
-            return;
-        }
-        let value = Position {
-            micros,
-            stamp: now(),
+            Admission::Legacy => 1,
         };
-        self.positions.insert(key, value);
-        if self.path.is_some() {
-            self.dirty.insert(key, Some(value));
+        let stamp = tick
+            .and_then(|tick| ordered(local_generation, tick))
+            .unwrap_or_else(|| {
+                self.positions
+                    .values()
+                    .map(|v| v.stamp)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            });
+        if let Some(tick) = tick {
+            self.last_tick = tick;
         }
-        trim(&mut self.positions);
+        if micros == 0 {
+            self.positions.remove(&key);
+        } else {
+            self.positions.insert(key, Position { micros, stamp });
+        }
+        while self.positions.len() > MAX {
+            let Some(key) = self
+                .positions
+                .iter()
+                .min_by_key(|(k, v)| (v.stamp, **k))
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.positions.remove(&key);
+        }
+        if self.path.is_some() {
+            if let (Some(tick), Some(_)) = (tick, self.id) {
+                self.dirty.insert(key, Change { micros, tick });
+            } else {
+                self.clock_failed = true;
+            }
+        }
     }
     pub fn failed(&self) -> bool {
-        self.writer
-            .as_ref()
-            .is_some_and(|w| w.failed.load(Ordering::Acquire))
+        self.clock_failed
+            || self
+                .writer
+                .as_ref()
+                .is_some_and(|w| w.failed.load(Ordering::Acquire))
     }
     pub fn flush(&mut self) {
         if self.dirty.is_empty() {
@@ -400,7 +789,10 @@ impl Bookmarks {
             return;
         };
         if self.writer.is_none() {
-            self.writer = Writer::new(path.clone());
+            self.writer = self
+                .id
+                .and_then(|id| Writer::new(path.clone(), id, self.admission));
+            self.clock_failed = self.writer.is_none();
         }
         if let Some(writer) = &self.writer {
             writer.enqueue(&mut self.dirty);
@@ -426,9 +818,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(2));
             }
         }
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp")
-            .join(format!("myvid-positions-retry-unit-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("myvid-positions-retry-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let blocked = root.join("blocked");
@@ -446,7 +837,7 @@ mod tests {
             let writer = bookmarks.writer.as_ref().unwrap();
             let pending = writer.state.0.lock().unwrap();
             assert!(!pending.requested);
-            assert_eq!(pending.changes.get(&key).unwrap().unwrap().micros, 12_345_678);
+            assert_eq!(pending.changes.get(&key).unwrap().micros, 12_345_678);
         }
         fs::remove_file(&blocked).unwrap();
         fs::create_dir(&blocked).unwrap();
@@ -463,7 +854,7 @@ mod tests {
         wait_until(|| !bookmarks.failed());
         assert_eq!(read(&path).get(&key).unwrap().micros, 12_345_678);
         let original = fs::read(&path).unwrap();
-        assert_eq!(original.len(), 8 + RECORD);
+        assert_eq!(original.len(), 8 + 2 * RECORD);
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         bookmarks.flush();
         {
@@ -479,9 +870,8 @@ mod tests {
     }
     #[test]
     fn stable_private_atomic_and_no_idle_rewrite() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp")
-            .join(format!("myvid-positions-unit-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("myvid-positions-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let path = root.join("positions.bin");
         let key = source_key("https://example.test/video?token=private-secret").unwrap();
@@ -490,7 +880,7 @@ mod tests {
         a.flush();
         drop(a);
         let initial = fs::read(&path).unwrap();
-        assert_eq!(initial.len(), 8 + RECORD);
+        assert_eq!(initial.len(), 8 + 2 * RECORD);
         assert!(!initial.windows(14).any(|w| w == b"private-secret"));
         let mut b = Bookmarks::at(Some(path.clone()));
         assert!((b.get(Some(key)) - 12.345678).abs() < 1e-8);
@@ -515,9 +905,7 @@ mod journal_tests {
     use super::*;
     #[test]
     fn torn_append_and_independent_instances_merge_without_rewrite() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".tmp")
-            .join(format!("positions-journal-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("positions-journal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let path = root.join("positions.bin");
         let a = source_key("https://example.test/a?x=1").unwrap();
@@ -548,25 +936,395 @@ mod conflict_probe {
     use super::*;
     #[test]
     fn delayed_older_same_key_never_overwrites_latest_position() {
-        let root=std::env::temp_dir().join(format!("myvid-stale-live-{}",std::process::id()));
-        fs::create_dir_all(&root).unwrap();let path=root.join("positions.bin");let key=[21;32];
-        let mut old=Changes::new();old.insert(key,Some(Position{micros:4_000_000,stamp:100}));
-        let mut new=Changes::new();new.insert(key,Some(Position{micros:22_000_000,stamp:200}));
-        write_changes(&path,&new).unwrap();let bytes=fs::read(&path).unwrap();
-        write_changes(&path,&old).unwrap();let persisted=read(&path)[&key].micros;
-        println!("STALE_LIVE persisted={persisted} old-bytes={} current-bytes={}",bytes.len(),fs::metadata(&path).unwrap().len());
-        assert_eq!(persisted,22_000_000);assert_eq!(fs::read(&path).unwrap(),bytes);
+        let root = std::env::temp_dir().join(format!("myvid-stale-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("positions.bin");
+        let key = [21; 32];
+        let id = [1; 16];
+        let mut old = Changes::new();
+        old.insert(
+            key,
+            Change {
+                micros: 4_000_000,
+                tick: 100,
+            },
+        );
+        let mut new = Changes::new();
+        new.insert(
+            key,
+            Change {
+                micros: 22_000_000,
+                tick: 200,
+            },
+        );
+        let mut newer = Admission::Legacy;
+        let mut older = Admission::Legacy;
+        write_changes(&path, &new, id, &mut newer, false).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        write_changes(&path, &old, id, &mut older, false).unwrap();
+        let persisted = read(&path)[&key].micros;
+        println!(
+            "STALE_LIVE persisted={persisted} old-bytes={} current-bytes={}",
+            bytes.len(),
+            fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(persisted, 22_000_000);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn delayed_old_clear_never_removes_newer_position() {
-        let root=std::env::temp_dir().join(format!("myvid-stale-clear-{}",std::process::id()));
-        fs::create_dir_all(&root).unwrap();let path=root.join("positions.bin");let key=[22;32];
-        let mut initial=Bookmarks::at(Some(path.clone()));initial.record(Some(key),3.);drop(initial);
-        let mut old=Bookmarks::at(Some(path.clone()));let mut newer=Bookmarks::at(Some(path.clone()));
-        old.record(Some(key),0.);thread::sleep(std::time::Duration::from_millis(5));
-        newer.record(Some(key),31.);drop(newer);let bytes=fs::read(&path).unwrap();
-        drop(old);let persisted=read(&path).get(&key).map(|v|v.micros);
-        println!("STALE_CLEAR persisted={persisted:?} old-bytes={} current-bytes={}",bytes.len(),fs::metadata(&path).unwrap().len());
-        assert_eq!(persisted,Some(31_000_000));assert_eq!(fs::read(&path).unwrap(),bytes);
+        let root = std::env::temp_dir().join(format!("myvid-stale-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("positions.bin");
+        let key = [22; 32];
+        let mut initial = Bookmarks::at(Some(path.clone()));
+        initial.record(Some(key), 3.);
+        drop(initial);
+        let mut old = Bookmarks::at(Some(path.clone()));
+        let mut newer = Bookmarks::at(Some(path.clone()));
+        old.record(Some(key), 0.);
+        thread::sleep(std::time::Duration::from_millis(5));
+        newer.record(Some(key), 31.);
+        drop(newer);
+        let bytes = fs::read(&path).unwrap();
+        drop(old);
+        let persisted = read(&path).get(&key).map(|v| v.micros);
+        println!(
+            "STALE_CLEAR persisted={persisted:?} old-bytes={} current-bytes={}",
+            bytes.len(),
+            fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(persisted, Some(31_000_000));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod ordered_journal_tests {
+    use super::*;
+    fn fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("myvid-ordered-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("positions.bin");
+        (root, path)
+    }
+    fn change(
+        path: &Path,
+        id: BootId,
+        admission: &mut Admission,
+        key: Key,
+        micros: u64,
+        tick: u64,
+    ) -> std::io::Result<()> {
+        let mut dirty = Changes::new();
+        dirty.insert(key, Change { micros, tick });
+        write_changes(path, &dirty, id, admission, false)
+    }
+    fn append_raw(path: &Path, key: Key, value: Position) {
+        let mut bytes = Vec::new();
+        encode(&mut bytes, &key, value);
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(&bytes).unwrap();
+    }
+
+    // The old v2 reader's record handling (including its physical last
+    // value and trim semantics), run on the actual new journal bytes.
+    fn legacy_read(bytes: &[u8]) -> HashMap<Key, Position> {
+        assert_eq!(&bytes[..8], MAGIC);
+        let mut map = HashMap::new();
+        for row in bytes[8..].chunks_exact(RECORD) {
+            if checksum(&row[..48]) != u64::from_le_bytes(row[48..56].try_into().unwrap()) {
+                break;
+            }
+            let key = row[..32].try_into().unwrap();
+            let micros = u64::from_le_bytes(row[32..40].try_into().unwrap());
+            let stamp = u64::from_le_bytes(row[40..48].try_into().unwrap());
+            if micros > 365 * 24 * 3600 * 1_000_000 {
+                break;
+            }
+            if micros == 0 {
+                map.remove(&key);
+            } else {
+                map.insert(key, Position { micros, stamp });
+            }
+        }
+        while map.len() > MAX {
+            let key = *map.iter().min_by_key(|(k, v)| (v.stamp, **k)).unwrap().0;
+            map.remove(&key);
+        }
+        map
+    }
+    fn legacy_compact(path: &Path) {
+        let mut bytes = Vec::from(MAGIC);
+        for (key, value) in legacy_read(&fs::read(path).unwrap()) {
+            encode(&mut bytes, &key, value);
+        }
+        // Old compaction atomically rewrites only live records, dropping
+        // any zero-position metadata. Keep that precise compatibility seam.
+        let tmp = path.with_extension("legacy");
+        fs::write(&tmp, bytes).unwrap();
+        fs::rename(tmp, path).unwrap();
+    }
+
+    #[test]
+    fn same_boot_monotonic_order_new_boot_and_ties_do_not_need_wall_clock() {
+        let (root, path) = fixture("clock");
+        let key = [31; 32];
+        let first = [1; 16];
+        let second = [2; 16];
+        let mut a = Admission::Legacy;
+        let mut b = Admission::Legacy;
+        change(&path, first, &mut a, key, 1_000_000, 100).unwrap();
+        change(&path, first, &mut b, key, 2_000_000, 200).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        change(&path, first, &mut a, key, 3_000_000, 150).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Equal microsecond live events commit last; a clear wins the tie.
+        change(&path, first, &mut a, key, 4_000_000, 200).unwrap();
+        change(&path, first, &mut b, key, 0, 200).unwrap();
+        let cleared = fs::read(&path).unwrap();
+        change(&path, first, &mut a, key, 5_000_000, 200).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), cleared);
+        assert!(!read(&path).contains_key(&key));
+        // A new boot starts at a much smaller monotonic tick; its event
+        // supersedes the old boot without using a wall timestamp.
+        let mut new = read_state(&path).0.admission();
+        change(&path, second, &mut new, key, 6_000_000, 1).unwrap();
+        let journal = read_state(&path).0;
+        assert_eq!(journal.positions[&key].micros, 6_000_000);
+        assert_eq!(
+            journal.boot,
+            Some(Boot {
+                id: second,
+                generation: 2
+            })
+        );
+        let bytes = fs::read(&path).unwrap();
+        assert!(change(&path, first, &mut a, key, 7_000_000, 300).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(legacy_read(&bytes).len(), 1);
+        assert_eq!(legacy_read(&bytes)[&key].micros, 6_000_000);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_compaction_preserves_tombstone_floor_and_recent_live_receipts() {
+        let (root, path) = fixture("floor");
+        let id = [3; 16];
+        let victim = [41; 32];
+        let live = [42; 32];
+        let mut bytes = Vec::from(MAGIC);
+        encode(
+            &mut bytes,
+            &boot_key(id),
+            Position {
+                micros: 0,
+                stamp: ordered(1, 0).unwrap(),
+            },
+        );
+        encode(
+            &mut bytes,
+            &victim,
+            Position {
+                micros: 9_000_000,
+                stamp: ordered(1, 1).unwrap(),
+            },
+        );
+        encode(
+            &mut bytes,
+            &victim,
+            Position {
+                micros: 0,
+                stamp: ordered(1, 2).unwrap(),
+            },
+        );
+        // More recent distinct deletes make the oldest receipt fall below
+        // the retained tombstone budget. Fill the existing append threshold
+        // with valid live updates so one actual write triggers compaction.
+        for i in 0..=TOMBSTONES {
+            let mut key = [0x55; 32];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            encode(
+                &mut bytes,
+                &key,
+                Position {
+                    micros: 0,
+                    stamp: ordered(1, 10 + i as u64).unwrap(),
+                },
+            );
+        }
+        let mut tick = 1000;
+        while bytes.len() < 8 + COMPACT * RECORD {
+            encode(
+                &mut bytes,
+                &live,
+                Position {
+                    micros: tick * 1000,
+                    stamp: ordered(1, tick).unwrap(),
+                },
+            );
+            tick += 1;
+        }
+        fs::write(&path, &bytes).unwrap();
+        let prior = read_state(&path).0;
+        assert_eq!(prior.deleted.len(), TOMBSTONES);
+        assert!(prior.floor >= ordered(1, 2).unwrap());
+        assert!(!prior.deleted.contains_key(&victim));
+        let mut admission = prior.admission();
+        change(&path, id, &mut admission, live, 9_000_000, tick).unwrap();
+        let compact = fs::read(&path).unwrap();
+        assert!(compact.len() <= 8 + (MAX + TOMBSTONES + 2) * RECORD);
+        let after = read_state(&path).0;
+        assert_eq!(after.deleted.len(), TOMBSTONES);
+        assert!(after.floor >= ordered(1, 2).unwrap());
+        assert_eq!(after.positions[&live].micros, 9_000_000);
+        assert!(legacy_read(&compact).keys().all(|key| !reserved(key)));
+        assert!(!legacy_read(&compact).contains_key(&victim));
+        change(&path, id, &mut admission, victim, 6_000_000, 1).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            compact,
+            "discarded old event must write no record"
+        );
+        // A genuinely later event for the discarded key is not rejected.
+        change(&path, id, &mut admission, victim, 8_000_000, tick + 1).unwrap();
+        assert_eq!(read(&path)[&victim].micros, 8_000_000);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_compaction_and_append_preserve_live_values_and_require_new_receipt() {
+        let (root, path) = fixture("legacy");
+        let id = [4; 16];
+        let a = [51; 32];
+        let b = [52; 32];
+        let mut old = Admission::Legacy;
+        change(&path, id, &mut old, a, 11_000_000, 100).unwrap();
+        change(&path, id, &mut old, b, 12_000_000, 110).unwrap();
+        assert_eq!(legacy_read(&fs::read(&path).unwrap()).len(), 2);
+        // Actual old-v2 append semantics may update the same modern key;
+        // keep its physical live value and mark the domain unprovable.
+        append_raw(
+            &path,
+            a,
+            Position {
+                micros: 13_000_000,
+                stamp: 999,
+            },
+        );
+        let state = read_state(&path).0;
+        assert_eq!(state.positions[&a].micros, 13_000_000);
+        assert!(matches!(state.admission(), Admission::Uncertain { .. }));
+        let bytes = fs::read(&path).unwrap();
+        assert!(change(&path, id, &mut old, a, 14_000_000, 120).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Legacy compaction ignores zero-position metadata and preserves
+        // both user values. Marked live receipts without boot are uncertain.
+        legacy_compact(&path);
+        let state = read_state(&path).0;
+        assert!(state.boot.is_none());
+        assert!(matches!(state.admission(), Admission::Uncertain { .. }));
+        assert_eq!(state.positions[&a].micros, 13_000_000);
+        assert_eq!(state.positions[&b].micros, 12_000_000);
+        let bytes = fs::read(&path).unwrap();
+        assert!(change(&path, id, &mut old, b, 15_000_000, 140).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // Only a fresh process that observed this exact ambiguous file
+        // may establish a new domain; unrelated live values survive.
+        let mut fresh = state.admission();
+        let mut concurrent_uncertain = fresh;
+        change(&path, id, &mut fresh, b, 16_000_000, 150).unwrap();
+        let repaired = read_state(&path).0;
+        assert_eq!(repaired.positions[&a].micros, 13_000_000);
+        assert_eq!(repaired.positions[&b].micros, 16_000_000);
+        assert_eq!(repaired.boot, Some(Boot { id, generation: 2 }));
+        let bytes = fs::read(&path).unwrap();
+        assert!(change(&path, id, &mut old, b, 17_000_000, 160).is_err());
+        assert!(change(&path, id, &mut concurrent_uncertain, b, 18_000_000, 170).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_and_tick_overflow_fail_without_mutation() {
+        let (root, path) = fixture("overflow");
+        let key = [61; 32];
+        let id = [5; 16];
+        let mut bytes = Vec::from(MAGIC);
+        encode(
+            &mut bytes,
+            &key,
+            Position {
+                micros: 3_000_000,
+                stamp: ordered(GENERATION_MAX, 100).unwrap(),
+            },
+        );
+        encode(
+            &mut bytes,
+            &boot_key(id),
+            Position {
+                micros: 0,
+                stamp: ordered(GENERATION_MAX, 0).unwrap(),
+            },
+        );
+        fs::write(&path, &bytes).unwrap();
+        let mut same = read_state(&path).0.admission();
+        assert!(change(&path, id, &mut same, key, 4_000_000, TICK_MAX + 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut next = read_state(&path).0.admission();
+        assert!(change(&path, [6; 16], &mut next, key, 5_000_000, 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn torn_new_domain_marker_and_explicit_retry_do_not_drop_live_receipts() {
+        let (root, path) = fixture("torn-domain");
+        let key = [71; 32];
+        let id = [7; 16];
+        let mut bytes = Vec::from(MAGIC);
+        encode(
+            &mut bytes,
+            &key,
+            Position {
+                micros: 5_000_000,
+                stamp: 10,
+            },
+        ); // actual legacy state
+        encode(
+            &mut bytes,
+            &boot_key(id),
+            Position {
+                micros: 0,
+                stamp: ordered(1, 0).unwrap(),
+            },
+        );
+        bytes.extend_from_slice(b"partial event");
+        fs::write(&path, &bytes).unwrap();
+        let mut first = Admission::Legacy;
+        let other = [72; 32];
+        change(&path, id, &mut first, other, 6_000_000, 100).unwrap();
+        let repaired = fs::read(&path).unwrap();
+        assert_eq!(repaired.len(), 8 + 3 * RECORD);
+        assert_eq!(read(&path)[&key].micros, 5_000_000);
+        assert_eq!(read(&path)[&other].micros, 6_000_000);
+        // Exact explicit failed-write retry can obtain durability without
+        // appending bytes; ordinary repeat likewise writes nothing.
+        let mut dirty = Changes::new();
+        dirty.insert(
+            other,
+            Change {
+                micros: 6_000_000,
+                tick: 100,
+            },
+        );
+        write_changes(&path, &dirty, id, &mut first, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), repaired);
+        fs::remove_dir_all(root).unwrap();
     }
 }
