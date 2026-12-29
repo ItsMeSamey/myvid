@@ -1893,6 +1893,88 @@ mod tests {
     }
 
     #[test]
+    fn progressive_preadmission_http_5xx_retries_only_complete_rejected_headers() {
+        use std::{net::TcpListener,time::{Duration,Instant}};
+        // This is the actual cold RAM producer, not the direct FFmpeg
+        // HTTP path, and no downstream reader or range worker may rescue it.
+        const BUSY:&[u8]=b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nRetry-After: 600\r\nConnection: close\r\n\r\nFAIL";
+        const GATEWAY:&[u8]=b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const OK:&[u8]=b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nGOOD";
+        let cases: &[(&str,&[&[u8]],bool,bool)] = &[
+            ("recover", &[BUSY,OK], true,false),
+            ("recover-encoded-error", &[b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",OK],true,false),
+            ("empty-budget", &[BUSY,GATEWAY,BUSY], false,false),
+            ("rate-limited", &[b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],false,false),
+            ("denied", &[b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],false,false),
+            ("malformed-range", &[b"HTTP/1.1 503 Service Unavailable\r\nContent-Range: invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],false,false),
+            ("truncated-5xx", &[b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"],false,false),
+            ("cancel-backoff", &[BUSY], false,true),
+        ];
+        for &(case,responses,success,cancel) in cases {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/initial",listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let origin=std::thread::spawn(move||{
+                for body in responses {
+                    let (mut socket,request)=reconnect_fixture_request(&listener);
+                    assert!(request.starts_with("get /initial "),"case={case}");
+                    assert!(!request.contains("\r\nrange:")&&!request.contains("\r\nif-range:"),"case={case}");
+                    socket.write_all(body).unwrap();
+                    drop(socket);
+                }
+                let until=Instant::now()+Duration::from_millis(650);
+                while Instant::now()<until {
+                    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),"unexpected GET case={case}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let cache=progressive_with_admission(url,Admission::Peek).unwrap();
+            let endpoint=cache.endpoint.clone();
+            {
+                let mut s=endpoint.state.0.lock().unwrap();
+                endpoint.admit(&mut s,false);
+            }
+            if cancel {
+                let deadline=Instant::now()+Duration::from_secs(2);
+                loop {
+                    let s=endpoint.state.0.lock().unwrap();
+                    assert!(!s.done,"case={case} completed before backoff");
+                    if s.retrying {
+                        assert!(s.length.is_none()&&s.peek_origin.is_none()&&s.frontier==0);
+                        assert!(endpoint.seek_entity.get().is_none());
+                        break;
+                    }
+                    drop(s);
+                    assert!(Instant::now()<deadline,"case={case} missing backoff");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                let s=endpoint.state.0.lock().unwrap();
+                let(s,t)=endpoint.state.1.wait_timeout_while(s,Duration::from_secs(3),|s|!s.done).unwrap();
+                assert!(!t.timed_out()&&s.done&&!s.retrying,"case={case}");
+                assert_eq!(s.failed,!success,"case={case}");
+                assert_eq!(s.frontier,if success{4}else{0},"case={case}");
+                assert_eq!(s.length,if success{Some(4)}else{None},"case={case}");
+                assert_eq!(s.peek_origin.is_some(),success,"case={case}: only the media response admits identity");
+                assert!(!s.identity_refused&&endpoint.seek_entity.get().is_none(),"case={case}");
+                let mut bytes=[0;4];
+                let n=endpoint.cache.read(0,&mut bytes);
+                assert_eq!(n,if success{4}else{0},"case={case}");
+                if success {assert_eq!(&bytes,b"GOOD","never publish the 5xx body");}
+            }
+            drop(cache);
+            origin.join().unwrap();
+            let s=endpoint.state.0.lock().unwrap();
+            let(s,t)=endpoint.state.1.wait_timeout_while(s,Duration::from_secs(2),|s|!s.done).unwrap();
+            assert!(!t.timed_out()&&s.done&&!s.retrying,"case={case} terminal");
+            if cancel {
+                assert!(endpoint.stop.load(Ordering::Acquire)&&s.failed&&s.frontier==0&&s.length.is_none());
+                assert!(s.peek_origin.is_none()&&endpoint.seek_entity.get().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn progressive_incomplete_header_eof_initial_recovers_only_unadmitted_get() {
         progressive_incomplete_header_eof_cases(false);
     }
@@ -5745,10 +5827,18 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 // No decoder-visible length, cache frontier or seek
                 // identity has been published. This cannot authorize a
                 // replay of admitted (even bodyless/unvalidated) headers.
-                let initial_retry=transient
-                    && preadmission_retry_status(writer.status)
+                // A complete pre-admission 5xx is an HTTP-returned
+                // error or the explicit header callback refusal, not a
+                // failed media write. Match direct HTTP's bounded recovery:
+                // only a proven final error status, before any entity,
+                // can retry the original GET. An encoded error page is
+                // irrelevant because its body is never admitted.
+                let initial_http_retry=matches!(result,22|23) && writer.header_block_complete
+                    && (500..600).contains(&writer.status);
+                let initial_retry=(transient && preadmission_retry_status(writer.status)
+                    && !writer.encoded || initial_http_retry)
                     && !writer.started && !writer.ready
-                    && !writer.bad_headers && !writer.encoded && writer.content_range.is_none()
+                    && !writer.bad_headers && writer.content_range.is_none()
                     && writer.resume_from.is_none()
                     && writer.original_validator.is_none() && writer.original_url.is_none()
                     && writer.seek_entity.get().is_none()
