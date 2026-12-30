@@ -162,18 +162,30 @@ impl Pool {
         if let Some(sample) = self.sample.as_ref().filter(|s| s.key == key) {
             return sample.value;
         }
-        #[cfg(test)]
-        { self.sample_scans += 1; }
-        let mut global = 0;
-        let mut local = 0;
-        let mut valid = 0;
-        for page in self.pages.iter().flatten() {
-            global += PAGE as u64;
-            if page.key.0 == id {
-                local += PAGE as u64;
-                valid += (page.end - page.start) as u64;
+        // Counts depend on coverage and source, not on the moving cursor,
+        // probe, or range-verification flag. The pool lock already covers
+        // the revision and all pages observed here.
+        let previous = self.sample.as_ref().filter(|s| {
+            s.key.revision == key.revision && s.key.source == id
+        });
+        let (global, local, valid) = if let Some(sample) = previous {
+            let stats = sample.value.0;
+            (stats.allocated_bytes, stats.source_allocated_bytes, stats.source_valid_bytes)
+        } else {
+            #[cfg(test)]
+            { self.sample_scans += 1; }
+            let mut global = 0;
+            let mut local = 0;
+            let mut valid = 0;
+            for page in self.pages.iter().flatten() {
+                global += PAGE as u64;
+                if page.key.0 == id {
+                    local += PAGE as u64;
+                    valid += (page.end - page.start) as u64;
+                }
             }
-        }
+            (global, local, valid)
+        };
         let lookup = |at| {
             let base = at / PAGE as u64 * PAGE as u64;
             let page = self.pages[*self.index.get(&(id, base))?].as_ref()?;
@@ -185,10 +197,22 @@ impl Pool {
             while let Some((_, next)) = lookup(hi) {hi = next;}
             (lo, hi)
         };
-        let interval = lookup(cursor).or_else(||cursor.checked_sub(1).and_then(lookup)).map(expand);
+        // A previously expanded maximal extent remains exact throughout
+        // this coverage revision. Cursor semantics include its exclusive
+        // end (the one-byte fallback); positive media probes do not.
+        let previous_windows = previous.map(|s| [s.value.0.interval, s.value.1])
+            .unwrap_or([None, None]);
+        let cached_window = |at, inclusive_end| {
+            previous_windows.iter().flatten().copied().find(|&(lo, hi)| {
+                lo <= at && (at < hi || (inclusive_end && at == hi))
+            })
+        };
+        let interval = cached_window(cursor, true)
+            .or_else(|| lookup(cursor).or_else(||cursor.checked_sub(1).and_then(lookup)).map(expand));
         let media=probe.and_then(|at|{
-            if let Some(window)=interval.filter(|&(lo,hi)|lo<=at&&at<hi){Some(window)}
-            else{lookup(at).map(expand)}
+            interval.filter(|&(lo,hi)|lo<=at&&at<hi)
+                .or_else(||cached_window(at, false))
+                .or_else(||lookup(at).map(expand))
         });
         let value = (CacheStats {
             allocated_bytes: global,
@@ -738,6 +762,145 @@ impl Drop for ByteCache {
 mod tests {
     use super::*;
 
+    // Frozen 1b5c930e reference: compare acceptance/interval/count semantics
+    // against the previous full-scan implementation, not another optimized path.
+    fn previous_sample_stats(p: &mut Pool, id: u64, cursor: u64, probe: Option<u64>) -> (CacheStats, Option<(u64,u64)>) {
+        // Exact current cursor and media probe have different interval
+        // semantics at an exclusive end. Never conflate or round them.
+        let recoverable = p.cursors.get(&id).is_some_and(|c| c.recoverable);
+        let key = SampleKey { revision: p.coverage_revision, source: id, cursor, probe, recoverable };
+        if let Some(sample) = p.sample.as_ref().filter(|s| s.key == key) {
+            return sample.value;
+        }
+        #[cfg(test)]
+        { p.sample_scans += 1; }
+        let mut global = 0;
+        let mut local = 0;
+        let mut valid = 0;
+        for page in p.pages.iter().flatten() {
+            global += PAGE as u64;
+            if page.key.0 == id {
+                local += PAGE as u64;
+                valid += (page.end - page.start) as u64;
+            }
+        }
+        let lookup = |at| {
+            let base = at / PAGE as u64 * PAGE as u64;
+            let page = p.pages[*p.index.get(&(id, base))?].as_ref()?;
+            let (lo, hi) = (base + page.start as u64, base + page.end as u64);
+            (lo..hi).contains(&at).then_some((lo, hi))
+        };
+        let expand=|(mut lo, mut hi):(u64,u64)| {
+            while let Some((previous, _)) = lo.checked_sub(1).and_then(lookup) {lo = previous;}
+            while let Some((_, next)) = lookup(hi) {hi = next;}
+            (lo, hi)
+        };
+        let interval = lookup(cursor).or_else(||cursor.checked_sub(1).and_then(lookup)).map(expand);
+        let media=probe.and_then(|at|{
+            if let Some(window)=interval.filter(|&(lo,hi)|lo<=at&&at<hi){Some(window)}
+            else{lookup(at).map(expand)}
+        });
+        let value = (CacheStats {
+            allocated_bytes: global,
+            limit_bytes: (p.limit * PAGE) as u64,
+            reserve_bytes: global.saturating_sub((p.limit * PAGE) as u64),
+            reserve_limit_bytes: (RESERVE_PAGES * PAGE) as u64,
+            source_allocated_bytes: local,
+            source_valid_bytes: valid,
+            cursor,
+            interval,
+            source_length: None,
+            range_verified: recoverable,
+            strong_validator: false,
+        },media);
+        p.sample = Some(StatsMemo { key, value });
+        value
+    }
+
+
+    fn moving_fixture() -> Pool {
+        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
+            tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0};
+        for (id,base,start,end) in [
+            (1,0,0,PAGE),(1,PAGE as u64,0,20),(1,3*PAGE as u64,10,20),
+            (2,0,0,100),
+        ] {
+            let i=p.free_slot();
+            p.install_page(i, Page{key:(id,base),data:Box::new([0;PAGE]),start,end,touched:0});
+        }
+        p
+    }
+
+    #[test]
+    fn moving_cursor_reuses_counts_and_only_exact_maximal_extents() {
+        let mut p=moving_fixture();
+        let mut previous=moving_fixture();
+        let page=PAGE as u64;
+        let island=3*page+10;
+        fn check(p:&mut Pool, old:&mut Pool, id:u64, cursor:u64, probe:Option<u64>) {
+            assert_eq!(p.sample_stats(id,cursor,probe),previous_sample_stats(old,id,cursor,probe));
+        }
+
+        // One hundred advancing observations in stable coverage (including
+        // media probes moving independently in another extent).
+        for cursor in 0..100 {
+            check(&mut p,&mut previous,1,cursor,Some(island+cursor%10));
+        }
+        assert_eq!((previous.sample_scans,p.sample_scans),(100,1));
+        println!("stable moving samples: previous full scans={}, current full scans={}", previous.sample_scans,p.sample_scans);
+        for (cursor,probe) in [
+            (page+20,Some(page+20)), // cursor includes exclusive end; probe excludes
+            (page+21,Some(0)),       // gap, seek backward
+            (island,Some(island+10)),
+            (island+10,Some(island+9)),
+            (island+11,Some(island-1)),
+            (0,None),
+            (u64::MAX,Some(u64::MAX)),
+            (page-1,Some(page)),
+        ] {
+            check(&mut p,&mut previous,1,cursor,probe);
+        }
+        assert_eq!(p.sample_scans,1);
+        for pool in [&mut p,&mut previous] {
+            pool.cursors.entry(1).or_default().recoverable=true;
+        }
+        check(&mut p,&mut previous,1,0,Some(island));
+        assert_eq!(p.sample_scans,1);
+        check(&mut p,&mut previous,2,99,Some(100));
+        check(&mut p,&mut previous,1,0,Some(island));
+        assert_eq!(p.sample_scans,3);
+        for pool in [&mut p,&mut previous] {
+            let b=pool.index[&(1,page)];
+            pool.fill_page(b,20,&[1;4],1);
+        }
+        check(&mut p,&mut previous,1,page+23,Some(page+24));
+        for pool in [&mut p,&mut previous] {
+            let b=pool.index[&(1,3*page)];
+            pool.fill_page(b,30,&[2;4],2);
+        }
+        check(&mut p,&mut previous,1,island,Some(island+20));
+        for pool in [&mut p,&mut previous] {
+            let foreign=pool.index[&(2,0)];
+            pool.evict(foreign);
+        }
+        check(&mut p,&mut previous,1,page,Some(island+20));
+        assert_eq!(p.sample_scans,6);
+        // Revision wrap never resurrects a prior memo.
+        for pool in [&mut p,&mut previous] {
+            pool.coverage_revision=u64::MAX;
+            pool.coverage_changed();
+            assert!(pool.sample.is_none());
+            assert_eq!(pool.coverage_revision,0);
+        }
+        check(&mut p,&mut previous,1,page,Some(island+20));
+        assert_eq!(p.sample_scans,7);
+        for pool in [&mut p,&mut previous] {
+            pool.remove_source(1);
+        }
+        check(&mut p,&mut previous,1,0,Some(island));
+        assert_eq!(p.sample_scans,8);
+    }
+
     #[test]
     fn stable_sample_avoids_all_page_and_interval_walks_until_exact_change() {
         let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
@@ -768,30 +931,30 @@ mod tests {
         assert_eq!(grown.0.source_valid_bytes,first.0.source_valid_bytes+2);
         assert_eq!(p.sample_scans,2);
         assert_eq!(p.sample_stats(1,cursor,Some(cursor+2)).1,None); // positive probe excludes endpoint
-        assert_eq!(p.sample_scans,3);
+        assert_eq!(p.sample_scans,2);
         assert_eq!(p.sample_stats(1,cursor+2,Some(cursor+2)).0.interval,Some((0,cursor+2))); // cursor fallback includes endpoint
-        assert_eq!(p.sample_scans,4);
+        assert_eq!(p.sample_scans,2);
         p.fill_page(island,30,&[9;4],102); // disjoint replacement, not merged hole
         assert_eq!(p.sample_stats(1,cursor,probe).1,None);
-        assert_eq!(p.sample_scans,5);
+        assert_eq!(p.sample_scans,3);
         p.evict(foreign);
         assert_eq!(p.sample_stats(1,cursor,probe).0.allocated_bytes,3*PAGE as u64);
-        assert_eq!(p.sample_scans,6);
+        assert_eq!(p.sample_scans,4);
         p.cursors.entry(1).or_default().recoverable=true;
         assert!(p.sample_stats(1,cursor,probe).0.range_verified);
-        assert_eq!(p.sample_scans,7);
+        assert_eq!(p.sample_scans,4);
         assert_eq!(p.sample_stats(2,cursor,probe).0.source_valid_bytes,0);
-        assert_eq!(p.sample_scans,8);
+        assert_eq!(p.sample_scans,5);
         // The actual drop path changes global counts even for another route.
         add(&mut p,2,0,0,1);
         let before_drop=p.sample_stats(1,cursor,probe);
         assert_eq!(before_drop.0.allocated_bytes,4*PAGE as u64);
         p.remove_source(2);
         assert_eq!(p.sample_stats(1,cursor,probe).0.allocated_bytes,3*PAGE as u64);
-        assert_eq!(p.sample_scans,10);
+        assert_eq!(p.sample_scans,7);
         p.remove_source(1);
         assert_eq!(p.sample_stats(1,cursor,probe).0.source_allocated_bytes,0);
-        assert_eq!(p.sample_scans,11);
+        assert_eq!(p.sample_scans,8);
     }
 
     #[test]
