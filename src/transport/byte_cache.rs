@@ -555,6 +555,10 @@ impl ByteCache {
         if cursor.generation != generation {
             return false;
         }
+        // A warm speculative relay may deliver cached bytes before its
+        // first 206 arrives. The same reader must not rewind the cursor or
+        // pin on delayed verification; begin_read resets a new generation.
+        let offset = offset.max(cursor.delivered);
         self.cursor.store(offset, Ordering::Relaxed);
         cursor.recoverable = !cursor.range_disabled;
         cursor.delivered = offset;
@@ -1112,6 +1116,42 @@ mod tests {
         assert_eq!(cursor.delivered, 1000);
         assert_eq!(cursor.range_pin, Some((2, 1000)));
         assert_eq!(cache.cursor.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn delayed_same_generation_range_verification_preserves_delivered_cursor() {
+        let cache=ByteCache::new();
+        let receipt=|generation,delivered,pin| {
+            let actual={
+                let p=pool().0.lock().unwrap();
+                let c=p.cursors.get(&cache.id).unwrap();
+                (c.generation,c.delivered,c.range_pin)
+            };
+            assert_eq!(actual,(generation,delivered,pin));
+            assert_eq!(cache.cursor.load(Ordering::Relaxed),delivered);
+        };
+        // A finite warm read can finish before its speculative 206 headers.
+        cache.begin_read(1,100);
+        cache.range_delivered(1,104);
+        assert!(cache.range_verified(1,100));
+        receipt(1,104,Some((1,104)));
+        // A true forward admission within this reader still advances.
+        assert!(cache.range_verified(1,128));
+        receipt(1,128,Some((1,128)));
+        cache.range_delivered(1,160);
+        assert!(cache.range_verified(1,128));
+        receipt(1,160,Some((1,160)));
+        // A distinct backward seek resets the cursor and the old pin.
+        cache.begin_read(2,20);
+        receipt(2,20,None);
+        assert!(cache.range_verified(2,20));
+        receipt(2,20,Some((2,20)));
+        assert!(!cache.range_verified(1,160));
+        receipt(2,20,Some((2,20)));
+        cache.range_finished(1);
+        receipt(2,20,Some((2,20)));
+        cache.range_finished(2);
+        receipt(2,20,None);
     }
 
     #[test]

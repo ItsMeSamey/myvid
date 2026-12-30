@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myvid
 	pkgdesc = Lightweight Qt media player with streaming archive support
 	pkgver = 0.1.0
-	pkgrel = 121
+	pkgrel = 122
 	url = https://github.com/ItsMeSamey/myvid
 	arch = x86_64
 	license = MIT

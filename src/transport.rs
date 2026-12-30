@@ -2585,6 +2585,62 @@ mod tests {
     }
 
     #[test]
+    fn delayed_206_after_warm_client_eof_keeps_exact_delivered_cursor() {
+        use std::{io::Read,net::{TcpListener,TcpStream},time::{Duration,Instant}};
+        let cache=ByteCache::new();
+        let stop=AtomicBool::new(false);
+        let generation=AtomicU64::new(1);
+        let unsupported=AtomicBool::new(false);
+        let transfer=(Mutex::new(Transfer::default()),std::sync::Condvar::new());
+        let start=1024;let end=1027;let missing=end+1;let total=4096;
+        cache.begin_read(1,start);
+        assert!(cache.write_sequential(start,b"good",&stop));
+        assert_eq!(cache.contiguous_end(start),missing);
+        let peer=TcpListener::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let entity=SeekEntity{url:CString::new(format!("http://{}/sample",peer.local_addr().unwrap())).unwrap(),
+            validator:RangeValidator::Tag("\"fixed\"".into()),length:total};
+        // The actual local write-half EOF proves consume() completed its
+        // warm range and published delivered before the remote 206 can arrive.
+        let (origin_seen,seen)=std::sync::mpsc::channel();
+        let (release,wait)=std::sync::mpsc::channel();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (mut stream,_)=listener.accept().unwrap();
+        let header=format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",end-start+1);
+        let expected=format!("{header}good");
+        let origin=std::thread::spawn(move|| {
+            let (mut socket,request)=reconnect_fixture_request(&peer);
+            assert!(request.starts_with("get /sample "));
+            assert!(request.contains("\r\nrange: bytes=1028-4095\r\n"),"{request}");
+            assert!(request.contains("\r\nif-range: \"fixed\"\r\n"));
+            origin_seen.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(4)).unwrap();
+            write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {missing}-4095/{total}\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n",total-missing).unwrap();
+            socket.write_all(&vec![b'n';(total-missing) as usize]).unwrap();
+        });
+        let client=std::thread::spawn(move|| {
+            seen.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut body=String::new();client.read_to_string(&mut body).unwrap();
+            assert_eq!(body,expected,"only the exact already cached bytes precede origin admission");
+            release.send(()).unwrap();
+        });
+        assert!(matches!(relay_random_range(&entity,start,missing,end,&mut stream,&header,&stop,&generation,1,&unsupported,&cache,&transfer),RandomRead::Finished));
+        drop(stream);client.join().unwrap();origin.join().unwrap();
+        assert_eq!(cache.contiguous_end(start),total);
+        assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Ready));
+        assert!(!unsupported.load(Ordering::Acquire));
+        let mut future=[0u8;3068];
+        assert_eq!(cache.read(missing,&mut future),future.len());
+        assert!(future.iter().all(|&n|n==b'n'));
+        let until=Instant::now()+Duration::from_secs(1);
+        let stats=loop{if let Some(stats)=cache.stats(){break stats;}assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(1));};
+        assert!(stats.range_verified);
+        assert_eq!(stats.cursor,missing,"late header must not rewind the already delivered warm prefix");
+    }
+
+    #[test]
     #[ignore="run with MYVID_COMPRESSED_CACHE_MIB=16 and one test thread"]
     fn warm_sparse_reader_replenishes_ahead_before_miss(){
         use std::{io::Read,net::TcpListener,time::{Duration,Instant}};
