@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BinaryHeap, HashMap},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Condvar, Mutex, OnceLock,
@@ -31,6 +31,10 @@ struct Pool {
     sample: Option<StatsMemo>,
     #[cfg(test)]
     sample_scans: usize,
+    #[cfg(test)]
+    eviction_checks: std::cell::Cell<usize>,
+    #[cfg(test)]
+    eviction_trace: Option<Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -103,6 +107,10 @@ fn pool() -> &'static (Mutex<Pool>, Condvar) {
                 sample: None,
                 #[cfg(test)]
                 sample_scans: 0,
+                #[cfg(test)]
+                eviction_checks: std::cell::Cell::new(0),
+                #[cfg(test)]
+                eviction_trace: None,
             }),
             Condvar::new(),
         )
@@ -236,6 +244,8 @@ impl Pool {
     }
 
     fn eviction_rank(&self, page: &Page) -> u8 {
+        #[cfg(test)]
+        self.eviction_checks.set(self.eviction_checks.get()+1);
         let Some(cursor) = self.cursors.get(&page.key.0) else {
             return 0;
         };
@@ -302,6 +312,8 @@ impl Pool {
     }
 
     fn evict(&mut self,i:usize)->(Page,bool) {
+        #[cfg(test)]
+        if let Some(trace)=&mut self.eviction_trace {trace.push(i);}
         let page=self.pages[i].take().unwrap();
         self.index.remove(&page.key);
         self.coverage_changed();
@@ -329,9 +341,35 @@ impl Pool {
     }
 
     fn trim_reserve(&mut self) {
-        while self.index.len() > self.limit {
-            let Some(i) = self.victim() else { break };
-            self.evict(i);
+        let excess=self.index.len().saturating_sub(self.limit);
+        if excess<=1 {
+            // Ordinary single-page retirement stays allocation-free.
+            if excess==1 {
+                if let Some(i)=self.victim(){self.evict(i);}
+            }
+            return;
+        }
+        // A pin release can make many reserve pages eligible at once.
+        // Rank/touch are stable throughout this locked operation: evict
+        // only marks loss/reclamation on an already-parked rank-zero
+        // source. Choose exactly the old repeated minima in one scan.
+        // The heap is bounded by the existing reserve excess (normally
+        // at most RESERVE_PAGES), and is never allocated if all are pinned.
+        let mut chosen:Option<BinaryHeap<(u8,u64,usize)>>=None;
+        for (i,slot) in self.pages.iter().enumerate() {
+            let Some(page)=slot.as_ref() else {continue};
+            let rank=self.eviction_rank(page);
+            if rank>=3 {continue}
+            // Old min_by_key chooses the first slot on equal rank/touch.
+            let key=(rank,page.touched,i);
+            let heap=chosen.get_or_insert_with(||BinaryHeap::with_capacity(excess));
+            if heap.len()<excess {heap.push(key);}
+            else if let Some(mut worst)=heap.peek_mut() {
+                if key<*worst {*worst=key;}
+            }
+        }
+        if let Some(heap)=chosen {
+            for (_,_,i) in heap.into_sorted_vec() {self.evict(i);}
         }
     }
 
@@ -820,7 +858,7 @@ mod tests {
 
     fn moving_fixture() -> Pool {
         let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
-            tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0};
+            tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
         for (id,base,start,end) in [
             (1,0,0,PAGE),(1,PAGE as u64,0,20),(1,3*PAGE as u64,10,20),
             (2,0,0,100),
@@ -904,7 +942,7 @@ mod tests {
     #[test]
     fn stable_sample_avoids_all_page_and_interval_walks_until_exact_change() {
         let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
-            tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0};
+            tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
         let add=|p:&mut Pool,id:u64,base:u64,start:usize,end:usize|{
             let i=p.free_slot();let key=(id,base);
             p.install_page(i,Page{key,data:Box::new([0;PAGE]),start,end,touched:0});i
@@ -955,6 +993,105 @@ mod tests {
         p.remove_source(1);
         assert_eq!(p.sample_stats(1,cursor,probe).0.source_allocated_bytes,0);
         assert_eq!(p.sample_scans,8);
+    }
+
+    // Exact previous reserve trim oracle. Same actual victim and evict
+    // implementations, including parked loss and first-equal-slot policy.
+    fn previous_trim(p:&mut Pool){
+        while p.index.len()>p.limit {
+            let Some(i)=p.victim() else {break};
+            p.evict(i);
+        }
+    }
+
+    #[derive(Debug,PartialEq,Eq)]
+    struct ReserveReceipt {
+        trace:Vec<usize>,
+        pages:Vec<(usize,Key,usize,usize,u64,Vec<u8>)>,
+        index:Vec<(Key,usize)>,
+        cursors:Vec<(u64,u64,u64,u64,bool,bool,bool,Option<(u64,u64)>,Option<u64>,bool,bool,bool)>,
+        revision:u64,
+        memo_invalidated:bool,
+    }
+    fn reserve_receipt(p:Pool)->ReserveReceipt{
+        let pages=p.pages.iter().enumerate().filter_map(|(i,s)|s.as_ref().map(|page|
+            (i,page.key,page.start,page.end,page.touched,page.data[page.start..page.end].to_vec()))).collect();
+        let mut index=p.index.into_iter().collect::<Vec<_>>();index.sort_unstable();
+        let mut cursors=p.cursors.into_iter().map(|(id,c)|
+            (id,c.generation,c.delivered,c.sequential,c.recoverable,c.range_disabled,c.archive_stream,
+             c.range_pin,c.sequential_waiting,c.parked,c.parked_loss,c.reclaimed)).collect::<Vec<_>>();
+        cursors.sort_unstable();
+        ReserveReceipt{trace:p.eviction_trace.unwrap(),pages,index,cursors,
+            revision:p.coverage_revision,memo_invalidated:p.sample.is_none()}
+    }
+    fn reserve_fixture(limit:usize,excess:usize,eligible:Option<usize>)->Pool{
+        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit,
+            tick:0,active_playback:Some(7),coverage_revision:0,sample:None,sample_scans:0,
+            eviction_checks:std::cell::Cell::new(0),eviction_trace:Some(Vec::new())};
+        p.cursors.insert(1,Cursor{generation:5,parked:true,..Cursor::default()});
+        p.cursors.insert(2,Cursor{generation:6,parked:true,recoverable:true,..Cursor::default()});
+        p.cursors.insert(3,Cursor{generation:7,archive_stream:true,sequential:(limit/2*PAGE) as u64,..Cursor::default()});
+        p.cursors.insert(4,Cursor{generation:8,recoverable:true,delivered:(limit/3*PAGE) as u64,..Cursor::default()});
+        p.cursors.insert(5,Cursor{generation:9,recoverable:true,range_pin:Some((9,0)),..Cursor::default()});
+        // All later bytes are protected by active forward-only policy.
+        p.cursors.insert(7,Cursor{generation:11,range_pin:Some((11,0)),sequential_waiting:Some(0),..Cursor::default()});
+        for i in 0..limit+excess{
+            let id=match eligible{
+                Some(n) if i<n=>if i%2==0{1}else{2},
+                Some(_)=>7,
+                None=>[1,2,3,4,5,6,7][i%7],
+            };
+            let mut data=Box::new([0;PAGE]);
+            let start=i%9;let end=start+15;
+            for (j,b) in data[start..end].iter_mut().enumerate(){*b=(i.wrapping_mul(13)+j) as u8;}
+            let key=(id,(i*PAGE) as u64);
+            let slot=p.free_slot();assert_eq!(slot,i);
+            p.install_page(slot,Page{key,data,start,end,touched:((i%17)/2) as u64});
+        }
+        p.sample_stats(1,0,None);
+        p.eviction_checks.set(0);
+        p
+    }
+    fn compare_reserve(limit:usize,excess:usize,eligible:Option<usize>,removed:usize,expected_scans:(usize,usize)){
+        let run=|old:bool|{
+            let mut p=reserve_fixture(limit,excess,eligible);
+            let started=std::time::Instant::now();
+            if old{previous_trim(&mut p);}else{p.trim_reserve();}
+            let elapsed=started.elapsed();let scans=p.eviction_checks.get();
+            (reserve_receipt(p),scans,elapsed)
+        };
+        // Sequential pools, never two full payload pools at once.
+        let (old,old_checks,old_time)=run(true);
+        let (new,new_checks,new_time)=run(false);
+        assert_eq!(old,new);
+        assert_eq!(new.trace.len(),removed);
+        assert_eq!(new.pages.len(),limit+excess-removed);
+        assert_eq!(new.memo_invalidated,removed!=0);
+        assert_eq!((old_checks,new_checks),expected_scans);
+        eprintln!("reserve trim limit={limit} excess={excess} removed={removed} old_checks={old_checks} new_checks={new_checks} old={old_time:?} new={new_time:?}");
+    }
+    #[test]
+    fn reserve_batch_preserves_exact_128_page_victim_sequence_and_content(){
+        // Full process maximum 128MiB, plus 128 emergency pages.
+        let limit=128*1024*1024/PAGE;
+        let excess=RESERVE_PAGES;
+        let old_checks=(0..excess).map(|i|limit+excess-i).sum();
+        compare_reserve(limit,excess,None,excess,(old_checks,limit+excess));
+    }
+    #[test]
+    fn reserve_batch_partial_all_pinned_and_single_page_match_previous(){
+        // Three permitted victims; every remaining page still pinned.
+        compare_reserve(16,8,Some(3),3,(24+23+22+21,24));
+        // No eligible page: one scan, no change to the original memo/owner.
+        compare_reserve(16,4,Some(0),0,(20,20));
+        // Single page remains the original allocation-free path.
+        compare_reserve(16,1,Some(2),1,(17,17));
+        // No reserve: no eviction work at all.
+        compare_reserve(16,0,Some(3),0,(0,0));
+        // Low configured limit, full emergency burst, exact ties.
+        let limit=16*1024*1024/PAGE;let excess=RESERVE_PAGES;
+        let old_checks=(0..excess).map(|i|limit+excess-i).sum();
+        compare_reserve(limit,excess,None,excess,(old_checks,limit+excess));
     }
 
     #[test]
@@ -1044,7 +1181,7 @@ mod tests {
 
     #[test]
     fn selected_queue_can_reclaim_parked_nonresumable_bytes_without_silent_resume() {
-        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0};
+        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
         let page_for=|p:&mut Pool,id:u64| {
             let slot=p.free_slot();let key=(id,0);
             p.pages[slot]=Some(Page{key,data:Box::new([0;PAGE]),start:0,end:PAGE,touched:id});
@@ -1183,7 +1320,7 @@ mod tests {
             cursors: HashMap::new(),
             limit: 2,
             tick: 0,
-            active_playback: None,coverage_revision:0,sample:None,sample_scans:0,
+            active_playback: None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None,
         };
         for id in 1..=3 {
             p.cursors.insert(id, Cursor::default());
