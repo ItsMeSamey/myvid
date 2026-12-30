@@ -1290,6 +1290,44 @@ fn subtitle_viewport(file: &File) -> (u32,u32,f64) {
         f64::from(v.decoder.aspect_ratio())))
 }
 
+// None means that the already-published text is exactly the projection.
+// Compare borrowed segments in display order; there is no retained cache to
+// invalidate on seek, cue eviction, track replacement, style or timing changes.
+fn subtitle_text_delta<'a>(
+    shown: &str,
+    lines: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let mut matched = 0;
+    let mut first = true;
+    let mut changed: Option<String> = None;
+    for line in lines.filter(|line| !line.is_empty()) {
+        for part in [if first { "" } else { "\n" }, line] {
+            if let Some(text) = changed.as_mut() {
+                text.push_str(part);
+            } else if shown[matched..].starts_with(part) {
+                matched += part.len();
+            } else {
+                // matched ends at an exact UTF-8 segment boundary. Copy the
+                // equal prefix only once, when a genuine text change occurs.
+                let mut text = String::with_capacity(matched.saturating_add(part.len()));
+                text.push_str(&shown[..matched]);
+                text.push_str(part);
+                changed = Some(text);
+            }
+        }
+        first = false;
+    }
+    if changed.is_none() && matched != shown.len() {
+        // A shorter projection (including empty) must replace the old text.
+        return Some(shown[..matched].to_owned());
+    }
+    changed
+}
+
+fn subtitle_clear_delta(shown: &str) -> Option<String> {
+    (!shown.is_empty()).then(String::new)
+}
+
 impl Subtitle {
     fn new(stream: ffmpeg::Stream) -> Result<Self, ffmpeg::Error> {
         let mut decoder = SubtitleDecoder::new(stream.parameters(), stream.time_base())?;
@@ -1375,13 +1413,13 @@ impl Subtitle {
 
     fn projected(&mut self, time: f64, viewport: (u32,u32,f64), viewport_receipt:ViewportReceipt, scale: f64,
         override_style: bool, visible: bool, force: bool,
-        input:&ffmpeg::format::context::Input) -> (String, Option<Arc<BitmapCue>>) {
+        shown: &str, input:&ffmpeg::format::context::Input) -> (Option<String>, Option<Arc<BitmapCue>>) {
         if !visible {
             // Keep decoded cue history for an exact visible/paused restore,
             // not an authored raster or a projected text/bitmap while hidden.
             // This also avoids scanning/concatenating cues on each audio pump.
             self.clear_ass_picture();
-            return (String::new(), None);
+            return (subtitle_clear_delta(shown), None);
         }
         let current = |cue: &&Cue| cue.at <= time && time < cue.until;
         let native = self.has_ass() && !override_style;
@@ -1425,21 +1463,15 @@ impl Subtitle {
                     // Do not render a duplicate Qt label for styled events.
                     // Malformed/unadmitted events still get the existing
                     // plain-text fallback rather than silently vanishing.
-                    let mut text=String::new();
-                    for cue in self.cues.iter().filter(current).filter(|c|c.ass_events.is_empty()&&!c.text.is_empty()) {
-                        if !text.is_empty(){text.push('\n');} text.push_str(&cue.text);
-                    }
+                    let text=subtitle_text_delta(shown,self.cues.iter().filter(current)
+                        .filter(|c|c.ass_events.is_empty()).map(|c|c.text.as_str()));
                     return (text,self.ass_bitmap.clone());
                 }
             }
         } else {
             self.clear_ass_picture();
         }
-        let mut text=String::new();
-        for cue in self.cues.iter().filter(current).filter(|c|!c.text.is_empty()){
-            if !text.is_empty(){text.push('\n');}
-            text.push_str(&cue.text);
-        }
+        let text=subtitle_text_delta(shown,self.cues.iter().filter(current).map(|c|c.text.as_str()));
         let bitmap = self.cues.iter().rev().filter(current).find_map(|c| c.bitmap.clone());
         (text, bitmap)
     }
@@ -3350,20 +3382,22 @@ impl Playback {
         let visible=self.controls.get("sub-visibility").is_none_or(|v|v!="no");
         let render_visible=self.subtitle_projection_visible;
         let receipt=self.subtitle_viewport.receipt();
-        let (text,bitmap,authored)=self.file.as_mut().map_or((String::new(),None,false),|f|{
+        let shown=self.subtitle.as_str();
+        let (text,bitmap,authored)=self.file.as_mut().map_or((subtitle_clear_delta(shown),None,false),|f|{
             let viewport=subtitle_viewport(f);
             let track=if let Some(s)=f.external_subtitle.as_mut(){Some((&mut s.track,&s.input))}
                 else {f.subtitle.as_mut().map(|s|(s,&f.input))};
-            track.map_or((String::new(),None,false),|(s,input)|{
+            track.map_or((subtitle_clear_delta(shown),None,false),|(s,input)|{
                 if visible {
                     let authored=render_visible&&!override_style&&s.has_ass();
-                    let (text,bitmap)=s.projected(at,viewport,receipt,scale,override_style,render_visible,force,input);
+                    let (text,bitmap)=s.projected(at,viewport,receipt,scale,override_style,render_visible,force,shown,input);
                     (text,bitmap,authored)
-                } else {s.clear_ass_picture();(String::new(),None,false)}
+                } else {s.clear_ass_picture();(subtitle_clear_delta(shown),None,false)}
             })
         });
         if authored&&!self.subtitle_viewport.current(receipt){return}
-        self.subtitle=text;self.publish_bitmap(bitmap);
+        if let Some(text)=text{self.subtitle=text;}
+        self.publish_bitmap(bitmap);
     }
     pub fn source_epoch(&self) -> u64 {
         self.epoch
@@ -4102,21 +4136,22 @@ impl Playback {
         let authored=sub_render_visible&&!sub_override
             &&self.controls.get("sub-visibility").is_none_or(|v|v!="no")
             &&file.external_subtitle.as_ref().map(|s|&s.track).or(file.subtitle.as_ref()).is_some_and(Subtitle::has_ass);
+        let shown=self.subtitle.as_str();
         let (text, bitmap) = if self
             .controls
             .get("sub-visibility")
             .is_some_and(|v| v == "no")
         {
-            (String::new(), None)
+            (subtitle_clear_delta(shown), None)
         } else if let Some(s) = file.external_subtitle.as_mut() {
-            s.track.projected(sub_position,authored_viewport,receipt,sub_scale,sub_override,sub_render_visible,false,&s.input)
+            s.track.projected(sub_position,authored_viewport,receipt,sub_scale,sub_override,sub_render_visible,false,shown,&s.input)
         } else if let Some(s) = file.subtitle.as_mut() {
-            s.projected(sub_position,authored_viewport,receipt,sub_scale,sub_override,sub_render_visible,false,&file.input)
+            s.projected(sub_position,authored_viewport,receipt,sub_scale,sub_override,sub_render_visible,false,shown,&file.input)
         } else {
-            (String::new(), None)
+            (subtitle_clear_delta(shown), None)
         };
         if !authored||self.subtitle_viewport.current(receipt){
-            self.subtitle=text;
+            if let Some(text)=text{self.subtitle=text;}
             publish_subtitle_bitmap(&self.bitmaps,&mut self.shown_bitmap,&mut self.shown_viewport,&self.subtitle_viewport,bitmap);
         }
         if file.eof
@@ -5208,6 +5243,56 @@ mod authored_ass_projection_tests {
     use std::sync::atomic::{AtomicU64,Ordering};
 
     #[test]
+    fn subtitle_delta_exact_old_join_parity_and_identity() {
+        fn old_join(lines: &[&str]) -> String {
+            let mut text=String::new();
+            for line in lines.iter().filter(|line|!line.is_empty()) {
+                if !text.is_empty(){text.push('\n');}
+                text.push_str(line);
+            }
+            text
+        }
+        let fragments=["","x","y","é","😀","x\ny","\n","é😀"];
+        let prior=["","x","y","é","😀","x\ny","\n","é😀","x\n","x\né😀","😀\nx","é😀\nextra"];
+        for first in fragments {
+            for second in fragments {
+                for third in fragments {
+                    let lines=[first,second,third];
+                    let expected=old_join(&lines);
+                    assert!(subtitle_text_delta(&expected,lines.into_iter()).is_none());
+                    for shown in prior {
+                        let result=subtitle_text_delta(shown,lines.into_iter());
+                        assert_eq!(result.is_none(),shown==expected);
+                        assert_eq!(result.as_deref().unwrap_or(shown),expected);
+                    }
+                }
+            }
+        }
+        assert!(subtitle_clear_delta("").is_none());
+        assert_eq!(subtitle_clear_delta("é😀").as_deref(),Some(""));
+        // Longer held cue: 128 repeated projection calls produce no replacement
+        // allocation, and the actor keeps the same published String.
+        let long="é😀".repeat(4096);
+        let shown=old_join(&[&long,"end"]);
+        let old_allocations=crate::test_alloc::measure(|| {
+            for _ in 0..128 {
+                let old=std::hint::black_box(old_join(&[&long,"end"]));
+                assert_eq!(old,shown);
+                // Both nonempty buffers are alive simultaneously.
+                assert_ne!(old.as_ptr(),shown.as_ptr());
+            }
+        });
+        let new_allocations=crate::test_alloc::measure(|| {
+            for _ in 0..128 {
+                assert!(std::hint::black_box(subtitle_text_delta(&shown,[long.as_str(),"end"].into_iter())).is_none());
+            }
+        });
+        assert!(old_allocations[0]>=128);
+        assert_eq!(new_allocations,[0,0,0]);
+        eprintln!("SUBTITLE_TEXT_ALLOCATIONS old={old_allocations:?} delta={new_allocations:?}");
+    }
+
+    #[test]
     fn real_ffmpeg_ass_records_keep_style_and_paused_projection_switches() {
         ffmpeg::init().unwrap();
         static NEXT:AtomicU64=AtomicU64::new(0);
@@ -5227,54 +5312,72 @@ mod authored_ass_projection_tests {
         assert!(track.has_ass(),"native FFmpeg ASS header required");
         assert_eq!(track.ass_count,2);
         let viewport=(640,360,1.);
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.,false,true,true,&input);
-        assert!(plain.is_empty());let default=bitmap.expect("authored default");
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input);
-        assert!(plain.is_empty());let scaled=bitmap.expect("paused scale");
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.,false,true,true,"",&input);
+        assert!(plain.is_none());let default=bitmap.expect("authored default");
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,"",&input);
+        assert!(plain.is_none());let scaled=bitmap.expect("paused scale");
         assert!(scaled.width>default.width*13/10);assert_ne!(scaled.id,default.id);
-        let (plain,bitmap)=track.projected(3.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input);
-        assert!(plain.is_empty());assert!(bitmap.unwrap().width>scaled.width*14/10);
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,true,&input);
-        assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"explicit player style is plain text");
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,false,true,&input);
-        assert!(plain.is_empty()&&bitmap.is_none(),"hidden forced-style ASS must not project plain text");
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,true,&input);
-        assert_eq!(plain,"Sample");assert!(bitmap.is_none(),"visible forced style restores exact text");
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,false,true,&input);
-        assert!(plain.is_empty()&&bitmap.is_none(),"no hidden native raster");
-        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input);
-        assert!(plain.is_empty()&&bitmap.is_some(),"paused visibility restores authored style");
+        let (plain,bitmap)=track.projected(3.,viewport,ViewportReceipt::default(),1.5,false,true,true,"",&input);
+        assert!(plain.is_none());assert!(bitmap.unwrap().width>scaled.width*14/10);
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,true,"",&input);
+        assert_eq!(plain.as_deref(),Some("Sample"));assert!(bitmap.is_none(),"explicit player style is plain text");
+        let shown=plain.unwrap();
+        for _ in 0..64 {
+            let (text,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,false,&shown,&input);
+            assert!(text.is_none()&&bitmap.is_none(),"stable forced-style cue must not allocate a text replacement");
+        }
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,false,true,&shown,&input);
+        assert_eq!(plain.as_deref(),Some(""));assert!(bitmap.is_none(),"hidden forced-style ASS must retire text");
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,true,true,true,"",&input);
+        assert_eq!(plain.as_deref(),Some("Sample"));assert!(bitmap.is_none(),"visible forced style restores exact text");
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,false,true,"",&input);
+        assert!(plain.is_none()&&bitmap.is_none(),"no hidden native raster");
+        let (plain,bitmap)=track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,"",&input);
+        assert!(plain.is_none()&&bitmap.is_some(),"paused visibility restores authored style");
         // The same real FFmpeg-authored cue at a paused timestamp. The
         // viewport-only height change is entirely letterbox space.
         let demand=ViewportDemand::default();
         let source=(3840,2160,1.);
         assert!(demand.update(320,180));let one=demand.receipt();demand.consume_wake();
-        let first=track.projected(1.,source,one,1.5,false,true,false,&input).1.unwrap();
+        let first=track.projected(1.,source,one,1.5,false,true,false,"",&input).1.unwrap();
         let bitmaps:Bitmaps=Default::default();
         let(mut shown_id,mut shown_viewport)=(0,0);
         publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(first.clone()));
         assert_eq!((shown_id,shown_viewport),(first.id,one.raw()));
         assert!(demand.update(320,240));let two=demand.receipt();demand.consume_wake();
         assert!(!first.viewport_current(&demand));
-        let second=track.projected(1.,source,two,1.5,false,true,false,&input).1.unwrap();
+        let second=track.projected(1.,source,two,1.5,false,true,false,"",&input).1.unwrap();
         assert!(Arc::ptr_eq(&first,&second),"letterbox-only resize allocated new pixels");
         assert!(second.viewport_current(&demand));
         publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(second.clone()));
         assert_eq!((shown_id,shown_viewport),(first.id,two.raw()),"same pixel id still has exact new receipt");
         assert!(demand.update(640,360));let three=demand.receipt();demand.consume_wake();
-        let third=track.projected(1.,source,three,1.5,false,true,false,&input).1.unwrap();
+        let third=track.projected(1.,source,three,1.5,false,true,false,"",&input).1.unwrap();
         assert!(third.rgba.len()>first.rgba.len()*3);
         assert!(demand.update(400,225));let four=demand.receipt();demand.consume_wake();
         publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(third.clone()));
         assert_eq!((shown_id,shown_viewport),(first.id,two.raw()),"superseded result published");
         assert!(Arc::ptr_eq(bitmaps.lock().unwrap().as_ref().unwrap(),&first));
-        let fourth=track.projected(1.,source,four,1.5,false,true,false,&input).1.unwrap();
+        let fourth=track.projected(1.,source,four,1.5,false,true,false,"",&input).1.unwrap();
         publish_subtitle_bitmap(&bitmaps,&mut shown_id,&mut shown_viewport,&demand,Some(fourth.clone()));
         assert_eq!((shown_id,shown_viewport),(fourth.id,four.raw()));
         assert!(Arc::ptr_eq(bitmaps.lock().unwrap().as_ref().unwrap(),&fourth));
+        // A native ASS frame can coexist with already-decoded plain text.
+        // The delta must not remove that plain cue or duplicate styled text.
+        track.cues.push_back(Cue { at:0.,until:2.,text:"Plain é😀".into(),bitmap:None,
+            ass_events:Vec::new(),ass_animated:false });
+        let (plain,mixed)=track.projected(1.,source,four,1.5,false,true,false,"",&input);
+        assert_eq!(plain.as_deref(),Some("Plain é😀"));assert!(mixed.is_some());
+        let plain=plain.unwrap();
+        let (stable,mixed)=track.projected(1.,source,four,1.5,false,true,false,&plain,&input);
+        assert!(stable.is_none()&&mixed.is_some());
+        let (forced,bitmap)=track.projected(1.,source,four,1.5,true,true,false,&plain,&input);
+        assert_eq!(forced.as_deref(),Some("Sample\nPlain é😀"));assert!(bitmap.is_none());
+        let (native,bitmap)=track.projected(1.,source,four,1.5,false,true,false,forced.as_deref().unwrap(),&input);
+        assert_eq!(native.as_deref(),Some("Plain é😀"));assert!(bitmap.is_some());
         track.reset();
         assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
-        assert!(track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,&input).1.is_none());
+        assert!(track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,"",&input).1.is_none());
     }
 
     #[test]
@@ -5322,6 +5425,17 @@ mod authored_ass_projection_tests {
         assert_eq!(p.subtitle,"First cue");
         assert!(bitmaps.lock().unwrap().as_ref().is_some_and(|b|Arc::ptr_eq(b,&first)));
         assert_eq!(Arc::strong_count(&first),3,"cue, fixture and visual publication");
+        let published=p.subtitle.as_ptr();
+        let allocations=crate::test_alloc::measure(|| {
+            for _ in 0..64 {
+                p.refresh_subtitle_projection(false);
+                assert_eq!(p.subtitle,"First cue");
+                assert_eq!(p.subtitle.as_ptr(),published,"unchanged actual projection must retain its allocation");
+                assert!(bitmaps.lock().unwrap().as_ref().is_some_and(|b|Arc::ptr_eq(b,&first)));
+            }
+        });
+        assert_eq!(allocations,[0,0,0]);
+        eprintln!("SUBTITLE_STABLE_ACTOR_ALLOCATIONS {allocations:?}");
         let (epoch,present,serial,seeks)=(p.epoch,p.present_epoch,p.serial,p.seek_count);
         // An actor with no actual visibility receipt (including headless
         // clients) still projects even when the renderer flag is false.
