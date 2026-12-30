@@ -1005,13 +1005,7 @@ impl Audio {
                 } else {
                     pcm.finish()?;
                 }
-                while let Some(bytes) = pcm.pull()? {
-                    if out.len().saturating_add(bytes.len()) > 16 * 1024 * 1024 {
-                        return Err(ffmpeg::Error::InvalidData);
-                    }
-                    out.extend_from_slice(bytes);
-                }
-                out.len()
+                pcm.collect_available(out)?
             }
             None => 0,
         })
@@ -1025,7 +1019,14 @@ impl Audio {
         if skip < byte_count {
             self.next_rate = rate;
             self.next = Some((skip..byte_count, start + ((skip / 8) as f64) * seconds_per_sample));
+        }else{
+            self.discard_pending_pcm();
         }
+    }
+    fn discard_pending_pcm(&mut self){
+        self.next=None;
+        self.adjusted.clear();
+        if let Some(AudioProcessor::Stretch(pcm))=self.processor.as_mut(){pcm.clear_held();}
     }
     fn write(
         &mut self,
@@ -1049,17 +1050,17 @@ impl Audio {
         // range is advanced by accepted sample frames, retaining no copies.
         let bytes = match self.processor.as_ref() {
             Some(AudioProcessor::Resample(pcm)) => pcm.buffered(range.clone()),
-            Some(AudioProcessor::Stretch(_)) => self.adjusted.get(range.clone()),
+            Some(AudioProcessor::Stretch(pcm)) => pcm.buffered(&self.adjusted,range.clone()),
             None => None,
         }.ok_or(ffmpeg::Error::InvalidData)?;
         let remaining = (bytes.len() / 8) as u64;
         if !enabled {
-            self.next = None;
+            self.discard_pending_pcm();
             return Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }));
         }
         let now = Instant::now();
         if self.reconnect_audio_at.is_some_and(|retry| now < retry) {
-            self.next = None;
+            self.discard_pending_pcm();
             return Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }));
         }
         if self.sink.is_none() {
@@ -1087,7 +1088,7 @@ impl Audio {
                 *pts = end;
                 range.start += n;
                 if range.is_empty() {
-                    self.next = None;
+                    self.discard_pending_pcm();
                 }
                 Ok(Some(AudioWrite { played, decoded: played, start, rate }))
             }
@@ -1099,7 +1100,7 @@ impl Audio {
                 // A connecting or full Pulse stream is not a failed stream.
                 // Discard only the stale PCM: reconnecting here can keep
                 // late/interleaved audio from ever completing its handshake.
-                self.next = None;
+                self.discard_pending_pcm();
                 Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }))
             }
             // Recover from genuine errors or a daemon that has accepted no
@@ -1109,7 +1110,7 @@ impl Audio {
                 self.sink = None;
                 self.last_write = None;
                 self.reconnect_audio_at = Some(now + Duration::from_millis(250));
-                self.next = None;
+                self.discard_pending_pcm();
                 Ok(Some(AudioWrite { played: 0, decoded: remaining, start, rate }))
             }
         }
@@ -4962,6 +4963,93 @@ mod presentation_preroll_tests {
         assert!(entry.external[2].selected);
         assert_eq!(entry.track_choices[0].as_deref(), Some("1"));
         assert_eq!(entry.track_choices[1].as_deref(), Some("1000002"));
+    }
+
+    #[test]
+    fn atempo_actor_stage_floor_and_discard_release_exact_borrowed_pcm(){
+        ffmpeg::init().unwrap();
+        static ID:AtomicU64=AtomicU64::new(0);
+        let path=std::env::temp_dir().join(format!("myvid-atempo-stage-{}-{}.wav",std::process::id(),ID.fetch_add(1,Ordering::Relaxed)));
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+        let _remove=Remove(path.clone());
+        // Owned minimal PCM WAV metadata lets Audio::new use the real decoder.
+        // The actual filter input below is separately generated float PCM.
+        let mut wav=Vec::new();wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&38u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");wav.extend_from_slice(&2u32.to_le_bytes());wav.extend_from_slice(&[0,0]);
+        std::fs::write(&path,wav).unwrap();
+        let input=ffmpeg::format::input(&path).unwrap();
+        let stream=input.streams().best(ffmpeg::media::Type::Audio).unwrap();
+        let mut audio=Audio::new(stream).unwrap();
+        let format=ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+        // Native twin actually observed 23 single blocks out of 25
+        // batches at this packet size/rate. The 441/1.5 control never
+        // produced a single block, so it did not exercise ownership.
+        const COUNT:usize=2048;
+        audio.decoded=ffmpeg::frame::Audio::new(format,COUNT,ffmpeg::ChannelLayout::MONO);
+        audio.decoded.set_rate(44_100);
+        let rate=1.25;
+        audio.processor=Some(AudioProcessor::Stretch(AtempoPcm::from_frame(&audio.decoded,rate).unwrap()));
+        let mut qualified=0usize;let mut zero=0usize;let mut multi=0usize;let mut small=0usize;
+        for block in 0..128{
+            for (i,word) in audio.decoded.data_mut(0)[..COUNT*4].chunks_exact_mut(4).enumerate(){
+                let v=(0.3*((block*COUNT+i) as f64*440.*std::f64::consts::TAU/44_100.).sin()) as f32;
+                word.copy_from_slice(&v.to_ne_bytes());
+            }
+            let len=audio.process_pcm(true,1.).unwrap();
+            if len==0{zero+=1;audio.discard_pending_pcm();continue;}
+            if !audio.adjusted.is_empty(){multi+=1;audio.discard_pending_pcm();continue;}
+            if len<64{small+=1;audio.discard_pending_pcm();continue;}
+            // Only a single borrowed frame qualifies for this ownership test.
+            let initial=match audio.processor.as_ref().unwrap(){AudioProcessor::Stretch(p)=>p.buffered(&[],0..len).unwrap().to_vec(),_=>unreachable!()};
+            let anchor=2.;let step=rate/48_000.;audio.next_at=Some(anchor);
+            println!("ATEMPO_ACTOR_SINGLE case={qualified} count={COUNT} rate={rate} bytes={len}");
+            match qualified{
+                0=>{
+                    audio.stage_pcm(len,anchor+2.5*step,rate);
+                    let (range,pts)=audio.next.as_ref().unwrap();assert_eq!(range.clone(),24..len);
+                    assert!((*pts-(anchor+3.*step)).abs()<1e-12);
+                    assert!((audio.next_at.unwrap()-(anchor+len as f64/8.*step)).abs()<1e-12);
+                    let p=match audio.processor.as_ref().unwrap(){AudioProcessor::Stretch(p)=>p,_=>unreachable!()};
+                    assert_eq!(p.buffered(&audio.adjusted,range.clone()).unwrap(),&initial[24..]);
+                    // Not-yet-due returns without retiring the owner.
+                    assert!(audio.write(false,0.,0.,false).unwrap().is_none());
+                    assert!(audio.next.is_some());
+                    let dropped=audio.write(false,10.,0.,false).unwrap().unwrap();
+                    assert_eq!((dropped.played,dropped.decoded,dropped.rate),(0,((len-24)/8) as u64,rate));
+                    assert!((dropped.start-(anchor+3.*step)).abs()<1e-12);
+                }
+                1=>{
+                    // A floor after the whole batch must release the borrowed
+                    // output even though no pending range is ever installed.
+                    audio.stage_pcm(len,anchor+10.,rate);assert!(audio.next.is_none());
+                }
+                2=>{
+                    audio.stage_pcm(len,anchor,rate);
+                    audio.reconnect_audio_at=Some(Instant::now()+Duration::from_secs(1));
+                    let dropped=audio.write(true,10.,0.,false).unwrap().unwrap();
+                    assert_eq!((dropped.played,dropped.decoded),(0,(len/8) as u64));
+                    audio.reconnect_audio_at=None;
+                }
+                3=>{
+                    audio.stage_pcm(len,anchor,rate);audio.reset().unwrap();
+                    assert!(audio.processor.is_none());assert!(audio.next.is_none());
+                    qualified+=1;break;
+                }
+                _=>unreachable!(),
+            }
+            assert!(audio.next.is_none());assert!(audio.adjusted.is_empty());
+            if let Some(AudioProcessor::Stretch(p))=audio.processor.as_ref(){assert!(p.buffered(&[],0..len).is_none());}
+            qualified+=1;
+        }
+        println!("ATEMPO_ACTOR_PRECONDITION qualified={qualified} zero={zero} multi={multi} small={small}");
+        assert_eq!(qualified,4,"need four actual single-block output ownership cases");
+        assert!(audio.sink.is_none(),"private ownership unit must not contact audio device");
+        println!("ATEMPO_ACTOR_STAGE_DISCARD_CASES={qualified}");
     }
 
     #[test]

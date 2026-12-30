@@ -520,6 +520,12 @@ pub struct AtempoPcm {
     sink: std::ptr::NonNull<AVFilterContext>,
     feed: ffmpeg::frame::Audio,
     output: ffmpeg::frame::Audio,
+    // One filtered output block can be borrowed directly while the actor
+    // paces it; the spare wrapper lets us probe for a second block.
+    held: ffmpeg::frame::Audio,
+    held_bytes: usize,
+    #[cfg(test)]
+    first_block_ptr: usize,
     input_format: ffmpeg::format::Sample,
     input_layout: ffmpeg::ChannelLayout,
     input_rate: u32,
@@ -595,6 +601,10 @@ impl AtempoPcm {
             sink,
             feed: ffmpeg::frame::Audio::empty(),
             output: ffmpeg::frame::Audio::empty(),
+            held: ffmpeg::frame::Audio::empty(),
+            held_bytes: 0,
+            #[cfg(test)]
+            first_block_ptr: 0,
             input_format: format,
             input_layout: layout,
             input_rate: rate,
@@ -674,6 +684,57 @@ impl AtempoPcm {
         Ok(())
     }
 
+    // Keep the aggregate batch boundary used by the actor. Only actual
+    // multi-block output needs concatenation; a single frame stays owned
+    // by FFmpeg and is borrowed through the actor's partial-write range.
+    pub(crate) fn collect_available(&mut self, fallback:&mut Vec<u8>)->Result<usize,ffmpeg::Error>{
+        if self.held_bytes!=0{return Err(ffmpeg::Error::InvalidData);}
+        fallback.clear();
+        let result=self.collect_available_inner(fallback);
+        if result.is_err(){
+            self.clear_held();
+            unsafe{av_frame_unref(self.output.as_mut_ptr());}
+            fallback.clear();
+        }
+        result
+    }
+    fn collect_available_inner(&mut self,fallback:&mut Vec<u8>)->Result<usize,ffmpeg::Error>{
+        let Some(first)=self.pull()?.map(<[u8]>::len)else{return Ok(0)};
+        #[cfg(test)]
+        {self.first_block_ptr=unsafe{(*self.output.as_ptr()).data[0] as usize};}
+        std::mem::swap(&mut self.held,&mut self.output);
+        self.held_bytes=first;
+        let Some(second)=self.pull()?.map(<[u8]>::len)else{return Ok(first)};
+        // A second block proves concatenation is necessary. Check the
+        // existing aggregate cap before either copy; never retain a
+        // second owner after copying the first block into fallback.
+        checked_pcm_batch(first,second)?;
+        fallback.extend_from_slice(self.held_slice().ok_or(ffmpeg::Error::InvalidData)?);
+        self.clear_held();
+        fallback.extend_from_slice(unsafe{std::slice::from_raw_parts((*self.output.as_ptr()).data[0],second)});
+        while let Some(bytes)=self.pull()?{
+            checked_pcm_batch(fallback.len(),bytes.len())?;
+            fallback.extend_from_slice(bytes);
+        }
+        Ok(fallback.len())
+    }
+    fn held_slice(&self)->Option<&[u8]>{
+        if self.held_bytes==0{return None}
+        unsafe{
+            let data=(*self.held.as_ptr()).data[0];
+            if data.is_null(){return None}
+            Some(std::slice::from_raw_parts(data,self.held_bytes))
+        }
+    }
+    pub(crate) fn buffered<'a>(&'a self,fallback:&'a [u8],range:std::ops::Range<usize>)->Option<&'a [u8]>{
+        if self.held_bytes!=0 {self.held_slice()?.get(range)} else {fallback.get(range)}
+    }
+    pub(crate) fn clear_held(&mut self){
+        if self.held_bytes!=0{
+            unsafe{av_frame_unref(self.held.as_mut_ptr());}
+            self.held_bytes=0;
+        }
+    }
     /// Pull all available blocks after each push before receiving another packet.
     pub fn pull(&mut self) -> Result<Option<&[u8]>, ffmpeg::Error> {
         unsafe {
@@ -716,6 +777,11 @@ impl AtempoPcm {
             Ok(Some(std::slice::from_raw_parts((*output).data[0], bytes)))
         }
     }
+}
+
+fn checked_pcm_batch(current:usize,next:usize)->Result<(),ffmpeg::Error>{
+    if current.checked_add(next).is_some_and(|n|n<=MAX_AUDIO_FRAME_BYTES){Ok(())}
+    else{Err(ffmpeg::Error::InvalidData)}
 }
 
 #[repr(C)]
@@ -1237,6 +1303,89 @@ unsafe fn cropped_subtitle_bitmap(
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    #[test]
+    fn atempo_borrowed_single_and_bounded_multi_match_reference_pcm(){
+        ffmpeg::init().unwrap();
+        let mut totals=[0usize;3];let mut old_bytes=0usize;let mut copied=0usize;
+        let mut alloc_old=[0usize;3];let mut alloc_new=[0usize;3];
+        let mut retained_max=0usize;let mut copy_capacity_max=0usize;
+        for count in [441usize,2048,8192]{
+            for speed in [0.25,0.5,0.75,1.25,2.,4.]{
+                let format=ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+                let mut frame=ffmpeg::frame::Audio::new(format,count,ffmpeg::ChannelLayout::MONO);
+                frame.set_rate(44_100);
+                let mut old=AtempoPcm::from_frame(&frame,speed).unwrap();
+                let mut new=AtempoPcm::from_frame(&frame,speed).unwrap();
+                let (mut reference,mut fallback)=(Vec::new(),Vec::new());
+                let mut cases=[0usize;3];let mut route_old=0;let mut route_copied=0;
+                for block in 0..=24{
+                    let gain=[1.,0.4,1.5,0.][block%4];
+                    old.set_gain(gain);new.set_gain(gain);
+                    if block==24{old.finish().unwrap();new.finish().unwrap();}
+                    else{
+                        for (i,word) in frame.data_mut(0)[..count*4].chunks_exact_mut(4).enumerate(){
+                            let at=(block*count+i) as f64/44_100.;
+                            let sample=0.3*(at*440.*std::f64::consts::TAU).sin()
+                                +0.1*(at*631.*std::f64::consts::TAU).sin();
+                            word.copy_from_slice(&(sample as f32).to_ne_bytes());
+                        }
+                        old.push(&frame).unwrap();new.push(&frame).unwrap();
+                    }
+                    reference.clear();let mut blocks=0;
+                    let a=crate::test_alloc::measure(||{
+                        while let Some(bytes)=old.pull().unwrap(){
+                            checked_pcm_batch(reference.len(),bytes.len()).unwrap();
+                            reference.extend_from_slice(bytes);blocks+=1;
+                        }
+                    });
+                    let mut len=0;
+                    let b=crate::test_alloc::measure(||{len=new.collect_available(&mut fallback).unwrap();});
+                    for i in 0..3{alloc_old[i]+=a[i];alloc_new[i]+=b[i];}
+                    assert_eq!(len,reference.len(),"count={count} speed={speed} block={block}");
+                    assert_eq!(new.buffered(&fallback,0..len),Some(reference.as_slice()),
+                        "actual PCM mismatch count={count} speed={speed} block={block}");
+                    assert_eq!(len%AUDIO_FRAME_BYTES,0);
+                    // A pace-limited actor only advances this byte range; the
+                    // remainder keeps the exact pre-gain sample bytes.
+                    if len!=0{
+                        let first_end=(len/AUDIO_FRAME_BYTES/2)*AUDIO_FRAME_BYTES;
+                        assert_eq!(new.buffered(&fallback,0..first_end),Some(&reference[..first_end]));
+                        assert_eq!(new.buffered(&fallback,first_end..len),Some(&reference[first_end..]));
+                        assert!(new.buffered(&fallback,len..len+1).is_none());
+                    }
+                    let class=blocks.min(2);cases[class]+=1;totals[class]+=1;
+                    old_bytes+=len;route_old+=len;
+                    if blocks==1{
+                        assert_eq!(new.held_bytes,len);
+                        assert_eq!(new.buffered(&fallback,0..len).unwrap().as_ptr() as usize,new.first_block_ptr);
+                        assert!(fallback.is_empty());
+                        assert_eq!(b,[0,0,0],"single-frame borrow must not allocate in Rust");
+                        assert!(new.collect_available(&mut fallback).is_err(),"pending frame must not be overwritten");
+                        assert_eq!(new.buffered(&fallback,0..len),Some(reference.as_slice()));
+                        retained_max=retained_max.max(len);
+                    }else{
+                        assert_eq!(new.held_bytes,0);
+                        assert_eq!(fallback.len(),len);
+                        copied+=len;route_copied+=len;
+                    }
+                    copy_capacity_max=copy_capacity_max.max(fallback.capacity());
+                    // Includes full acceptance and stale/seek discard: once
+                    // the actor drops the range, no FFmpeg frame remains held.
+                    new.clear_held();
+                    assert!(new.held_slice().is_none());
+                    assert!(unsafe{(*new.held.as_ptr()).data[0]}.is_null());
+                }
+                println!("ATEMPO_BORROW_ROUTE count={count} speed={speed} zero={} single={} multi={} old_copy_bytes={route_old} new_copy_bytes={route_copied}",cases[0],cases[1],cases[2]);
+            }
+        }
+        assert!(totals.iter().all(|&n|n>0),"must exercise no-output/single/multi: {totals:?}");
+        assert!(copied<old_bytes);
+        assert!(checked_pcm_batch(MAX_AUDIO_FRAME_BYTES-8,8).is_ok());
+        assert!(checked_pcm_batch(MAX_AUDIO_FRAME_BYTES,8).is_err());
+        assert!(checked_pcm_batch(usize::MAX,8).is_err());
+        println!("ATEMPO_BORROW_TOTAL cases={totals:?} old_copy_bytes={old_bytes} new_copy_bytes={copied} old_rust_alloc={alloc_old:?} new_rust_alloc={alloc_new:?} max_held_bytes={retained_max} max_fallback_capacity={copy_capacity_max}");
+    }
 
     #[test]
     fn atempo_changes_duration_without_changing_pitch() {
