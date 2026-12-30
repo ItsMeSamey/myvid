@@ -412,10 +412,11 @@ impl PlaybackRenderer {
     fn prepare_cpu(&mut self) -> Result<PlaybackFrameInfo, ffmpeg::Error> {
         let native = self.current.as_ref().ok_or(ffmpeg::Error::InvalidData)?;
         let current = &native.frame;
-        let source = if matches!(
+        let transferred = matches!(
             current.format(),
             ffmpeg::format::Pixel::CUDA | ffmpeg::format::Pixel::VAAPI
-        ) {
+        );
+        if transferred {
             unsafe {
                 ffmpeg::ffi::av_frame_unref(self.transferred.as_mut_ptr());
                 let rc = ffmpeg::ffi::av_hwframe_transfer_data(
@@ -434,21 +435,28 @@ impl PlaybackRenderer {
                     return Err(ffmpeg::Error::from(rc));
                 }
             }
-            &self.transferred
-        } else {
-            current
-        };
-        let (upload, kr, kb) = if let Some(upload) = direct_full_packed_rgb(source,self.desktop_packed_rgb) {
+        }
+        self.prepare_cpu_upload(transferred)
+    }
+
+    // The decoder-to-CPU transfer, if any, is one staging owner. Native
+    // plane uploads borrow it until synchronous GL completion; converted
+    // RGBA uploads borrow only their independent conversion backing.
+    fn prepare_cpu_upload(&mut self, transferred: bool) -> Result<PlaybackFrameInfo, ffmpeg::Error> {
+        let native = self.current.as_ref().ok_or(ffmpeg::Error::InvalidData)?;
+        let current = &native.frame;
+        let source = if transferred { &self.transferred } else { current };
+        let (upload, kr, kb, converted) = if let Some(upload) = direct_full_packed_rgb(source,self.desktop_packed_rgb) {
             // The current/native transfer owner pins these exact bytes
             // through synchronous GL upload. No converter or second frame.
             retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
-            (upload, 0.0, 0.0)
+            (upload, 0.0, 0.0, false)
         } else if let Some(((kr, kb, _), upload)) =
             frame_matrix(source).zip(cpu_planes::Upload::yuv(source, self.norm16)) {
             // Common software/transfer formats never own a second CPU frame.
             // Release cached RGB fallback backing when switching away from it.
             retire_rgba_cache(&mut self.rgba,&mut self.scale,&mut self.scale_color);
-            (upload, kr, kb)
+            (upload, kr, kb, false)
         } else {
             Self::prepare_rgba(
                 source,
@@ -460,6 +468,7 @@ impl PlaybackRenderer {
                 cpu_planes::Upload::rgba(&self.rgba).ok_or(ffmpeg::Error::InvalidData)?,
                 0.0,
                 0.0,
+                true,
             )
         };
         let info = PlaybackFrameInfo {
@@ -480,6 +489,13 @@ impl PlaybackRenderer {
             dma_buf: 0,
             sample_aspect: native.sample_aspect,
         };
+        // Conversion completed synchronously, and the frame info already
+        // captured source metadata. Drop the entire transferred YUV backing
+        // before texture preparation/upload; upload contains only RGBA pointers.
+        // The original native AVFrame still owns any exact same-frame retry.
+        if transferred && converted {
+            self.clear_transfer();
+        }
         self.cpu_upload = Some(upload);
         Ok(info)
     }
@@ -1198,6 +1214,65 @@ mod rgba_retirement_tests {
         assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
         assert!(renderer.scale.is_none()&&renderer.scale_color.is_none());
         renderer.cpu_upload.take();
+    }
+
+    #[test]
+    fn converted_transfer_backing_retires_before_upload_while_direct_planes_remain_owned() {
+        use std::sync::{Arc,Mutex,atomic::AtomicU64};
+        // These real CPU AVFrames stand for the already completed transfer
+        // only. No hardware decoder, GPU transfer or GL rendering is claimed.
+        let (w,h)=(1920u32,1080u32);
+        let frame=ffmpeg::frame::Video::new(Pixel::YUV420P,w,h);
+        let mut renderer=PlaybackRenderer {
+            frames:Arc::new(Mutex::new(Default::default())),present_revision:Arc::new(AtomicU64::new(7)),
+            bitmaps:Default::default(),subtitle_viewport:Default::default(),bitmap:None,rgba_fallback:Default::default(),row_receipt:None,
+            current:Some(crate::playback::PresentedFrame{epoch:7,pts:3.25,sample_aspect:1.5,frame}),
+            transferred:ffmpeg::frame::Video::new(Pixel::P010LE,w,h),
+            rgba:ffmpeg::frame::Video::empty(),scale:None,scale_color:None,reuse_rgba:true,desktop_packed_rgb:false,
+            registered:None,textures:[0;2],context:std::ptr::null_mut(),
+            cpu_upload:None,retry_transfer:false,gl_retry_used:false,norm16:false,vaapi:None,vaapi_rejected:None,
+            importing:0,vaapi_dma_allowed:false,import_busy_at:None,
+        };
+        renderer.transferred.set_color_space(ffmpeg::color::Space::BT709);
+        renderer.transferred.set_color_range(ffmpeg::color::Range::MPEG);
+        // Deterministic legal 10-bit luma/chroma values, stored in the high bits.
+        for (plane,sample) in [(0,400u16 << 6),(1,512u16 << 6)] {
+            for pixel in renderer.transferred.data_mut(plane).chunks_exact_mut(2) {
+                pixel.copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let transferred_bytes=renderer.transferred.stride(0) as u64*u64::from(h)
+            +renderer.transferred.stride(1) as u64*u64::from(h.div_ceil(2));
+        assert!(transferred_bytes>=u64::from(w)*u64::from(h)*3);
+        let mut reference=ffmpeg::frame::Video::empty();let mut scale=None;let mut color=None;
+        PlaybackRenderer::prepare_rgba(&renderer.transferred,&mut reference,&mut scale,&mut color).unwrap();
+        let info=renderer.prepare_cpu_upload(true).unwrap();
+        assert_eq!((info.epoch,info.width,info.height,info.layout,info.software,info.full_range),(7,w,h,0,1,1));
+        assert_eq!((info.pts,info.sample_aspect),(3.25,1.5));
+        assert!(unsafe{renderer.transferred.is_empty()});
+        assert!(renderer.current.is_some());
+        let upload=renderer.cpu_upload.take().unwrap();
+        assert_eq!(upload.planes[0].unwrap().data,renderer.rgba.data(0).as_ptr());
+        for y in 0..h as usize {
+            let row=w as usize*4;let a=y*renderer.rgba.stride(0);let b=y*reference.stride(0);
+            assert_eq!(&renderer.rgba.data(0)[a..a+row],&reference.data(0)[b..b+row]);
+        }
+        eprintln!("converted transfer retired before GL upload: {transferred_bytes} pitched source bytes; exact RGBA retained");
+        // Direct-plane upload must instead keep its transferred backing and
+        // release the previous RGB conversion. A native retry owner remains.
+        renderer.transferred=ffmpeg::frame::Video::new(Pixel::NV12,w,h);
+        renderer.transferred.set_color_space(ffmpeg::color::Space::BT709);
+        renderer.transferred.set_color_range(ffmpeg::color::Range::MPEG);
+        let y=renderer.transferred.data(0).as_ptr();let uv=renderer.transferred.data(1).as_ptr();
+        let info=renderer.prepare_cpu_upload(true).unwrap();
+        assert_eq!((info.layout,info.full_range),(1,0));
+        assert!(!unsafe{renderer.transferred.is_empty()});
+        let upload=renderer.cpu_upload.take().unwrap();
+        assert_eq!((upload.planes[0].unwrap().data,upload.planes[1].unwrap().data),(y,uv));
+        assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
+        assert!(renderer.current.is_some());
+        renderer.clear_transfer();
+        assert!(unsafe{renderer.transferred.is_empty()});
     }
 
     #[test]
