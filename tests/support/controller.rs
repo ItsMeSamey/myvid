@@ -2134,7 +2134,11 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
     impl Render {
         fn take(&self,p:&Player)->Option<(f64,u64)>{
             let mut info=std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
-            let r=unsafe{my_video_next(self.0,info.as_mut_ptr())};assert!(r>=0);
+            let r=unsafe{my_video_next(self.0,info.as_mut_ptr())};
+            // The real renderer uses a nonblocking queue. Retry only busy;
+            // the software fixture must never silently accept any other status.
+            if r == -2 {return None;}
+            assert!(matches!(r,0|1),"unexpected software renderer status: {r}");
             if r==1{let i=unsafe{info.assume_init()};assert_eq!(i.software,1);
                 assert!(crate::my_video_presented(p.0,i.epoch));Some((i.pts,i.epoch))}
             else{None}
@@ -2274,5 +2278,118 @@ fn live_rate_changes_preserve_decoder_epoch_pcm_and_frame_cadence() {
         assert_ne!(count(&sought,"seek-frame-epoch"),epoch);
         let final_state=wait(&mut frames,&|s|prop(s,"effective-speed")=="1.25"&&count(s,"played-audio-frames")>count(&sought,"played-audio-frames")+3000);
         assert_eq!(count(&final_state,"seek-count"),seeks+1);
+    }
+}
+
+// Regression: actual remote actor with bounded synthetic packet-read latency. Run in the
+// same private software-renderer sandbox as live_rate_changes... .
+#[test]
+#[ignore = "requires tests/controller.sh private muted audio and software presentation"]
+fn repeated_short_remote_vod_reads_rebuffer_without_late_drop() {
+    const TEST:&str="controller_tests::repeated_short_remote_vod_reads_rebuffer_without_late_drop";
+    if std::env::var_os("MYVID_TEST_SHORT_VOD_READ_CHILD").is_none(){
+        secure_test_audio();
+        let out=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",TEST,"--ignored","--nocapture"])
+            .env_remove("MYVID_HEADLESS_TEST").env_remove("MYVID_TEST_SHORT_VOD_READ_ARMED")
+            .env("MYVID_TEST_SHORT_VOD_READ_CHILD","1").env("MYVID_HWDEC","software")
+            .env("MYVID_AUDIO_CLOCK_DIAGNOSTICS","1").output().unwrap();
+        eprint!("{}",String::from_utf8_lossy(&out.stdout));eprint!("{}",String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(),"short-read correction subprocess failed");
+        let trace=String::from_utf8_lossy(&out.stderr);
+        let mut run=0;let mut longest=0;let mut total=0.0;
+        for line in trace.lines().filter(|s|s.starts_with("SHORT_VOD_READ ")) {
+            let field=|key:&str|line.split_ascii_whitespace().find_map(|x|x.strip_prefix(key)).unwrap().parse::<f64>().unwrap();
+            let ms=field("ms=");let lost=field("lost_ms=");
+            if (35.0..=45.0).contains(&ms)&&lost>5.0 {run+=1;longest=longest.max(run);total+=lost;}
+            else {run=0;}
+        }
+        assert!(longest>=20&&total>=300.0,"inconclusive pacing: longest qualifying run {longest}, uncovered wall {total:.1}ms");
+        eprintln!("SHORT_VOD_QUALIFICATION longest_subthreshold_run={longest} uncovered_wall_ms={total:.1}");
+        return;
+    }
+    assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(),Ok("1"));
+    use crate::native_bridge::{my_video_renderer_new,my_video_renderer_drop,my_video_next,PlaybackRenderer,PlaybackFrameInfo};
+    struct Render(*mut PlaybackRenderer);
+    impl Drop for Render{fn drop(&mut self){unsafe{my_video_renderer_drop(self.0)}}}
+    impl Render {
+        fn take(&self,p:&Player)->Option<f64>{
+            let mut info=std::mem::MaybeUninit::<PlaybackFrameInfo>::zeroed();
+            let r=unsafe{my_video_next(self.0,info.as_mut_ptr())};
+            // The real renderer uses a nonblocking queue. Retry only busy;
+            // the software fixture must never silently accept any other status.
+            if r == -2 {return None;}
+            assert!(matches!(r,0|1),"unexpected software renderer status: {r}");
+            if r==1{let i=unsafe{info.assume_init()};assert_eq!(i.software,1);
+                assert!(crate::my_video_presented(p.0,i.epoch));Some(i.pts)}
+            else{None}
+        }
+    }
+    let fixtures=Fixtures::new();
+    let path=fixtures.0.join("short-read-60fps.mp4");
+    fixtures.ffmpeg(["-f","lavfi","-i","testsrc2=size=160x90:rate=60","-t","8",
+        "-an","-c:v","libx264","-preset","ultrafast","-threads","1","-bf","0",
+        "-g","60","-movflags","+faststart",path.to_str().unwrap()]);
+    for slow in [false,true] {
+        let origin=SeekRangeHttp::new(std::fs::read(&path).unwrap(),usize::MAX);
+        let player=Player::new();let render=Render(my_video_renderer_new(player.0,false));
+        assert!(!render.0.is_null());
+        crate::my_video_expect(player.0,true);player.open(&origin.url);
+        let mut last_pts=0.0;
+        let wait=|last_pts:&mut f64,ready:&dyn Fn(&Value)->bool|{
+            let deadline=Instant::now()+TIMEOUT;
+            loop {
+                if let Some(pts)=render.take(&player){*last_pts=pts;}
+                let state=player.snapshot();if ready(&state){return state;}
+                assert!(Instant::now()<deadline,"short VOD wait: {state}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let media_pos=|s:&Value|prop(s,"time-pos").parse::<f64>().unwrap();
+        let base=wait(&mut last_pts,&|s|count(s,"dequeued-video-frames")>=12&&media_pos(s)>0.2);
+        assert_eq!(prop(&base,"effective-speed").parse::<f64>().unwrap(),1.0);
+        let pts0=last_pts;
+        let start=Instant::now();
+        if slow{std::env::set_var("MYVID_TEST_SHORT_VOD_READ_ARMED","1");}
+        let end=wait(&mut last_pts,&|s|count(s,"video-packets")>=count(&base,"video-packets")+30);
+        std::env::remove_var("MYVID_TEST_SHORT_VOD_READ_ARMED");
+        let wall=start.elapsed().as_secs_f64();
+        let media=media_pos(&end)-media_pos(&base);
+        let packet_delta=count(&end,"video-packets")-count(&base,"video-packets");
+        let late=count(&end,"late-video-frames")-count(&base,"late-video-frames");
+        let overwrites=count(&end,"fifo-overwrite-video-frames")-count(&base,"fifo-overwrite-video-frames");
+        let rebuffers=count(&end,"rebuffer-events")-count(&base,"rebuffer-events");
+        eprintln!("SHORT_VOD_CORRECTED slow={slow} packets={packet_delta} wall={wall:.3} media={media:.3} presented_delta={:.3} late={late} fifo_overwrite={overwrites} rebuffer={rebuffers} rate={} cache={} requests={}",
+            last_pts-pts0,prop(&end,"effective-speed"),prop(&end,"cache-kind"),origin.requests.load(Ordering::Acquire));
+        assert_eq!(count(&end,"seek-count"),count(&base,"seek-count"));
+        assert_eq!(prop(&end,"pause"),"no");
+        assert!(packet_delta>=30);
+        if slow{
+            assert!(wall>1.0,"too little paced read work");
+            assert_eq!(late,0,"paced VOD discarded due frames");
+            assert_eq!(overwrites,0,"paced VOD overwrote due frames");
+            assert!(rebuffers>0,"accumulated read starvation was not accounted");
+            assert!(wall-media>0.3,"clock did not suspend uncovered read time");
+            let presented=last_pts-pts0;
+            assert!(presented>=packet_delta as f64/60.0-0.10,
+                "presented horizon did not follow actual packet supply: {presented}");
+            assert!((media-presented).abs()<0.12,
+                "clock diverged from presented timeline: clock={media} presented={presented}");
+        }else{
+            assert_eq!(late,0);assert_eq!(overwrites,0);assert_eq!(rebuffers,0);
+            // Healthy same-origin rate/seek negative controls. Existing
+            // live_rate_changes... also covers exact per-frame/PCM continuity.
+            player.command("set","speed","1.5");
+            let rate=wait(&mut last_pts,&|s|prop(s,"effective-speed")=="1.5"&&media_pos(s)>media_pos(&end)+0.35);
+            assert_eq!(count(&rate,"rebuffer-events"),count(&end,"rebuffer-events"));
+            assert_eq!(count(&rate,"late-video-frames"),count(&end,"late-video-frames"));
+            player.command("set","pause","yes");
+            wait(&mut last_pts,&|s|prop(s,"pause")=="yes");
+            player.command("seek","3.0","absolute+exact");
+            let seek=wait(&mut last_pts,&|s|count(s,"seek-count")>count(&rate,"seek-count")&&prop(s,"seek-outcome")=="presented");
+            assert!((media_pos(&seek)-3.0).abs()<0.05);
+            assert_eq!(count(&seek,"rebuffer-events"),count(&rate,"rebuffer-events"));
+        }
+        drop(render);drop(player);
     }
 }

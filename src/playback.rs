@@ -1757,6 +1757,19 @@ impl RateClock {
         }
         (position + wall * rate, rate, consumed)
     }
+    // Convert a media interval back to its actual wall duration across
+    // pending audible rate boundaries (not the pump's initial speed).
+    fn wall_between(&self, mut from: f64, to: f64) -> f64 {
+        let mut rate=self.rate;
+        let mut wall=0.0;
+        for &(at,next) in &self.cuts {
+            if at<=from {rate=next;continue;}
+            if at>=to {break;}
+            wall+=(at-from)/rate;
+            from=at;rate=next;
+        }
+        wall+(to-from).max(0.0)/rate
+    }
     fn advance(&mut self, anchor: &mut (Instant, f64), now: Instant) -> (f64, f64) {
         let (position, rate, consumed) = self.sample(anchor.1,
             now.saturating_duration_since(anchor.0).as_secs_f64());
@@ -1781,6 +1794,39 @@ impl RateClock {
         } else if self.cuts.len() < MAX_RATE_CUTS {
             self.cuts.push_back((at, rate));
         }
+    }
+}
+// A remote VOD may starve on a series of short blocking reads rather than
+// one long read. Retain only actually uncovered media time from disjoint
+// read intervals, not decoder/render work or already accepted A/V.
+#[derive(Default)]
+struct VodReadDebt {
+    anchor: Option<(Instant,f64)>,
+    media: f64,
+}
+impl VodReadDebt {
+    fn clear(&mut self) {self.anchor=None;self.media=0.0;}
+    fn account(&mut self, anchor:(Instant,f64), clock:&RateClock,
+        before:Instant, now:Instant, horizon:f64) -> Option<(f64,f64)> {
+        if self.anchor!=Some(anchor) {self.clear();self.anchor=Some(anchor);}
+        let at=clock.sample(anchor.1,before.saturating_duration_since(anchor.0).as_secs_f64()).0;
+        let after=clock.sample(anchor.1,now.saturating_duration_since(anchor.0).as_secs_f64()).0;
+        if !horizon.is_finite() || !at.is_finite() || !after.is_finite() || after<at {
+            self.clear();return None;
+        }
+        // The accepted horizon has caught up: old starvation no longer
+        // matters, even when this read itself exposes a new small deficit.
+        if horizon>=at {self.media=0.0;}
+        let uncovered=after-at.max(horizon).min(after);
+        // Cap the total on every read to avoid charging intervals already
+        // supplied since earlier reads. The actor can only rebase to or
+        // after the latest accepted audio/video horizon.
+        self.media=(self.media+uncovered).min((after-horizon).max(0.0));
+        let resume=(after-self.media).max(horizon).min(after);
+        let wall=clock.wall_between(resume,after);
+        if wall>=0.050 {
+            self.clear();Some((resume,wall))
+        } else {None}
     }
 }
 pub struct Playback {
@@ -1841,6 +1887,7 @@ pub struct Playback {
     send_time: WorkTime,
     #[cfg(any(test, feature = "qa"))]
     read_time: WorkTime,
+    vod_read_debt: VodReadDebt,
     rebuffer_events: u64,
     rebuffer_wall_ms: f64,
     #[cfg(any(test, feature = "qa"))]
@@ -1975,6 +2022,7 @@ impl Playback {
             send_time: WorkTime::default(),
             #[cfg(any(test, feature = "qa"))]
             read_time: WorkTime::default(),
+            vod_read_debt: VodReadDebt::default(),
             rebuffer_events: 0,
             rebuffer_wall_ms: 0.0,
             #[cfg(any(test, feature = "qa"))]
@@ -2449,6 +2497,7 @@ impl Playback {
                 { self.send_time = WorkTime::default(); }
                 #[cfg(any(test, feature = "qa"))]
                 { self.read_time = WorkTime::default(); }
+                self.vod_read_debt.clear();
                 self.rebuffer_events=0;self.rebuffer_wall_ms=0.0;
                 #[cfg(any(test, feature = "qa"))]
                 { self.receive_time = WorkTime::default(); }
@@ -3523,15 +3572,18 @@ impl Playback {
             || self.seek_control.pause_waiting()
             || self.pause_read_cut.is_some()
         {
+            self.vod_read_debt.clear();
             return Ok(());
         }
         // A successful GL upload is not yet visible. The exact Qt swap
         // releases the frozen clock before the first Pulse write.
         if self.check_preroll() {
+            self.vod_read_debt.clear();
             return Ok(());
         }
         if let Some(preview) = self.scrub_preview.as_ref() {
             if Instant::now() < preview.expires {
+                self.vod_read_debt.clear();
                 return Ok(());
             }
             let pts = preview.pts;
@@ -3547,6 +3599,7 @@ impl Playback {
         }
         let seeking = self.active_seek;
         let warming = self.preroll.is_some() || seeking.is_some();
+        if warming || self.paused {self.vod_read_debt.clear();}
         if self.clock_running() {
             self.rate_clock.advance(&mut self.anchor, Instant::now());
         }
@@ -3931,30 +3984,49 @@ impl Playback {
                 let mut packet = ffmpeg::Packet::empty();
                 let before=Instant::now();
                 let (read, interrupted) = read_pack(&mut packet, &mut file.input, &self.seek_control);
+                // TEST ONLY: impose a deterministic minimum call duration on
+                // successful actual remote VOD demux reads. This is a clock-
+                // accounting stimulus, not a replacement transport or decoder.
+                #[cfg(test)]
+                if std::env::var_os("MYVID_TEST_SHORT_VOD_READ_CHILD").is_some()
+                    && std::env::var_os("MYVID_TEST_SHORT_VOD_READ_ARMED").is_some()
+                    && read.is_ok() && !interrupted && !warming && !self.paused
+                    && !file.regular_local && file.duration > 0.0
+                    && file.video.as_ref().is_some_and(|v|!v.attached_picture && v.last_due_pts.is_some())
+                    && file.audio.is_none() && file.external_audio.is_none()
+                {
+                    std::thread::sleep(Duration::from_millis(40).saturating_sub(before.elapsed()));
+                    let elapsed=before.elapsed();
+                    let now=Instant::now();
+                    let at_read=self.rate_clock.sample(self.anchor.1,before.saturating_duration_since(self.anchor.0).as_secs_f64()).0;
+                    let after=self.rate_clock.sample(self.anchor.1,now.saturating_duration_since(self.anchor.0).as_secs_f64()).0;
+                    let video=file.video.as_ref().unwrap();
+                    let horizon=video.last_due_pts.unwrap()+1.0/video.rate;
+                    let lost=(after-at_read.max(horizon).min(after))/speed;
+                    eprintln!("SHORT_VOD_READ ms={:.3} at={at_read:.6} after={after:.6} horizon={horizon:.6} lost_ms={:.3} packet_pts={:?}",
+                        elapsed.as_secs_f64()*1000.0,lost*1000.0,packet.pts());
+                }
                 #[cfg(any(test, feature = "qa"))]
                 self.read_time.record(before);
-                if !interrupted && !warming && !self.paused && !file.regular_local && file.duration>0.0 && before.elapsed()>=Duration::from_millis(50) {
+                if !interrupted && !warming && !self.paused && !file.regular_local && file.duration>0.0 {
                     // A VOD transport cannot deliver frames while blocked. Let
-                    // already-accepted audio/video finish, then stop advancing
-                    // the clock until the next data arrives. Never chase time
-                    // that the origin could not supply (especially at 2x+).
+                    // accepted A/V finish, then exclude accumulated uncovered
+                    // read time. A single isolated sub-threshold gap is not a
+                    // rebuffer; recovery discards old unserved time.
                     let video_end=file.video.as_ref().filter(|v|!v.attached_picture)
                         .and_then(|v|v.last_due_pts.map(|p|p+1.0/v.rate));
                     let audio_end=file.external_audio.as_ref().map(|a|&a.track).or(file.audio.as_ref())
                         .and_then(|a|a.last_write.map(|(_,p)|p+audio_delay));
                     if let Some(horizon)=video_end.into_iter().chain(audio_end).reduce(f64::max) {
                         let now=Instant::now();
-                        let at_read=self.rate_clock.sample(self.anchor.1,before.saturating_duration_since(self.anchor.0).as_secs_f64()).0;
-                        let after=self.rate_clock.sample(self.anchor.1,now.saturating_duration_since(self.anchor.0).as_secs_f64()).0;
-                        let resume=at_read.max(horizon).min(after);
-                        let lost_wall=(after-resume)/speed;
-                        if lost_wall>=0.050 {
+                        if let Some((resume,lost_wall))=self.vod_read_debt.account(
+                            self.anchor,&self.rate_clock,before,now,horizon) {
                             self.anchor=(now,resume);position=resume;overwrite_clock=resume;
                             self.rebuffer_events=self.rebuffer_events.saturating_add(1);
                             self.rebuffer_wall_ms+=lost_wall*1000.0;
                         }
-                    }
-                }
+                    }else{self.vod_read_debt.clear();}
+                }else if self.vod_read_debt.anchor.is_some(){self.vod_read_debt.clear();}
                 if interrupted {
                     self.pause_read_cut = Some(position);
                     self.network_pause_interrupts = self.network_pause_interrupts.saturating_add(1);
@@ -4300,6 +4372,7 @@ impl Playback {
     }
 
     fn invalidate_presented(&mut self) {
+        self.vod_read_debt.clear();
         self.preroll = None;
         self.present_epoch = self
             .present_revision
@@ -4915,6 +4988,51 @@ mod presentation_preroll_tests {
         }
         assert_eq!(clock.cuts.len(),MAX_RATE_CUTS);
         assert!(clock.can_admit(2.0));assert!(!clock.can_admit(1.0));
+    }
+
+    #[test]
+    fn vod_read_debt_rebases_repeated_short_starvation_but_not_isolated_jitter() {
+        let clock=RateClock::default();let zero=Instant::now();let anchor=(zero,0.0);
+        let ms=|n|zero+Duration::from_millis(n);
+        let mut debt=VodReadDebt::default();
+        assert!(debt.account(anchor,&clock,ms(0),ms(40),0.025).is_none());
+        assert!(debt.account(anchor,&clock,ms(45),ms(85),0.075).is_none());
+        assert!(debt.account(anchor,&clock,ms(90),ms(130),0.100).is_none());
+        let (resume,wall)=debt.account(anchor,&clock,ms(135),ms(176),0.120).unwrap();
+        assert!((resume-0.120).abs()<1e-9,"resume {resume}");
+        assert!((wall-0.056).abs()<1e-9,"wall {wall}");
+        assert_eq!(debt.media,0.0);assert!(debt.anchor.is_none());
+    }
+
+    #[test]
+    fn vod_read_debt_never_rewinds_before_accepted_horizon_and_resets_on_new_anchor() {
+        let clock=RateClock::default();let zero=Instant::now();let a=(zero,0.0);
+        let ms=|n|zero+Duration::from_millis(n);
+        let mut debt=VodReadDebt::default();
+        assert!(debt.account(a,&clock,ms(0),ms(40),0.015).is_none());
+        let (resume,wall)=debt.account(a,&clock,ms(45),ms(90),0.035).unwrap();
+        assert!((resume-0.035).abs()<1e-9);assert!((wall-0.055).abs()<1e-9);
+        assert!(debt.account(a,&clock,ms(100),ms(140),0.110).is_none());
+        let fresh=(ms(145),2.0);
+        assert!(debt.account(fresh,&clock,ms(145),ms(185),2.0).is_none());
+        assert!((debt.media-0.040).abs()<1e-9);
+        assert!(debt.account(fresh,&clock,ms(190),ms(195),f64::NAN).is_none());
+        assert_eq!(debt.media,0.0);
+    }
+
+    #[test]
+    fn vod_read_debt_preserves_long_read_and_measures_across_rate_cuts() {
+        let zero=Instant::now();let a=(zero,0.0);
+        let ms=|n|zero+Duration::from_millis(n);
+        let mut clock=RateClock::default();let mut debt=VodReadDebt::default();
+        let (resume,wall)=debt.account(a,&clock,ms(0),ms(90),0.020).unwrap();
+        assert!((resume-0.020).abs()<1e-9);assert!((wall-0.070).abs()<1e-9);
+        clock.cuts.push_back((0.020,2.0));
+        let (resume,wall)=debt.account(a,&clock,ms(0),ms(80),0.010).unwrap();
+        assert!((resume-0.010).abs()<1e-9);assert!((wall-0.070).abs()<1e-9);
+        // At 2x a 40ms isolated read is still below the wall threshold.
+        clock.reset(2.0);debt.clear();
+        assert!(debt.account(a,&clock,ms(0),ms(40),0.0).is_none());
     }
 
     #[test]
