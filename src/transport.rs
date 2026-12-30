@@ -2399,6 +2399,145 @@ mod tests {
     }
 
     #[test]
+    fn capped_sparse_ranges_reuse_connection_pool_until_actual_disconnect() {
+        use std::{io::Read,net::{TcpListener,TcpStream},time::{Duration,Instant}};
+        let peer=TcpListener::bind("127.0.0.1:0").unwrap();peer.set_nonblocking(true).unwrap();
+        let start=1024;let end=1033;let total=4096;
+        let entity=SeekEntity{url:CString::new(format!("http://{}/sample",peer.local_addr().unwrap())).unwrap(),
+            validator:RangeValidator::Tag("\"fixed\"".into()),length:total};
+        // The old implementation still gets all bytes; only its additional
+        // accepted TCP connections are the expected negative control.
+        let origin=std::thread::spawn(move|| {
+            let mut current:Option<TcpStream>=None;
+            let mut accepts=0usize;let mut owners=Vec::new();
+            for (lo,hi,body,cut) in [(1024,1025,b"ab".as_slice(),false),
+                (1026,1027,b"cd".as_slice(),false),(1028,1031,b"e".as_slice(),true),
+                (1029,4095,b"".as_slice(),false)] {
+                // On a retained keep-alive socket read the next complete
+                // request. A peer EOF/reset before any header permits a
+                // new accept; malformed/partial headers never do.
+                let mut request=Vec::new();
+                if let Some(socket)=current.as_mut() {
+                    let deadline=Instant::now()+Duration::from_secs(3);
+                    while !request.ends_with(b"\r\n\r\n") {
+                        assert!(request.len()<16384&&Instant::now()<deadline,"fixture keep-alive request deadline");
+                        let mut byte=[0u8];
+                        match socket.read(&mut byte) {
+                            Ok(0) => {assert!(request.is_empty(),"partial request before EOF");break;}
+                            Ok(1) => request.push(byte[0]),
+                            Ok(_) => unreachable!(),
+                            Err(e) if e.kind()==std::io::ErrorKind::ConnectionReset&&request.is_empty()=>break,
+                            Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)=>{},
+                            Err(e)=>panic!("fixture keep-alive read: {e}"),
+                        }
+                    }
+                }
+                let req=if request.is_empty() {
+                    let (socket,req)=reconnect_fixture_request(&peer);current=Some(socket);accepts+=1;req
+                } else {String::from_utf8(request).unwrap().to_ascii_lowercase()};
+                owners.push(accepts);
+                assert!(req.starts_with("get /sample "));
+                assert!(req.contains(&format!("\r\nrange: bytes={lo}-4095\r\n")),"{req}");
+                assert!(req.contains("\r\nif-range: \"fixed\"\r\n"));
+                if lo==1024 {assert!(!req.contains("cookie:"));}
+                else {assert!(req.contains("\r\ncookie: fixture=range\r\n"),"{req}");}
+                let cookie=if lo==1024 {"Set-Cookie: fixture=range; Path=/\r\n"}else{""};
+                let socket=current.as_mut().unwrap();socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {lo}-{hi}/{total}\r\nETag: \"fixed\"\r\n{cookie}Connection: keep-alive\r\n\r\n",hi-lo+1).unwrap();
+                if lo==1029 {socket.write_all(&vec![b'f';(hi-lo+1) as usize]).unwrap();}
+                else{socket.write_all(body).unwrap();}
+                if cut {let socket=current.take().unwrap();socket.shutdown(std::net::Shutdown::Both).unwrap();drop(socket);}
+            }
+            owners
+        });
+        let cache=ByteCache::new();let stop=AtomicBool::new(false);let generation=AtomicU64::new(1);
+        let unsupported=AtomicBool::new(false);let transfer=(Mutex::new(Transfer::default()),std::sync::Condvar::new());
+        cache.begin_read(1,start);
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+        let (mut stream,_)=listener.accept().unwrap();
+        let header=format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",end-start+1);
+        let expected=format!("{header}abcdefffff");
+        let client=std::thread::spawn(move||{
+            let mut output=String::new();client.read_to_string(&mut output).unwrap();
+            assert_eq!(output,expected,"all original bytes across caps and real mid-body disconnect");
+        });
+        assert!(matches!(relay_random_range(&entity,start,start,end,&mut stream,&header,&stop,&generation,1,&unsupported,&cache,&transfer),RandomRead::Finished));
+        drop(stream);client.join().unwrap();
+        let owners=origin.join().unwrap();
+        assert_eq!(cache.contiguous_end(start),total);
+        assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Ready));
+        assert!(!unsupported.load(Ordering::Acquire));
+        eprintln!("SPARSE_CAPPED_CONNECTION_OWNERS {owners:?}");
+        assert_eq!(owners,[1,1,1,2],"two complete caps and third attempted partial must reuse the live socket; actual disconnect opens exactly one replacement");
+    }
+
+    #[test]
+    fn scoped_range_cancellation_after_cap_detaches_idle_origin() {
+        use std::{io::Read,net::{TcpListener,TcpStream},time::{Duration,Instant}};
+        let peer=TcpListener::bind("127.0.0.1:0").unwrap();peer.set_nonblocking(true).unwrap();
+        let entity=SeekEntity{url:CString::new(format!("http://{}/sample",peer.local_addr().unwrap())).unwrap(),
+            validator:RangeValidator::Tag("\"fixed\"".into()),length:4096};
+        let (ready,seen)=std::sync::mpsc::channel();
+        let origin=std::thread::spawn(move|| {
+            let (mut socket,request)=reconnect_fixture_request(&peer);
+            assert!(request.contains("\r\nrange: bytes=1024-4095\r\n"));
+            assert!(request.contains("\r\nif-range: \"fixed\"\r\n"));
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1024-1025/4096\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\nab").unwrap();
+            drop(socket);
+            let (mut stalled,request)=reconnect_fixture_request(&peer);
+            assert!(request.contains("\r\nrange: bytes=1026-4095\r\n"));
+            assert!(request.contains("\r\nif-range: \"fixed\"\r\n"));
+            ready.send(()).unwrap();
+            // Deliberately never send the second response. A generation
+            // replacement must detach/close the live upstream socket.
+            stalled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match stalled.read(&mut [0u8;1]) {
+                Ok(0)=>{},
+                Err(e) if e.kind()==std::io::ErrorKind::ConnectionReset=>{},
+                other=>panic!("cancelled origin did not close: {other:?}"),
+            }
+            assert!(matches!(peer.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        });
+        let cache=ByteCache::new();let stop=AtomicBool::new(false);let generation=AtomicU64::new(1);
+        let unsupported=AtomicBool::new(false);let transfer=(Mutex::new(Transfer::default()),std::sync::Condvar::new());
+        cache.begin_read(1,1024);
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut stream,_)=listener.accept().unwrap();
+        let header="HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+        std::thread::scope(|scope| {
+            let worker=scope.spawn(|| {
+                let result=relay_random_range(&entity,1024,1024,1033,&mut stream,header,&stop,&generation,1,&unsupported,&cache,&transfer);
+                drop(stream);
+                result
+            });
+            seen.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut prefix=vec![0u8;header.len()+2];client.read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix,format!("{header}ab").as_bytes());
+            let cancelled_at=Instant::now();
+            {
+                let mut state=transfer.0.lock().unwrap();
+                generation.store(2,Ordering::Release);
+                cache.begin_read(2,20);
+                state.range_health=RangeHealth::Idle;
+                transfer.1.notify_all();
+            }
+            assert_eq!(client.read(&mut [0u8;1]).unwrap(),0,"cancelled local reader must close without more bytes");
+            assert!(matches!(worker.join().unwrap(),RandomRead::Finished));
+            assert!(cancelled_at.elapsed()<Duration::from_secs(2),"idle origin cancellation exceeded socket bound");
+        });
+        origin.join().unwrap();
+        assert!(matches!(transfer.0.lock().unwrap().range_health,RangeHealth::Idle));
+        assert_eq!(cache.contiguous_end(1024),1026);
+        let until=Instant::now()+Duration::from_secs(1);
+        let stats=loop{if let Some(stats)=cache.stats(){break stats;}assert!(Instant::now()<until);std::thread::sleep(Duration::from_millis(1));};
+        assert_eq!(stats.cursor,20,"cancelled worker must not move the replacement reader");
+    }
+
+    #[test]
     fn progressive_full_response_with_ambiguous_tag_still_plays() {
         let (source, server) = loopback(
             b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"base\"\r\nETag: \"base\"\r\nConnection: close\r\n\r\n012",
@@ -3395,6 +3534,7 @@ extern "C" {
     fn curl_multi_init() -> *mut c_void;
     fn curl_multi_add_handle(multi: *mut c_void, easy: *mut c_void) -> i32;
     fn curl_multi_remove_handle(multi: *mut c_void, easy: *mut c_void) -> i32;
+    fn curl_multi_get_handles(multi: *mut c_void) -> *mut *mut c_void;
     fn curl_multi_cleanup(multi: *mut c_void) -> i32;
     fn curl_multi_info_read(multi: *mut c_void, queued: *mut i32) -> *mut CurlMessage;
     fn curl_multi_perform(multi: *mut c_void, running: *mut i32) -> i32;
@@ -3482,6 +3622,98 @@ impl Drop for Curl {
         unsafe {
             curl_easy_cleanup(self.0);
         }
+    }
+}
+// A single sparse range worker owns the connection pool and easy cookie
+// jar. Successful capped responses can reuse both without sharing sessions
+// across workers. Callback storage remains owned by the caller.
+struct CurlMulti(*mut c_void);
+impl CurlMulti {
+    // The installed libcurl returns an owned, null-terminated snapshot,
+    // even for an empty multi. This worker never adds any other easy;
+    // require a positively empty list, not just absence of our pointer.
+    fn proven_empty(&self)->bool{
+        unsafe {
+            let list=curl_multi_get_handles(self.0);
+            if list.is_null(){return false;}
+            let empty=(*list).is_null();
+            curl_free(list.cast());
+            empty
+        }
+    }
+}
+impl Drop for CurlMulti {
+    fn drop(&mut self) { unsafe { curl_multi_cleanup(self.0); } }
+}
+struct RangeCurl {
+    easy: Option<Curl>,
+    multi: Option<CurlMulti>,
+    attached: bool,
+    poisoned: bool,
+}
+impl RangeCurl {
+    fn new(url:&str)->Result<Self,String>{
+        let easy=Curl::new_media(url)?;
+        let multi=unsafe{curl_multi_init()};
+        if multi.is_null(){return Err("curl multi allocation failed".into());}
+        Ok(Self{easy:Some(easy),multi:Some(CurlMulti(multi)),attached:false,poisoned:false})
+    }
+    fn attach(&mut self)->Option<RangeAttachment<'_>>{
+        if self.attached||self.poisoned{return None;}
+        let easy=self.easy.as_ref()?.0;let multi=self.multi.as_ref()?.0;
+        if unsafe{curl_multi_add_handle(multi,easy)}!=0{return None;}
+        self.attached=true;
+        Some(RangeAttachment{session:self,finished:false})
+    }
+    fn detach(&mut self)->bool{
+        if !self.attached{return true;}
+        let result=unsafe{curl_multi_remove_handle(self.multi.as_ref().unwrap().0,self.easy.as_ref().unwrap().0)};
+        if result==0{self.attached=false;true}
+        else{self.poisoned=true;false}
+    }
+}
+struct RangeAttachment<'a>{session:&'a mut RangeCurl,finished:bool}
+impl RangeAttachment<'_>{
+    fn handle(&self)->*mut c_void{self.session.multi.as_ref().unwrap().0}
+    fn finish(mut self)->bool{
+        let ok=self.session.detach();
+        self.finished=true;
+        ok
+    }
+}
+impl Drop for RangeAttachment<'_>{
+    fn drop(&mut self){
+        if !self.finished{let _=self.session.detach();}
+    }
+}
+impl Drop for RangeCurl{
+    fn drop(&mut self){
+        // The worker never retries a failed detach. Valid handles removed
+        // outside callbacks normally succeed; if libcurl reports an
+        // unexpected error, retry removal during teardown while callback
+        // and header storage is still live, never drive this stack again.
+        if self.attached&&!self.detach(){
+            if self.multi.as_ref().is_some_and(CurlMulti::proven_empty){
+                // A removal error is not itself proof of attachment.
+                // Only the documented empty snapshot permits cleanup.
+                self.attached=false;
+            }else{
+                // The invariant is irrecoverable: never drive or clean an
+                // ambiguously attached native pair. libcurl multi transfers
+                // invoke output callbacks only while driven by their owner;
+                // this stack is never exposed to another caller/thread.
+                // Abandon it rather than freeing one handle out of order.
+                static REPORTED:AtomicBool=AtomicBool::new(false);
+                if !REPORTED.swap(true,Ordering::Relaxed){
+                    eprintln!("MyVid: libcurl range attachment could not be retired; abandoning poisoned handles");
+                }
+                std::mem::forget(self.easy.take());
+                std::mem::forget(self.multi.take());
+                return;
+            }
+        }
+        drop(self.easy.take());
+        drop(self.multi.take());
     }
 }
 impl Curl {
@@ -5148,12 +5380,14 @@ fn relay_random_range(
         refused_range: false,
         activity: std::time::Instant::now(),
     };
-    let run = |next:u64, curl:&Curl, headers_list:&CurlHeaders, relay:&mut Relay<'_>| -> (Admission,bool) {
+    let run = |next:u64, session:&mut RangeCurl, headers_list:&CurlHeaders, relay:&mut Relay<'_>| -> (Admission,bool) {
         let Ok(range)=CString::new(format!("{next}-{origin_end}")) else{return (Admission::Failed,false)};
         if headers_list.0.is_null() {
             return (Admission::Failed,false);
         }
         let ptr = (relay as *mut Relay<'_>).cast::<c_void>();
+        let Some(curl)=session.easy.as_ref() else{return (Admission::Failed,false);};
+        let easy=curl.0;
 
         curl.long(52, 0); // The exact effective URL was already proven by the original GET.
         curl.long(43, 0);
@@ -5187,17 +5421,11 @@ fn relay_random_range(
         }
         // Unlike easy_perform's idle progress callbacks, this also observes
         // supersession within one short poll when the origin sends nothing.
-        let multi = unsafe { curl_multi_init() };
-        if multi.is_null() {
-            return (Admission::Failed,false);
-        }
+        let Some(attachment)=session.attach() else{return (Admission::Failed,false);};
+        let multi=attachment.handle();
         let mut completed_code = None;
         let mut stalled = false;
         unsafe {
-            if curl_multi_add_handle(multi, curl.0) != 0 {
-                curl_multi_cleanup(multi);
-                return (Admission::Failed,false);
-            }
             let mut running = 0;
             while relay.current() {
                 if curl_multi_perform(multi, &mut running) != 0 { break; }
@@ -5207,7 +5435,7 @@ fn relay_random_range(
                 loop {
                     let message=curl_multi_info_read(multi,&mut queued);
                     if message.is_null() { break; }
-                    if (*message).kind==1 && (*message).easy==curl.0 {
+                    if (*message).kind==1 && (*message).easy==easy {
                         completed_code=Some((*message).data.result);
                     }
                 }
@@ -5217,9 +5445,10 @@ fn relay_random_range(
                 }
                 if curl_multi_poll(multi, std::ptr::null_mut(), 0, 25, std::ptr::null_mut())!=0 { break; }
             }
-            curl_multi_remove_handle(multi, curl.0);
-            curl_multi_cleanup(multi);
         }
+        // Detach before the relay's callback storage can change. Keep the
+        // multi connection pool for the worker's next capped response.
+        if !attachment.finish(){return (Admission::Failed,false);}
         // A complete capped 206 continues at its admitted exclusive end.
         // A truncated validated response retries only at the committed
         // frontier; changed validators, refused ranges and invalid 206s
@@ -5255,15 +5484,15 @@ fn relay_random_range(
                 // Callback storage and headers outlive the easy handle.
                 let mut relay=make_relay(origin_start);
                 let headers_list=CurlHeaders(unsafe { curl_slist_append(std::ptr::null_mut(), tag.as_ptr()) });
-                let curl=Curl::new_media(url);
+                let mut session=RangeCurl::new(url);
                 let mut consecutive_no_progress=0u32;
-                if curl.is_err(){admission=Admission::Failed;}
-                while let Ok(curl)=&curl {
+                if session.is_err(){admission=Admission::Failed;}
+                while let Ok(session)=&mut session {
                     if !current()||cancelled.load(Ordering::Acquire){break;}
                     let next=pipe.0.lock().unwrap().frontier;
                     if next>origin_end{admission=Admission::Accepted;break;}
                     relay=make_relay(next);
-                    let (outcome,retry)=run(next,curl,&headers_list,&mut relay);admission=outcome;
+                    let (outcome,retry)=run(next,session,&headers_list,&mut relay);admission=outcome;
                     if outcome==Admission::Refused{refuse_range();}
                     if !retry{break;}
                     let frontier=pipe.0.lock().unwrap().frontier;
