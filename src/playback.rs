@@ -3720,9 +3720,19 @@ impl Playback {
         let mut position = self.position();
         let mut overwrite_clock = if !warming
             && !self.paused
-            && !self.visible_renderer.load(Ordering::Acquire)
             && self.file.as_ref().is_some_and(|f|f.duration>0.0&&position>=f.duration)
-        { self.unclamped_position() } else { position };
+        {
+            // Keep the public timeline clamped. A stalled exposed renderer
+            // can otherwise leave the final frame permanently less than two
+            // frames late, blocking decoder drain and the next queue row.
+            // Give visible consumers the usual 160 ms late-frame grace.
+            let clock = self.unclamped_position();
+            if self.visible_renderer.load(Ordering::Acquire) && clock - position < 0.160 {
+                position
+            } else {
+                clock
+            }
+        } else { position };
         let requested_speed = self.num("speed", 1.0);
         let speed = self.rate_clock.rate;
         let pitch = self
@@ -5244,6 +5254,46 @@ mod presentation_preroll_tests {
         for tag in ["", "und", "enochian", "french", "ben", "england"] {
             assert!(!english_tag(tag), "{tag}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires isolated FFmpeg synthetic fixture environment"]
+    fn stalled_visible_consumer_cannot_block_queue_at_duration() {
+        assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+        ffmpeg::init().unwrap();
+        let path = std::env::temp_dir().join(format!("myvid-stalled-{}.mp4", std::process::id()));
+        assert!(std::process::Command::new("ffmpeg").args([
+            "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=160x90:rate=24:duration=1", "-c:v", "libx264",
+            "-preset", "ultrafast", "-threads", "1",
+        ]).arg(&path).status().unwrap().success());
+        let mut p = Playback::new(Default::default(), Default::default(), Default::default(),
+            Arc::new(AtomicU64::new(1)), Default::default(), Default::default(), Arc::new(AtomicBool::new(true)));
+        p.silent = true;
+        p.headless = false;
+        p.set_epoch(1);
+        p.add_identity(path.to_str().unwrap(), "first", false, false, None);
+        p.add_identity(path.to_str().unwrap(), "second", true, false, None);
+        for row in 0..2 {
+            assert_eq!(p.index, row);
+            assert_eq!(p.file.as_ref().unwrap().duration, 1.);
+            p.visibility_seen = true;
+            p.pump().unwrap();
+            p.release_preroll("timeout");
+            // Model a still-exposed surface which stopped taking frames.
+            // The media clock may advance but the public position must clamp.
+            for _ in 0..48 {
+                p.anchor.0 -= Duration::from_millis(42);
+                p.pump().unwrap();
+                assert!(p.position() <= 1.);
+                if p.index != row || p.ended { break; }
+            }
+            assert!(p.index != row || p.ended, "row {row} stuck at {} with {} queued", p.position(), p.frames.lock().unwrap().len());
+        }
+        assert!(p.ended && p.paused);
+        assert_eq!(p.position(), 1.);
+        assert_eq!(p.frames.lock().unwrap().dequeued, 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     // Drive the real actor methods between seek admission and its first
