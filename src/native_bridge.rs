@@ -194,7 +194,7 @@ fn direct_full_packed_rgb(source: &ffmpeg::frame::Video, desktop_packed_rgb:bool
     if source.color_space()!=ffmpeg::color::Space::RGB
         || source.color_range()!=ffmpeg::color::Range::JPEG { return None; }
     match source.format() {
-        ffmpeg::format::Pixel::RGBA=>cpu_planes::Upload::rgba(source),
+        ffmpeg::format::Pixel::RGBA|ffmpeg::format::Pixel::RGBZ=>cpu_planes::Upload::rgba(source),
         ffmpeg::format::Pixel::BGRZ|ffmpeg::format::Pixel::BGRA if desktop_packed_rgb=>cpu_planes::Upload::bgra(source),
         ffmpeg::format::Pixel::RGB24|ffmpeg::format::Pixel::BGR24 if desktop_packed_rgb=>cpu_planes::Upload::rgb24(source),
         _=>None,
@@ -1153,9 +1153,48 @@ mod rgba_retirement_tests {
 
     #[test]
     fn explicit_full_rgb_rgba_upload_retains_exact_decoder_bytes_without_conversion() {
+        check_direct_rgba(Pixel::RGBA);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for CPU preparation only, without GL upload"]
+    fn rgb0_direct_preparation_cost() {
+        use std::{hint::black_box, time::Instant};
+        let mut frame = ffmpeg::frame::Video::new(Pixel::RGBZ, 1920, 1080);
+        frame.set_color_space(ffmpeg::color::Space::RGB);
+        frame.set_color_range(ffmpeg::color::Range::JPEG);
+        for (i, v) in frame.data_mut(0).iter_mut().enumerate() {
+            *v = (i % 251) as u8;
+        }
+        let mut rgba = ffmpeg::frame::Video::empty();
+        let mut scale = None;
+        let mut color = None;
+        PlaybackRenderer::prepare_rgba(&frame, &mut rgba, &mut scale, &mut color).unwrap();
+        let bytes = rgba_scratch_pitched_bytes(&rgba);
+        assert!(bytes >= 1920 * 1080 * 4);
+        let start = Instant::now();
+        for _ in 0..100 {
+            PlaybackRenderer::prepare_rgba(black_box(&frame), &mut rgba, &mut scale, &mut color).unwrap();
+            black_box(cpu_planes::Upload::rgba(&rgba).unwrap());
+        }
+        let converted = start.elapsed().as_nanos() / 100;
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            black_box(direct_full_packed_rgb(black_box(&frame), false).unwrap());
+        }
+        let direct = start.elapsed().as_nanos() / 100_000;
+        eprintln!("RGB0 1080p CPU ns/frame converted={converted} direct={direct} scratch_bytes_avoided={bytes}");
+    }
+
+    #[test]
+    fn explicit_full_rgb0_borrows_decoder_storage_and_matches_visible_rgb() {
+        check_direct_rgba(Pixel::RGBZ);
+    }
+
+    fn check_direct_rgba(format: Pixel) {
         use std::sync::{Arc,Mutex,atomic::{AtomicU64}};
         let (w,h)=(17u32,9u32);
-        let mut frame=ffmpeg::frame::Video::new(Pixel::RGBA,w,h);
+        let mut frame=ffmpeg::frame::Video::new(format,w,h);
         frame.set_color_space(ffmpeg::color::Space::RGB);
         frame.set_color_range(ffmpeg::color::Range::JPEG);
         let stride=frame.stride(0);
@@ -1173,7 +1212,7 @@ mod rgba_retirement_tests {
         let plane=upload.planes[0].unwrap();
         assert_eq!((upload.layout,upload.ten_bit,upload.shift,upload.jpeg_range),(0,false,0,true));
         assert_eq!((plane.data,plane.width,plane.height,plane.row_pixels),(data,w as i32,h as i32,(stride/4) as i32));
-        // The old same-format converter is the byte/alpha reference.
+        // Compare all meaningful channels against the previous swscale path.
         let mut rgba=ffmpeg::frame::Video::empty();
         let mut scale=None;let mut color=None;
         PlaybackRenderer::prepare_rgba(&frame,&mut rgba,&mut scale,&mut color).unwrap();
@@ -1182,8 +1221,12 @@ mod rgba_retirement_tests {
         let reference_stride=rgba.stride(0);
         for y in 0..h as usize {
             let row=w as usize*4;
-            assert_eq!(&frame.data(0)[y*stride..y*stride+row],
-                       &rgba.data(0)[y*reference_stride..y*reference_stride+row]);
+            let channels = if format == Pixel::RGBZ { 3 } else { 4 };
+            for x in (0..row).step_by(4) {
+                let src = y*stride+x;
+                let dst = y*reference_stride+x;
+                assert_eq!(&frame.data(0)[src..src+channels], &rgba.data(0)[dst..dst+channels]);
+            }
         }
         // Ambiguous or non-identity metadata and unsafe pitch still go
         // through the original path, never through a direct upload.
@@ -1599,11 +1642,13 @@ mod render_queue_tests {
             // order. No scratch conversion or new texture is required.
             my_video_enable_desktop_packed_rgb(&mut renderer);
             my_video_set_rgba_reuse(&mut renderer,true);
-            let enqueue_bgr=|format:ffmpeg::format::Pixel,code:[u8;4]|{
+            let enqueue_packed=|format:ffmpeg::format::Pixel,code:[u8;4]|{
                 let mut frame=ffmpeg::frame::Video::new(format,16,16);
                 let stride=frame.stride(0);
+                let bytes = if format == ffmpeg::format::Pixel::RGBZ { code }
+                    else { [code[2],code[1],code[0],code[3]] };
                 for row in frame.data_mut(0).chunks_exact_mut(stride).take(16){
-                    for pixel in row[..64].chunks_exact_mut(4){pixel.copy_from_slice(&[code[2],code[1],code[0],code[3]]);}
+                    for pixel in row[..64].chunks_exact_mut(4){pixel.copy_from_slice(&bytes);}
                 }
                 frame.set_color_space(ffmpeg::color::Space::RGB);
                 frame.set_color_range(ffmpeg::color::Range::JPEG);
@@ -1612,7 +1657,7 @@ mod render_queue_tests {
                     epoch:9,pts:4.5,sample_aspect:1.,frame}),9);
                 assert!(retired.iter().all(Option::is_none));data
             };
-            let read_bgr=|code:[u8;4],alpha:bool|{
+            let read_packed=|code:[u8;4],alpha:bool|{
                 let mut pixels=vec![0u8;16*16*4];
                 glBindTexture(TARGET,textures[0]);
                 glGetTexImage(TARGET,0,0x1908,0x1401,pixels.as_mut_ptr().cast());
@@ -1620,18 +1665,20 @@ mod render_queue_tests {
                 glBindTexture(TARGET,textures[3]);check();
             };
             for (format,code,alpha) in [
+                (ffmpeg::format::Pixel::RGBZ,[11,78,249,0x00],false),
                 (ffmpeg::format::Pixel::BGRZ,[71,29,202,0x17],false),
                 (ffmpeg::format::Pixel::BGRA,[23,217,98,0x51],true),
             ]{
-                let data=enqueue_bgr(format,code);
+                let data=enqueue_packed(format,code);
                 assert_eq!(my_video_next(&mut renderer,&mut info),1);
                 assert_eq!(info.layout,0);
                 let plane=renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap();
-                assert_eq!((plane.data,plane.format),(data,0x80e1));
+                let order = if format == ffmpeg::format::Pixel::RGBZ { 0x1908 } else { 0x80e1 };
+                assert_eq!((plane.data,plane.format),(data,order));
                 assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
                 assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
                 assert!(renderer.scale.is_none());
-                read_bgr(code,alpha);
+                read_packed(code,alpha);
             }
             // Current active software conversion still works when another
             // layout needs it, then direct BGR retires that backing.
@@ -1640,17 +1687,17 @@ mod render_queue_tests {
             assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
             assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>0);
             read_rgb([199,17,39]);
-            let data=enqueue_bgr(ffmpeg::format::Pixel::BGRZ,[30,99,220,0]);
+            let data=enqueue_packed(ffmpeg::format::Pixel::BGRZ,[30,99,220,0]);
             assert_eq!(my_video_next(&mut renderer,&mut info),1);
             assert_eq!(renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap().data,data);
             assert_eq!(rgba_scratch_pitched_bytes(&renderer.rgba),0);
             assert_eq!(my_video_upload(&mut renderer,textures[0],0,0),0);
-            read_bgr([30,99,220,0],false);
+            read_packed([30,99,220,0],false);
             // A context without desktop BGRA support retains the exact
             // previous conversion path, including paused scratch release.
             renderer.desktop_packed_rgb=false;
             my_video_set_rgba_reuse(&mut renderer,false);
-            let _=enqueue_bgr(ffmpeg::format::Pixel::BGRZ,[41,89,197,0]);
+            let _=enqueue_packed(ffmpeg::format::Pixel::BGRZ,[41,89,197,0]);
             assert_eq!(my_video_next(&mut renderer,&mut info),1);
             assert!(rgba_scratch_pitched_bytes(&renderer.rgba)>0);
             assert_eq!(renderer.cpu_upload.as_ref().unwrap().planes[0].unwrap().format,0x1908);

@@ -92,7 +92,9 @@ impl Upload {
     }
 
     pub(super) fn rgba(frame: &ffmpeg::frame::Video) -> Option<Self> {
-        if frame.format() != Pixel::RGBA {
+        // RGB0 has identical RGB offsets. Layout 0 samples only .rgb, so
+        // the unused fourth byte never participates in compositing.
+        if !matches!(frame.format(), Pixel::RGBA | Pixel::RGBZ) {
             return None;
         }
         Some(Self {
