@@ -30,6 +30,20 @@ class UploadRoutes(unittest.TestCase):
         self.assertEqual([], upload_route_issues(
             receipt(vaapi=480, backend="vaapi"), "auto", 475))
 
+    def test_vaapi_requires_imports_at_every_accepted_swap(self):
+        self.assertEqual([], upload_route_issues(
+            receipt(vaapi=480, backend="vaapi"), "vaapi", 475))
+        for invalid in (
+            receipt(480, backend="vaapi"),
+            receipt(1, vaapi=479, backend="vaapi"),
+            receipt(vaapi=480, gpu_decoded=479, backend="vaapi"),
+            receipt(vaapi=480, backend="software"),
+            receipt(cuda=480, backend="vaapi"),
+            receipt(vaapi=474, backend="vaapi"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(upload_route_issues(invalid, "vaapi", 475))
+
     def test_software_route(self):
         self.assertEqual([], upload_route_issues(
             receipt(480, hardware_paints=0, gpu_decoded=0, backend="software"), "software", 475))

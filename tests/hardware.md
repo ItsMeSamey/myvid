@@ -1,0 +1,64 @@
+# Synthetic decoder and presentation checks
+
+Use a clean checkout on a Linux test host with the pinned UI inputs from
+the README, build dependencies, FFmpeg with libx264 and libx265, Qt Wayland,
+Weston, D-Bus, PipeWire, WirePlumber and pactl. Leave any live player alone.
+The performance benchmark defers if the installed player is active. Use an isolated
+test account with access to the target GPU. No media input or installation
+is needed. The scripts generate test patterns and use private Wayland and
+muted audio sessions.
+
+Build the QA executable once per checkout. Run from the repository root
+in Bash. The QA executable includes counters and must stay out of packages.
+
+```bash
+set -eu
+MYVID_PORTABLE=1 MYVID_QA=1 ./build.sh
+sha=$(sha256sum build/qa/myvid | cut -d' ' -f1)
+git rev-parse HEAD
+python3 -B tests/performance_route_counters.py
+python3 -B tests/queue_ui.py --binary build/qa/myvid
+python3 -B tests/seek.py --backend software --format h264-8 --expect-sha256 "$sha"
+```
+
+## VAAPI
+
+Select the render node used by the test compositor. Change the example
+node if needed. The player verifies the device identity against EGL.
+An explicit VAAPI run enables import only in that test child.
+
+```bash
+export MYVID_VAAPI_RENDER_NODE=/dev/dri/renderD128
+python3 -B tests/performance.py --backend software --backend vaapi \
+  --format h264-8 --memory-profile --queue 2 --queue 1 --repeat 3 \
+  --expect-sha256 "$sha"
+```
+
+Require the exact node match, VAAPI backend and a DMA-BUF import for
+every accepted swap. CPU uploads indicate fallback. Repeat with
+`--format hevc-10` on a Main 10 capable device.
+
+## NVIDIA
+
+Use a host with CUDA/GL interop and per-process framebuffer accounting
+in nvidia-smi. The second run alternates native and fitted texture sizes
+on the same 1080p compositor.
+
+```bash
+python3 -B tests/performance.py --backend cuda --memory-profile --require-vram \
+  --queue 2 --queue 1 --repeat 3 --expect-sha256 "$sha"
+python3 -B tests/performance.py --backend cuda --size 3840x2160 \
+  --cuda-fit native --cuda-fit fitted --memory-profile --require-vram \
+  --repeat 3 --expect-sha256 "$sha"
+python3 -B tests/seek.py --backend cuda --expect-sha256 "$sha"
+```
+
+Record the commit, binary and fixture hashes and retain the JSON and logs
+from the printed scratch paths for each run. Compare equal fixtures and
+queue limits with the production baseline. Check first paint time, maximum swap
+gap, dropped frames, seek p95 and accepted swaps before interpreting memory
+changes. Inspect CPU uploads separately from CUDA device copies and VAAPI
+imports. For a pure CUDA route require all accepted swaps to be CUDA copies.
+An accepted Qt swap does not establish compositor scanout. Nominal texture
+bytes, configured pool sizes and sampled process framebuffer usage are
+different measurements. Report missing hardware or counters as unverified.

@@ -58,6 +58,11 @@ def upload_route_issues(metrics, backend, minimum_swaps):
                               or gpu_decoded < minimum_swaps
                               or cuda < minimum_swaps):
         issues.append("CUDA requested but sufficient GPU decode and device-to-GL copies were not observed")
+    # Explicit VAAPI benchmarks measure DMA-BUF presentation. A successful
+    # VAAPI decoder alone also permits a CPU transfer fallback in the player.
+    if backend == "vaapi" and (observed_backend != "vaapi" or gpu_decoded < swaps
+                               or not vaapi or vaapi != swaps):
+        issues.append("VAAPI requested but not every accepted swap used a decoded DMA-BUF surface")
     if backend == "software" and (metrics["gpu_decoded"] or hardware_paints or cuda or vaapi):
         issues.append("software requested but a hardware decoder surface route was observed")
     return issues
@@ -66,8 +71,8 @@ def upload_route_issues(metrics, backend, minimum_swaps):
 def args_for_run():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, default=Path(os.environ.get("MYVID_TEST_BIN", ROOT / "build/qa/myvid")))
-    p.add_argument("--backend", action="append", choices=["auto", "cuda", "software"],
-                   help="Repeat for comparison. Default: auto.")
+    p.add_argument("--backend", action="append", choices=["auto", "cuda", "vaapi", "software"],
+                   help="Repeat for comparison. VAAPI requires DMA-BUF imports and MYVID_VAAPI_RENDER_NODE.")
     p.add_argument("--format", action="append", choices=FORMATS, help="Repeat for selection. Default: both.")
     p.add_argument("--size", default="1920x1080")
     p.add_argument("--fps", type=int, default=60, choices=[24, 25, 30, 50, 60])
@@ -97,6 +102,11 @@ def args_for_run():
         args.fixtures_from = args.fixtures_from.resolve(strict=True)
         if not args.fixtures_from.is_dir() or not args.fixtures_from.is_relative_to(SCRATCH.resolve()):
             p.error("--fixtures-from must stay within the workspace .tmp directory")
+    if not args.fixtures_only and "vaapi" in (args.backend or []):
+        node = os.environ.get("MYVID_VAAPI_RENDER_NODE", "")
+        match = re.fullmatch(r"/dev/dri/renderD([0-9]{3})", node)
+        if not match or not 128 <= int(match[1]) <= 255 or not Path(node).is_char_device():
+            p.error("VAAPI import requires MYVID_VAAPI_RENDER_NODE set to an available /dev/dri/renderD128..255")
     if args.cuda_fit and (args.backend != ["cuda"] or not args.memory_profile
                           or (args.width, args.height) != (3840, 2160)):
         p.error("--cuda-fit requires --backend cuda --memory-profile --size 3840x2160")
@@ -233,6 +243,7 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
             run = subprocess.Popen([str(binary), "--self-test", str(clip)],
                                    env={**env, "MYVID_PERF_TEST": "1", "MYVID_HWDEC": backend,
                                         "MYVID_TEST_NO_PREFS": "1", "MYVID_QUIET_TEST": "1",
+                                        **({"MYVID_VAAPI_DMABUF": "1"} if backend == "vaapi" else {}),
                                         **({"MYVID_HW_MEMORY_PROFILE": "1"} if args.memory_profile else {}),
                                         **({"MYVID_TEST_PRESENT_QUEUE": "1"} if queue == 1 else {}),
                                         **({"MYVID_CUDA_FIT": "1"} if fit == "fitted" else {})},
@@ -295,7 +306,9 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
         issues.append(f"queue receipt {queue_report} does not match requested {queue}")
     memory = [line.removeprefix("Hardware memory: ") for line in text.splitlines()
               if line.startswith("Hardware memory: ")] if args.memory_profile else None
-    if args.memory_profile and backend == "cuda" and not memory:
+    if backend == "vaapi" and "MYVID_DMABUF exact_vaapi_render_node=true" not in text.splitlines():
+        issues.append("missing EGL and VAAPI render node match")
+    if args.memory_profile and backend in ("cuda", "vaapi") and not memory:
         issues.append("missing production hardware memory diagnostics")
     texture_pattern = re.compile(r"^MYVID_MEMORY video_texture_nominal=(\d+) width=(\d+) height=(\d+)"
                                  r" layout=(\d+) bit_depth=(\d+) cpu_upload=(\d+)$", re.M)
