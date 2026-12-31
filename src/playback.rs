@@ -961,7 +961,10 @@ impl Audio {
                 self.format = None;
                 self.rate_drain = false;
                 self.processor_has_output = false;
-                self.adjusted.clear();
+                // Only stretch graphs use the multi-block scratch. Keep it
+                // across stretch-rate changes, release it after the final
+                // pending old-rate range when switching to the resampler.
+                if stretch { self.adjusted.clear(); } else { self.adjusted = Vec::new(); }
             }
         }
         let decoded = match self.decoder.receive_frame(&mut self.decoded) {
@@ -5110,8 +5113,7 @@ mod presentation_preroll_tests {
         assert_eq!(entry.track_choices[1].as_deref(), Some("1000002"));
     }
 
-    #[test]
-    fn atempo_actor_stage_floor_and_discard_release_exact_borrowed_pcm(){
+    fn synthetic_audio_actor() -> Audio {
         ffmpeg::init().unwrap();
         static ID:AtomicU64=AtomicU64::new(0);
         let path=std::env::temp_dir().join(format!("myvid-atempo-stage-{}-{}.wav",std::process::id(),ID.fetch_add(1,Ordering::Relaxed)));
@@ -5129,7 +5131,53 @@ mod presentation_preroll_tests {
         std::fs::write(&path,wav).unwrap();
         let input=ffmpeg::format::input(&path).unwrap();
         let stream=input.streams().best(ffmpeg::media::Type::Audio).unwrap();
-        let mut audio=Audio::new(stream).unwrap();
+        Audio::new(stream).unwrap()
+    }
+
+    #[test]
+    fn normal_speed_releases_drained_atempo_scratch() {
+        let mut audio = synthetic_audio_actor();
+        let format = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+        const COUNT: usize = 2048;
+        let rate = 4.0;
+        audio.decoded = ffmpeg::frame::Audio::new(format, COUNT, ffmpeg::ChannelLayout::MONO);
+        audio.decoded.set_rate(44_100);
+        audio.format = Some((format, ffmpeg::ChannelLayout::MONO, 44_100, rate, true));
+        audio.processor = Some(AudioProcessor::Stretch(AtempoPcm::from_frame(&audio.decoded, rate).unwrap()));
+        let mut peak = 0;
+        for block in 0..24 {
+            for (i, word) in audio.decoded.data_mut(0)[..COUNT*4].chunks_exact_mut(4).enumerate() {
+                let phase = (block * COUNT + i) as f64 * 440.0 * std::f64::consts::TAU / 44_100.0;
+                word.copy_from_slice(&((0.3 * phase.sin()) as f32).to_ne_bytes());
+            }
+            let len = audio.process_pcm(true, 1.0).unwrap();
+            audio.processor_has_output |= len != 0;
+            peak = peak.max(audio.adjusted.capacity());
+            audio.discard_pending_pcm();
+        }
+        // Returning to normal speed must drain the old rate before releasing
+        // its storage. No decoder packet or audio device is needed afterwards.
+        let mut drained = 0;
+        for _ in 0..4 {
+            if !audio.receive(0.0, 1.0, true, 1.0, 0.0).unwrap() { break; }
+            let (range, _) = audio.next.as_ref().unwrap();
+            assert_eq!(audio.next_rate, rate);
+            let n = range.len();
+            let AudioProcessor::Stretch(graph) = audio.processor.as_ref().unwrap() else { panic!() };
+            assert_eq!(graph.buffered(&audio.adjusted, range.clone()).unwrap().len(), n);
+            peak = peak.max(audio.adjusted.capacity());
+            drained += n;
+            audio.discard_pending_pcm();
+        }
+        println!("ATEMPO_TRANSITION drained_bytes={drained} peak={peak} retained={}", audio.adjusted.capacity());
+        assert!(drained > 0 && peak > 0);
+        assert!(audio.processor.is_none() && audio.next.is_none());
+        assert_eq!(audio.adjusted.capacity(), 0);
+    }
+
+    #[test]
+    fn atempo_actor_stage_floor_and_discard_release_exact_borrowed_pcm(){
+        let mut audio = synthetic_audio_actor();
         let format=ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
         // Native twin actually observed 23 single blocks out of 25
         // batches at this packet size/rate. The 441/1.5 control never

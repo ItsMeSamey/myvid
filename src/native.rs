@@ -711,6 +711,9 @@ impl AtempoPcm {
         // existing aggregate cap before either copy; never retain a
         // second owner after copying the first block into fallback.
         checked_pcm_batch(first,second)?;
+        // Both lengths are known and bounded. Grow once before copying
+        // the first block so appending the second cannot move it.
+        fallback.reserve(first + second);
         fallback.extend_from_slice(self.held_slice().ok_or(ffmpeg::Error::InvalidData)?);
         self.clear_held();
         fallback.extend_from_slice(unsafe{std::slice::from_raw_parts((*self.output.as_ptr()).data[0],second)});
@@ -1317,6 +1320,9 @@ mod native_tests {
                         assert_eq!(new.buffered(&fallback,0..first_end),Some(&reference[..first_end]));
                         assert_eq!(new.buffered(&fallback,first_end..len),Some(&reference[first_end..]));
                         assert!(new.buffered(&fallback,len..len+1).is_none());
+                    }
+                    if blocks == 2 {
+                        assert!(b[0] + b[1] <= 1, "second block moved the first copy: {b:?}");
                     }
                     let class=blocks.min(2);cases[class]+=1;totals[class]+=1;
                     old_bytes+=len;route_old+=len;
