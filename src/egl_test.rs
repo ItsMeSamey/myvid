@@ -1,3 +1,4 @@
+use ffmpeg_next::{format::Pixel, frame::Video};
 use std::ffi::c_void;
 type Ptr = *mut c_void;
 #[link(name = "EGL")]
@@ -34,6 +35,7 @@ extern "C" {
     );
     fn glDeleteTextures(n: i32, t: *const u32);
     fn glGetTexImage(target: u32, level: i32, format: u32, ty: u32, data: Ptr);
+    fn glPixelStorei(name: u32, value: i32);
     fn glGetError() -> u32;
 }
 pub struct Egl {
@@ -116,7 +118,7 @@ impl Egl {
                 glDeleteTextures(2, t.as_ptr());
                 return Err("GL texture allocation failed".into());
             }
-            Ok(Textures(t))
+            Ok(Textures(t, w, h, ten))
         }
     }
 }
@@ -134,9 +136,58 @@ impl Drop for Egl {
         }
     }
 }
-pub struct Textures(pub [u32; 2]);
+pub struct Textures(pub [u32; 2], u32, u32, bool);
 impl Textures {
-    pub fn verify(&self, w: u32, h: u32) -> bool {
+    pub fn matches(&self, w: u32, h: u32, ten: bool) -> bool {
+        (self.1, self.2, self.3) == (w, h, ten)
+    }
+
+    // Synchronous QA only. Compare the GL copy against a direct FFmpeg
+    // download of the same surface, excluding decoder pitch padding.
+    pub fn compare(&self, frame: &Video) -> Result<(), String> {
+        let Self(ids, w, h, ten) = *self;
+        let (pixel, ty, bytes) = if ten {
+            (Pixel::P010LE, 0x1403, 2)
+        } else {
+            (Pixel::NV12, 0x1401, 1)
+        };
+        if frame.format() != pixel || (frame.width(), frame.height()) != (w, h) {
+            return Err("unexpected reference format or dimensions".into());
+        }
+        for (i, id) in ids.into_iter().enumerate() {
+            let (samples, rows, format) = if i == 0 {
+                (w, h, 0x1903)
+            } else {
+                (2 * w.div_ceil(2), h.div_ceil(2), 0x8227)
+            };
+            let row = samples as usize * bytes;
+            let mut gl = vec![0u8; row.checked_mul(rows as usize).ok_or("plane too large")?];
+            unsafe {
+                let f = &*frame.as_ptr();
+                if f.data[i].is_null() || f.linesize[i] <= 0 || (f.linesize[i] as usize) < row {
+                    return Err("invalid reference pitch".into());
+                }
+                // Private context, freshly allocated textures, no pack PBO.
+                glPixelStorei(0x0D05, 1);
+                glBindTexture(0x0DE1, id);
+                glGetTexImage(0x0DE1, 0, format, ty, gl.as_mut_ptr().cast());
+                if glGetError() != 0 {
+                    return Err("GL readback failed".into());
+                }
+            }
+            let data = frame.data(i);
+            for (y, actual) in gl.chunks_exact(row).enumerate() {
+                let start = y * frame.stride(i);
+                if data.get(start..start + row) != Some(actual) {
+                    return Err(format!("plane {i} row {y} differs"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> bool {
+        let Self(_, w, h, _) = *self;
         unsafe {
             let mut pixels = vec![0u8; w.div_ceil(4) as usize * 4 * h as usize];
             glBindTexture(0x0DE1, self.0[0]);
@@ -149,6 +200,54 @@ impl Drop for Textures {
     fn drop(&mut self) {
         unsafe {
             glDeleteTextures(2, self.0.as_ptr());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a private EGL OpenGL device context"]
+fn exact_readback_detects_luma_and_chroma_errors() {
+    let egl = Egl::new().unwrap();
+    for ten in [false, true] {
+        let (w, h) = (66, 38);
+        let textures = egl.textures(w, h, ten).unwrap();
+        assert!(!textures.matches(w, h, !ten));
+        assert!(!textures.matches(w + 2, h, ten));
+        let mut frame = Video::new(if ten { Pixel::P010LE } else { Pixel::NV12 }, w, h);
+        let bytes = if ten { 2 } else { 1 };
+        for i in 0..2 {
+            let pitch = frame.stride(i);
+            assert!(pitch > w as usize * bytes);
+            for (n, sample) in frame.data_mut(i).chunks_exact_mut(bytes).enumerate() {
+                let value = (n * 13 + i * 37) as u16;
+                if ten {
+                    sample.copy_from_slice(&(value << 6).to_le_bytes());
+                } else {
+                    sample[0] = value as u8;
+                }
+            }
+            unsafe {
+                glPixelStorei(0x0CF5, 1);
+                glPixelStorei(0x0CF2, (pitch / (bytes * (i + 1))) as i32);
+                glBindTexture(0x0DE1, textures.0[i]);
+                glTexImage2D(
+                    0x0DE1, 0,
+                    [[0x8229, 0x822B], [0x822A, 0x822C]][ten as usize][i],
+                    (w >> i) as i32, (h >> i) as i32, 0,
+                    [0x1903, 0x8227][i], if ten { 0x1403 } else { 0x1401 },
+                    frame.data_mut(i).as_mut_ptr().cast(),
+                );
+                assert_eq!(glGetError(), 0);
+            }
+        }
+        textures.compare(&frame).unwrap();
+        for i in 0..2 {
+            let row = (h as usize >> i) - 1;
+            let offset = row * frame.stride(i) + (w as usize - 1) * bytes;
+            let mask = if ten { 64 } else { 1 };
+            frame.data_mut(i)[offset] ^= mask;
+            assert_eq!(textures.compare(&frame).unwrap_err(), format!("plane {i} row {row} differs"));
+            frame.data_mut(i)[offset] ^= mask;
         }
     }
 }

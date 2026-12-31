@@ -6,6 +6,9 @@ mod cuda_gl;
 mod egl_test;
 #[path = "../native.rs"]
 mod native;
+#[cfg(test)]
+#[path = "../test_alloc.rs"]
+mod test_alloc;
 mod decode_audio;
 use decode_audio::AudioSink;
 use native::{open_decoder, AudioPcm, CudaPlanes, HwMemoryProfile, PlaybackClock};
@@ -102,6 +105,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut textures = None;
     let mut registered = None;
     let mut gl_frames = 0;
+    let exact = std::env::var_os("MYVID_TEST_CUDA_EXACT").is_some();
+    if exact && (mode != "cuda" || egl.is_none()) {
+        return Err("exact comparison requires --cuda and MYVID_TEST_CUDA_GL".into());
+    }
     let mut first = None;
     let mut last = None;
     let mut receive = |decoder: &mut ffmpeg::decoder::Video| -> Result<(), ffmpeg::Error> {
@@ -139,13 +146,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         })?,
                                 );
                             }
+                            let target = textures.as_ref().unwrap();
+                            if !target.matches(p.width, p.height, p.ten_bit) {
+                                return Err(ffmpeg::Error::InvalidData);
+                            }
                             registered.as_mut().unwrap().upload(&p).map_err(|e| {
                                 eprintln!("CUDA GL upload {e}");
                                 ffmpeg::Error::External
                             })?;
-                            if gl_frames == 0
-                                && !textures.as_ref().unwrap().verify(p.width, p.height)
-                            {
+                            if exact {
+                                let mut reference = ffmpeg::frame::Video::empty();
+                                let rc = unsafe {
+                                    ffmpeg::ffi::av_hwframe_transfer_data(
+                                        reference.as_mut_ptr(), frame.as_ptr(), 0,
+                                    )
+                                };
+                                if rc < 0 {
+                                    return Err(ffmpeg::Error::from(rc));
+                                }
+                                target.compare(&reference).map_err(|e| {
+                                    eprintln!("frame {gl_frames}: {e}");
+                                    ffmpeg::Error::InvalidData
+                                })?;
+                            } else if gl_frames == 0 && !target.verify() {
                                 return Err(ffmpeg::Error::InvalidData);
                             }
                             gl_frames += 1;
@@ -228,6 +251,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if count == 0 {
         return Err("no decoded frames".into());
+    }
+    if exact {
+        if gl_frames != count {
+            return Err("incomplete CUDA GL verification".into());
+        }
+        println!("exact_gl_frames={gl_frames}");
     }
     Ok(())
 }

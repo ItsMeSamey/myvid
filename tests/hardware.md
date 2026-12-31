@@ -41,14 +41,26 @@ every accepted swap. CPU uploads indicate fallback. Repeat with
 ## NVIDIA
 
 Use a host with CUDA/GL interop and per-process framebuffer accounting
-in nvidia-smi. The second run alternates native and fitted texture sizes
-on the same 1080p compositor.
+in nvidia-smi. First check the standalone QA decoder. It generates 24
+frames each of H.264 8-bit and HEVC Main 10 with non-aligned dimensions.
+The software command checks fixture decoding only. CUDA must report
+`exact_gl_frames=24` twice. This compares every visible Y and interleaved UV
+byte against an FFmpeg download of the same decoded surface. It tests
+the interop copy, independently of color conversion and compositor output.
+The synchronous downloads belong only in this separate correctness test.
+
+```bash
+tests/cuda_exact.sh target/release/myvid-decode --software
+tests/cuda_exact.sh target/release/myvid-decode --cuda
+```
+
+Run performance tests separately without diagnostic readback.
 
 ```bash
 python3 -B tests/performance.py --backend cuda --memory-profile --require-vram \
   --queue 2 --queue 1 --repeat 3 --expect-sha256 "$sha"
 python3 -B tests/performance.py --backend cuda --size 3840x2160 \
-  --cuda-fit native --cuda-fit fitted --memory-profile --require-vram \
+  --format hevc-10 --memory-profile --require-vram \
   --repeat 3 --expect-sha256 "$sha"
 python3 -B tests/seek.py --backend cuda --expect-sha256 "$sha"
 ```
