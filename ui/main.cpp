@@ -2727,17 +2727,26 @@ class Window:public QMainWindow{
   const std::shared_ptr<void> session(my_ui_sub_new(original.toUtf8().constData(),sourceSerial),my_ui_sub_drop);
   auto current=[this,sourceSerial,original]{return loadedSerial()==sourceSerial&&get("path")==original;};
   auto canSearch=[=]{return current()&&(!query->text().trimmed().isEmpty()||(includeHash->isChecked()&&!hash->text().isEmpty()));};
+  // One request at a time. Editing cancels its UI result immediately. Only
+  // an explicit new Search queues a replacement, and another edit drops it.
+  struct SearchState {bool pending=false,obsolete=false,queued=false;};
+  auto state=std::make_shared<SearchState>();
   auto busy=[=](bool running){
    pop->setProperty("myvidSubtitleBusy",running);
-   for(auto field:QList<QWidget*>{query,lang,season,episode,hi})field->setEnabled(!running);
-   includeHash->setEnabled(!running&&!hash->text().isEmpty());search->setEnabled(!running&&canSearch());
+   const bool downloading=running&&!state->pending;
+   for(auto field:QList<QWidget*>{query,lang,season,episode,hi})field->setEnabled(!downloading);
+   includeHash->setEnabled(!downloading&&!hash->text().isEmpty());
+   search->setEnabled((!running||(state->obsolete&&!state->queued))&&canSearch());
   };
   busy(false);
   // Hash only a real local media file in a worker; no remote I/O or URL-derived hash.
   if(!original.isEmpty()&&!original.startsWith("http://")&&!original.startsWith("https://")){
    hash->setPlaceholderText(tr("Computing local file hash…"));auto hashing=new QFutureWatcher<QString>(pop);
    connect(hashing,&QFutureWatcher<QString>::finished,pop,[=]{if(current()){hash->setText(hashing->result());hash->setPlaceholderText(tr("Hash unavailable for this file"));busy(pop->property("myvidSubtitleBusy").toBool());}hashing->deleteLater();});
-   hashing->setFuture(QtConcurrent::run([original]{return take(my_sub_hash(original.toUtf8().constData()));}));
+   hashing->setFuture(QtConcurrent::run([original]{
+    QA_ONLY(if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&qEnvironmentVariable("MYVID_SUBTITLE_SEARCH_TEST")=="1")QThread::msleep(350);)
+    return take(my_sub_hash(original.toUtf8().constData()));
+   }));
   }
   connect(account,&QPushButton::clicked,pop,[this]{
    auto a=new QWidget(videoHost,Qt::Widget);a->setAttribute(Qt::WA_DeleteOnClose);auto fields=new QFormLayout(a);auto key=new QLineEdit;auto user=new QLineEdit;auto password=new QLineEdit;key->setEchoMode(QLineEdit::Password);password->setEchoMode(QLineEdit::Password);fields->addRow("MyVid application key",key);fields->addRow("Username (optional)",user);fields->addRow("Password",password);auto note=new QLabel("Search and limited downloads need only a registered MyVid application key. Sign in for your own download allowance. Enter a key only to override the private configuration for this session.");note->setWordWrap(true);fields->addRow(note);auto sign=new QPushButton("Apply / Sign in");fields->addRow(sign);auto login=new QFutureWatcher<QString>(a);
@@ -2745,7 +2754,8 @@ class Window:public QMainWindow{
    connect(login,&QFutureWatcher<QString>::finished,a,[=,this]{sign->setEnabled(true);auto v=QJsonDocument::fromJson(login->result().toUtf8()).object();if(v.contains("error"))note->setText(v.value("error").toString());else subtitles();});placePopup(a,controlAnchor(subButton));
   });
   auto changed=[=]{
-   if(pop->property("myvidSubtitleBusy").toBool())return;
+   if(state->pending){state->obsolete=true;state->queued=false;}
+   else if(pop->property("myvidSubtitleBusy").toBool())return;
    search->setEnabled(canSearch());
    if(results->isHidden()&&message->isHidden()&&pageLabel->isHidden())return;
    results->clear();previous->setEnabled(false);next->setEnabled(false);download->setEnabled(false);
@@ -2754,9 +2764,13 @@ class Window:public QMainWindow{
   for(auto field:{query,lang,season,episode})connect(field,&QLineEdit::textChanged,pop,[=]{changed();});
   connect(hi,&QCheckBox::toggled,pop,[=]{changed();});connect(includeHash,&QCheckBox::toggled,pop,[=]{changed();});
   auto runSearch=[=](int offset){
-   if(!canSearch()||pop->property("myvidSubtitleBusy").toBool())return;
+   if(!canSearch())return;
+   if(state->pending&&state->obsolete&&offset==0){
+    state->queued=true;search->setEnabled(false);message->setText(tr("Searching…"));present(false);return;
+   }
+   if(pop->property("myvidSubtitleBusy").toBool())return;
    const auto requested=uint32_t(my_ui_sub_search(session.get(),offset));if(!requested)return;
-   busy(true);download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);results->clear();message->setText(tr("Searching…"));present(!pageLabel->isHidden(),true);
+   state->pending=true;busy(true);download->setEnabled(false);previous->setEnabled(false);next->setEnabled(false);results->clear();message->setText(tr("Searching…"));present(!pageLabel->isHidden(),true);
    auto q=query->text(),mh=includeHash->isChecked()?hash->text():QString(),la=lang->text(),s=season->text(),e=episode->text();bool h=hi->isChecked();
    // Isolated self-test only: exercise the actual retained Qt panel and
    // download action against a deterministic result, never a live provider.
@@ -2777,7 +2791,15 @@ class Window:public QMainWindow{
   };
   connect(search,&QPushButton::clicked,pop,[=]{runSearch(0);});connect(previous,&QPushButton::clicked,pop,[=]{runSearch(-1);});connect(next,&QPushButton::clicked,pop,[=]{runSearch(1);});connect(query,&QLineEdit::returnPressed,pop,[=]{runSearch(0);});
   connect(watcher,&QFutureWatcher<QString>::finished,pop,[=]{
-    if(!current())return;busy(false);
+    if(!current())return;
+    const auto completed=std::exchange(*state,SearchState{});
+    busy(false);
+    if(completed.obsolete){
+     // Complete the Rust session without parsing or accepting stale IDs.
+     take(my_ui_sub_results(session.get(),"{}"));
+     if(completed.queued)runSearch(0);
+     return;
+    }
     auto obj=QJsonDocument::fromJson(take(my_ui_sub_results(session.get(),watcher->result().toUtf8().constData())).toUtf8()).object();
     message->setText(obj.value("error").toString());pageLabel->setText(QString("Page %1 / %2").arg(obj.value("page").toInt()).arg(obj.value("max_page").toInt()));previous->setEnabled(obj.value("previous").toBool());next->setEnabled(obj.value("next").toBool());
     for(auto v:obj.value("rows").toArray()){const auto row=v.toObject();auto label=QString("%1%2%3 | %4").arg(row.value("exact").toBool()?"Exact match · ":"",row.value("language").toString(),row.value("impaired").toBool()?" · SDH":"",row.value("name").toString());auto item=new QListWidgetItem(label,results);item->setData(Qt::UserRole,QString::number(row.value("id").toInteger()));item->setToolTip(QString("%1 downloads · %2").arg(row.value("count").toInteger()).arg(row.value("release").toString()));}
@@ -3437,7 +3459,22 @@ public:
    };
    if(step==0){
     if(!loadedSerial()||!video||video->actualSwaps()<2)return;
-    source=loadedSerial();subtitles();panel=subtitleSearchPanel;if(!panel){finish(false,"missing search panel");return;}
+    struct PaintProbe final:QObject{
+     QElapsedTimer clock;
+     explicit PaintProbe(QWidget* widget):QObject(widget){clock.start();widget->installEventFilter(this);}
+     bool eventFilter(QObject* object,QEvent* event)override{
+      if(event->type()==QEvent::Paint){
+       object->removeEventFilter(this);
+       auto* widget=static_cast<QWidget*>(object);
+       const auto* hash=widget->findChild<QLineEdit*>("subtitleMovieHash");
+       widget->setProperty("paintedBeforeHash",hash&&hash->text().isEmpty());
+       fprintf(stderr,"SUBTITLE_FIRST_PAINT us=%lld hash_pending=%d\n",static_cast<long long>(clock.nsecsElapsed()/1000),hash&&hash->text().isEmpty());
+      }
+      return false;
+     }
+    };
+    source=loadedSerial();QElapsedTimer input;input.start();subtitles();panel=subtitleSearchPanel;if(!panel){finish(false,"missing search panel");return;}
+    auto probe=new PaintProbe(panel);probe->clock=input;
     panel->setProperty("myvidSearchFixture",true);step=1;return;
    }
    if(step<=6&&(!panel||panel!=subtitleSearchPanel||source!=loadedSerial())){finish(false,"search panel/source identity");return;}
@@ -3454,14 +3491,20 @@ public:
      if(!download||!results->isHidden()||!download->isHidden()||!next->isHidden()||panel->width()<results->sizeHint().width()){finish(false,"empty results shown");return;}
      if(query->text()!=qEnvironmentVariable("MYVID_TEST_SUBTITLE_TITLE")||!hash->isReadOnly()||!include->isEnabled()||include->isChecked()||
         results->count()!=0||panel->property("fixtureRequests").toInt()!=0){finish(false,"incorrect defaults or auto-search");return;}
-     query->setText("Typed fixture title");search->click();step=2;return;
+     if(!panel->property("paintedBeforeHash").toBool()){finish(false,"panel waited for hash");return;}
+     query->setText("Obsolete title");search->click();
+     if(!query->isEnabled()||!include->isEnabled()){finish(false,"editing blocked by search");return;}
+     query->setText("Discarded edit");search->click();
+     query->setText("Typed fixture title");search->click();
+     if(panel->property("fixtureRequests").toInt()!=1){finish(false,"parallel duplicate searches");return;}
+     step=2;return;
     }
     if(step==2){
      if(results->count()!=50)return;
      if(!next->isVisible()||!next->isEnabled()||!results->isVisible()||!videoHost->rect().contains(panel->geometry())||results->visibleRegion().isEmpty()){finish(false,"expanded results clipped");return;}
-     if(panel->property("fixtureRequests").toInt()!=1||panel->property("fixtureQuery").toString()!="Typed fixture title"||!panel->property("fixtureHash").toString().isEmpty()){finish(false,"title-only search");return;}
+     if(panel->property("fixtureRequests").toInt()!=2||panel->property("fixtureQuery").toString()!="Typed fixture title"||!panel->property("fixtureHash").toString().isEmpty()){finish(false,"title-only search");return;}
      closeInline();subtitles();
-     if(subtitleSearchPanel!=panel||query->text()!="Typed fixture title"||results->count()!=50||panel->property("fixtureRequests").toInt()!=1){finish(false,"reopen lost state or repeated request");return;}
+     if(subtitleSearchPanel!=panel||query->text()!="Typed fixture title"||results->count()!=50||panel->property("fixtureRequests").toInt()!=2){finish(false,"reopen lost state or repeated request");return;}
      include->setChecked(true);
      if(!results->isHidden()||results->count()){finish(false,"stale results after filter change");return;}
      search->click();step=3;return;
@@ -3469,7 +3512,7 @@ public:
     if(step==3){
      if(results->count()!=50)return;
      if(!next->isHidden()||!results->isVisible()){finish(false,"single page navigation");return;}
-     if(panel->property("fixtureRequests").toInt()!=2||panel->property("fixtureHash").toString()!=hash->text()){finish(false,"explicit hash search");return;}
+     if(panel->property("fixtureRequests").toInt()!=3||panel->property("fixtureHash").toString()!=hash->text()){finish(false,"explicit hash search");return;}
      auto* scrollbar=results->verticalScrollBar();if(!scrollbar||scrollbar->maximum()<=scrollbar->minimum()){finish(false,"no actual scroll range");return;}
      if(scrollbar->width()!=6){finish(false,"scrollbar width");return;}
      if(native){
@@ -3518,7 +3561,7 @@ public:
     }
     if(step==5){
      auto download=panel->findChild<QPushButton*>("subtitleDownloadButton");if(!download||!download->isEnabled())return;
-     if(get("sid")!=selected||tracksSnapshot.size()!=trackCount||panel->property("fixtureRequests").toInt()!=2){finish(false,"duplicate attachment/search");return;}
+     if(get("sid")!=selected||tracksSnapshot.size()!=trackCount||panel->property("fixtureRequests").toInt()!=3){finish(false,"duplicate attachment/search");return;}
      closeInline();step=6;return;
     }
     if(step==6){
