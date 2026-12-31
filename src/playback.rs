@@ -1,7 +1,7 @@
 use crate::snapshot::{List, PlaylistRow, Snapshot, PropertySink, replace_text};
 use crate::cache_time::{self,Bytes,IndexPoint,Observation,Observations,Projection};
 use crate::native::{
-    decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, SubtitleBitmap, SubtitleDecoder,
+    decoder_worker_count, open_decoder_for_rate, AtempoPcm, AudioPcm, RealtimeAudioSink, SubtitleBitmap, SubtitleCue, SubtitleDecoder,
 };
 use crate::native::ass::{AssChange, AssFontSink, AssRenderer, ViewportDemand, ViewportReceipt, MAX_EVENTS_BYTES, MAX_EVENT_COUNT};
 use crate::seek_control::{Request as SeekRequest, SeekControl};
@@ -385,6 +385,20 @@ fn publish_subtitle_bitmap(bitmaps:&Bitmaps,shown_id:&mut u64,shown_viewport:&mu
 static BITMAP_ID: AtomicU64 = AtomicU64::new(0);
 const BITMAP_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_CONSECUTIVE_BAD_CAPTIONS: u8 = 8;
+// Exact demux identity on the same opened, regular local input. Unknown
+// packet positions are never retained over a seek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AssPacketStamp { position: isize, pts: i64, duration: i64 }
+impl AssPacketStamp {
+    fn from_packet(packet:&ffmpeg::Packet)->Option<Self> {
+        let position=packet.position();
+        let duration=packet.duration();
+        // Unknown/nonpositive packet duration can synthesize a five-second
+        // fallback in the decoder; it is not a proven spanning event.
+        if position<0||duration<=0{return None;}
+        Some(Self{position,pts:packet.pts()?,duration})
+    }
+}
 struct Cue {
     at: f64,
     until: f64,
@@ -392,6 +406,8 @@ struct Cue {
     bitmap: Option<Arc<BitmapCue>>,
     ass_events: Vec<String>,
     ass_animated: bool,
+    seek_stamp: Option<AssPacketStamp>,
+    seek_carried: bool,
 }
 struct Subtitle {
     stream: usize,
@@ -407,6 +423,7 @@ struct Subtitle {
     ass_active: u128,
     ass_bitmap: Option<Arc<BitmapCue>>,
     ass_failed: bool,
+    retained_ass: usize,
 }
 struct External<T> {
     path: String,
@@ -414,6 +431,9 @@ struct External<T> {
     track: T,
     end: bool,
     pending: Option<ffmpeg::Packet>,
+    // Qualification belongs to this opened context, never a later path
+    // stat. A failed seek/reopen invalidates it for this owner.
+    regular_local: bool,
 }
 /// Decoder admission is distinct from input/demux failure. Keep only the
 /// first actual attempted track failure; no source URL or metadata is retained.
@@ -1337,21 +1357,44 @@ impl Subtitle {
             stream: stream.index(), decoder,
             cues: VecDeque::new(), bitmap_bytes: 0, consecutive_bad_captions: 0,
             ass_header, ass_renderer: None, ass_bytes: 0, ass_count: 0, ass_revision: 0,
-            ass_active: 0, ass_bitmap: None, ass_failed: false,
+            ass_active: 0, ass_bitmap: None, ass_failed: false, retained_ass: 0,
         })
     }
-    fn reset(&mut self) {
+    fn reset(&mut self) { self.reset_for_seek(None); }
+    // A normal demux seek can start at a video keyframe after an already
+    // decoded ASS packet whose duration spans the target. Keep only such
+    // authored events, by move/in-place retain, on the same local track.
+    // Never retain raster/decoder state or cues from another input/track.
+    fn reset_for_seek(&mut self, known_local_target:Option<f64>) {
         self.decoder.flush();
-        self.cues.clear();
+        if let Some(at)=known_local_target.filter(|at|at.is_finite()){
+            self.cues.retain_mut(|cue|{
+                let retain=cue.seek_stamp.is_some()&&!cue.ass_events.is_empty()
+                    &&cue.bitmap.is_none()&&cue.at<=at&&at<cue.until;
+                cue.seek_carried=retain;
+                retain
+            });
+        }else{self.cues.clear();}
         self.bitmap_bytes = 0;
         self.consecutive_bad_captions = 0;
-        self.ass_bytes = 0; self.ass_count = 0;
+        self.ass_bytes=self.cues.iter().flat_map(|cue|&cue.ass_events).map(String::len).sum();
+        self.ass_count=self.cues.iter().map(|cue|cue.ass_events.len()).sum();
+        self.retained_ass=self.cues.len();
         self.ass_revision = self.ass_revision.wrapping_add(1);
         self.ass_active = 0; self.ass_bitmap = None; self.ass_failed = false;
         if let Some(renderer) = self.ass_renderer.as_mut() { renderer.reset(); }
     }
+    fn retire_carried(&mut self,index:usize){
+        let cue=self.cues.remove(index).expect("existing carried cue");
+        debug_assert!(cue.seek_carried&&cue.bitmap.is_none());
+        self.retained_ass-=1;
+        self.ass_bytes-=cue.ass_events.iter().map(String::len).sum::<usize>();
+        self.ass_count-=cue.ass_events.len();
+        self.ass_revision=self.ass_revision.wrapping_add(1);
+    }
     fn drop_front(&mut self) {
         if let Some(cue) = self.cues.pop_front() {
+            if cue.seek_carried{self.retained_ass-=1;}
             self.bitmap_bytes -= cue.bitmap.as_ref().map_or(0, |b| b.rgba.len());
             if !cue.ass_events.is_empty() {
                 self.ass_bytes -= cue.ass_events.iter().map(String::len).sum::<usize>();
@@ -1366,12 +1409,28 @@ impl Subtitle {
         origin: f64,
         viewport: (u32, u32),
     ) -> Result<bool, ffmpeg::Error> {
-        let decoded = match self.decoder.decode(packet) {
+        // Match by exact stamp before decoding, including packets that
+        // turn out empty, plain-text-only or invalid on replay.
+        let stamp=if self.retained_ass!=0{AssPacketStamp::from_packet(packet)}else{None};
+        let carried=self.carried_for_stamp(stamp);
+        let decoded=self.decoder.decode(packet);
+        let stamp=stamp.or_else(||decoded.as_ref().ok().and_then(|cue|cue.as_ref())
+            .filter(|cue|!cue.ass_events.is_empty()).and_then(|_|AssPacketStamp::from_packet(packet)));
+        self.admit_decoded(decoded,stamp,carried,origin,viewport)
+    }
+    fn carried_for_stamp(&self,stamp:Option<AssPacketStamp>)->Option<usize>{
+        if self.retained_ass==0{return None;}
+        stamp.and_then(|stamp|self.cues.iter().position(|cue|cue.seek_carried&&cue.seek_stamp==Some(stamp)))
+    }
+    fn admit_decoded(&mut self,decoded:Result<Option<SubtitleCue>,ffmpeg::Error>,
+        stamp:Option<AssPacketStamp>,carried:Option<usize>,origin:f64,viewport:(u32,u32))->Result<bool,ffmpeg::Error>{
+        let decoded = match decoded {
             Ok(cue) => {
                 self.consecutive_bad_captions = 0;
                 cue
             }
             Err(ffmpeg::Error::InvalidData) => {
+                if let Some(index)=carried{self.retire_carried(index);}
                 self.consecutive_bad_captions += 1;
                 // Keep the subtitle decoder and its adjacent valid cues
                 // after isolated damage; retire sustained failures.
@@ -1382,11 +1441,25 @@ impl Subtitle {
             }
             Err(e) => return Err(e),
         };
-        let Some(decoded) = decoded else { return Ok(false) };
+        let Some(decoded) = decoded else {
+            if let Some(index)=carried{self.retire_carried(index);}
+            return Ok(false);
+        };
         let bitmap = combine_bitmaps(decoded.bitmaps, viewport).map(Arc::new);
         let bytes = bitmap.as_ref().map_or(0, |b| b.rgba.len());
         let ass_bytes = decoded.ass_events.iter().map(String::len).sum::<usize>();
         let ass_count = decoded.ass_events.len();
+        let stamp=if ass_count!=0{stamp}else{None};
+        let at=decoded.start-origin;
+        let until=decoded.end-origin;
+        if let Some(index)=carried{
+            // Same exact packet stamp is not sufficient when decoded content
+            // changed or fell back to plain text. Empty/invalid handled above.
+            let cue=&self.cues[index];
+            if bitmap.is_none()&&ass_count!=0&&cue.at==at&&cue.until==until&&cue.text==decoded.text
+                &&cue.ass_events==decoded.ass_events {return Ok(false);}
+            self.retire_carried(index);
+        }
         while self.cues.len() >= 128 || self.bitmap_bytes + bytes > BITMAP_BUDGET
             || self.ass_bytes + ass_bytes > MAX_EVENTS_BYTES || self.ass_count + ass_count > MAX_EVENT_COUNT {
             self.drop_front();
@@ -1396,10 +1469,19 @@ impl Subtitle {
             self.ass_bytes += ass_bytes; self.ass_count += ass_count;
             if ass_count != 0 { self.ass_revision = self.ass_revision.wrapping_add(1); }
             let ass_animated = decoded.ass_events.iter().any(|event| ass_event_animated(event));
-            self.cues.push_back(Cue {
-                at: decoded.start - origin, until: decoded.end - origin,
-                text: decoded.text, bitmap, ass_events: decoded.ass_events, ass_animated,
-            });
+            let cue=Cue{at,until,text:decoded.text,bitmap,ass_events:decoded.ass_events,
+                ass_animated,seek_stamp:stamp,seek_carried:false};
+            if self.retained_ass!=0{
+                // A seek can replay packets preceding a carried active cue.
+                // Keep chronological order (packet position breaks ties)
+                // for pruning and budget eviction. Ordinary playback keeps
+                // its existing append fast path and no allocation changes.
+                let index=self.cues.iter().position(|old|old.at>cue.at||
+                    (old.at==cue.at&&old.seek_stamp.zip(cue.seek_stamp)
+                        .is_some_and(|(a,b)|a.position>b.position)));
+                if let Some(index)=index{self.cues.insert(index,cue);}
+                else{self.cues.push_back(cue);}
+            }else{self.cues.push_back(cue);}
         }
         Ok(false)
     }
@@ -2781,6 +2863,7 @@ impl Playback {
         if !time.is_finite() {
             return Err(ffmpeg::Error::InvalidData);
         }
+        let subtitle_delay=self.num("sub-delay",0.0);
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -2868,7 +2951,10 @@ impl Playback {
             }
         }
         if let Some(s) = file.subtitle.as_mut() {
-            s.reset();
+            // Same regular local input and selected stream only; no carry
+            // on preview, live/network or a new track/source decoder.
+            let known=(!preview&&file.regular_local).then_some(at-subtitle_delay);
+            s.reset_for_seek(known);
         }
         if !preview {
             if let Some(s) = file.external_subtitle.as_mut() {
@@ -2883,8 +2969,13 @@ impl Playback {
                     ) {
                         s.input = input;
                     }
+                    // Reopening (or a failed seek) invalidates this owner's
+                    // exact context qualification, even if the path matches.
+                    s.regular_local=false;
+                    s.track.reset();
+                }else{
+                    s.track.reset_for_seek(s.regular_local.then_some(at-subtitle_delay));
                 }
-                s.track.reset();
                 s.end = false;
             }
         }
@@ -2996,6 +3087,8 @@ impl Playback {
                 .iter()
                 .find(|x| x.id == n && x.kind == kind)
             {
+                let local_path=kind==ffmpeg::media::Type::Subtitle
+                    &&!ext.path.contains("://")&&std::fs::metadata(&ext.path).is_ok_and(|m|m.is_file());
                 let input = open_input(
                     &ext.path,
                     false,
@@ -3003,6 +3096,10 @@ impl Playback {
                     self.epoch,
                     &self.seek_control,
                 )?;
+                let regular_local=local_path&&unsafe{
+                    let pb=(*input.as_ptr()).pb;
+                    !pb.is_null()&&((*pb).seekable&ffmpeg::ffi::AVIO_SEEKABLE_NORMAL)!=0
+                };
                 let stream = input
                     .streams()
                     .best(kind)
@@ -3017,6 +3114,7 @@ impl Playback {
                             track,
                             end: false,
                             pending: None,
+                            regular_local:false,
                         });
                     }
                     ffmpeg::media::Type::Subtitle => {
@@ -3028,6 +3126,7 @@ impl Playback {
                             track,
                             end: false,
                             pending: None,
+                            regular_local,
                         });
                     }
                     _ => return Err(ffmpeg::Error::InvalidData),
@@ -5571,7 +5670,7 @@ mod authored_ass_projection_tests {
         // A native ASS frame can coexist with already-decoded plain text.
         // The delta must not remove that plain cue or duplicate styled text.
         track.cues.push_back(Cue { at:0.,until:2.,text:"Plain é😀".into(),bitmap:None,
-            ass_events:Vec::new(),ass_animated:false });
+            ass_events:Vec::new(),ass_animated:false,seek_stamp:None,seek_carried:false });
         let (plain,mixed)=track.projected(1.,source,four,1.5,false,true,false,"",&input);
         assert_eq!(plain.as_deref(),Some("Plain é😀"));assert!(mixed.is_some());
         let plain=plain.unwrap();
@@ -5584,6 +5683,134 @@ mod authored_ass_projection_tests {
         track.reset();
         assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
         assert!(track.projected(1.,viewport,ViewportReceipt::default(),1.5,false,true,true,"",&input).1.is_none());
+    }
+
+    #[test]
+    fn same_local_ass_seek_retains_spanning_without_duplicate_replay() {
+        ffmpeg::init().unwrap();
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        let path=std::env::temp_dir().join(format!("myvid-ass-warm-seek-{}-{}.ass",
+            std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        struct Owned(std::path::PathBuf);
+        impl Drop for Owned{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
+        let owned=Owned(path);
+        let script=format!("{}Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Sample\nDialogue: 0,0:00:02.00,0:00:04.00,Larger,,0,0,0,,Other\n",
+            crate::native::ass::tests::HEADER);
+        std::fs::write(&owned.0,script).unwrap();
+        let mut input=ffmpeg::format::input(&owned.0).unwrap();
+        let mut track=Subtitle::new(input.streams().best(ffmpeg::media::Type::Subtitle).unwrap()).unwrap();
+        let mut packets:Vec<_>=input.packets().map(|(_,packet)|packet).collect();
+        assert_eq!(packets.len(),2);
+        // Exact synthetic packet stamps exercise the identity boundary
+        // even if the raw ASS demuxer reports unknown byte positions. The
+        // native MKV regression separately uses actual FFmpeg positions.
+        packets[0].set_position(101);packets[1].set_position(203);
+        for packet in &packets{track.feed(packet,0.,(640,360)).unwrap();}
+        let viewport=(640,360,1.);
+        let before=track.projected(1.,viewport,ViewportReceipt::default(),1.,false,true,true,"",&input).1.unwrap();
+        let ptr=track.cues[0].ass_events[0].as_ptr();
+        let revision=track.ass_revision;
+        let allocations=crate::test_alloc::measure(||track.reset_for_seek(Some(1.)));
+        assert_eq!(&allocations[..2],&[0,0],"carry moves existing event bytes without allocation/reallocation");
+        assert!(allocations[2]>0,"nonspanning retained data is actually released");
+        assert_eq!(track.retained_ass,1);assert_eq!(track.ass_count,1);
+        assert!(track.ass_bitmap.is_none()&&track.ass_active==0&&track.ass_revision!=revision);
+        assert_eq!(track.cues[0].ass_events[0].as_ptr(),ptr);
+        let after=track.projected(1.,viewport,ViewportReceipt::default(),1.,false,true,true,"",&input).1.unwrap();
+        assert_eq!((after.width,after.height,after.rect,after.rgba.as_slice()),(before.width,before.height,before.rect,before.rgba.as_slice()));
+        let bytes=track.ass_bytes;let revision=track.ass_revision;
+        track.feed(&packets[0],0.,(640,360)).unwrap();
+        assert_eq!((track.retained_ass,track.ass_count,track.ass_bytes,track.ass_revision),(1,1,bytes,revision));
+        // A different packet with the same PTS is not a replay.
+        let mut distinct=packets[0].clone();distinct.set_position(102);
+        track.feed(&distinct,0.,(640,360)).unwrap();
+        assert_eq!(track.ass_count,2);
+        // Same source position/PTS/duration but changed decoded data
+        // replaces the old carry rather than retaining stale text.
+        let mut changed=packets[1].clone();
+        changed.set_position(101);changed.set_pts(packets[0].pts());changed.set_duration(packets[0].duration());
+        track.feed(&changed,0.,(640,360)).unwrap();
+        assert_eq!(track.retained_ass,0);
+        assert_eq!(track.ass_count,2);
+        assert!(track.cues.iter().all(|c|!c.seek_carried));
+        assert!(track.cues.iter().any(|c|c.text.contains("Other")));
+        // Exact end boundary is no longer active and source/track reset
+        // drops every event, with no stale raster or retained count.
+        track.reset_for_seek(Some(2.));assert_eq!(track.retained_ass,0);assert_eq!(track.ass_count,0);
+        let mut unknown=packets[0].clone();unknown.set_position(-1);
+        track.feed(&unknown,0.,(640,360)).unwrap();
+        assert_eq!(track.ass_count,1);
+        track.reset_for_seek(Some(1.));assert_eq!(track.ass_count,0);
+        track.feed(&packets[0],0.,(640,360)).unwrap();
+        track.reset_for_seek(Some(f64::NAN));assert_eq!(track.ass_count,0);
+        track.feed(&packets[0],0.,(640,360)).unwrap();
+        track.reset();assert_eq!(track.retained_ass,0);assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
+        assert!(track.projected(1.,viewport,ViewportReceipt::default(),1.,false,true,true,"",&input).1.is_none());
+        // Replay may start before the carried active cue. Keep ordered
+        // eviction/pruning despite the demux return order.
+        track.feed(&packets[1],0.,(640,360)).unwrap();
+        track.reset_for_seek(Some(3.));assert_eq!(track.retained_ass,1);
+        track.feed(&packets[0],0.,(640,360)).unwrap();
+        assert!(track.cues[0].at<track.cues[1].at);
+        track.drop_front();assert_eq!(track.retained_ass,1);
+        track.drop_front();assert_eq!(track.retained_ass,0);assert_eq!(track.ass_count,0);assert_eq!(track.ass_bytes,0);
+        // Nonpositive durations can be native fallback, never known span.
+        for duration in [0,-1] {
+            let mut p=packets[0].clone();p.set_duration(duration);
+            assert!(AssPacketStamp::from_packet(&p).is_none());
+            track.feed(&p,0.,(640,360)).unwrap();
+            track.reset_for_seek(Some(1.));assert_eq!(track.retained_ass,0);
+        }
+        // Real FFmpeg decode of replacement payloads with an identical
+        // valid demux stamp. An empty packet may be no cue or a tolerated
+        // invalid packet, but must never retain the stale authored cue.
+        // Over-limit ReadOrder is valid plain text but invalid authored
+        // metadata, so the actual decoder must admit only its plain text.
+        for (payload,plain) in [(b"".as_slice(),false),
+            (b"2000000,0,Default,,0,0,0,,Plain replacement".as_slice(),true)]{
+            track.reset();
+            track.feed(&packets[0],0.,(640,360)).unwrap();
+            let mut other=packets[0].clone();other.set_position(104);
+            track.feed(&other,0.,(640,360)).unwrap();
+            track.reset_for_seek(Some(1.));assert_eq!(track.retained_ass,2);
+            let mut replacement=if payload.is_empty(){ffmpeg::Packet::new(0)}else{ffmpeg::Packet::copy(payload)};
+            replacement.set_position(101);replacement.set_pts(packets[0].pts());
+            replacement.set_dts(packets[0].dts());replacement.set_duration(packets[0].duration());
+            let stamp=AssPacketStamp::from_packet(&replacement);
+            assert_eq!(stamp,AssPacketStamp::from_packet(&packets[0]));
+            let dropped=track.feed(&replacement,0.,(640,360)).unwrap();
+            assert_eq!(track.retained_ass,1);assert_eq!(track.ass_count,1);
+            assert!(track.carried_for_stamp(stamp).is_none());
+            assert_eq!(track.cues.iter().any(|c|c.text=="Plain replacement"),plain);
+            assert!(!plain||!dropped,"real plain replacement is not a corrupted cue");
+        }
+        // Exercise the actual shared post-decode admission path, using
+        // deliberately exact outcomes that FFmpeg can produce (the native
+        // MKV test separately verifies actual authored decoding).
+        for outcome in 0..3{
+            track.reset();
+            track.feed(&packets[0],0.,(640,360)).unwrap();
+            let mut other=packets[0].clone();other.set_position(104);
+            track.feed(&other,0.,(640,360)).unwrap();
+            track.reset_for_seek(Some(1.));assert_eq!(track.retained_ass,2);
+            let stamp=AssPacketStamp::from_packet(&packets[0]);
+            let index=track.carried_for_stamp(stamp);assert!(index.is_some());
+            let result=match outcome{
+                0=>Ok(None),
+                1=>Ok(Some(SubtitleCue{start:0.,end:2.,text:"Plain replacement".into(),
+                    bitmaps:Vec::new(),ass_events:Vec::new()})),
+                _=>Err(ffmpeg::Error::InvalidData),
+            };
+            assert_eq!(track.admit_decoded(result,stamp,index,0.,(640,360)).unwrap(),outcome==2);
+            assert_eq!(track.retained_ass,1);assert_eq!(track.ass_count,1);
+            assert!(track.cues.iter().any(|c|c.seek_stamp==AssPacketStamp::from_packet(&other)));
+            assert!(track.carried_for_stamp(stamp).is_none());
+            assert_eq!(track.consecutive_bad_captions,u8::from(outcome==2));
+            assert_eq!(track.cues.iter().any(|c|c.text=="Plain replacement"),outcome==1);
+        }
+        // A new selected/source track has no inherited cue ownership.
+        let fresh=Subtitle::new(input.streams().best(ffmpeg::media::Type::Subtitle).unwrap()).unwrap();
+        assert_eq!(fresh.retained_ass,0);assert_eq!(fresh.ass_count,0);assert!(fresh.cues.is_empty());
     }
 
     #[test]
