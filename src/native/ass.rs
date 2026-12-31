@@ -321,6 +321,7 @@ impl Drop for AssRenderer {
 unsafe fn compose(mut image: *const AssImage, (fw, fh): (i32, i32)) -> Option<Option<AssRaster>> {
     let original = image;
     let (mut left, mut top, mut right, mut bottom) = (fw, fh, 0, 0);
+    let (mut x0, mut y0, mut x1, mut y1) = (fw, fh, 0, 0);
     let mut count = 0usize;
     let mut blend_pixels = 0usize;
     while let Some(i) = image.as_ref() {
@@ -331,12 +332,36 @@ unsafe fn compose(mut image: *const AssImage, (fw, fh): (i32, i32)) -> Option<Op
                 || i.dst_x.checked_add(i.w)? > fw || i.dst_y.checked_add(i.h)? > fh { return None; }
             blend_pixels = blend_pixels.checked_add((i.w as usize).checked_mul(i.h as usize)?)?;
             if blend_pixels > MAX_BLEND_PIXELS { return None; }
-            left=left.min(i.dst_x); top=top.min(i.dst_y);
-            right=right.max(i.dst_x+i.w); bottom=bottom.max(i.dst_y+i.h);
+            x0 = x0.min(i.dst_x);
+            y0 = y0.min(i.dst_y);
+            x1 = x1.max(i.dst_x + i.w);
+            y1 = y1.max(i.dst_y + i.h);
+            // libass can pad masks to SIMD tile boundaries. Only the
+            // outermost visible samples and one filtering texel matter.
+            let opacity = 255 - (i.color & 255);
+            if opacity != 0 {
+                let threshold = (127 / opacity) as u8;
+                for y in 0..i.h {
+                    let offset = (y as usize).checked_mul(i.stride as usize)?;
+                    let mask = std::slice::from_raw_parts(i.bitmap.add(offset), i.w as usize);
+                    if left <= i.dst_x && i.dst_x + i.w <= right
+                        && top <= i.dst_y + y && i.dst_y + y < bottom { continue; }
+                    let Some(first) = mask.iter().position(|&v| v > threshold) else { continue };
+                    let last = mask.iter().rposition(|&v| v > threshold)?;
+                    left = left.min(i.dst_x + first as i32);
+                    right = right.max(i.dst_x + last as i32 + 1);
+                    top = top.min(i.dst_y + y);
+                    bottom = bottom.max(i.dst_y + y + 1);
+                }
+            }
         }
         image=i.next;
     }
     if right <= left || bottom <= top { return Some(None); }
+    left = (left - 1).max(x0);
+    top = (top - 1).max(y0);
+    right = (right + 1).min(x1);
+    bottom = (bottom + 1).min(y1);
     let (w,h)=((right-left) as usize,(bottom-top) as usize);
     let bytes=w.checked_mul(h)?.checked_mul(4)?;
     if bytes > MAX_RGBA_BYTES { return None; }
@@ -348,11 +373,15 @@ unsafe fn compose(mut image: *const AssImage, (fw, fh): (i32, i32)) -> Option<Op
         if i.w>0 && i.h>0 {
             let color=i.color.to_be_bytes();
             let opacity=255-u32::from(color[3]); // ASS stores inverted alpha.
-            for row in 0..i.h as usize {
-                let offset=row.checked_mul(i.stride as usize)?;
-                let mask=std::slice::from_raw_parts(i.bitmap.add(offset),i.w as usize);
-                let start=((i.dst_y-top) as usize+row).checked_mul(w)?
-                    .checked_add((i.dst_x-left) as usize)?.checked_mul(4)?;
+            let x = left.max(i.dst_x);
+            let end = right.min(i.dst_x + i.w);
+            if opacity == 0 || end <= x { image = i.next; continue; }
+            for y in top.max(i.dst_y)..bottom.min(i.dst_y + i.h) {
+                let offset = ((y - i.dst_y) as usize).checked_mul(i.stride as usize)?
+                    .checked_add((x - i.dst_x) as usize)?;
+                let mask = std::slice::from_raw_parts(i.bitmap.add(offset), (end - x) as usize);
+                let start = ((y - top) as usize).checked_mul(w)?
+                    .checked_add((x - left) as usize)?.checked_mul(4)?;
                 let dst=rgba.get_mut(start..start.checked_add(mask.len().checked_mul(4)?)?)?;
                 for (&coverage,pixel) in mask.iter().zip(dst.chunks_exact_mut(4)) {
                     let alpha=(u32::from(coverage)*opacity+127)/255;
@@ -468,6 +497,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         let bad=AssImage{dst_x:-1,..image};
         assert!(unsafe{compose(&bad,(10,10))}.is_none());
     }
+    #[test]
+    fn padded_masks_keep_filtered_edges_and_exact_blended_alpha() {
+        // Two 32×16 tiles with stride padding and a short final row.
+        let mut mask = [0u8; 35 * 15 + 32];
+        mask[35 * 8 + 14..35 * 8 + 17].copy_from_slice(&[127, 128, 255]);
+        let blue = AssImage { w:32, h:16, stride:35, bitmap:mask.as_ptr(), color:0x0000fffe,
+            dst_x:8, dst_y:4, next:std::ptr::null(), image_type:0 };
+        let faint = unsafe { compose(&blue, (64, 32)) }.unwrap().unwrap();
+        assert_eq!((faint.width, faint.height), (4, 3));
+        assert_eq!(&faint.rgba[20..28], &[0,0,255,1, 0,0,255,1]);
+        let red = AssImage { color:0xff000000, next:&blue, ..blue };
+        let raster = unsafe { compose(&red, (64, 32)) }.unwrap().unwrap();
+        assert_eq!(raster.rect, [21./64., 11./32., 5./64., 3./32.]);
+        let mut expected = [0u8; 5 * 3 * 4];
+        expected[24..36].copy_from_slice(&[255,0,0,127, 253,0,2,128, 254,0,1,255]);
+        assert_eq!(raster.rgba, expected);
+        let invisible = AssImage { color:0xffffffff, ..blue };
+        assert!(unsafe { compose(&invisible, (64, 32)) }.unwrap().is_none());
+    }
+
     #[test]
     fn fitted_physical_viewport_limits_native_ass_crop_without_changing_storage(){
         let mut ass=AssRenderer::new(HEADER.as_bytes(),|_|{}).unwrap();
