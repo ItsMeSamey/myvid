@@ -2817,7 +2817,7 @@ class Window:public QMainWindow{
   }
   syncControlVisibility();updateLiveSubtitle();
   const auto title=get("media-title");
-  if(captionSource!=title){captionSource=title;setWindowTitle(title.isEmpty()?QStringLiteral("myvid"):title+QStringLiteral(" / myvid"));}
+  if(captionSource!=title){captionSource=title;const auto name=QGuiApplication::applicationDisplayName();setWindowTitle(title.isEmpty()?name:title+QStringLiteral(" / ")+name);}
   if(bar->isVisible())updateTitle();
   const double pos=get("time-pos").toDouble(),dur=get("duration").toDouble();
   seek->setDuration(dur);
@@ -2894,7 +2894,7 @@ public:
   // for the transparent hole and darkens all frosted controls. The full
   // videoHost paints opaque black at idle; this is not a translucent UI.
   setAttribute(Qt::WA_TranslucentBackground);
-  setWindowTitle("myvid");resize(960,600);auto root=new QWidget;auto layout=new QVBoxLayout(root);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);ambient=QSettings("myvid","myvid").value("ambient",true).toBool();cmd("set","sub-use-margins",ambient?"no":"yes");videoHost=new QWidget;videoHost->setObjectName("videoHost");videoHost->setStyleSheet("QWidget#videoHost{background:black}");auto videoLayout=new QVBoxLayout(videoHost);videoLayout->setContentsMargins(0,0,0,0);videoHost->setMinimumSize(320,180);videoHost->setFocusPolicy(Qt::StrongFocus);layout->addWidget(videoHost,1);sampleSubtitle=new SubtitleLabel(videoHost);sampleSubtitle->setText(tr("Sample subtitle"));sampleSubtitle->hide();liveSubtitle=new SubtitleLabel(videoHost);liveSubtitle->hide();seek=new Timeline;
+  setWindowTitle(QGuiApplication::applicationDisplayName());resize(960,600);auto root=new QWidget;auto layout=new QVBoxLayout(root);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);ambient=QSettings("myvid","myvid").value("ambient",true).toBool();cmd("set","sub-use-margins",ambient?"no":"yes");videoHost=new QWidget;videoHost->setObjectName("videoHost");videoHost->setStyleSheet("QWidget#videoHost{background:black}");auto videoLayout=new QVBoxLayout(videoHost);videoLayout->setContentsMargins(0,0,0,0);videoHost->setMinimumSize(320,180);videoHost->setFocusPolicy(Qt::StrongFocus);layout->addWidget(videoHost,1);sampleSubtitle=new SubtitleLabel(videoHost);sampleSubtitle->setText(tr("Sample subtitle"));sampleSubtitle->hide();liveSubtitle=new SubtitleLabel(videoHost);liveSubtitle->hide();seek=new Timeline;
   const auto chrome=smallthingz::myvid::makeTransportChrome(videoHost,seek,{tr("Ready to play"),tr("Toggle total / remaining time"),tr("Playback speed")});
   bar=chrome.layout.bar;metaHost=chrome.layout.metaHost;metaRow=chrome.layout.metaRow;titleLabel=chrome.layout.titleLabel;
   leftControls=chrome.layout.leftControls;rightControls=chrome.layout.rightControls;audioControls=chrome.layout.audioControls;auxControls=chrome.layout.auxControls;
@@ -5375,7 +5375,7 @@ int main(int argc,char** argv){
 #ifdef MYVID_QA
  auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");
 #endif
- std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));smallthingz::installThinScrollStyle(app);
+ std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationDisplayName(QStringLiteral("MyVid"));app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));smallthingz::installThinScrollStyle(app);
  QA_ONLY(if(argc==3&&QByteArray(argv[1])=="--self-test"&&qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&qEnvironmentVariableIsSet("MYVID_SYSTEM_THEME_TEST")&&qEnvironmentVariable("MYVID_TEST_SYSTEM_ICONS")=="1")app.setProperty("myvidTestNativeIconTheme",QIcon::themeName());)
  smallthingz::DesktopTheme theme({{QStringLiteral("frostPopup")},{QStringLiteral("mywm")}});QA_ONLY(mark("Theme");)app.setStyleSheet(smallthingz::myvid::applicationStyleSheet());theme.trackStyles();void* p=my_new();QA_ONLY(mark("Backend");)if(!p)return 1;
  int rc;
