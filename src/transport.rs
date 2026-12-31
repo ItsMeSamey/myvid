@@ -1691,7 +1691,6 @@ mod tests {
     // Real private loopback peers deliberately close short bodies. They
     // preserve the entity validator and require a cookie issued only once.
     fn reconnect_fixture_request(listener:&std::net::TcpListener)->(std::net::TcpStream,String){
-        use std::io::Read;
         use std::time::{Duration,Instant};
         let deadline=Instant::now()+Duration::from_secs(3);
         let mut stream=loop {
@@ -1702,12 +1701,86 @@ mod tests {
             }
         };
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let request = fixture_request_headers(&mut stream);
+        (stream, request)
+    }
+
+    fn fixture_request_headers(stream: &mut std::net::TcpStream) -> String {
         let mut request=Vec::new();
         while !request.ends_with(b"\r\n\r\n")&&request.len()<16384{
             let mut byte=[0];stream.read_exact(&mut byte).unwrap();request.push(byte[0]);
         }
         assert!(request.ends_with(b"\r\n\r\n"));
-        (stream,String::from_utf8(request).unwrap().to_ascii_lowercase())
+        String::from_utf8(request).unwrap().to_ascii_lowercase()
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn media_sockets_enable_tcp_keepalive() {
+        unsafe extern "C" {
+            fn getsockopt(fd: i32, level: i32, opt: i32, value: *mut i32, len: *mut u32) -> i32;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/media", listener.local_addr().unwrap());
+        let h = Curl::new_media(&url).unwrap();
+        h.long(141, 1); // CURLOPT_CONNECT_ONLY
+        assert_eq!(h.perform(), 0);
+        let mut fd = -1i32;
+        let mut enabled = 0;
+        let mut size = std::mem::size_of_val(&enabled) as u32;
+        unsafe {
+            // Borrow libcurl's connected socket. The handle retains ownership.
+            assert_eq!(curl_easy_getinfo(h.0, 0x500000 + 44, &mut fd), 0); // CURLINFO_ACTIVESOCKET
+            assert_eq!(getsockopt(fd, 1, 9, &mut enabled, &mut size), 0); // SOL_SOCKET, SO_KEEPALIVE
+        }
+        assert_eq!(enabled, 1);
+    }
+
+    #[test]
+    fn progressive_wave_reuses_connection_across_capped_resumes() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/clip.wav", listener.local_addr().unwrap());
+        let mut wave = owned_pcm_wave();
+        // Make a skipped or repeated byte observable even within the PCM payload.
+        for (i, byte) in wave[44..].iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected = wave.clone();
+        let origin = std::thread::spawn(move || {
+            let total = wave.len();
+            let (mut initial, request) = reconnect_fixture_request(&listener);
+            assert!(!request.contains("\r\nrange:"));
+            write!(initial, "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"wave\"\r\n\r\n").unwrap();
+            initial.write_all(&wave[..37]).unwrap();
+            drop(initial);
+
+            let (mut socket, mut request) = reconnect_fixture_request(&listener);
+            for (start, end) in [(37, 803), (803, total)] {
+                assert!(request.contains(&format!("\r\nrange: bytes={start}-\r\n")));
+                assert!(request.contains("\r\nif-range: \"wave\"\r\n"));
+                write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{total}\r\nETag: \"wave\"\r\nConnection: keep-alive\r\n\r\n", end-start, end-1).unwrap();
+                socket.write_all(&wave[start..end]).unwrap();
+                if end < total {
+                    request = fixture_request_headers(&mut socket);
+                }
+            }
+        });
+        let cache = progressive_ram(url).unwrap();
+        let mut state = cache.endpoint.state.0.lock().unwrap();
+        cache.endpoint.admit(&mut state, true);
+        let (state, _) = cache.endpoint.state.1.wait_timeout_while(
+            state, std::time::Duration::from_secs(6), |s| !s.done,
+        ).unwrap();
+        origin.join().unwrap();
+        assert!(state.done && !state.failed && !state.retrying);
+        assert_eq!(state.frontier, expected.len() as u64);
+        drop(state);
+        let mut bytes = [0; IO_BLOCK];
+        let len = cache.endpoint.cache.read(0, &mut bytes);
+        assert_eq!(&bytes[..len], expected.as_slice());
+        assert_eq!(probe_member_media(&mut bytes, len), Some("wav"));
     }
 
     #[test]
@@ -3751,6 +3824,10 @@ impl Curl {
     // Separate range requests do not inherit the original handle's jar.
     fn new_media(url: &str) -> Result<Self, String> {
         let h = Self::new(url)?;
+        // Playback backpressure can park an open transfer for minutes.
+        // Let the kernel probe idle TCP peers without issuing extra HTTP
+        // requests or waking the producer. Keep libcurl's default intervals.
+        h.long(213, 1); // CURLOPT_TCP_KEEPALIVE
         if unsafe { curl_easy_setopt(h.0, 10031, c"".as_ptr()) } != 0 {
             return Err("curl rejected in-memory media cookie engine".into());
         }
