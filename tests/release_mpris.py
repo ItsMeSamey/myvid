@@ -97,8 +97,8 @@ with tempfile.TemporaryDirectory(prefix="owned-media-",dir=os.environ["TMPDIR"])
         def prop(key):
             return call("org.freedesktop.DBus.Properties.Get",iface,key).stdout
         def status(): return prop("PlaybackStatus").strip()
-        def check_volume(level):
-            actual=prop("Volume")
+        def check_control(key,level):
+            actual=prop(key)
             assert abs(float(actual.split("<")[1].split(">")[0])-level)<.001,(level,actual)
         def pos(): return int(re.search(r"int64 (-?\d+)",prop("Position")).group(1))
         def track():
@@ -135,16 +135,18 @@ with tempfile.TemporaryDirectory(prefix="owned-media-",dir=os.environ["TMPDIR"])
             assert requested.wait(6), "queue never requested the remote item"
             # No headers or bytes are available. Require a control round trip
             # before releasing the origin, including the observable new value.
-            for level in (0.17,0.23,0.11):
+            for key,level in (("Volume",0.17),("Volume",0.23),("Volume",0.11),
+                              ("Rate",1.4),("Rate",0.8),("Rate",1.0)):
                 start=time.monotonic()
-                call("org.freedesktop.DBus.Properties.Set",iface,"Volume",f"<{level}>")
-                check_volume(level)
+                call("org.freedesktop.DBus.Properties.Set",iface,key,f"<{level}>")
+                check_control(key,level)
                 assert not expired.is_set()
-                print("HELD HTTP volume feedback ms",round((time.monotonic()-start)*1000,1),flush=True)
+                print("HELD HTTP",key,"feedback ms",round((time.monotonic()-start)*1000,1),flush=True)
             release.set()
             wait(lambda:(current:=track()) and current!=first and "'Playing'" in status() and pos()>300000 and any(method=="GET" for method,_ in requests),"actual next remote queue item")
             second_id=track()
-            check_volume(0.11)
+            check_control("Volume",0.11)
+            check_control("Rate",1.0)
             print("NEXT remote",second_id,"position",pos(),"requests",requests,flush=True)
             call(iface+".Pause")
             wait(lambda:"'Paused'" in status(),"pause second")

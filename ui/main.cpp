@@ -1735,10 +1735,14 @@ class Window:public QMainWindow{
  uint64_t seekNow()const{return uint64_t(myvidPerfMonotonicNs());}
 
  MediaBus* mediaBus=nullptr;
- // The slider and preferences own volume across queue changes. Reuse the
- // exact command text for MPRIS until the next user change, even if the
- // decoder is still opening and its property snapshot is one edit behind.
- QString requestedVolume;
+ // Report the user's accepted controls across queue changes. Keep the raw
+ // snapshot for backend reconciliation, including old PCM draining at a
+ // rate boundary. Reuse command strings for MPRIS between edits.
+ QString requestedVolume,requestedSpeed;
+ void sendSpeed(int tenths){
+  requestedSpeed=QString::number(tenths/10.0,'f',1);
+  cmd("set","speed",requestedSpeed);
+ }
  void sendVolume(int n){
   requestedVolume=QString::number(backendVolume(n));
   cmd("set","volume",requestedVolume);
@@ -1749,7 +1753,7 @@ class Window:public QMainWindow{
   if(movingTrackRevision!=tracksRevision){movingTrackRevision=tracksRevision;movingTrack=false;for(auto v:tracksSnapshot){auto o=v.toObject();if(o.value("type")=="video"&&!o.value("albumart").toBool()&&!o.value("image").toBool()){movingTrack=true;break;}}}
   if(controlModel.media(loadedSerial(),movingTrack)){
    const auto prefs=controlModel.prefs();
-   if(qAbs(get("speed").toDouble()-prefs.speed/10.0)>.01)cmd("set","speed",QString::number(prefs.speed/10.0,'f',1));
+   if(qAbs(get("speed").toDouble()-prefs.speed/10.0)>.01)sendSpeed(prefs.speed);
    if(qAbs(get("volume").toDouble()-backendVolume(prefs.volume))>.01)sendVolume(prefs.volume);
   }
   if(!loadedSerial()||(artSource==path&&artGeneration==loadedSerial()))return;
@@ -1891,8 +1895,8 @@ class Window:public QMainWindow{
  }
  void setSpeed(int n){
   if(!controlModel.setSpeed(false,n))return;const int rate=controlModel.speed();scheduleControlPrefs();
-  speedButton->setText(QString::number(rate/10.0,'f',1)+"×");
-  cmd("set","speed",QString::number(rate/10.0,'f',1));showOsd(tr("Speed: %1×").arg(rate/10.0,0,'f',1));
+  sendSpeed(rate);speedButton->setText(requestedSpeed+"×");
+  showOsd(tr("Speed: %1×").arg(requestedSpeed));
  }
  void speedSettings(){
   const auto panel=smallthingz::myvid::makeSpeedSettingsPanel(videoHost,controlModel.speed()/10.0,tr("Playback speed"),tr("1 minute plays in %1 seconds"));
@@ -3045,11 +3049,11 @@ public:
    QSettings prefs("myvid","myvid");controlModel.initPrefs(prefs.value("speed",10).toInt(),prefs.value("volume",100).toInt());
    presentationModel.setPos(prefs.value("subtitlePosition",100).toInt());presentationModel.setScale(prefs.value("subtitleScale",0.85).toDouble());
   }else controlModel.initPrefs(10,100);
-  {const auto prefs=controlModel.prefs();QSignalBlocker b(volume);volume->setValue(prefs.volume);volume->setToolTip(tr("Volume: %1%").arg(prefs.volume));speedButton->setText(QString::number(prefs.speed/10.0,'f',1)+"×");
+  {const auto prefs=controlModel.prefs();QSignalBlocker b(volume);volume->setValue(prefs.volume);volume->setToolTip(tr("Volume: %1%").arg(prefs.volume));
    // Command FIFO initializes the desired global controls before any open.
-   sendVolume(prefs.volume);cmd("set","speed",QString::number(prefs.speed/10.0,'f',1));}
+   sendVolume(prefs.volume);sendSpeed(prefs.speed);speedButton->setText(requestedSpeed+"×");}
   cmd("set","sub-scale",QString::number(presentationModel.scale()));setupMenus();videoHost->setAcceptDrops(true);videoHost->installEventFilter(this);installEventFilter(this);if(detailed)detailed->installEventFilter(this);
-  speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{const auto action=controlModel.retry(get("speed").toDouble());if(action){cmd("set","speed",QString::number(controlModel.speed()/10.0,'f',1));if(action==2)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","sub-bitmap-active","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.set(QString::fromLatin1(k),{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});
+  speedTimer.setSingleShot(true);connect(&speedTimer,&QTimer::timeout,this,[this]{const auto action=controlModel.retry(get("speed").toDouble());if(action){sendSpeed(controlModel.speed());if(action==2)speedTimer.start(180);}});for(auto k:{"brightness","contrast","gamma","hue","aid","audio-codec","audio-delay","audio-pitch-correction","duration","hwdec-current","idle-active","media-title","mute","path","pause","playlist-count","playlist-pos","saturation","sid","speed","sub-ass-override","sub-delay","sub-pos","sub-scale","sub-text","sub-bitmap-active","time-pos","track-list/count","vid","video-out-params/aspect","video-out-params/h","video-out-params/w","video-params/w","volume"}){properties.set(QString::fromLatin1(k),{});}setAcceptDrops(true);connect(&timer,&QTimer::timeout,this,[this]{tick();});
   if(const auto fd=my_idle_ui_fd(p);fd>=0){
    idleUiEvents=new QSocketNotifier(fd,QSocketNotifier::Read,this);
    connect(idleUiEvents,&QSocketNotifier::activated,this,[this]{my_idle_ui_drain(this->p);tick();});
@@ -3057,6 +3061,7 @@ public:
   timer.start(50);videoHost->setFocus();
   if(!QA_ENV_SET("MYVID_HEADLESS_TEST"))QTimer::singleShot(0,this,[this]{mediaBus=new MediaBus([this](const char* k){
    if(qstrcmp(k,"volume")==0)return requestedVolume;
+   if(qstrcmp(k,"speed")==0)return requestedSpeed;
    return !visualExposed&&qstrcmp(k,"time-pos")==0?take(my_prop(this->p,k)):get(k);},[this](const char* a,QString b,QString c){if(QByteArray(a)=="set"&&b=="speed"){setSpeed(qRound(c.toDouble()*10));return;}if(QByteArray(a)=="set"&&b=="volume"){changeVolume(qRound(c.toDouble()));return;}cmd(a,b,c);},[this]{return loadedSerial();},[this](quint64 serial,qlonglong micros){cmd("seek",QString::number(double(micros)/1000000.0,'f',6),"absolute+exact",serial);},[this]{showNormal();raise();activateWindow();},[this]{close();},this);
    mediaBus->enqueue=[this](const QStringList& urls){
     const auto sources=media_sources::remoteArguments(urls);
