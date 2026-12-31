@@ -823,6 +823,17 @@ impl Video {
         }
     }
 
+    // Discarded preroll or late frames never leave the decoder thread.
+    // Return all buffers (including hardware surfaces) immediately and
+    // retain only the same empty AVFrame used for EAGAIN receives.
+    fn discard_next(&mut self) {
+        if let Some((mut frame, _)) = self.next.take() {
+            debug_assert!(self.receive_scratch.is_none());
+            unsafe { ffmpeg::ffi::av_frame_unref(frame.as_mut_ptr()); }
+            self.receive_scratch = Some(frame);
+        }
+    }
+
     fn receive(&mut self, start: f64) -> Result<bool, ffmpeg::Error> {
         if self.next.is_some() || self.drained {
             return Ok(false);
@@ -2919,7 +2930,7 @@ impl Playback {
                 && (file.regular_local_mov || progressive_seek);
             v.decoder.flush();
             v.corruption.consecutive = 0;
-            v.next = None;
+            v.discard_next();
             v.next_pts = at;
             v.snap_last_pts = None;
             v.last_due_pts = None;
@@ -3778,7 +3789,7 @@ impl Playback {
                         && v.next.as_ref().is_some_and(|(frame, _)| frame.timestamp().or(frame.pts()).is_none())
                     {
                         // An approximate image still needs a real native timestamp.
-                        v.next.take();
+                        v.discard_next();
                         continue;
                     }
                     if let Some((_, pts)) = v
@@ -3834,7 +3845,7 @@ impl Playback {
                         break;
                     }
                 }
-                if restart_audio{v.next.take();}
+                if restart_audio{v.discard_next();}
                 if v.next
                     .as_ref()
                     .is_some_and(|(_, pts)| *pts + 0.0001 < self.floor || *pts <= position + 0.003)
@@ -3842,11 +3853,11 @@ impl Playback {
                     let (_, pts) = v.next.as_ref().unwrap();
                     let pts = *pts;
                     if pts + 0.0001 < self.floor {
-                        v.next.take();
+                        v.discard_next();
                         self.preroll_frames = self.preroll_frames.saturating_add(1);
                         activity = true;
                     } else if qa_bool!(self.headless) {
-                        v.next.take();
+                        v.discard_next();
                         activity = true;
                     } else if self.present_revision.load(Ordering::Acquire) == self.present_epoch
                         && self.revision.load(Ordering::Relaxed) == self.epoch
@@ -3860,7 +3871,7 @@ impl Playback {
                                 activity=true;
                             }else if position-pts>=0.160{
                                 drop(out);
-                                v.next.take();
+                                v.discard_next();
                                 #[cfg(any(test, feature = "qa"))]
                                 self.late_frames.at(pts);
                                 activity=true;
@@ -5961,7 +5972,7 @@ mod own_cache_io_tests {
         thread,
     };
 
-    // A tiny, anonymous YUV4MPEG2 source: no file, audio, decoder,
+    // A tiny, anonymous YUV4MPEG2 source: no file, audio,
     // user media or external network. Unique pixel bytes per frame
     // detect loss, duplication and generation-crossed range splicing.
     const WIDTH:usize=64;
@@ -6031,7 +6042,10 @@ mod own_cache_io_tests {
         let before=Instant::now();
         let mut input=open_input(path,false,revision,1,seek).expect("open admitted silent source");
         let mut longest=before.elapsed();
-        assert_eq!(input.streams().best(ffmpeg::media::Type::Video).unwrap().parameters().id(),ffmpeg::codec::Id::RAWVIDEO);
+        let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        assert_eq!(stream.parameters().id(), ffmpeg::codec::Id::RAWVIDEO);
+        let mut video = Video::new(stream, "software").unwrap();
+        let mut header = None;
         let mut frames=0;
         let terminal=loop{
             let before=Instant::now();
@@ -6045,6 +6059,27 @@ mod own_cache_io_tests {
                     let data=packet.data().expect("raw synthetic frame");
                     assert_eq!(data.len(),FRAME_BYTES);
                     assert!(data.iter().all(|&b|b==frame_value(frames)),"exact frame bytes/order at {frames}");
+                    // Exercise the production receive/discard path through
+                    // the actual cache hiatus and interrupted seek reads.
+                    video.decoder.send_packet(&packet).unwrap();
+                    assert!(video.receive(0.).unwrap());
+                    let (frame, pts) = video.next.as_ref().unwrap();
+                    assert!((*pts - frames as f64 / 25.).abs() < 1e-6);
+                    for plane in 0..3 {
+                        let side = if plane == 0 { WIDTH } else { WIDTH / 2 };
+                        for row in frame.data(plane).chunks(frame.stride(plane)).take(side) {
+                            assert!(row[..side].iter().all(|&v| v == frame_value(frames)));
+                        }
+                    }
+                    let ptr = unsafe { frame.as_ptr() };
+                    assert_eq!(*header.get_or_insert(ptr), ptr);
+                    video.discard_next();
+                    let scratch = video.receive_scratch.as_ref().unwrap();
+                    unsafe {
+                        assert_eq!(scratch.as_ptr(), ptr);
+                        assert!(scratch.is_empty() && (*ptr).buf.iter().all(|p| p.is_null()));
+                        assert!((*ptr).hw_frames_ctx.is_null());
+                    }
                     frames+=1;
                     if frames==PREFIX-8{seen.send(()).unwrap();}
                 },

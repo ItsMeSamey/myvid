@@ -822,20 +822,29 @@ unsafe fn upload_cpu(upload: cpu_planes::Upload, textures: [u32; 3]) -> Result<(
         glGetIntegerv(key, value);
     }
     if glGetError() != 0 { return Err(-1); }
-    glBindBuffer(UNPACK_BUFFER, 0);
-    // All existing multi-plane layouts and four-byte RGB still use one
-    // alignment setup. Packed24 can require alignment 2/4/8 for exact pitch.
-    let mut alignment=upload.planes.iter().flatten().next().map_or(1,|plane|plane.alignment);
-    glPixelStorei(ALIGNMENT, alignment);
-    glPixelStorei(SKIP_ROWS, 0);
-    glPixelStorei(SKIP_PIXELS, 0);
+    // Respect the caller's unpack state, including non-default Qt/PBO
+    // bindings. Track only within this call: another GL user can change
+    // any of these between frames. Equal U/V pitches need one update.
+    if old[1] != 0 { glBindBuffer(UNPACK_BUFFER, 0); }
+    if old[4] != 0 { glPixelStorei(SKIP_ROWS, 0); }
+    if old[5] != 0 { glPixelStorei(SKIP_PIXELS, 0); }
+    let mut row_length = old[2];
+    let mut alignment = old[3];
     let mut okay = glGetError() == 0;
     for (plane, texture) in upload.planes.into_iter().zip(textures) {
         if !okay { break; }
         let Some(plane) = plane else { continue };
         glBindTexture(TEXTURE_2D, texture);
-        glPixelStorei(ROW_LENGTH, plane.row_pixels);
-        if plane.alignment!=alignment { alignment=plane.alignment;glPixelStorei(ALIGNMENT,alignment); }
+        // Zero means the active width, with the same byte alignment rule.
+        let row = if plane.row_pixels == plane.width { 0 } else { plane.row_pixels };
+        if row != row_length {
+            glPixelStorei(ROW_LENGTH, row);
+            row_length = row;
+        }
+        if plane.alignment != alignment {
+            glPixelStorei(ALIGNMENT, plane.alignment);
+            alignment = plane.alignment;
+        }
         if glGetError() != 0 { okay = false; break; }
         glTexSubImage2D(
             TEXTURE_2D,
@@ -850,10 +859,11 @@ unsafe fn upload_cpu(upload: cpu_planes::Upload, textures: [u32; 3]) -> Result<(
         );
         okay = glGetError() == 0;
     }
-    for (&key, &value) in keys[2..].iter().zip(&old[2..]) {
-        glPixelStorei(key, value);
-    }
-    glBindBuffer(UNPACK_BUFFER, old[1] as u32);
+    if row_length != old[2] { glPixelStorei(ROW_LENGTH, old[2]); }
+    if alignment != old[3] { glPixelStorei(ALIGNMENT, old[3]); }
+    if old[4] != 0 { glPixelStorei(SKIP_ROWS, old[4]); }
+    if old[5] != 0 { glPixelStorei(SKIP_PIXELS, old[5]); }
+    if old[1] != 0 { glBindBuffer(UNPACK_BUFFER, old[1] as u32); }
     glBindTexture(TEXTURE_2D, old[0] as u32);
     let restored = glGetError() == 0;
     if okay && restored { Ok(()) } else { Err(-1) }
@@ -1745,7 +1755,25 @@ mod render_queue_tests {
                     assert_eq!(actual,expected);glBindTexture(TARGET,textures[3]);check();
                 }
             }
-            glBindBuffer(PBO,0);glDeleteBuffers(1,&pbo);glDeleteTextures(4,textures.as_ptr());
+            // Repeat on a clean context with an exact active pitch and
+            // changing pixels. A skipped upload cannot pass on stale data.
+            glBindBuffer(PBO,0);
+            for (&key, value) in keys[2..].iter().zip([0, 4, 0, 0]) { glPixelStorei(key,value); }
+            for code in [15, 219] {
+                let mut frame=ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGBA,17,9);
+                (*frame.as_mut_ptr()).linesize[0]=17*4;
+                frame.data_mut(0).fill(code);
+                upload_cpu(cpu_planes::Upload::rgba(&frame).unwrap(),[textures[0],0,0]).unwrap();
+                let mut actual=[0;6];
+                for (&key,value) in keys.iter().zip(&mut actual) { glGetIntegerv(key,value); }
+                assert_eq!(actual,[textures[3] as i32,0,0,4,0,0]);
+                glBindTexture(TARGET,textures[0]);
+                let mut pixels=[0u8;17*9*4];
+                glGetTexImage(TARGET,0,0x1908,0x1401,pixels.as_mut_ptr().cast());
+                assert!(pixels.iter().all(|v|*v==code));
+                glBindTexture(TARGET,textures[3]);
+            }
+            glDeleteBuffers(1,&pbo);glDeleteTextures(4,textures.as_ptr());
             assert_eq!(glGetError(),0);
             drop(renderer);
             println!("CPU_UPLOAD_SECOND_PLANE_REAL_GL_ERROR_RECOVERY_PASS; PAUSED_RGBA_REAL_GL_RELEASE_PASS; DESKTOP_PACKED_BGR_REAL_GL_PASS; DESKTOP_RGB24_EXACT_ALIGNED_REAL_GL_PASS");
