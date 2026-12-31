@@ -4103,7 +4103,9 @@ public:
    auto fail=[&](const char* what){fprintf(stderr,"EXTREME_LAYOUT FAIL index=%d host=%dx%d %s\n",index,videoHost->width(),videoHost->height(),what);check->stop();QCoreApplication::exit(96);};
    if(clock->elapsed()>20000){fail("timeout");return;}
    if(index<0){if(!loadedSerial()||!video||video->actualSwaps()<2)return;index=0;swaps=video->actualSwaps();resize(sizes[0]);at=clock->elapsed();return;}
-   if(clock->elapsed()-at<250||video->actualSwaps()<=swaps)return;
+   // A Wayland resize can briefly suspend presentation after the last swap.
+   // placeOsd and positionBar intentionally do nothing while unexposed.
+   if(!visualExposed||clock->elapsed()-at<250||video->actualSwaps()<=swaps)return;
    if(videoHost->size()!=sizes[index]){fail("requested geometry not delivered");return;}
    if(inlinePopup){fail("resize left a stale popup");return;}
    reveal();positionBar();bar->layout()->activate();
