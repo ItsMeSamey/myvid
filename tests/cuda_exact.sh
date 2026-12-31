@@ -3,7 +3,7 @@
 set -euo pipefail
 bin=${1:?usage: cuda_exact.sh DECODER --software|--cuda}
 mode=${2:?select --software or --cuda}
-unset MYVID_TEST_CUDA_GL MYVID_TEST_CUDA_EXACT MYVID_TEST_CUDA_DRIVER MYVID_NATIVE_AUDIO_SINK
+unset MYVID_TEST_CUDA_SHARED MYVID_TEST_CUDA_GL MYVID_TEST_CUDA_EXACT MYVID_TEST_CUDA_DRIVER MYVID_NATIVE_AUDIO_SINK
 case "$mode" in
     --software) gpu=0 ;;
     --cuda) gpu=24; export MYVID_TEST_CUDA_GL=1 MYVID_TEST_CUDA_EXACT=1 ;;

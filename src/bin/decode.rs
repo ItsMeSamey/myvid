@@ -109,6 +109,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if exact && (mode != "cuda" || egl.is_none()) {
         return Err("exact comparison requires --cuda and MYVID_TEST_CUDA_GL".into());
     }
+    let shared = std::env::var_os("MYVID_TEST_CUDA_SHARED").is_some();
+    if shared && (!exact || std::env::var("MYVID_ISOLATED_TEST").as_deref() != Ok("1")) {
+        return Err("shared probe requires isolated CUDA exact readback".into());
+    }
     let mut first = None;
     let mut last = None;
     let mut receive = |decoder: &mut ffmpeg::decoder::Video| -> Result<(), ffmpeg::Error> {
@@ -131,30 +135,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         cuda_planes += 1;
                         if let (Some(egl), Some(api)) = (&egl, &api) {
-                            if textures.is_none() {
-                                textures = Some(
-                                    egl.textures(p.width, p.height, p.ten_bit).map_err(|e| {
-                                        eprintln!("{e}");
-                                        ffmpeg::Error::External
-                                    })?,
-                                );
-                                registered = Some(
-                                    api.register_planes(&p, textures.as_ref().unwrap().0)
-                                        .map_err(|e| {
-                                            eprintln!("CUDA GL register {e}");
-                                            ffmpeg::Error::External
-                                        })?,
-                                );
-                            }
-                            let target = textures.as_ref().unwrap();
-                            if !target.matches(p.width, p.height, p.ten_bit) {
-                                return Err(ffmpeg::Error::InvalidData);
-                            }
-                            registered.as_mut().unwrap().upload(&p).map_err(|e| {
-                                eprintln!("CUDA GL upload {e}");
-                                ffmpeg::Error::External
-                            })?;
-                            if exact {
+                            // Reference downloads are diagnostic only. The direct branch
+                            // never allocates a GL destination or registers a copy route.
+                            let download = || -> Result<_,ffmpeg::Error> {
                                 let mut reference = ffmpeg::frame::Video::empty();
                                 let rc = unsafe {
                                     ffmpeg::ffi::av_hwframe_transfer_data(
@@ -164,12 +147,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if rc < 0 {
                                     return Err(ffmpeg::Error::from(rc));
                                 }
-                                target.compare(&reference).map_err(|e| {
-                                    eprintln!("frame {gl_frames}: {e}");
-                                    ffmpeg::Error::InvalidData
+                                Ok(reference)
+                            };
+                            if shared {
+                                egl.compare_shared(api, &p, &download()?).map_err(|e| {
+                                    eprintln!("shared frame {gl_frames}: {e}");
+                                    ffmpeg::Error::External
                                 })?;
-                            } else if gl_frames == 0 && !target.verify() {
-                                return Err(ffmpeg::Error::InvalidData);
+                            } else {
+                                if textures.is_none() {
+                                    textures = Some(
+                                        egl.textures(p.width, p.height, p.ten_bit).map_err(|e| {
+                                            eprintln!("{e}");
+                                            ffmpeg::Error::External
+                                        })?,
+                                    );
+                                    registered = Some(
+                                        api.register_planes(&p, textures.as_ref().unwrap().0)
+                                            .map_err(|e| {
+                                                eprintln!("CUDA GL register {e}");
+                                                ffmpeg::Error::External
+                                            })?,
+                                    );
+                                }
+                                let target = textures.as_ref().unwrap();
+                                if !target.matches(p.width, p.height, p.ten_bit) {
+                                    return Err(ffmpeg::Error::InvalidData);
+                                }
+                                registered.as_mut().unwrap().upload(&p).map_err(|e| {
+                                    eprintln!("CUDA GL upload {e}");
+                                    ffmpeg::Error::External
+                                })?;
+                                if exact {
+                                    target.compare(&download()?).map_err(|e| {
+                                        eprintln!("frame {gl_frames}: {e}");
+                                        ffmpeg::Error::InvalidData
+                                    })?;
+                                } else if gl_frames == 0 && !target.verify() {
+                                    return Err(ffmpeg::Error::InvalidData);
+                                }
                             }
                             gl_frames += 1;
                         }
@@ -256,7 +272,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if gl_frames != count {
             return Err("incomplete CUDA GL verification".into());
         }
-        println!("exact_gl_frames={gl_frames}");
+        if shared {
+            println!("shared_dmabuf_frames={gl_frames}");
+        } else {
+            println!("exact_gl_frames={gl_frames}");
+        }
     }
     Ok(())
 }

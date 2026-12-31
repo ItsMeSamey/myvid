@@ -112,3 +112,64 @@ plane set allocations, independent of decoder registrations.
 attachments at draws. It excludes artwork, driver overhead, failed
 allocations and compositor buffers. Compare the measured per-process
 framebuffer samples separately. Keep the default 95% minimum swap ratio.
+
+### Optional direct CUDA DMA-BUF experiment
+
+This is a standalone, read-only decoder qualification. The shipping player
+still uses two device-to-texture copies for CUDA. The probe borrows the
+FFmpeg frame until both imported texture views have been read and GL has
+finished. Only pitched NV12 and P010 in one page-exportable allocation are
+eligible. Opaque CUarray surfaces, split or cropped allocations, device
+mismatches and external-only texture formats must fail closed. Use the
+[CUDA address-range export contract](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html)
+and the host's FFmpeg 9 `libavutil/hwcontext_cuda.h` when diagnosing failures.
+
+Run as an unprivileged account on a dedicated idle GPU test host. Leave
+an existing player or active GPU workload alone and defer the run. Use a
+clean checkout at the reviewed commit, system FFmpeg 9 libraries, EGL,
+desktop GL and an NVIDIA driver supporting DMA-BUF export. No display,
+live audio, installation, CUDA toolkit or changes to driver permissions
+are needed. Run these commands from the repository root in Bash. If the
+4K fixtures above already exist, reuse that directory and skip generation.
+
+```bash
+set -euo pipefail
+git rev-parse HEAD
+cargo build --locked --release --features qa --bin myvid-decode
+decoder=target/release/myvid-decode
+sha256sum "$decoder"
+decoder_sha=$(sha256sum "$decoder" | cut -d' ' -f1)
+cargo test --locked --features qa --bin myvid-decode export_requires_one_aligned_owned_range
+python3 -B tests/performance_route_counters.py
+python3 -B tests/performance.py --fixtures-only --size 3840x2160 --fps 60 --seconds 4
+```
+
+Set `fixtures` to the directory printed by the generation step. Keep the
+same decoder and input hashes across all three runs. Stop at the first
+failure. Each child runs with desktop display and audio sink settings removed.
+
+```bash
+for backend in software cuda cuda-shared; do
+  python3 -B tests/native_raster_oracle.py --backend "$backend" \
+    --binary "$decoder" --expect-sha256 "$decoder_sha" \
+    --fixtures-from "${fixtures:?set the fixture directory}"
+done
+```
+
+Save each printed artifact directory, including both logs and results.json,
+plus the GPU model and driver version. Expect 240 frames per format and the
+following distinct evidence.
+
+| Run | Required evidence per clip |
+|---|---|
+| software | 240 decoded frames and zero hardware frames |
+| cuda | 240 registered GL uploads and `exact_gl_frames=240` |
+| cuda-shared | 240 borrowed GL views of both planes and `shared_dmabuf_frames=240` |
+
+A shared pass requires every visible byte of both planes to match FFmpeg's
+download, including the low bits of each P010 word. The diagnostic does
+synchronous reference downloads, GL readbacks and fresh imports. It cannot
+measure presentation latency, implicit driver copies, VRAM savings or
+scanout. An unsupported export or format is an unsuccessful qualification.
+Keep the existing presentation path until device measurements also cover
+fenced frame retirement, seek, row replacement and context teardown.

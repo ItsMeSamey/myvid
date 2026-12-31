@@ -119,6 +119,20 @@ impl CudaGl {
             })
         }
     }
+    // The standalone QA probe resolves optional export functions only while
+    // the borrowed decoder frame and its exact CUDA context are alive.
+    #[cfg(feature = "qa")]
+    pub(crate) fn with_decoder_context<T>(
+        &self,
+        planes: &crate::native::CudaPlanes<'_>,
+        probe: impl FnOnce(Ptr) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let current = unsafe { Current::enter(self, planes.context) }
+            .map_err(|e| format!("CUDA context push {e}"))?;
+        let result = probe(self.lib);
+        unsafe { current.leave() }.map_err(|e| format!("CUDA context pop {e}"))?;
+        result
+    }
     /// Register two caller-owned GL textures once, then reuse for each decoded frame.
     pub fn register_planes(
         self: &std::rc::Rc<Self>,

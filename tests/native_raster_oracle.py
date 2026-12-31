@@ -20,10 +20,13 @@ def valid_receipt(text, backend):
     # One complete summary from the selected child. Never accept a fallback.
     counts = re.findall(r"^backend=(\w+) elapsed_ms=\d+ frames=(\d+) gpu_frames=(\d+) "
                         r"cuda_planes=(\d+) gl_frames=(\d+) width=(\d+) height=(\d+) ", text, re.M)
-    exact = re.findall(r"^exact_gl_frames=(.*)$", text, re.M)
-    n = "240" if backend == "cuda" else "0"
-    return (counts == [(backend, "240", n, n, n, "3840", "2160")]
-            and exact == (["240"] if backend == "cuda" else []))
+    proof = re.findall(r"^(exact_gl_frames|shared_dmabuf_frames)=(.*)$", text, re.M)
+    expected = {"software": [], "cuda": [("exact_gl_frames", "240")],
+                "cuda-shared": [("shared_dmabuf_frames", "240")]}
+    n = "0" if backend == "software" else "240"
+    decoder = "cuda" if backend == "cuda-shared" else backend
+    return (counts == [(decoder, "240", n, n, n, "3840", "2160")]
+            and proof == expected[backend])
 
 
 def main():
@@ -31,7 +34,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--expect-sha256", required=True)
     parser.add_argument("--fixtures-from", type=Path, required=True)
-    parser.add_argument("--backend", choices=["software", "cuda"], required=True)
+    parser.add_argument("--backend", choices=["software", "cuda", "cuda-shared"], required=True)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if checksum(binary) != args.expect_sha256.lower():
@@ -48,10 +51,13 @@ def main():
     env = {k: v for k, v in os.environ.items() if k not in {
         "DISPLAY", "WAYLAND_DISPLAY", "MYVID_NATIVE_AUDIO_SINK", "MYVID_HW_MEMORY_PROFILE",
     }}
-    for key in ("MYVID_TEST_CUDA_GL", "MYVID_TEST_CUDA_EXACT", "MYVID_TEST_CUDA_DRIVER"):
+    for key in ("MYVID_TEST_CUDA_GL", "MYVID_TEST_CUDA_EXACT", "MYVID_TEST_CUDA_DRIVER", "MYVID_TEST_CUDA_SHARED"):
         env.pop(key, None)
-    if args.backend == "cuda":
+    decoder = "cuda" if args.backend == "cuda-shared" else args.backend
+    if decoder == "cuda":
         env.update(MYVID_TEST_CUDA_GL="1", MYVID_TEST_CUDA_EXACT="1")
+    if args.backend == "cuda-shared":
+        env.update(MYVID_TEST_CUDA_SHARED="1", MYVID_ISOLATED_TEST="1")
     results = {}
     for case in FORMATS:
         clip, media = fixture(out, case, settings)
@@ -61,7 +67,7 @@ def main():
             parser.error("installed MyVid opened; no further decoder cases")
         log = out / f"{case}.log"
         with log.open("wb") as stdout:
-            proc = subprocess.Popen([str(binary), str(clip), "--" + args.backend], env=env,
+            proc = subprocess.Popen([str(binary), str(clip), "--" + decoder], env=env,
                                     stdout=stdout, stderr=subprocess.STDOUT)
             try:
                 deadline = time.monotonic() + 90

@@ -114,6 +114,12 @@ class NativeBuffers(unittest.TestCase):
                "gl_frames=240 width=3840 height=2160 first_pts=Some(0)\n")
         exact = row + "exact_gl_frames=240\n"
         self.assertTrue(valid_receipt(exact, "cuda"))
+        shared = row + "shared_dmabuf_frames=240\n"
+        self.assertTrue(valid_receipt(shared, "cuda-shared"))
+        self.assertFalse(valid_receipt(exact, "cuda-shared"))
+        self.assertFalse(valid_receipt(shared, "cuda"))
+        self.assertFalse(valid_receipt(shared + "exact_gl_frames=240\n", "cuda-shared"))
+        self.assertFalse(valid_receipt(shared.replace("dmabuf_frames=240", "dmabuf_frames=239"), "cuda-shared"))
         for invalid in (row, exact * 2, exact.replace("3840", "1920"),
                         exact.replace("exact_gl_frames=240", "exact_gl_frames=239")):
             self.assertFalse(valid_receipt(invalid, "cuda"))

@@ -1,3 +1,5 @@
+#[path = "cuda_shared_probe.rs"]
+mod shared;
 use ffmpeg_next::{format::Pixel, frame::Video};
 use std::ffi::c_void;
 type Ptr = *mut c_void;
@@ -241,6 +243,9 @@ fn exact_readback_detects_luma_and_chroma_errors() {
             }
         }
         textures.compare(&frame).unwrap();
+        if std::env::var_os("MYVID_TEST_EGL_SIBLINGS").is_some() {
+            shared::verify_siblings(&egl, &textures, &frame).unwrap();
+        }
         for i in 0..2 {
             let row = (h as usize >> i) - 1;
             let offset = row * frame.stride(i) + (w as usize - 1) * bytes;
