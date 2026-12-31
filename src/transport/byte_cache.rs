@@ -244,9 +244,13 @@ impl Pool {
     }
 
     fn eviction_rank(&self, page: &Page) -> u8 {
+        self.rank_with_cursor(page, self.cursors.get(&page.key.0))
+    }
+
+    fn rank_with_cursor(&self, page: &Page, cursor: Option<&Cursor>) -> u8 {
         #[cfg(test)]
         self.eviction_checks.set(self.eviction_checks.get()+1);
-        let Some(cursor) = self.cursors.get(&page.key.0) else {
+        let Some(cursor) = cursor else {
             return 0;
         };
         let (lo, hi) = (page.key.1, page.key.1.saturating_add(PAGE as u64));
@@ -276,17 +280,23 @@ impl Pool {
         0
     }
 
+    fn candidates(&self) -> impl Iterator<Item = (u8, u64, usize)> + '_ {
+        // Adjacent pages usually share a source. Its cursor is stable under the pool lock.
+        let mut last = None;
+        let mut cursor = None;
+        self.pages.iter().enumerate().filter_map(move |(i, slot)| {
+            let page = slot.as_ref()?;
+            if last != Some(page.key.0) {
+                last = Some(page.key.0);
+                cursor = self.cursors.get(&page.key.0);
+            }
+            let rank = self.rank_with_cursor(page, cursor);
+            (rank < 3).then_some((rank, page.touched, i))
+        })
+    }
+
     fn victim(&self) -> Option<usize> {
-        self.pages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                let page = slot.as_ref()?;
-                let rank = self.eviction_rank(page);
-                (rank < 3).then_some((i, rank, page.touched))
-            })
-            .min_by_key(|(_, rank, touched)| (*rank, *touched))
-            .map(|(i, _, _)| i)
+        self.candidates().min().map(|(_, _, i)| i)
     }
 
     fn select_playback(&mut self,id:Option<u64>)->bool {
@@ -356,12 +366,7 @@ impl Pool {
         // The heap is bounded by the existing reserve excess (normally
         // at most RESERVE_PAGES), and is never allocated if all are pinned.
         let mut chosen:Option<BinaryHeap<(u8,u64,usize)>>=None;
-        for (i,slot) in self.pages.iter().enumerate() {
-            let Some(page)=slot.as_ref() else {continue};
-            let rank=self.eviction_rank(page);
-            if rank>=3 {continue}
-            // Old min_by_key chooses the first slot on equal rank/touch.
-            let key=(rank,page.touched,i);
+        for key in self.candidates() {
             let heap=chosen.get_or_insert_with(||BinaryHeap::with_capacity(excess));
             if heap.len()<excess {heap.push(key);}
             else if let Some(mut worst)=heap.peek_mut() {
@@ -999,11 +1004,15 @@ mod tests {
         assert_eq!(p.sample_scans,8);
     }
 
-    // Exact previous reserve trim oracle. Same actual victim and evict
-    // implementations, including parked loss and first-equal-slot policy.
+    // Keep the reference scan independent of cursor reuse and candidate ordering.
     fn previous_trim(p:&mut Pool){
         while p.index.len()>p.limit {
-            let Some(i)=p.victim() else {break};
+            let victim = p.pages.iter().enumerate().filter_map(|(i, slot)| {
+                let page = slot.as_ref()?;
+                let rank = p.eviction_rank(page);
+                (rank < 3).then_some((i, rank, page.touched))
+            }).min_by_key(|(_, rank, touched)| (*rank, *touched));
+            let Some((i, _, _)) = victim else {break};
             p.evict(i);
         }
     }
@@ -1056,6 +1065,18 @@ mod tests {
         p.eviction_checks.set(0);
         p
     }
+    #[test]
+    fn eviction_reuses_cursor_but_ranks_each_page_across_holes() {
+        let mut p = reserve_fixture(6, 0, Some(0));
+        p.evict(1);
+        p.cursors.insert(7, Cursor {
+            archive_stream: true, sequential: (3 * PAGE) as u64, ..Cursor::default()
+        });
+        assert_eq!(p.candidates().collect::<Vec<_>>(), [(0, 0, 0), (0, 1, 2)]);
+        p.cursors.get_mut(&7).unwrap().sequential = 0;
+        assert_eq!(p.victim(), None);
+    }
+
     fn compare_reserve(limit:usize,excess:usize,eligible:Option<usize>,removed:usize,expected_scans:(usize,usize)){
         let run=|old:bool|{
             let mut p=reserve_fixture(limit,excess,eligible);
