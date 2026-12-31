@@ -1736,6 +1736,8 @@ mod tests {
         assert_eq!(enabled, 1);
     }
 
+    const TIMEOUT_RESPONSE: &str = "HTTP/1.1 408 Request Timeout\r\nContent-Length: 4\r\nConnection: close\r\n\r\nFAIL";
+
     #[test]
     fn progressive_wave_reuses_connection_across_capped_resumes() {
         use std::net::TcpListener;
@@ -1756,6 +1758,13 @@ mod tests {
             initial.write_all(&wave[..37]).unwrap();
             drop(initial);
 
+            // The first attempt to resume times out at the origin. Its
+            // HTTP error body cannot become media or revoke the validator.
+            let (mut expired, request) = reconnect_fixture_request(&listener);
+            assert!(request.contains("\r\nrange: bytes=37-\r\n"));
+            assert!(request.contains("\r\nif-range: \"wave\"\r\n"));
+            expired.write_all(TIMEOUT_RESPONSE.as_bytes()).unwrap();
+            drop(expired);
             let (mut socket, mut request) = reconnect_fixture_request(&listener);
             for (start, end) in [(37, 803), (803, total)] {
                 assert!(request.contains(&format!("\r\nrange: bytes={start}-\r\n")));
@@ -1970,11 +1979,15 @@ mod tests {
         use std::{net::TcpListener,time::{Duration,Instant}};
         // This is the actual cold RAM producer, not the direct FFmpeg
         // HTTP path, and no downstream reader or range worker may rescue it.
+        const TIMEOUT: &[u8] = TIMEOUT_RESPONSE.as_bytes();
         const BUSY:&[u8]=b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nRetry-After: 600\r\nConnection: close\r\n\r\nFAIL";
         const GATEWAY:&[u8]=b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         const OK:&[u8]=b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nGOOD";
         let cases: &[(&str,&[&[u8]],bool,bool)] = &[
             ("recover", &[BUSY,OK], true,false),
+            ("timeout", &[TIMEOUT,OK], true,false),
+            ("timeout-budget", &[TIMEOUT,TIMEOUT,TIMEOUT], false,false),
+            ("timeout-partial", &[b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n"],false,false),
             ("recover-encoded-error", &[b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",OK],true,false),
             ("empty-budget", &[BUSY,GATEWAY,BUSY], false,false),
             ("rate-limited", &[b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"],false,false),
@@ -2383,6 +2396,9 @@ mod tests {
         let valid="HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 4088-4095/4096\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\nABCDEFGH";
         let partial="HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nETag: \"fixed\"\r\n";
         for (case,replies,expected) in [
+            ("timeout",vec![TIMEOUT_RESPONSE,valid],true),
+            ("timeout-budget",vec![TIMEOUT_RESPONSE;3],false),
+            ("partial-timeout",vec!["HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n"],false),
             ("partial-206",vec![partial,valid],true),
             ("partial-no-length",vec!["HTTP/1.1 206 Partial Content\r\nETag: \"fixed\"\r\n",valid],true),
             ("three-empty",vec![partial,partial,partial],false),
@@ -5546,7 +5562,8 @@ fn relay_random_range(
                 && partial_range_compatible(relay.range,relay.length,relay.expected,
                     &relay.validators,&relay.entity.validator);
             let interrupted=stalled||completed_code.is_some_and(|code|code==0||transient_media_network_error(code,false));
-            let origin_error=(500..600).contains(&relay.status);
+            let origin_error=(500..600).contains(&relay.status)
+                || (relay.status==408 && relay.final_headers && !relay.invalid && relay.range.is_none());
             (Admission::Failed,relay.current()&&(origin_error||incomplete&&interrupted))
         }
     };
@@ -5980,7 +5997,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
             if let Some(start) = w.resume_from {
                 // A transient origin error contains no representation bytes
                 // and is retryable under the previous exact validator.
-                if (500..600).contains(&w.status){return 0;}
+                if matches!(w.status,408|500..=599){return 0;}
                 let Some(total) = state.length else {
                     return 0;
                 };
@@ -6189,16 +6206,20 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                 // No decoder-visible length, cache frontier or seek
                 // identity has been published. This cannot authorize a
                 // replay of admitted (even bodyless/unvalidated) headers.
-                // A complete pre-admission 5xx is an HTTP-returned
+                // A complete pre-admission 408 or 5xx is an HTTP-returned
                 // error or the explicit header callback refusal, not a
                 // failed media write. Match direct HTTP's bounded recovery:
                 // only a proven final error status, before any entity,
                 // can retry the original GET. An encoded error page is
                 // irrelevant because its body is never admitted.
-                let initial_http_retry=matches!(result,22|23) && writer.header_block_complete
-                    && (500..600).contains(&writer.status);
+                // A timed-out GET can also occur after a seek or a cut.
+                // Retry the same If-Range and offset without admitting the
+                // error body. A partial status line is never sufficient.
+                let http_retry=matches!(result,22|23) && writer.header_block_complete
+                    && matches!(writer.status,408|500..=599)
+                    && !writer.bad_headers && writer.content_range.is_none();
                 let initial_retry=(transient && preadmission_retry_status(writer.status)
-                    && !writer.encoded || initial_http_retry)
+                    && !writer.encoded || http_retry)
                     && !writer.started && !writer.ready
                     && !writer.bad_headers && writer.content_range.is_none()
                     && writer.resume_from.is_none()
@@ -6217,7 +6238,7 @@ fn progressive_with_admission(source: String, admission: Admission) -> Result<Pr
                     // Once admitted, only the same identified representation
                     // may continue from the committed frontier.
                     let Some(total)=state.length else{break;};
-                    if !(completed_segment||transient||writer.resume_from.is_some()&&(500..600).contains(&writer.status))
+                    if !(completed_segment||transient||writer.resume_from.is_some()&&((500..600).contains(&writer.status)||http_retry))
                         || (!writer.ready&&writer.resume_from.is_none())
                         || writer.original_validator.is_none()
                         // A complete, strongly identified 200 header can authorize an
