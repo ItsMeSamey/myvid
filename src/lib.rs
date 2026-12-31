@@ -254,6 +254,7 @@ pub extern "C" fn my_new() -> *mut c_void {
         let mut last_snapshot = Instant::now() - Duration::from_secs(1);
         let mut display_activity = p.engine.display_activity();
         let mut initialized = false;
+        let mut pumped_at = Instant::now();
         let mut published_dormant = false;
         // Writer-owned retired snapshot, rebuilt in place while active.
         let mut retired_snapshot = RetiredSnapshot::default();
@@ -271,7 +272,7 @@ pub extern "C" fn my_new() -> *mut c_void {
                 // exist. All commands, including seeks and shutdown, wake rx.
                 rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
             } else {
-                rx.recv_timeout(Duration::from_millis(p.engine.pump_interval()))
+                rx.recv_timeout(Duration::from_millis(p.engine.pump_interval(pumped_at)))
             };
             initialized = true;
             let mut subtitle_resize=false;
@@ -364,6 +365,7 @@ pub extern "C" fn my_new() -> *mut c_void {
             if subtitle_resize {p.engine.sync_subtitle_viewport();}
             {
                 let _interrupt = out_seeks.enable_io();
+                pumped_at = Instant::now();
                 if let Err(e) = p.engine.pump() {
                     p.engine.playback_error(e);
                 }

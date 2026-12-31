@@ -21,6 +21,16 @@ python3 -B tests/queue_ui.py --binary build/qa/myvid
 python3 -B tests/seek.py --backend software --format h264-8 --expect-sha256 "$sha"
 ```
 
+Run the native deadline test separately in the isolated account. It uses
+synthetic H.264 and silent AAC without a Pulse connection. A frame that
+became due during worker activity should get a zero-timeout turn once.
+An already due frame keeps the 5 ms poll to avoid spinning under pressure.
+
+```bash
+MYVID_ISOLATED_TEST=1 MYVID_HWDEC=software cargo test --locked --lib \
+  frame_deadlines_crossed_during_worker_activity -- --ignored --nocapture
+```
+
 ## VAAPI
 
 Select the render node used by the test compositor. Change the example
@@ -98,6 +108,9 @@ for backend in software cuda; do
   python3 -B tests/native_raster_oracle.py --binary "$decoder" --backend "$backend" \
     --expect-sha256 "$decoder_sha" --fixtures-from "${fixtures:?set the fixture directory}"
 done
+python3 -B tests/performance.py --backend software --memory-profile \
+  --size 3840x2160 --fps 60 --seconds 4 --fixtures-from "$fixtures" \
+  --queue 2 --queue 1 --repeat 3 --expect-sha256 "$sha"
 python3 -B tests/performance.py --backend cuda --memory-profile --require-vram \
   --size 3840x2160 --fps 60 --seconds 4 --fixtures-from "$fixtures" \
   --queue 2 --queue 1 --repeat 3 --expect-sha256 "$sha"
@@ -107,7 +120,16 @@ Reject mixed uploads even if the fallback frame never reached a swap.
 Per successful upload expect 12,441,600 visible bytes for NV12 or
 24,883,200 for P010. Compare `cuda_visible_bytes` against `cuda_copies`,
 including frames replaced before a swap. `plane_sets_created` counts GL
-plane set allocations, independent of decoder registrations.
+plane set allocations, independent of decoder registrations. Require one
+set for each fixed-raster software or CUDA process. Software must report
+three successful plane uploads per Y/U/V frame and the same visible byte
+count as native CUDA at matching depth. These counters exclude row padding,
+failed transfers and implicit driver traffic. Compare each run's
+`max_unique_swap_gap_ms`, `actual_swaps`, `rss_high_water_kib_sampled`
+and `nvidia_process_fb_mib` at identical fixture hash and queue depth.
+A maximum gap over 33.34 ms spans more than two 60 Hz periods. Investigate
+it alongside the read, send and receive maxima before attributing it to
+the renderer.
 `peak_draw_effect_nominal_bytes` covers the resident overlay and edge
 attachments at draws. It excludes artwork, driver overhead, failed
 allocations and compositor buffers. Compare the measured per-process

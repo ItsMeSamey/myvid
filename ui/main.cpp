@@ -488,10 +488,15 @@ public:
 #ifdef MYVID_QA
  // Count successful native uploads even when a later draw is superseded
  // before a Qt swap. Bytes exclude pitch, failed attempts and driver work.
- quint64 cpuUploads=0,cudaCopies=0,vaapiImports=0,cudaVisibleBytes=0;
+ quint64 cpuUploads=0,cpuVisibleBytes=0,cpuPlaneUploads=0,cudaCopies=0,vaapiImports=0,cudaVisibleBytes=0;
  quint64 planeAllocations=0,peakPlaneBytes=0,peakDrawEffectBytes=0;
  void recordUpload(){
-  if(info.software)++cpuUploads;
+  if(info.software){
+   ++cpuUploads;
+   // One successful glTexSubImage2D per active plane (RGBA, Y/UV or Y/U/V).
+   cpuPlaneUploads+=1+info.layout;
+   cpuVisibleBytes+=video_memory::planes(info.width,info.height,info.layout,info.ten_bit,false);
+  }
   else if(info.dma_buf)++vaapiImports;
   else{
    ++cudaCopies;
@@ -1599,7 +1604,8 @@ public:
   return out;
  }
  QJsonObject uploadMetrics()const{
-  return {{"cpu_uploads",qint64(renderer.cpuUploads)},{"cuda_copies",qint64(renderer.cudaCopies)},
+  return {{"cpu_uploads",qint64(renderer.cpuUploads)},{"cpu_visible_bytes",qint64(renderer.cpuVisibleBytes)},
+      {"cpu_plane_uploads",qint64(renderer.cpuPlaneUploads)},{"cuda_copies",qint64(renderer.cudaCopies)},
       {"vaapi_imports",qint64(renderer.vaapiImports)},{"cuda_visible_bytes",qint64(renderer.cudaVisibleBytes)},
       {"plane_sets_created",qint64(renderer.planeAllocations)},{"peak_plane_nominal_bytes",qint64(renderer.peakPlaneBytes)},
       {"peak_draw_effect_nominal_bytes",qint64(renderer.peakDrawEffectBytes)}};

@@ -74,7 +74,7 @@ def buffer_issues(metrics, backend, queue, width, height, depth):
     if type(limit) is not int or limit != (queue or 2):
         issues.append(f"queue receipt {limit} does not match expected {queue or 2}")
     g = metrics.get("graphics")
-    keys = ("uploaded", "cpu_uploads", "cuda_copies", "vaapi_imports", "cuda_visible_bytes",
+    keys = ("uploaded", "cpu_uploads", "cpu_visible_bytes", "cpu_plane_uploads", "cuda_copies", "vaapi_imports", "cuda_visible_bytes",
             "plane_sets_created", "peak_plane_nominal_bytes", "peak_draw_effect_nominal_bytes",
             "total_effect_bytes", "cpu_upload_swaps", "cuda_copy_swaps", "vaapi_dmabuf_swaps")
     if not isinstance(g, dict) or any(type(g.get(k)) is not int or g[k] < 0 for k in keys):
@@ -92,8 +92,16 @@ def buffer_issues(metrics, backend, queue, width, height, depth):
     size = (width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)) * (2 if depth == 10 else 1)
     if g["cuda_visible_bytes"] != size * g["cuda_copies"]:
         issues.append("CUDA visible copy bytes disagree with native raster")
-    if backend == "cuda" and g["peak_plane_nominal_bytes"] != size:
-        issues.append("CUDA plane allocation disagrees with native raster")
+    # The fixed H.264 and HEVC software fixtures decode to planar Y/U/V.
+    # Reject silent RGBA conversion or extra plane allocation on a stable clip.
+    if not g["cpu_uploads"] and (g["cpu_visible_bytes"] or g["cpu_plane_uploads"]):
+        issues.append("CPU transfer counters without CPU uploads")
+    if backend == "software" and (g["cpu_visible_bytes"] != size * g["cpu_uploads"]
+                                  or g["cpu_plane_uploads"] != 3 * g["cpu_uploads"]):
+        issues.append("CPU upload bytes or plane count disagree with planar fixture")
+    if backend in ("software", "cuda"):
+        if g["plane_sets_created"] != 1 or g["peak_plane_nominal_bytes"] != size:
+            issues.append("expected one reusable native plane set for the fixed raster")
     return issues
 
 

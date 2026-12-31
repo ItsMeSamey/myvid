@@ -73,7 +73,7 @@ class NativeBuffers(unittest.TestCase):
         self.metrics = receipt(cuda=475)
         self.metrics["video-present-queue-limit"] = 2
         self.graphics = self.metrics["graphics"]
-        self.graphics.update(uploaded=480, cpu_uploads=0, cuda_copies=480, vaapi_imports=0,
+        self.graphics.update(uploaded=480, cpu_uploads=0, cpu_visible_bytes=0, cpu_plane_uploads=0, cuda_copies=480, vaapi_imports=0,
                              cuda_visible_bytes=480 * 24883200, plane_sets_created=1,
                              peak_plane_nominal_bytes=24883200, peak_draw_effect_nominal_bytes=72000,
                              total_effect_bytes=2624)
@@ -91,7 +91,7 @@ class NativeBuffers(unittest.TestCase):
         self.assertEqual([], self.check(1))
 
     def test_reject_hidden_fallback_and_missing_bytes(self):
-        for overrides in [dict(cuda_visible_bytes=0), dict(plane_sets_created=0),
+        for overrides in [dict(cuda_visible_bytes=0), dict(plane_sets_created=0), dict(plane_sets_created=2),
                           dict(peak_plane_nominal_bytes=6220800), dict(uploaded=True),
                           dict(peak_draw_effect_nominal_bytes=72001), dict(total_effect_bytes=72001),
                           dict(cpu_uploads=1, cuda_copies=479, cuda_visible_bytes=479 * 24883200)]:
@@ -104,10 +104,22 @@ class NativeBuffers(unittest.TestCase):
             self.graphics.update(cuda_copies=0, cuda_copy_swaps=0, cuda_visible_bytes=0,
                                  cpu_uploads=0, cpu_upload_swaps=0, vaapi_imports=0, vaapi_dmabuf_swaps=0)
             if key == "cpu":
-                self.graphics.update(cpu_uploads=480, cpu_upload_swaps=475)
+                self.graphics.update(cpu_uploads=480, cpu_upload_swaps=475, cpu_visible_bytes=480 * 24883200, cpu_plane_uploads=1440)
             else:
-                self.graphics.update(vaapi_imports=480, vaapi_dmabuf_swaps=475, peak_plane_nominal_bytes=0)
+                self.graphics.update(cpu_visible_bytes=0, cpu_plane_uploads=0, vaapi_imports=480, vaapi_dmabuf_swaps=475, peak_plane_nominal_bytes=0)
             self.assertEqual([], buffer_issues(self.metrics, backend, 2, 3840, 2160, 10))
+
+    def test_planar_upload_receipts(self):
+        self.graphics.update(cuda_copies=0, cuda_copy_swaps=0, cuda_visible_bytes=0,
+                             cpu_uploads=480, cpu_upload_swaps=475, cpu_visible_bytes=480 * 3110400,
+                             cpu_plane_uploads=1440, peak_plane_nominal_bytes=3110400)
+        def check():
+            return buffer_issues(self.metrics, "software", 2, 1920, 1080, 8)
+        self.assertEqual([], check())
+        for bad in [dict(cpu_visible_bytes=0), dict(cpu_plane_uploads=1439),
+                    dict(plane_sets_created=2), dict(peak_plane_nominal_bytes=6220800)]:
+            self.metrics["graphics"] = {**self.graphics, **bad}
+            self.assertTrue(check())
 
     def test_readback_receipt(self):
         row = ("backend=cuda elapsed_ms=250 frames=240 gpu_frames=240 cuda_planes=240 "

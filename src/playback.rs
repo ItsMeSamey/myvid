@@ -1779,6 +1779,7 @@ impl AudioClockProbe {
 }
 
 const PRESENT_PREROLL_MAX: Duration = Duration::from_millis(750);
+const FRAME_LEAD: f64 = 0.003;
 const PRESENT_PREVIEW_LEAD: f64 = 0.060;
 const PREROLL_PACKET_COUNT: usize = 32;
 const SCRUB_HOLD_MAX: Duration = Duration::from_millis(1200);
@@ -3861,7 +3862,7 @@ impl Playback {
                 if restart_audio{v.discard_next();}
                 if v.next
                     .as_ref()
-                    .is_some_and(|(_, pts)| *pts + 0.0001 < self.floor || *pts <= position + 0.003)
+                    .is_some_and(|(_, pts)| *pts + 0.0001 < self.floor || *pts <= position + FRAME_LEAD)
                 {
                     let (_, pts) = v.next.as_ref().unwrap();
                     let pts = *pts;
@@ -4508,7 +4509,25 @@ impl Playback {
             drop(retired);
         }
     }
-    pub fn pump_interval(&self) -> u64 {
+    // Demux, decode or publishing a snapshot can cross a frame deadline
+    // after pump sampled the clock. Give that frame one immediate turn.
+    // A frame already due at entry (e.g. a full queue) must never spin.
+    fn frame_became_due(&self, pumped_at: Instant, now: Instant) -> bool {
+        if !self.clock_running() || !self.display_wakeup_enabled() {
+            return false;
+        }
+        let Some(file) = self.file.as_ref() else { return false };
+        let Some((_, pts)) = file.video.as_ref().and_then(|v| v.next.as_ref()) else {
+            return false;
+        };
+        if file.duration > 0.0 && *pts > file.duration + FRAME_LEAD {
+            return false;
+        }
+        let due = self.rate_clock.wall_between(self.anchor.1, pts - FRAME_LEAD);
+        due > pumped_at.saturating_duration_since(self.anchor.0).as_secs_f64()
+            && due <= now.saturating_duration_since(self.anchor.0).as_secs_f64()
+    }
+    pub fn pump_interval(&self, pumped_at: Instant) -> u64 {
         if self.active_seek.is_some() {
             return 1;
         }
@@ -4516,6 +4535,9 @@ impl Playback {
             return 20;
         }
         if self.file.is_some() && (!self.paused || self.preroll.is_some()) {
+            if self.frame_became_due(pumped_at, Instant::now()) {
+                return 0;
+            }
             5
         } else {
             20
@@ -5254,6 +5276,59 @@ mod presentation_preroll_tests {
         for tag in ["", "und", "enochian", "french", "ben", "england"] {
             assert!(!english_tag(tag), "{tag}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires isolated FFmpeg synthetic fixture environment"]
+    fn frame_deadlines_crossed_during_worker_activity() {
+        assert_eq!(std::env::var("MYVID_ISOLATED_TEST").as_deref(), Ok("1"));
+        ffmpeg::init().unwrap();
+        let directory = std::env::temp_dir().join(format!("myvid-deadlines-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("av.mp4");
+        assert!(std::process::Command::new("ffmpeg").args([
+            "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=320x180:rate=60", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", "1", "-c:v", "libx264", "-threads", "2", "-c:a", "aac",
+        ]).arg(&path).status().unwrap().success());
+        let mut p = Playback::new(Default::default(), Default::default(), Default::default(),
+            Arc::new(AtomicU64::new(1)), Default::default(), Default::default(), Arc::new(AtomicBool::new(true)));
+        p.silent = true;
+        p.headless = false;
+        p.set_epoch(1);
+        p.add_identity(path.to_str().unwrap(), "av", false, false, None);
+        p.visibility_seen = true;
+        p.pump().unwrap();
+        assert!(p.frames.lock().unwrap().take().is_some());
+        p.release_preroll("timeout");
+        p.pump().unwrap();
+        let next = p.file.as_ref().unwrap().video.as_ref().unwrap().next.as_ref().unwrap().1;
+        assert!((next - 1.0 / 60.0).abs() < 0.00001);
+        let start = Instant::now();
+        p.anchor = (start, 0.0);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!p.frame_became_due(at(10), at(13)));
+        assert!(p.frame_became_due(at(10), at(14)));
+        assert!(!p.frame_became_due(at(14), at(29)));
+        p.paused = true;
+        assert!(!p.frame_became_due(at(10), at(14)));
+        p.paused = false;
+        // The first 10 ms of queued PCM still plays at the old speed.
+        p.rate_clock.cuts.push_back((0.010, 0.5));
+        assert!(!p.frame_became_due(at(10), at(17)));
+        assert!(p.frame_became_due(at(10), at(18)));
+        p.rate_clock.reset(1.0);
+        // A slow worker crosses the deadline. Simulate the elapsed work
+        // on the actual media anchor, without a wall-clock sleep.
+        p.anchor.0 -= Duration::from_millis(16);
+        let entered = p.anchor.0 + Duration::from_millis(10);
+        assert_eq!(p.pump_interval(entered), 0);
+        assert_eq!(p.pump_interval(Instant::now()), 5);
+        p.pump().unwrap();
+        assert_eq!(p.frames.lock().unwrap().take().unwrap().pts, next);
+        assert!(p.decoded_audio_frames > 0);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
