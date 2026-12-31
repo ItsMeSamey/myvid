@@ -75,33 +75,40 @@ An accepted Qt swap does not establish compositor scanout. Nominal texture
 bytes, configured pool sizes and sampled process framebuffer usage are
 different measurements. Report missing hardware or counters as unverified.
 
-### Fitted CUDA comparison
+### Native 4K comparison
 
-Keep the same clips for both routes. Generate four seconds of each format
-once. Use the directory printed by the first command as `fixtures`.
+MyVid copies Y and UV at native dimensions into registered GL textures.
+The presentation shader scales the image to the window. Compare one and
+two queued frames on identical inputs. Generate the clips once and set
+`fixtures` to the printed directory.
 
 ```bash
 python3 -B tests/performance.py --fixtures-only --size 3840x2160 --fps 60 --seconds 4
 ```
 
-Run the readback oracle first. It checks a deliberately odd 1919×1079
-raster, including both chroma components. Require both formats to pass
-with 240 CUDA frames and 240 GL uploads each. The later timing run uses
-a separate 1920×1080 compositor. Keep both binary hashes in the receipt.
+Use the same standalone QA decoder for both correctness checks. Software
+checks dimensions and frame counts. CUDA additionally compares all visible
+plane bytes with an FFmpeg download from each decoded surface. Require 240
+verified frames per format. Run the separate Qt benchmark without readback.
 
 ```bash
 decoder=target/release/myvid-decode
 decoder_sha=$(sha256sum "$decoder" | cut -d' ' -f1)
-python3 -B tests/cuda_fit_oracle.py --binary "$decoder" \
-  --expect-sha256 "$decoder_sha" --fixtures-from "${fixtures:?set the fixture directory}"
+for backend in software cuda; do
+  python3 -B tests/native_raster_oracle.py --binary "$decoder" --backend "$backend" \
+    --expect-sha256 "$decoder_sha" --fixtures-from "${fixtures:?set the fixture directory}"
+done
 python3 -B tests/performance.py --backend cuda --memory-profile --require-vram \
   --size 3840x2160 --fps 60 --seconds 4 --fixtures-from "$fixtures" \
-  --cuda-fit native --cuda-fit fitted --repeat 3 --expect-sha256 "$sha"
+  --queue 2 --queue 1 --repeat 3 --expect-sha256 "$sha"
 ```
 
-Keep the default 95% minimum presentation ratio. Reject a comparison with
-fallback uploads, missing per-process samples or unequal fixture hashes.
-For each format report median and worst first paint, swap gap, CPU time
-and sampled framebuffer use across repeats. Compare equal queue limits.
-Check paused seek recovery and queue advance separately before changing
-defaults. A lower nominal texture size alone cannot establish VRAM savings.
+Reject mixed uploads even if the fallback frame never reached a swap.
+Per successful upload expect 12,441,600 visible bytes for NV12 or
+24,883,200 for P010. Compare `cuda_visible_bytes` against `cuda_copies`,
+including frames replaced before a swap. `plane_sets_created` counts GL
+plane set allocations, independent of decoder registrations.
+`peak_draw_effect_nominal_bytes` covers the resident overlay and edge
+attachments at draws. It excludes artwork, driver overhead, failed
+allocations and compositor buffers. Compare the measured per-process
+framebuffer samples separately. Keep the default 95% minimum swap ratio.

@@ -485,6 +485,20 @@ public:
 
  bool historyReady=false,historyFailureReported=false;
  quint64 historyUpload=0,historyEpoch=0;
+#ifdef MYVID_QA
+ // Count successful native uploads even when a later draw is superseded
+ // before a Qt swap. Bytes exclude pitch, failed attempts and driver work.
+ quint64 cpuUploads=0,cudaCopies=0,vaapiImports=0,cudaVisibleBytes=0;
+ quint64 planeAllocations=0,peakPlaneBytes=0,peakDrawEffectBytes=0;
+ void recordUpload(){
+  if(info.software)++cpuUploads;
+  else if(info.dma_buf)++vaapiImports;
+  else{
+   ++cudaCopies;
+   cudaVisibleBytes+=video_memory::planes(info.width,info.height,info.layout,info.ten_bit,false);
+  }
+ }
+#endif
  QA_ONLY(quint64 historyUpdates=0,historyCells=0,prefilterCells=0;)
  QSize compactGrid;QRect compactCrop;QRegion historyCoverage;
  std::array<QRect,4> popupRegions{};QRect tooltipRegion,osdRegion; int strip=0; bool ambient=true;
@@ -559,6 +573,7 @@ public:
   if(gl->glGetError()!=GL_NO_ERROR)okay=false;
   if(!okay){gl->glDeleteTextures(3,fresh);return false;}
   for(unsigned i=0;i<3;i++)planes[i]=fresh[i];
+  QA_ONLY(++planeAllocations;peakPlaneBytes=qMax(peakPlaneBytes,quint64(bytes));)
   QA_ONLY(if(profileMemory)fprintf(stderr,"MYVID_MEMORY video_texture_nominal=%llu width=%u height=%u layout=%u bit_depth=%u cpu_upload=%u\n",
       static_cast<unsigned long long>(bytes),next.width,next.height,next.layout,next.ten_bit?10u:8u,next.software);)
   return true;
@@ -620,7 +635,7 @@ public:
    haveFrame=status==0;
    if(!haveFrame)discardPlanes(gl);
    if(haveFrame){
-    ++uploads;
+    ++uploads;QA_ONLY(recordUpload();)
     // Reduced storage carries native normalized components. Never blend
     // across a changed raster, layout, code packing or color transform.
     const bool representationChanged=info.width!=oldInfo.width||info.height!=oldInfo.height||
@@ -1435,6 +1450,7 @@ public:
    // A context that did not clear its compact error flags cannot give
    // an independent edge-failure receipt. Keep its retry budget intact.
    const bool edgeReady=compactBoundaryClear&&renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,!playDemand&&!seekDemand,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   QA_ONLY(renderer.peakDrawEffectBytes=qMax(renderer.peakDrawEffectBytes,renderer.totalEffectBytes());)
    if(compactBoundaryClear&&embeddedCandidate&&!edgeReady)queueStaticEdgeRetry();
    const bool embeddedReady=edgeReady&&!seekDemand;
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
@@ -1541,6 +1557,8 @@ public:
   };
   const bool allocated=renderer.planes[0]!=0;
   const bool current=renderer.haveFrame&&renderer.renderer&&my_video_surface_current(renderer.renderer,renderer.info.epoch);
+  const auto metrics=uploadMetrics();
+  for(auto it=metrics.constBegin();it!=metrics.constEnd();++it)out.insert(it.key(),it.value().toInteger());
   put("video_widget_created",1);put("surface_demand_visible",demandVisible);
   put("hidden_still_retained",hiddenStillRetained);put("hidden_release_pending",hiddenReleasePending);
   put("current_frame_valid",current);put("video_planes_present",allocated);
@@ -1566,14 +1584,23 @@ public:
   put("qt_target_observed_samples",lastReportedTargetSamples);put("qt_target_observed_nominal_bytes",lastReportedTargetBytes);
   return out;
  }
+ QJsonObject uploadMetrics()const{
+  return {{"cpu_uploads",qint64(renderer.cpuUploads)},{"cuda_copies",qint64(renderer.cudaCopies)},
+      {"vaapi_imports",qint64(renderer.vaapiImports)},{"cuda_visible_bytes",qint64(renderer.cudaVisibleBytes)},
+      {"plane_sets_created",qint64(renderer.planeAllocations)},{"peak_plane_nominal_bytes",qint64(renderer.peakPlaneBytes)},
+      {"peak_draw_effect_nominal_bytes",qint64(renderer.peakDrawEffectBytes)}};
+ }
  QJsonObject graphicsMetrics()const{
-  return {{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
+  QJsonObject result{{"uploaded",qint64(renderer.uploads)},{"qt_swaps",qint64(swaps)},
       {"stack_builds",0},{"stack_bytes",0},{"history_updates",qint64(renderer.historyUpdates)},{"history_cells",qint64(renderer.historyCells)},{"prefilter_cells",qint64(renderer.prefilterCells)},
       {"phase_grid_builds",0},{"phase_grid_paints",0},{"phase_grid_bytes",0},{"compact_effect_bytes",qint64(renderer.effectBytes())},{"total_effect_bytes",qint64(renderer.totalEffectBytes())},
       {"cpu_upload_swaps",qint64(cpuUploadSwaps)},{"cuda_copy_swaps",qint64(cudaCopySwaps)},
       {"vaapi_dmabuf_swaps",qint64(vaapiDmaSwaps)},
       {"prepare",renderer.prepareCost.json()},{"upload",renderer.uploadCost.json()},
       {"paint",paintCost.json()},{"swap_cadence",swapCadence.json()}};
+  const auto metrics=uploadMetrics();
+  for(auto it=metrics.constBegin();it!=metrics.constEnd();++it)result.insert(it.key(),it.value());
+  return result;
  }
 #endif
  QImage artworkImage(){
@@ -3124,6 +3151,10 @@ public:
    }
    sample.insert("speed",testSpeed);sample.insert("rebuffer-events",get("rebuffer-events").toLongLong());sample.insert("rebuffer-wall-ms",get("rebuffer-wall-ms").toDouble());
    sample.insert("graphics",video->graphicsMetrics());
+   // The requested environment value is not evidence of queue capacity.
+   video_memory::CoreMemory core{};
+   if(my_video_memory_stats(p,&core,sizeof(core))&&core.presentation_queue_known)
+    sample.insert("video-present-queue-limit",qint64(core.presentation_queue_limit));
    sample.insert("present-preroll",get("present-preroll"));
    sample.insert("present-preroll-wait-ms",get("present-preroll-wait-ms").toDouble());
    for(const auto* key:{"late-video-frames","fifo-overwrite-video-frames","dequeued-video-frames","invalidated-video-frames",

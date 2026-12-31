@@ -54,10 +54,9 @@ def upload_route_issues(metrics, backend, minimum_swaps):
     issues = []
     if swaps < minimum_swaps:
         issues.append(f"accepted Qt swaps {swaps}, below required {minimum_swaps:.2f}")
-    if backend == "cuda" and ("cuda" not in observed_backend.lower()
-                              or gpu_decoded < minimum_swaps
-                              or cuda < minimum_swaps):
-        issues.append("CUDA requested but sufficient GPU decode and device-to-GL copies were not observed")
+    if backend == "cuda" and (observed_backend != "cuda" or gpu_decoded < swaps
+                              or not cuda or cuda != swaps):
+        issues.append("CUDA requested but not every accepted swap used a decoded CUDA copy")
     # Explicit VAAPI benchmarks measure DMA-BUF presentation. A successful
     # VAAPI decoder alone also permits a CPU transfer fallback in the player.
     if backend == "vaapi" and (observed_backend != "vaapi" or gpu_decoded < swaps
@@ -65,6 +64,36 @@ def upload_route_issues(metrics, backend, minimum_swaps):
         issues.append("VAAPI requested but not every accepted swap used a decoded DMA-BUF surface")
     if backend == "software" and (metrics["gpu_decoded"] or hardware_paints or cuda or vaapi):
         issues.append("software requested but a hardware decoder surface route was observed")
+    return issues
+
+
+def buffer_issues(metrics, backend, queue, width, height, depth):
+    """Check all successful uploads, including frames superseded before swap."""
+    issues = []
+    limit = metrics.get("video-present-queue-limit")
+    if type(limit) is not int or limit != (queue or 2):
+        issues.append(f"queue receipt {limit} does not match expected {queue or 2}")
+    g = metrics.get("graphics")
+    keys = ("uploaded", "cpu_uploads", "cuda_copies", "vaapi_imports", "cuda_visible_bytes",
+            "plane_sets_created", "peak_plane_nominal_bytes", "peak_draw_effect_nominal_bytes",
+            "total_effect_bytes", "cpu_upload_swaps", "cuda_copy_swaps", "vaapi_dmabuf_swaps")
+    if not isinstance(g, dict) or any(type(g.get(k)) is not int or g[k] < 0 for k in keys):
+        return issues + ["missing or malformed upload and buffer counters"]
+    uploads = (g["cpu_uploads"], g["cuda_copies"], g["vaapi_imports"])
+    swaps = (g["cpu_upload_swaps"], g["cuda_copy_swaps"], g["vaapi_dmabuf_swaps"])
+    if not g["uploaded"] or sum(uploads) != g["uploaded"] or any(s > u for s, u in zip(swaps, uploads)):
+        issues.append("successful uploads do not reconcile with swap routes")
+    routes = {"software": 0, "cuda": 1, "vaapi": 2}
+    if backend in routes and uploads[routes[backend]] != g["uploaded"]:
+        issues.append(f"unexpected fallback or mixed uploads for {backend}")
+    if not g["plane_sets_created"] or not g["total_effect_bytes"] <= g["peak_draw_effect_nominal_bytes"] <= 72000:
+        issues.append("invalid plane allocation or draw effect budget")
+    # Synthetic fixtures have one unchanged NV12 or P010 native raster.
+    size = (width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)) * (2 if depth == 10 else 1)
+    if g["cuda_visible_bytes"] != size * g["cuda_copies"]:
+        issues.append("CUDA visible copy bytes disagree with native raster")
+    if backend == "cuda" and g["peak_plane_nominal_bytes"] != size:
+        issues.append("CUDA plane allocation disagrees with native raster")
     return issues
 
 
@@ -85,8 +114,6 @@ def args_for_run():
     p.add_argument("--require-vram", action="store_true", help="Require positive per-PID NVIDIA samples on CUDA.")
     p.add_argument("--queue", action="append", type=int, choices=(1, 2),
                    help="Request a private test queue limit; repeat 2 and 1 for paired A/B.")
-    p.add_argument("--cuda-fit", action="append", choices=("native", "fitted"),
-                   help="CUDA scaler A/B on the same private 1920x1080 output.")
     p.add_argument("--fixtures-only", action="store_true", help="Only prepare synthetic media; no player/compositor/GPU.")
     p.add_argument("--memory-profile", action="store_true", help="Report decoded hardware surface/pool diagnostics and sampled working memory.")
     args = p.parse_args()
@@ -107,9 +134,6 @@ def args_for_run():
         match = re.fullmatch(r"/dev/dri/renderD([0-9]{3})", node)
         if not match or not 128 <= int(match[1]) <= 255 or not Path(node).is_char_device():
             p.error("VAAPI import requires MYVID_VAAPI_RENDER_NODE set to an available /dev/dri/renderD128..255")
-    if args.cuda_fit and (args.backend != ["cuda"] or not args.memory_profile
-                          or (args.width, args.height) != (3840, 2160)):
-        p.error("--cuda-fit requires --backend cuda --memory-profile --size 3840x2160")
     return args
 
 
@@ -169,7 +193,16 @@ def fixture(folder, case, args):
                 probe["avg_frame_rate"], int(probe["nb_read_packets"]))
     if observed != expected:
         raise RuntimeError(f"Incorrect synthetic fixture: {observed!r} != {expected!r}")
-    return path, {**probe, "sha256": checksum(path), "bytes": path.stat().st_size}
+    media = {**probe, "sha256": checksum(path), "bytes": path.stat().st_size}
+    if source:
+        manifest = source / "fixtures.json"
+        if manifest.is_file():
+            previous = json.loads(manifest.read_text())
+        else:
+            previous = json.loads((source / "results.json").read_text())["fixtures"]
+        if media != previous.get(case):
+            raise RuntimeError(f"Benchmark fixture changed since generation: {case}")
+    return path, media
 
 
 def process_sample(pid):
@@ -223,7 +256,7 @@ def installed_player_active():
     return False
 
 
-def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
+def one_run(binary, clip, backend, args, env, logstem, queue, case):
     if installed_player_active():
         raise RuntimeError("Benchmark deferred while installed MyVid is running")
     out = logstem.with_suffix(".log")
@@ -245,8 +278,7 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
                                         "MYVID_TEST_NO_PREFS": "1", "MYVID_QUIET_TEST": "1",
                                         **({"MYVID_VAAPI_DMABUF": "1"} if backend == "vaapi" else {}),
                                         **({"MYVID_HW_MEMORY_PROFILE": "1"} if args.memory_profile else {}),
-                                        **({"MYVID_TEST_PRESENT_QUEUE": "1"} if queue == 1 else {}),
-                                        **({"MYVID_CUDA_FIT": "1"} if fit == "fitted" else {})},
+                                        **({"MYVID_TEST_PRESENT_QUEUE": "1"} if queue == 1 else {})},
                                    stdout=logs, stderr=subprocess.STDOUT)
             deadline = start + args.seconds + 18
             next_activity_check = start + .5
@@ -302,8 +334,8 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
     if args.require_vram and backend == "cuda" and not any(m["peak_fb_mib"] for m in vram.values()):
         issues.append("no positive per-PID NVIDIA framebuffer sample")
     queue_report = metrics.get("video-present-queue-limit")
-    if queue is not None and queue_report is not None and queue_report != queue:
-        issues.append(f"queue receipt {queue_report} does not match requested {queue}")
+    depth = 8 if case == "h264-8" else 10
+    issues.extend(buffer_issues(metrics, backend, queue, args.width, args.height, depth))
     memory = [line.removeprefix("Hardware memory: ") for line in text.splitlines()
               if line.startswith("Hardware memory: ")] if args.memory_profile else None
     if backend == "vaapi" and "MYVID_DMABUF exact_vaapi_render_node=true" not in text.splitlines():
@@ -314,25 +346,17 @@ def one_run(binary, clip, backend, args, env, logstem, queue, fit, case):
                                  r" layout=(\d+) bit_depth=(\d+) cpu_upload=(\d+)$", re.M)
     texture_rows = [dict(zip(("nominal_bytes", "width", "height", "layout", "bit_depth", "cpu_upload"),
                              map(int, m.groups()))) for m in texture_pattern.finditer(text)]
-    if fit:
-        target = (1920, 1080) if fit == "fitted" else (args.width, args.height)
-        depth = 8 if case == "h264-8" else 10
-        def exact_bytes(w, h):
-            return (w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)) * (1 if depth == 8 else 2)
-        def valid_row(r):
-            w, h = r["width"], r["height"]
-            return (0 < w <= target[0] and 0 < h <= target[1]
-                    and (r["nominal_bytes"], r["layout"], r["bit_depth"], r["cpu_upload"])
-                    == (exact_bytes(w, h), 1, depth, 0)
-                    and (fit == "fitted" or (w, h) == target))
-        if (not texture_rows or not all(map(valid_row, texture_rows))
-                or (texture_rows[-1]["width"], texture_rows[-1]["height"]) != target):
-            issues.append(f"expected final resident CUDA texture {target}, {depth}-bit, {exact_bytes(*target)} bytes")
-        if "CUDA viewport upload unavailable" in text:
-            issues.append("CUDA scaler rejected the fitted upload; exact case is not a fitted result")
+    if args.memory_profile and backend == "cuda":
+        graphics = metrics["graphics"]
+        if (not isinstance(graphics, dict) or not texture_rows
+                or len(texture_rows) != graphics.get("plane_sets_created")
+                or any((r["width"], r["height"], r["layout"], r["bit_depth"], r["cpu_upload"],
+                                    r["nominal_bytes"]) != (args.width, args.height, 1, depth, 0,
+                                    graphics.get("peak_plane_nominal_bytes")) for r in texture_rows)):
+            issues.append("expected native CUDA texture allocation receipts")
     return {
         **metrics, "queue_requested": queue, "queue_receipt": queue_report,
-        "cuda_fit_requested": fit, "video_plane_allocations": texture_rows, "requested_backend": backend, "expected_input_frames": expected_frames,
+        "video_plane_allocations": texture_rows, "requested_backend": backend, "expected_input_frames": expected_frames,
         "issues": issues, "exit_status": status, "effective_media_paints_per_second": round(metrics["presented"] / args.seconds, 2),
         "pid": run.pid, "wall_s": round(elapsed, 3),
         "process_cpu_s_sampled": round(best_ticks / CLOCK_TICKS, 3) if proc_samples else None,
@@ -359,17 +383,8 @@ def main():
         return 0
     if installed_player_active():
         raise RuntimeError("Benchmark deferred while installed MyVid is running")
-    if args.cuda_fit:
-        # Both sides use exactly the same 1080p private compositor.
-        os.environ["MYVID_TEST_WESTON_SIZE"] = "1920x1080"
-        os.environ["MYVID_WESTON_SHELL"] = "kiosk"
     env = isolated_environment()
-    if args.cuda_fit:
-        run = Path(env["XDG_RUNTIME_DIR"]).parent
-        weston_log = (run / "weston.log").read_text(errors="replace")
-        if not re.search(r"Command line: .*--width=1920 --height=1080 ", weston_log) or "enabled with head(s) headless" not in weston_log:
-            raise RuntimeError("Fitted comparison requires positively verified 1920x1080 private Weston output")
-    for key in ("MYVID_HW_MEMORY_PROFILE", "MYVID_TEST_PRESENT_QUEUE", "MYVID_CUDA_FIT"):
+    for key in ("MYVID_HW_MEMORY_PROFILE", "MYVID_TEST_PRESENT_QUEUE"):
         env.pop(key, None)
     # Keep crash evidence in stderr, not system-wide core dumps.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -404,23 +419,21 @@ def main():
                     if attempt % 2 == 0:
                         queues.reverse()
                     for queue in queues:
-                        fits = list(dict.fromkeys(args.cuda_fit or [None]))
-                        if attempt % 2 == 0:
-                            fits.reverse()
-                        for fit in fits:
-                            logstem = folder / f"{case}-{backend}-q{queue or 'default'}-{fit or 'direct'}-{attempt}"
-                            try:
-                                metrics = one_run(binary, clip, backend, args, env, logstem, queue, fit, case)
-                            except (RuntimeError, subprocess.SubprocessError) as error:
-                                failure = {"fixture": case, "backend": backend, "attempt": attempt, "queue_requested": queue, "cuda_fit_requested": fit, "error": str(error)}
-                                results["errors"].append(failure)
-                                print(json.dumps(failure, sort_keys=True), file=sys.stderr, flush=True)
-                                continue
-                            if checksum(binary) != binary_sha:
-                                raise RuntimeError("Production binary was replaced during benchmark")
-                            result = {"fixture": case, "attempt": attempt, **metrics}
-                            results["runs"].append(result)
-                            print(json.dumps(result, sort_keys=True), flush=True)
+                        logstem = folder / f"{case}-{backend}-q{queue or 'default'}-{attempt}"
+                        try:
+                            metrics = one_run(binary, clip, backend, args, env, logstem, queue, case)
+                        except (RuntimeError, subprocess.SubprocessError) as error:
+                            failure = {"fixture": case, "backend": backend, "attempt": attempt, "queue_requested": queue, "error": str(error)}
+                            results["errors"].append(failure)
+                            print(json.dumps(failure, sort_keys=True), file=sys.stderr, flush=True)
+                            continue
+                        if checksum(clip) != metadata["sha256"]:
+                            raise RuntimeError("Synthetic fixture changed during benchmark")
+                        if checksum(binary) != binary_sha:
+                            raise RuntimeError("Production binary was replaced during benchmark")
+                        result = {"fixture": case, "attempt": attempt, **metrics}
+                        results["runs"].append(result)
+                        print(json.dumps(result, sort_keys=True), flush=True)
     finally:
         report.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n")
     print(f"Complete: {report}", flush=True)
