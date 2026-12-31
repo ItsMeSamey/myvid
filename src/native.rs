@@ -3,6 +3,8 @@ pub(crate) mod ass;
 
 #[path = "native/pulse_realtime.rs"]
 mod pulse_realtime;
+#[path = "native/subtitle_palette.rs"]
+mod subtitle_palette;
 pub(crate) use pulse_realtime::RealtimeAudioSink;
 
 use ffmpeg_next as ffmpeg;
@@ -1250,53 +1252,15 @@ unsafe fn cropped_subtitle_bitmap(
         (height - 1).checked_mul(stride)?.checked_add(width)?,
     );
     let palette = std::slice::from_raw_parts(rect.data[1], colors * 4);
-    let pixel = |index: u8| -> [u8; 4] {
-        let p = index as usize * 4;
-        match palette.get(p..p + 4) {
-            Some(c) => {
-                let argb = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                [
-                    (argb >> 16) as u8,
-                    (argb >> 8) as u8,
-                    argb as u8,
-                    (argb >> 24) as u8,
-                ]
-            }
-            None => [0; 4],
-        }
-    };
-    let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
-    for y in 0..height {
-        for (x, &index) in indexed[y * stride..y * stride + width].iter().enumerate() {
-            if pixel(index)[3] != 0 {
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x + 1);
-                y1 = y1.max(y + 1);
-            }
-        }
-    }
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    let bytes = (x1 - x0).checked_mul(y1 - y0)?.checked_mul(4)?;
-    if bytes > budget {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity(bytes);
-    for y in y0..y1 {
-        for &index in &indexed[y * stride + x0..y * stride + x1] {
-            rgba.extend_from_slice(&pixel(index));
-        }
-    }
+    let crop = subtitle_palette::crop_indexed(indexed, palette, width, height, stride, budget)?;
     Some(SubtitleBitmap {
-        x: rect.x.checked_add(i32::try_from(x0).ok()?)?,
-        y: rect.y.checked_add(i32::try_from(y0).ok()?)?,
-        width: (x1 - x0) as u32,
-        height: (y1 - y0) as u32,
+        x: rect.x.checked_add(i32::try_from(crop.x).ok()?)?,
+        y: rect.y.checked_add(i32::try_from(crop.y).ok()?)?,
+        width: crop.width as u32,
+        height: crop.height as u32,
         source_width,
         source_height,
-        rgba,
+        rgba: crop.rgba,
     })
 }
 
