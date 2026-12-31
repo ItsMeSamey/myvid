@@ -128,7 +128,6 @@ vec3 sourceVideo(vec2 p) {
     vec3 c=sourceComponents(p);
     return pixelLayout==0?c:yuvMatrix*((c-yuvOffset)*yuvScale);
 }
-vec3 video(vec2 p) { return adjusted(sourceVideo(p)); }
 // The renderer writes display-coded SDR RGB after its native YUV affine
 // and user adjustments. A uniform linear-RGB scalar preserves display
 // chromaticity. Scaling linear RGB by gain^3 scales homogeneous OKLab
@@ -304,9 +303,12 @@ vec3 radialContentStrip(bool vertical,int row,float along,float normal,float d,v
     vec3 sum=vec3(0.);float total=0.;
     for(int k=-12;k<=12;k+=2){
         vec2 pair=radialPair(floor(z)+float(k),z,sigma);
+        // The compact kernel has zero weight outside its current radius.
+        // Skip inactive strip reads, keeping the original pair order.
+        if(pair.y<=0.)continue;
         float at=clamp(pair.x,.5,float(n)-.5);
         vec2 q=vec2((at+2.)/82.,(float(row)+.5)/4.);
-        sum+=texture(embeddedState,q).rgb*pair.y;total+=pair.y;
+        sum+=textureLod(embeddedState,q,0.).rgb*pair.y;total+=pair.y;
     }
     vec3 diffuse=compactDecode(sum/max(total,.00001));
     float nearBand=min(8.,tangentPx/float(n)*.25);
@@ -325,7 +327,6 @@ vec3 radialEdgeStrip(bool vertical,int row,float along,float normal,float d,vec2
 // brightness/gamma/hue. A slightly nonblack subtitle or detail is original.
 float ambientContinued(float requested,float cap);
 float sourceMagnitude(vec3 c){return max(max(abs(c.r),abs(c.g)),abs(c.b));}
-bool exactBlack(vec2 p){return sourceMagnitude(sourceVideo(p))<=.0002;}
 vec2 barCoord(int axis,float along,float depth){
     return axis==0?vec2(along,depth):vec2(depth,along);
 }
@@ -521,10 +522,10 @@ vec3 contentAmbient(vec2 p,int axis){
     float gain=ambientPerceptualFalloff(t,extent,.8);
     return perceptualAmbientGain(adjusted(radialContentStrip(vertical,row,along,normal,length(delta),scale,stripExtent,crop)),gain);
 }
-bool embeddedColor(vec2 p,out vec3 c){
+bool embeddedColor(vec2 p,vec3 decoded,out vec3 c){
     if(embeddedBar.x==0)return false;
     vec2 depth=contentDepth(),edge=clamp(p,depth,1.-depth);
-    if(all(equal(edge,p))||!exactBlack(p))return false;
+    if(all(equal(edge,p))||!(sourceMagnitude(decoded)<=.0002))return false;
     c=contentAmbient(p,embeddedBar.x-1);
     return true;
 }
@@ -1031,8 +1032,11 @@ void main() {
     if(coverage>=1.)c=soft;
     else {
             if(inside){
-                c=video(p);
-                vec3 ec; embeddedFilled=embeddedColor(p,ec);if(embeddedFilled)c=ec;
+                // Classify unadjusted decoder samples once. Brightness and
+                // gamma must never change which border pixels are eligible.
+                vec3 decoded=sourceVideo(p),ec;
+                embeddedFilled=embeddedColor(p,decoded,ec);
+                c=embeddedFilled?ec:adjusted(decoded);
                 // Bitmap subtitles are part of the scene beneath the panel,
                 // including its AA fringe. Never paint them sharply over blur.
                 if(subtitleVisible!=0){
