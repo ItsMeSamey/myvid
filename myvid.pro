@@ -5,8 +5,6 @@ CONFIG -= debug
 equals(MYVID_QA, 1): DEFINES += MYVID_QA
 TEMPLATE = app
 TARGET = myvid
-isEmpty(MYVID_BUILD_VERSION): MYVID_BUILD_VERSION = dev
-DEFINES += MYVID_BUILD_VERSION=\\\"$$MYVID_BUILD_VERSION\\\"
 # The verified archive is staged before qmake by build.sh.
 UI_ROOT = "$$(SMALLTHINGZ_UI)"
 isEmpty(UI_ROOT): error(Stage the pinned SmallThingz UI before qmake)

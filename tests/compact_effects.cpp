@@ -1,5 +1,6 @@
 // Focused exact compact shader + geometry fixture, synthetic pixels only.
 #include "../ui/compact_effects.hpp"
+#include "../ui/video_program.hpp"
 #include "../ui/effect_retry.hpp"
 #include "../ui/presentation_receipt.hpp"
 #include <QGuiApplication>
@@ -37,6 +38,38 @@ int main(int argc,char** argv){
  const auto bottom=covered(QRectF(0,2040,3840,120),fit,g,6);
  if(bottom.width()!=80||bottom.height()>=45||nominalBytes(bottom.size())>=72000)return 3;
  fprintf(stderr,"COMPACT_GEOMETRY budget4K=72000 bottom=%llu disjointCells=%llu exact\n",static_cast<unsigned long long>(nominalBytes(bottom.size())),static_cast<unsigned long long>(touched));
+ GeometryCache cache;
+ GeometryInput input{{3840,2160},{3840,2160},fit,{3840,2160},{},{},{},120,false};
+ input.popups[0]={80,80,100,100};input.tooltip={3540,1800,100,100};
+ const auto retained=cache.resolve(input);
+ const auto expected=r.united(bottom);
+ if(retained.coverage!=expected||retained.crop!=expected.boundingRect())return 201;
+ // Keep the original alive. Identical paints must share its Qt region.
+ for(int i=0;i<256;++i)if(cache.resolve(input).coverage.begin()!=retained.coverage.begin())return 202;
+ auto fresh=[&](GeometryInput changed){
+  const auto actual=cache.resolve(changed),reference=GeometryCache{}.resolve(changed);
+  return actual.grid==reference.grid&&actual.crop==reference.crop&&actual.coverage==reference.coverage;
+ };
+ for(int i=0;i<512;++i){
+  switch(i%8){
+   case 0:input.strip=(i*17)%147;break;
+   case 1:input.popups[(i/8)%4]={i*7,i*3,90,130};break;
+   case 2:input.tooltip.moveTo(i*3-120,i*2);break;
+   case 3:input.osd={2300-i,300+i,80,90};break;
+   case 4:input.embedded=!input.embedded;break;
+   case 5:input.physicalFit={3900-i,2100-i};break;
+   case 6:input.viewport={3200+i,1800-i};break;
+   case 7:input.source={3800-i,2160-i};break;
+  }
+  if(!fresh(input))return 203;
+ }
+ GeometryInput boundary{{3840,2160},{3840,2160},fit,{3840,2160},{},{},{},0,false};
+ boundary.popups[0]={960,960,480,480};
+ const auto exact=cache.resolve(boundary);
+ boundary.fitted.setWidth(std::nextafter(3840.,0.));
+ if(!fresh(boundary)||cache.resolve(boundary).coverage==exact.coverage)return 204;
+ cache.clear();
+ if(retained.coverage!=expected||!fresh(input))return 205;
  QSurfaceFormat fmt;const bool gles=qEnvironmentVariableIsSet("MYVID_SHADER_GLES");
  if(gles){fmt.setRenderableType(QSurfaceFormat::OpenGLES);fmt.setVersion(3,0);}else{fmt.setRenderableType(QSurfaceFormat::OpenGL);fmt.setProfile(QSurfaceFormat::CoreProfile);fmt.setVersion(3,3);}
  QOpenGLContext ctx;ctx.setFormat(fmt);if(!ctx.create()||ctx.isOpenGLES()!=gles||ctx.format().majorVersion()<3||(!gles&&ctx.format().majorVersion()==3&&ctx.format().minorVersion()<3))return 4;
@@ -44,8 +77,12 @@ int main(int argc,char** argv){
  auto* gl=ctx.extraFunctions();const char* renderer=(const char*)gl->glGetString(GL_RENDERER);if(!renderer||!std::strstr(renderer,"llvmpipe"))return 6;
  fprintf(stderr,"COMPACT_CONTEXT_API %s %d.%d\n",gles?"GLES":"GL",ctx.format().majorVersion(),ctx.format().minorVersion());
  auto read=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx.isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
- QOpenGLShaderProgram p;auto frag=read(":/native_video.frag");frag.insert(frag.indexOf('\n')+1,"#define MYVID_PRESENTATION_ONLY 1\n#define MYVID_NEUTRAL_COLOR 1\n");
+ VideoProgram p;auto frag=read(":/native_video.frag");frag.insert(frag.indexOf('\n')+1,"#define MYVID_PRESENTATION_ONLY 1\n#define MYVID_NEUTRAL_COLOR 1\n");
  if(!p.addShaderFromSourceCode(QOpenGLShader::Vertex,read(":/native_video.vert"))||!p.addShaderFromSourceCode(QOpenGLShader::Fragment,frag)||!p.link()||!p.bind()){fprintf(stderr,"%s\n",qPrintable(p.log()));return 7;}
+ // Relinking invalidates locations, even on the same Qt object.
+ if(p.u.videoRect<0||p.u.videoRect!=p.uniformLocation("videoRect"))return 206;
+ p.release();p.u.videoRect=-1;
+ if(!p.link()||!p.bind()||p.u.videoRect<0||p.u.videoRect!=p.uniformLocation("videoRect"))return 207;
  p.setUniformValue("rgbFrame",0);p.setUniformValue("planeY",0);p.setUniformValue("planeUV",1);p.setUniformValue("planeV",2);p.setUniformValue("backdrop",3);p.setUniformValue("bitmapSubtitle",4);p.setUniformValue("ambientGrid",7);p.setUniformValue("compactScene",7);p.setUniformValue("ambientScratch",8);p.setUniformValue("embeddedState",9);
  p.setUniformValue("flipVideo",1);p.setUniformValue("sourceRect",QVector4D(0,0,1,1));p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.setUniformValue("historyAlpha",1.f);p.setUniformValue("outputQuantization",1.f/255.f);p.release();
  QOpenGLVertexArrayObject vao;if(!vao.create())return 8;
@@ -59,13 +96,13 @@ int main(int argc,char** argv){
   auto radialBright=[&](int x,int y){return kind==5&&(radialSide?(y>=sourceH/2-1&&y<sourceH/2+1&&x<2):(x>=sourceW/2-1&&x<sourceW/2+1&&y<2));};
   const int cw=(sourceW+1)/2,ch=(sourceH+1)/2;
   if(!p.bind())return false;
-  p.setUniformValue("pixelLayout",format?1:0);p.setUniformValue("sourceTenBit",format==2?1:0);
-  gl->glUniform2i(p.uniformLocation("framePixels"),sourceW,sourceH);
+  p.setUniformValue(p.u.pixelLayout,format?1:0);p.setUniformValue(p.u.sourceTenBit,format==2?1:0);
+  gl->glUniform2i(p.u.framePixels,sourceW,sourceH);
   constexpr float kr=.2126f,kb=.0722f,kg=1-kr-kb;
   const float matrix[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
-  p.setUniformValue("yuvMatrix",QMatrix3x3(matrix));
+  p.setUniformValue(p.u.yuvMatrix,QMatrix3x3(matrix));
   float storage=format==2?65535.f:255.f,unit=format==2?256.f:1.f;
-  p.setUniformValue("yuvOffset",QVector3D(16*unit/storage,128*unit/storage,128*unit/storage));p.setUniformValue("yuvScale",QVector3D(storage/(219*unit),storage/(224*unit),storage/(224*unit)));p.release();
+  p.setUniformValue(p.u.yuvOffset,QVector3D(16*unit/storage,128*unit/storage,128*unit/storage));p.setUniformValue(p.u.yuvScale,QVector3D(storage/(219*unit),storage/(224*unit),storage/(224*unit)));p.release();
   filter(0,tex[0]);
   if(!format){
    std::vector<unsigned char> data(sourceW*sourceH*4);
@@ -91,10 +128,10 @@ int main(int argc,char** argv){
  auto draw=[&](QOpenGLFramebufferObject& f,int pass,QRect crop,bool packed,bool blur){
   if(!f.bind()||!p.bind())return false;
   gl->glViewport(0,0,f.width(),f.height());
-  p.setUniformValue("historyPass",pass);p.setUniformValue("compactMode",1);p.setUniformValue("compactPacked",packed?1:0);p.setUniformValue("compactOverlay",blur?1:0);
-  gl->glUniform2i(p.uniformLocation("compactGrid"),GX,GY);gl->glUniform2i(p.uniformLocation("compactOrigin"),crop.x(),crop.y());gl->glUniform2i(p.uniformLocation("compactSize"),crop.width(),crop.height());
-  gl->glUniform2i(p.uniformLocation("framePixels"),sourceW,sourceH);gl->glUniform2i(p.uniformLocation("prefilterPixels"),GX*2,GY*2);
-  p.setUniformValue("backdropTexel",QVector2D(1.f/GX,1.f/GY));p.setUniformValue("targetPixels",QVector2D(f.width(),f.height()));
+  p.setUniformValue("historyPass",pass);p.setUniformValue(p.u.compactMode,1);p.setUniformValue(p.u.compactPacked,packed?1:0);p.setUniformValue(p.u.compactOverlay,blur?1:0);
+  gl->glUniform2i(p.u.compactGrid,GX,GY);gl->glUniform2i(p.u.compactOrigin,crop.x(),crop.y());gl->glUniform2i(p.u.compactSize,crop.width(),crop.height());
+  gl->glUniform2i(p.u.framePixels,sourceW,sourceH);gl->glUniform2i(p.u.prefilterPixels,GX*2,GY*2);
+  p.setUniformValue(p.u.backdropTexel,QVector2D(1.f/GX,1.f/GY));p.setUniformValue(p.u.targetPixels,QVector2D(f.width(),f.height()));
   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();p.release();return gl->glGetError()==GL_NO_ERROR;
  };
  auto sample=[&](int format,QRect crop,bool packed,bool blur,int presentation=0){
@@ -107,14 +144,14 @@ int main(int argc,char** argv){
   if(!presentation)return result.toImage();
   QOpenGLFramebufferObject out(QSize(160,120));if(!out.isValid()||!p.bind())return QImage();
   bind(3,result.texture());bind(7,scene.texture());
-  p.setUniformValue("ambientHistoryMissing",0);p.setUniformValue("ambientGridEnabled",0);p.setUniformValue("backdropPhase",0);
-  p.setUniformValue("compactAmbientScene",0);p.setUniformValue("overlayRadiusPx",0.f);
-  p.setUniformValue("overlayStrength",presentation==1?1.f:0.f);
-  p.setUniformValue("stripRect",presentation==1?QVector4D(0,0,1,1):QVector4D());
-  p.setUniformValue("ambientStrength",presentation==2?.8f:0.f);
-  p.setUniformValue("videoRect",presentation==2?QVector4D(0,.2f,1,.6f):QVector4D(0,0,1,1));p.release();
+  p.setUniformValue(p.u.ambientHistoryMissing,0);p.setUniformValue("ambientGridEnabled",0);p.setUniformValue("backdropPhase",0);
+  p.setUniformValue("compactAmbientScene",0);p.setUniformValue(p.u.overlayRadiusPx,0.f);
+  p.setUniformValue(p.u.overlayStrength,presentation==1?1.f:0.f);
+  p.setUniformValue(p.u.stripRect,presentation==1?QVector4D(0,0,1,1):QVector4D());
+  p.setUniformValue(p.u.ambientStrength,presentation==2?.8f:0.f);
+  p.setUniformValue(p.u.videoRect,presentation==2?QVector4D(0,.2f,1,.6f):QVector4D(0,0,1,1));p.release();
   if(!draw(out,0,crop,packed,blur))return QImage();auto image=out.toImage();
-  if(!p.bind())return QImage();p.setUniformValue("overlayStrength",0.f);p.setUniformValue("ambientStrength",0.f);p.setUniformValue("stripRect",QVector4D());p.setUniformValue("videoRect",QVector4D(0,0,1,1));p.release();return image;
+  if(!p.bind())return QImage();p.setUniformValue(p.u.overlayStrength,0.f);p.setUniformValue(p.u.ambientStrength,0.f);p.setUniformValue(p.u.stripRect,QVector4D());p.setUniformValue(p.u.videoRect,QVector4D(0,0,1,1));p.release();return image;
  };
  if(qEnvironmentVariableIsSet("MYVID_PRESENTATION_RECEIPT_ONLY")){
   // Real main presentation shader and client texture; deliberately fail

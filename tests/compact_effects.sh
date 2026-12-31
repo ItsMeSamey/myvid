@@ -12,7 +12,7 @@ trap 'exit 143' TERM HUP;trap 'exit 130' INT
 mkdir -m700 "$work"/src "$work"/home "$work"/runtime "$work"/tmp "$work"/build
 mkdir -m700 "$work"/src/tests "$work"/src/ui "$work"/src/shaders "$work"/src/packaging
 cp "$root/tests/compact_effects.cpp" "$work/src/tests/"
-cp "$root/ui/compact_effects.hpp" "$root/ui/effect_retry.hpp" "$root/ui/presentation_receipt.hpp" "$work/src/ui/"
+cp "$root/ui/video_program.hpp" "$root/ui/compact_effects.hpp" "$root/ui/effect_retry.hpp" "$root/ui/presentation_receipt.hpp" "$work/src/ui/"
 cp "$root/shaders/native_video.vert" "$root/shaders/native_video.frag" "$work/src/shaders/"
 cp "$root/packaging/myvid.qrc" "$work/src/packaging/"
 local_weston=${MYVID_TEST_WESTON_ROOT:-"$root/.tmp/weston/usr"}

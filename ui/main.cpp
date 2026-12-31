@@ -6,7 +6,7 @@
 #include <QOpenGLFunctions>
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLFramebufferObject>
-#include <QOpenGLShaderProgram>
+#include "video_program.hpp"
 #include <QOpenGLVertexArrayObject>
 
 #include <memory>
@@ -69,9 +69,7 @@ using smallthingz::myvid::FrostHints;
 #define QA_ONLY(...)
 #define QA_ENV_SET(name) false
 #endif
-#ifndef MYVID_BUILD_VERSION
-#define MYVID_BUILD_VERSION "dev"
-#endif
+static constexpr char appVersion[]="0.1.0";
 extern "C" {
 void* my_new(); void my_drop(void*);
 void my_video_expect(void*,bool); void my_video_subtitle_viewport(void*,unsigned,unsigned); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*); bool my_video_hidden_park_ready(void*);
@@ -273,8 +271,8 @@ public:
  int multiplier(const QWheelEvent* event)const{return physicalEvent(event)?factor:one;}
 };
 enum class RenderPass { Presentation=0, Reduce=1, Prefilter=3, Edge=8 };
-static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false,RenderPass pass=RenderPass::Presentation){
- auto program=std::make_unique<QOpenGLShaderProgram>();
+static std::unique_ptr<VideoProgram> fusedProgram(QOpenGLContext* ctx,bool neutral=false,RenderPass pass=RenderPass::Presentation){
+ auto program=std::make_unique<VideoProgram>();
  auto source=[&](const char* path){QFile f(path);if(!f.open(QIODevice::ReadOnly))return QByteArray();auto code=f.readAll();if(ctx->isOpenGLES())code.replace("#version 330 core","#version 300 es\nprecision highp float;\nprecision highp int;");return code;};
  auto vert=source(":/native_video.vert"),frag=source(":/native_video.frag");
  const auto selection=QByteArray("#define MYVID_RENDER_PASS ")+QByteArray::number(int(pass))+"\n";
@@ -291,12 +289,17 @@ static std::unique_ptr<QOpenGLShaderProgram> fusedProgram(QOpenGLContext* ctx,bo
  program->setUniformValue("planeUV",1);program->setUniformValue("planeV",2);
  program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("ambientGrid",7);program->setUniformValue("compactScene",7);program->setUniformValue("ambientScratch",8);program->setUniformValue("embeddedState",9);
  program->setUniformValue("flipVideo",1);program->setUniformValue("sourceRect",QVector4D(0,0,1,1));
- program->setUniformValue("preserveMargins",0);program->release();
+ program->setUniformValue("preserveMargins",0);
+ if(pass==RenderPass::Presentation){
+  program->setUniformValue("backdropPhase",0);program->setUniformValue("ambientGridEnabled",0);
+  program->setUniformValue("compactAmbientScene",0);
+ }
+ program->release();
  return program;
 }
 // Optional passes cache successful programs for this GL context. Their
 // effect owner's existing bounded admission gates every factory call.
-using EffectProgram=effect_retry::ProgramSlot<QOpenGLShaderProgram>;
+using EffectProgram=effect_retry::ProgramSlot<VideoProgram>;
 #ifdef MYVID_QA
 struct MeasuredStage {
  quint64 count=0, nanos=0, longest=0, overFrame=0;
@@ -440,10 +443,10 @@ public:
   gl->glViewport(0,0,82,4);gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
   gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
   gl->glActiveTexture(GL_TEXTURE9);gl->glBindSampler(9,0);gl->glBindTexture(GL_TEXTURE_2D,embeddedReady?embedded[embeddedRead]->texture():0);
-  bindVideo(effect,gl);effect.setUniformValue("embeddedEnabled",0);effect.setUniformValue("embeddedPreviousValid",embeddedReady?1:0);
-  effect.setUniformValue("embeddedReproject",reproject?1:0);effect.setUniformValue("embeddedSuppress",suppress?1:0);
-  effect.setUniformValue("externalEdgeAxis",knownAxis);effect.setUniformValue("videoRect",rect);effect.setUniformValue("targetPixels",QVector2D(physicalTarget.width(),physicalTarget.height()));
-  gl->glUniform2i(effect.uniformLocation("framePixels"),info.width,info.height);
+  bindVideo(effect,gl);effect.setUniformValue(effect.u.embeddedEnabled,0);effect.setUniformValue(effect.u.embeddedPreviousValid,embeddedReady?1:0);
+  effect.setUniformValue(effect.u.embeddedReproject,reproject?1:0);effect.setUniformValue(effect.u.embeddedSuppress,suppress?1:0);
+  effect.setUniformValue(effect.u.externalEdgeAxis,knownAxis);effect.setUniformValue(effect.u.videoRect,rect);effect.setUniformValue(effect.u.targetPixels,QVector2D(physicalTarget.width(),physicalTarget.height()));
+  gl->glUniform2i(effect.u.framePixels,info.width,info.height);
   // Prior detector evidence is independent of viewport geometry; prior
   // colors are not. New geometry or a held-to-live transition must
   // never blend the old colors across the hidden interval.
@@ -451,12 +454,12 @@ public:
   const bool continueHistory=embeddedReady&&edgeClock.isValid();
   const auto rates=ambient_temporal::rates(continueHistory?edgeClock.restart()/1000.:0.,continueHistory);
   if(!edgeClock.isValid())edgeClock.start();
-  effect.setUniformValue("edgeHistoryAlpha",rates.slow);
-  effect.setUniformValue("edgeHistoryFastAlpha",rates.fast);
+  effect.setUniformValue(effect.u.edgeHistoryAlpha,rates.slow);
+  effect.setUniformValue(effect.u.edgeHistoryFastAlpha,rates.fast);
   // The held read slot can still be RGB10 while the actual write falls
   // back to RGBA8. Allocation checked these exact attachment bits.
   const auto writeFormat=embedded[write]->format().internalTextureFormat();
-  effect.setUniformValue("edgeHistoryLevels",writeFormat==GL_RGB10_A2?1023.f:255.f);
+  effect.setUniformValue(effect.u.edgeHistoryLevels,writeFormat==GL_RGB10_A2?1023.f:255.f);
   vao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();effect.release();
   if(gl->glGetError()!=GL_NO_ERROR)return fail();
   retry.success();embeddedRead=write;embeddedReady=true;embeddedEpoch=info.epoch;embeddedUpload=uploads;embeddedSize=dims;embeddedRect=rect;edgeMode=knownAxis;edgeTarget=physicalTarget;edgeSuppressed=suppress;
@@ -485,24 +488,24 @@ public:
  const bool profileMemory=qEnvironmentVariableIntValue("MYVID_HW_MEMORY_PROFILE")==1;)
  GLuint planes[3]{}, subtitleTexture=0; unsigned subtitleWidth=0,subtitleHeight=0; uint64_t subtitleId=0; QVector4D subtitleRect;
  subtitle_upload::Admission subtitleAttempt;
- void bindVideo(QOpenGLShaderProgram& shader,QOpenGLExtraFunctions* gl){
+ void bindVideo(VideoProgram& shader,QOpenGLExtraFunctions* gl){
   if(!info.layout){
    gl->glActiveTexture(GL_TEXTURE0);gl->glBindTexture(GL_TEXTURE_2D,planes[0]);
   }else{
    for(unsigned i=0;i<=info.layout;i++){gl->glActiveTexture(GL_TEXTURE0+i);gl->glBindTexture(GL_TEXTURE_2D,planes[i]);}
    const auto kr=info.kr,kb=info.kb,kg=1.f-kr-kb;
    const float m[]={1,0,2*(1-kr),1,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg,1,2*(1-kb),0};
-   shader.setUniformValue("yuvMatrix",QMatrix3x3(m));
+   shader.setUniformValue(shader.u.yuvMatrix,QMatrix3x3(m));
    const float storage=info.ten_bit?65535.f:255.f;
    const float packedUnit=float(1u<<info.shift);
    const float codeUnit=(info.ten_bit?4.f:1.f)*packedUnit;
    const float full=storage/((info.ten_bit?1023.f:255.f)*packedUnit);
-   shader.setUniformValue("yuvOffset",QVector3D(info.full_range?0:16.f*codeUnit/storage,128.f*codeUnit/storage,128.f*codeUnit/storage));
-   shader.setUniformValue("yuvScale",info.full_range?QVector3D(full,full,full):
+   shader.setUniformValue(shader.u.yuvOffset,QVector3D(info.full_range?0:16.f*codeUnit/storage,128.f*codeUnit/storage,128.f*codeUnit/storage));
+   shader.setUniformValue(shader.u.yuvScale,info.full_range?QVector3D(full,full,full):
        QVector3D(storage/(219.f*codeUnit),storage/(224.f*codeUnit),storage/(224.f*codeUnit)));
   }
-  shader.setUniformValue("pixelLayout",int(info.layout));
-  shader.setUniformValue("sourceTenBit",int(info.ten_bit!=0));
+  shader.setUniformValue(shader.u.pixelLayout,int(info.layout));
+  shader.setUniformValue(shader.u.sourceTenBit,int(info.ten_bit!=0));
  }
  void discardPlanes(QOpenGLExtraFunctions* gl){
   // Retire exact native registrations/import pins before deleting GL names.
@@ -686,7 +689,7 @@ public:
  bool usableHistory()const{return historyReady&&history&&history->isValid()&&prefilter&&prefilter->isValid()&&historyEpoch==info.epoch&&!resetHistory;}
  void clearReduced(){
   history.reset();prefilter.reset();ambientClock.invalidate();historyReady=false;historyEpoch=0;historyUpload=0;
-  compactGrid={};compactCrop={};historyCoverage=QRegion();
+  compactGrid={};compactCrop={};historyCoverage=QRegion();geometryCache.clear();
  }
  void clearEffects(){clearEmbedded();clearReduced();resetHistory=false;}
  quint64 effectBytes()const{return history&&prefilter?compact_effects::nominalBytes(compactCrop.size()):0;}
@@ -695,28 +698,21 @@ public:
   return bytes;
  }
  quint64 totalEffectBytes()const{return effectBytes()+embeddedBytesLive();}
- void compactUniforms(QOpenGLShaderProgram& effect,QOpenGLExtraFunctions* gl)const{
-  effect.setUniformValue("compactMode",1);effect.setUniformValue("compactPacked",compactPacked?1:0);
-  effect.setUniformValue("compactOverlay",compactOverlay?1:0);
-  gl->glUniform2i(effect.uniformLocation("compactGrid"),compactGrid.width(),compactGrid.height());
-  gl->glUniform2i(effect.uniformLocation("compactOrigin"),compactCrop.x(),compactCrop.y());
-  gl->glUniform2i(effect.uniformLocation("compactSize"),compactCrop.width(),compactCrop.height());
-  gl->glUniform2i(effect.uniformLocation("framePixels"),info.width,info.height);
-  gl->glUniform2i(effect.uniformLocation("prefilterPixels"),compactGrid.width()*2,compactGrid.height()*2);
-  effect.setUniformValue("backdropTexel",QVector2D(1.f/compactGrid.width(),1.f/compactGrid.height()));
+ void compactUniforms(VideoProgram& effect,QOpenGLExtraFunctions* gl)const{
+  effect.setUniformValue(effect.u.compactMode,1);effect.setUniformValue(effect.u.compactPacked,compactPacked?1:0);
+  effect.setUniformValue(effect.u.compactOverlay,compactOverlay?1:0);
+  gl->glUniform2i(effect.u.compactGrid,compactGrid.width(),compactGrid.height());
+  gl->glUniform2i(effect.u.compactOrigin,compactCrop.x(),compactCrop.y());
+  gl->glUniform2i(effect.u.compactSize,compactCrop.width(),compactCrop.height());
+  gl->glUniform2i(effect.u.framePixels,info.width,info.height);
+  gl->glUniform2i(effect.u.prefilterPixels,compactGrid.width()*2,compactGrid.height()*2);
+  effect.setUniformValue(effect.u.backdropTexel,QVector2D(1.f/compactGrid.width(),1.f/compactGrid.height()));
  }
- struct CompactGeometry { QSize grid; QRegion coverage; QRect crop; };
- CompactGeometry compactGeometry(bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit)const{
-  CompactGeometry geometry;geometry.grid=compact_effects::grid(QSize(info.width,info.height),physicalFit,embeddedCandidate?compact_effects::embeddedBytes:0);
-  auto add=[&](QRectF screen,int pad){
-   screen=screen.intersected(QRectF(QPointF(),QSizeF(viewport)));
-   auto r=compact_effects::covered(screen,fitted,geometry.grid,pad);if(!r.isEmpty())geometry.coverage+=r;
-  };
-  for(auto rect:popupRegions)if(!rect.isEmpty())add(rect,6);
-  if(!tooltipRegion.isEmpty())add(tooltipRegion,6);
-  if(!osdRegion.isEmpty())add(osdRegion,6);
-  if(strip)add(QRectF(0,viewport.height()-strip,viewport.width(),strip),6);
-  geometry.crop=geometry.coverage.boundingRect();return geometry;
+ using CompactGeometry=compact_effects::Geometry;
+ compact_effects::GeometryCache geometryCache;
+ CompactGeometry compactGeometry(bool embeddedCandidate,const QRectF& fitted,QSize viewport,QSize physicalFit){
+  return geometryCache.resolve({QSize(info.width,info.height),physicalFit,fitted,viewport,
+      popupRegions,tooltipRegion,osdRegion,strip,embeddedCandidate});
  }
  template<class Programs,class StaticRetry>
  bool updateHistory(QOpenGLExtraFunctions* gl,Programs&& programs,QOpenGLVertexArrayObject& vao,bool advanced,bool overlayVisible,bool embeddedCandidate,bool staticFrame,const QRectF& fitted,QSize viewport,QSize physicalFit,StaticRetry&& staticRetry){
@@ -789,18 +785,18 @@ public:
   states();gl->glViewport(0,0,crop.width()*2,crop.height()*2);
   // No texture may sample the attachment it currently writes.
   bind(7,0);bind(3,0);bindVideo(sceneEffect,gl);compactUniforms(sceneEffect,gl);
-  sceneEffect.setUniformValue("embeddedEnabled",0);
+  sceneEffect.setUniformValue(sceneEffect.u.embeddedEnabled,0);
   drawRegions(2);sceneEffect.release();
   if(validate&&gl->glGetError()!=GL_NO_ERROR){return unavailable("scene draw");}
   if(!history->bind()||!resultEffect.bind()){return unavailable("result bind");}
   states();gl->glViewport(0,0,crop.width(),crop.height());bind(7,prefilter->texture());bind(3,0);
-  bindVideo(resultEffect,gl);compactUniforms(resultEffect,gl);resultEffect.setUniformValue("embeddedEnabled",0);
+  bindVideo(resultEffect,gl);compactUniforms(resultEffect,gl);resultEffect.setUniformValue(resultEffect.u.embeddedEnabled,0);
   if(validate)ambientClock.invalidate();
   float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(.001,ambientClock.restart()/1000.,1.)/.20)):1.f;
   if(!ambientClock.isValid())ambientClock.start();
   if(validate||overlayVisible)alpha=1.f;
   if(alpha<1.f){gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
-  resultEffect.setUniformValue("historyAlpha",alpha);
+  resultEffect.setUniformValue(resultEffect.u.historyAlpha,alpha);
   drawRegions(1);resultEffect.release();gl->glDisable(GL_BLEND);
   // Even a steady advanced frame owns the compact draw's result.
   // Never publish stale history or carry its GL error into the edge pass.
@@ -838,14 +834,14 @@ class Video:public QOpenGLWidget{
 #endif
  GLuint lastReportedFbo=0; QSize lastReportedTarget,subtitleViewport; float outputQuantization=1.f/255.f;
  QA_ONLY(int lastReportedTargetBits=0,lastReportedTargetSamples=0;uint64_t lastReportedTargetBytes=0;)
- std::unique_ptr<QOpenGLShaderProgram> presentation,adjustedPresentation;
+ std::unique_ptr<VideoProgram> presentation,adjustedPresentation;
  EffectProgram edgeProgram,prefilterProgram,reduceProgram;
 #ifdef MYVID_QA
  unsigned testFailEdgeFactory=0;
  unsigned testEdgeFactoryAttempts=0,testStaticRetryPermits=0;
  unsigned testFailCompactFactory=0,testCompactFactoryAttempts=0,testCompactPermitCount=0;
 #endif
- QOpenGLShaderProgram* effectProgram(RenderPass pass){
+ VideoProgram* effectProgram(RenderPass pass){
   auto factory=[this,pass]{return fusedProgram(context(),true,pass);};
   switch(pass){
    case RenderPass::Edge:
@@ -853,7 +849,7 @@ class Video:public QOpenGLWidget{
     // Test-only: retire a previously valid slot with its GL context current,
     // so the next admitted factory call can fail at the real cache boundary.
     if(testFailEdgeFactory)edgeProgram.reset();
-    return edgeProgram.ensure([this,&factory]() -> std::unique_ptr<QOpenGLShaderProgram>{
+    return edgeProgram.ensure([this,&factory]() -> std::unique_ptr<VideoProgram>{
      if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testEdgeFactoryAttempts;
      if(testFailEdgeFactory){--testFailEdgeFactory;return {};}
      return factory();
@@ -866,7 +862,7 @@ class Video:public QOpenGLWidget{
     // Explicit isolated fixture only; the real program cache/failure
     // path is exercised before any compact history allocation.
     if(testFailCompactFactory)prefilterProgram.reset();
-    return prefilterProgram.ensure([this,&factory]() -> std::unique_ptr<QOpenGLShaderProgram>{
+    return prefilterProgram.ensure([this,&factory]() -> std::unique_ptr<VideoProgram>{
      if(qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1")++testCompactFactoryAttempts;
      if(testFailCompactFactory){--testFailCompactFactory;return {};}
      return factory();
@@ -1456,24 +1452,25 @@ public:
    };
    if(!drawProgram->bind()){sampled();failDraw();return;}
    renderer.bindVideo(*drawProgram,gl);
-   drawProgram->setUniformValue("embeddedEnabled",embeddedReady?1:0);drawProgram->setUniformValue("externalEdgeAxis",knownEdgeAxis);drawProgram->setUniformValue("externalEdgeReady",edgeReady&&knownEdgeAxis!=0?1:0);drawProgram->setUniformValue("backdropPhase",0);drawProgram->setUniformValue("ambientGridEnabled",0);drawProgram->setUniformValue("videoRect",rect);
-   drawProgram->setUniformValue("subtitleVisible",renderer.subtitleId?1:0);
+   drawProgram->setUniformValue(drawProgram->u.embeddedEnabled,embeddedReady?1:0);drawProgram->setUniformValue(drawProgram->u.externalEdgeAxis,knownEdgeAxis);drawProgram->setUniformValue(drawProgram->u.externalEdgeReady,edgeReady&&knownEdgeAxis!=0?1:0);drawProgram->setUniformValue(drawProgram->u.videoRect,rect);
+   drawProgram->setUniformValue(drawProgram->u.subtitleVisible,renderer.subtitleId?1:0);
    if(renderer.subtitleId){
     bind(4,renderer.subtitleTexture);
-    drawProgram->setUniformValue("subtitleRect",renderer.subtitleRect);
+    drawProgram->setUniformValue(drawProgram->u.subtitleRect,renderer.subtitleRect);
    }
-   drawProgram->setUniformValue("overlayRect",region(renderer.popupRegions[0]));
-   drawProgram->setUniformValue("nestedOverlay1",region(renderer.popupRegions[1]));drawProgram->setUniformValue("nestedOverlay2",region(renderer.popupRegions[2]));drawProgram->setUniformValue("nestedOverlay3",region(renderer.popupRegions[3]));
-   int popups=0;for(const auto& r:renderer.popupRegions)if(!r.isEmpty())++popups;drawProgram->setUniformValue("popupCount",popups);drawProgram->setUniformValue("tooltipRect",region(renderer.tooltipRegion));drawProgram->setUniformValue("osdRect",region(renderer.osdRegion));drawProgram->setUniformValue("stripRect",region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
-   drawProgram->setUniformValue("targetPixels",QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
-   drawProgram->setUniformValue("overlayRadiusPx",float(8.0*devicePixelRatioF()));
-   drawProgram->setUniformValue("outputQuantization",outputQuantization);
-   const int historyW=history?renderer.compactGrid.width():qBound(1,(w+47)/48,80),historyH=history?renderer.compactGrid.height():qBound(1,(h+47)/48,45);
-   drawProgram->setUniformValue("backdropTexel",QVector2D(1.f/historyW,1.f/historyH));
-   drawProgram->setUniformValue("ambientHistoryMissing",history?0:1);
-   drawProgram->setUniformValue("compactMode",history?1:0);
+   drawProgram->setUniformValue(drawProgram->u.overlayRect,region(renderer.popupRegions[0]));
+   drawProgram->setUniformValue(drawProgram->u.nestedOverlay1,region(renderer.popupRegions[1]));drawProgram->setUniformValue(drawProgram->u.nestedOverlay2,region(renderer.popupRegions[2]));drawProgram->setUniformValue(drawProgram->u.nestedOverlay3,region(renderer.popupRegions[3]));
+   int popups=0;for(const auto& r:renderer.popupRegions)if(!r.isEmpty())++popups;drawProgram->setUniformValue(drawProgram->u.popupCount,popups);drawProgram->setUniformValue(drawProgram->u.tooltipRect,region(renderer.tooltipRegion));drawProgram->setUniformValue(drawProgram->u.osdRect,region(renderer.osdRegion));drawProgram->setUniformValue(drawProgram->u.stripRect,region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
+   drawProgram->setUniformValue(drawProgram->u.targetPixels,QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   drawProgram->setUniformValue(drawProgram->u.overlayRadiusPx,float(8.0*devicePixelRatioF()));
+   drawProgram->setUniformValue(drawProgram->u.outputQuantization,outputQuantization);
+   drawProgram->setUniformValue(drawProgram->u.ambientHistoryMissing,history?0:1);
    if(history)renderer.compactUniforms(*drawProgram,gl);
-   drawProgram->setUniformValue("compactAmbientScene",0);
+   else{
+    const int historyW=qBound(1,(w+47)/48,80),historyH=qBound(1,(h+47)/48,45);
+    drawProgram->setUniformValue(drawProgram->u.compactMode,0);
+    drawProgram->setUniformValue(drawProgram->u.backdropTexel,QVector2D(1.f/historyW,1.f/historyH));
+   }
    const bool applyAdjustments=drawsAdjustments&&adjustmentsDirty;
    if(applyAdjustments){
     drawProgram->setUniformValue("brightness",adjustments.value("brightness")/100.f);
@@ -1482,7 +1479,7 @@ public:
     drawProgram->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));
     drawProgram->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));
    }
-   drawProgram->setUniformValue("ambientStrength",marginVisible?0.8f:0.f);drawProgram->setUniformValue("overlayStrength",overlayVisible&&history?1.f:0.f);
+   drawProgram->setUniformValue(drawProgram->u.ambientStrength,marginVisible?0.8f:0.f);drawProgram->setUniformValue(drawProgram->u.overlayStrength,overlayVisible&&history?1.f:0.f);
 
    gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    QA_ONLY(const bool inject=advanced&&std::exchange(testDrawArmed,false);)
@@ -1587,9 +1584,9 @@ public:
    QOpenGLFramebufferObject sample(tiny,fmt);
    if(sample.isValid()&&sample.bind()&&artwork->bind()){
     gl->glViewport(0,0,tiny.width(),tiny.height());gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);gl->glDisable(GL_DEPTH_TEST);
-    renderer.bindVideo(*artwork,gl);artwork->setUniformValue("compactMode",0);artwork->setUniformValue("embeddedEnabled",0);
+    renderer.bindVideo(*artwork,gl);artwork->setUniformValue(artwork->u.compactMode,0);artwork->setUniformValue(artwork->u.embeddedEnabled,0);
     artwork->setUniformValue("prefilterEnabled",0);
-    artwork->setUniformValue("historyAlpha",1.f);artwork->setUniformValue("backdropTexel",QVector2D(1.f/tiny.width(),1.f/tiny.height()));
+    artwork->setUniformValue(artwork->u.historyAlpha,1.f);artwork->setUniformValue(artwork->u.backdropTexel,QVector2D(1.f/tiny.width(),1.f/tiny.height()));
     presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();artwork->release();
     if(gl->glGetError()==GL_NO_ERROR)image=sample.toImage();
     if(renderer.info.dma_buf)my_video_sampled(renderer.renderer);
@@ -5343,7 +5340,7 @@ static int artworkStorageSelftest(const QString& runtime){
 #endif
 int main(int argc,char** argv){
  if(argc==2&&std::strcmp(argv[1],"--version")==0){
-  std::puts("myvid " MYVID_BUILD_VERSION);return 0;
+  std::printf("MyVid %s\n",appVersion);return 0;
  }
 #ifdef MYVID_QA
  const bool iconTest=argc==3&&QByteArray(argv[1])=="--self-test-icon";
@@ -5375,7 +5372,7 @@ int main(int argc,char** argv){
 #ifdef MYVID_QA
  auto mark=[&](const char* name){if(qEnvironmentVariableIsSet("MYVID_STARTUP_PROFILE"))fprintf(stderr,"%s: %lld ms\n",name,static_cast<long long>(startup.elapsed()));};mark("Qt application");
 #endif
- std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationDisplayName(QStringLiteral("MyVid"));app.setApplicationVersion(QString::fromLatin1(MYVID_BUILD_VERSION));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));smallthingz::installThinScrollStyle(app);
+ std::setlocale(LC_NUMERIC,"C");app.setApplicationName("myvid");app.setApplicationDisplayName(QStringLiteral("MyVid"));app.setApplicationVersion(QString::fromLatin1(appVersion));app.setDesktopFileName("myvid");app.setWindowIcon(QIcon(":/myvid.svg"));smallthingz::installThinScrollStyle(app);
  QA_ONLY(if(argc==3&&QByteArray(argv[1])=="--self-test"&&qEnvironmentVariable("MYVID_ISOLATED_TEST")=="1"&&qEnvironmentVariableIsSet("MYVID_SYSTEM_THEME_TEST")&&qEnvironmentVariable("MYVID_TEST_SYSTEM_ICONS")=="1")app.setProperty("myvidTestNativeIconTheme",QIcon::themeName());)
  smallthingz::DesktopTheme theme({{QStringLiteral("frostPopup")},{QStringLiteral("mywm")}});QA_ONLY(mark("Theme");)app.setStyleSheet(smallthingz::myvid::applicationStyleSheet());theme.trackStyles();void* p=my_new();QA_ONLY(mark("Backend");)if(!p)return 1;
  int rc;

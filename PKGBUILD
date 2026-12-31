@@ -2,7 +2,7 @@ pkgname=itsmesamey.myvid
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myvid')
 pkgver=0.1.0
-pkgrel=124
+pkgrel=127
 pkgdesc='Lightweight Qt media player with streaming archive support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myvid'
@@ -41,7 +41,7 @@ sha256sums=("$_ui_sha256" "$_ui_helper_sha256")
 build() {
   cd "$startdir"
   rm -f build/main.o build/qrc_myvid.o
-  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache-selective" MYVID_QA=0 MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
+  SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache-selective" MYVID_QA=0 MYVID_PORTABLE=1 ./build.sh
 }
 check() {
   cd "$startdir"
@@ -54,10 +54,10 @@ check() {
   MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::warm_rewind_bounds_original_future_without_discarding_forward_bytes -- --ignored --test-threads=1
   MYVID_COMPRESSED_CACHE_MIB=16 TMPDIR="$startdir/.tmp" cargo test --locked --lib transport::tests::paused_local_reader_keeps_exact_single_origin_and_parks_prefetch -- --ignored --test-threads=1
   bash packaging/check-linkage.sh build/myvid
-  test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel"
+  test "$(build/myvid --version)" = "MyVid $pkgver"
   packaging/check-release.sh build/myvid
-  MYVID_QA=1 MYVID_PORTABLE=1 MYVID_BUILD_VERSION="$pkgver-$pkgrel" ./build.sh
-  test "$(build/qa/myvid --version)" = "myvid $pkgver-$pkgrel"
+  MYVID_QA=1 MYVID_PORTABLE=1 ./build.sh
+  test "$(build/qa/myvid --version)" = "MyVid $pkgver"
   python tests/native_decode.py
   python tests/streams.py
   tests/controller.sh
@@ -81,7 +81,7 @@ package() {
   cd "$startdir"
   bash packaging/check-linkage.sh build/myvid
   packaging/check-release.sh build/myvid
-  test "$(build/myvid --version)" = "myvid $pkgver-$pkgrel" || return 1
+  test "$(build/myvid --version)" = "MyVid $pkgver" || return 1
   install -Dm755 -s build/myvid "$pkgdir/usr/bin/myvid"
   install -Dm644 packaging/myvid.desktop "$pkgdir/usr/share/applications/myvid.desktop"
   local ui_root
