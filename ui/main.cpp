@@ -290,6 +290,12 @@ static std::unique_ptr<VideoProgram> fusedProgram(QOpenGLContext* ctx,bool neutr
  program->setUniformValue("backdrop",3);program->setUniformValue("bitmapSubtitle",4);program->setUniformValue("ambientGrid",7);program->setUniformValue("compactScene",7);program->setUniformValue("ambientScratch",8);program->setUniformValue("embeddedState",9);
  program->setUniformValue("flipVideo",1);program->setUniformValue("sourceRect",QVector4D(0,0,1,1));
  program->setUniformValue("preserveMargins",0);
+ // Reduction is either an opaque overlay or opaque one-shot artwork.
+ // Ambient temporal blending is owned separately by the edge strip.
+ if(pass==RenderPass::Reduce){
+  program->setUniformValue(program->u.historyAlpha,1.f);
+  program->setUniformValue(program->u.compactOverlay,1);
+ }
  if(pass==RenderPass::Presentation){
   program->setUniformValue("backdropPhase",0);program->setUniformValue("ambientGridEnabled",0);
   program->setUniformValue("compactAmbientScene",0);
@@ -334,7 +340,7 @@ static_assert(!retireBlankPlanes(false,false,false,false,false));
 class NativeSurface {
 public:
  void* renderer=nullptr;
- std::unique_ptr<QOpenGLFramebufferObject> history,prefilter; QElapsedTimer ambientClock;
+ std::unique_ptr<QOpenGLFramebufferObject> history,prefilter;
  std::array<std::unique_ptr<QOpenGLFramebufferObject>,2> embedded;
  unsigned embeddedRead=0;quint64 embeddedEpoch=0,embeddedUpload=0;
  int edgeMode=0;QElapsedTimer edgeClock;
@@ -475,7 +481,7 @@ public:
  GLuint embeddedTexture()const{return embeddedReady&&embedded[embeddedRead]?embedded[embeddedRead]->texture():0;}
 
  bool resetHistory=false, clearFrame=false, haveFrame=false, importBusy=false, subtitleBusy=false, historySampled=false;
- bool compactPacked=true,compactOverlay=false;
+ bool compactPacked=true;
 
  bool historyReady=false,historyFailureReported=false;
  quint64 historyUpload=0,historyEpoch=0;
@@ -688,7 +694,7 @@ public:
  }
  bool usableHistory()const{return historyReady&&history&&history->isValid()&&prefilter&&prefilter->isValid()&&historyEpoch==info.epoch&&!resetHistory;}
  void clearReduced(){
-  history.reset();prefilter.reset();ambientClock.invalidate();historyReady=false;historyEpoch=0;historyUpload=0;
+  history.reset();prefilter.reset();historyReady=false;historyEpoch=0;historyUpload=0;
   compactGrid={};compactCrop={};historyCoverage=QRegion();geometryCache.clear();
  }
  void clearEffects(){clearEmbedded();clearReduced();resetHistory=false;}
@@ -698,14 +704,17 @@ public:
   return bytes;
  }
  quint64 totalEffectBytes()const{return effectBytes()+embeddedBytesLive();}
- void compactUniforms(VideoProgram& effect,QOpenGLExtraFunctions* gl)const{
+ void compactUniforms(VideoProgram& effect,QOpenGLExtraFunctions* gl,RenderPass pass)const{
   effect.setUniformValue(effect.u.compactMode,1);effect.setUniformValue(effect.u.compactPacked,compactPacked?1:0);
-  effect.setUniformValue(effect.u.compactOverlay,compactOverlay?1:0);
   gl->glUniform2i(effect.u.compactGrid,compactGrid.width(),compactGrid.height());
   gl->glUniform2i(effect.u.compactOrigin,compactCrop.x(),compactCrop.y());
   gl->glUniform2i(effect.u.compactSize,compactCrop.width(),compactCrop.height());
+  if(pass==RenderPass::Reduce)return; // raw compact scene only
   gl->glUniform2i(effect.u.framePixels,info.width,info.height);
-  gl->glUniform2i(effect.u.prefilterPixels,compactGrid.width()*2,compactGrid.height()*2);
+  if(pass==RenderPass::Prefilter){
+   gl->glUniform2i(effect.u.prefilterPixels,compactGrid.width()*2,compactGrid.height()*2);
+   return;
+  }
   effect.setUniformValue(effect.u.backdropTexel,QVector2D(1.f/compactGrid.width(),1.f/compactGrid.height()));
  }
  using CompactGeometry=compact_effects::Geometry;
@@ -728,12 +737,12 @@ public:
   const auto geometry=compactGeometry(embeddedCandidate,fitted,viewport,physicalFit);
   const auto& grid=geometry.grid;const auto& coverage=geometry.coverage;const auto& crop=geometry.crop;
   if(crop.isEmpty()){clearReduced();return true;}
-  const bool changed=grid!=compactGrid||crop!=compactCrop||coverage!=historyCoverage||overlayVisible!=compactOverlay;
+  const bool changed=grid!=compactGrid||crop!=compactCrop||coverage!=historyCoverage;
   const bool fresh=!history||!prefilter||history->size()!=crop.size();
   const bool reset=std::exchange(resetHistory,false);
   const bool validate=reset||changed||fresh||!historyReady||historyEpoch!=info.epoch;
   if(!advanced&&!validate&&historyUpload==uploads)return true;
-  compactGrid=grid;compactCrop=crop;historyCoverage=coverage;compactOverlay=overlayVisible;
+  compactGrid=grid;compactCrop=crop;historyCoverage=coverage;
   historyReady=false;historyEpoch=0;
   auto unavailable=[&](const char* reason){
    if(!historyFailureReported){qWarning()<<"MyVid: compact effects unavailable; direct ambient/tint fallback:"<<reason;historyFailureReported=true;}
@@ -777,27 +786,27 @@ public:
   auto states=[&]{gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);
    gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);gl->glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);};
   auto drawRegions=[&](int factor){
-   vao.bind();gl->glEnable(GL_SCISSOR_TEST);
+   vao.bind();
+   // A single region equals its bounding crop, already the full viewport.
+   if(coverage.rectCount()==1){gl->glDrawArrays(GL_TRIANGLES,0,3);vao.release();return;}
+   gl->glEnable(GL_SCISSOR_TEST);
    for(const auto& r:coverage){auto local=r.translated(-crop.topLeft());gl->glScissor(local.x()*factor,local.y()*factor,local.width()*factor,local.height()*factor);gl->glDrawArrays(GL_TRIANGLES,0,3);}
    gl->glDisable(GL_SCISSOR_TEST);vao.release();
   };
   if(!prefilter->bind()||!sceneEffect.bind()){return unavailable("scene bind");}
   states();gl->glViewport(0,0,crop.width()*2,crop.height()*2);
   // No texture may sample the attachment it currently writes.
-  bind(7,0);bind(3,0);bindVideo(sceneEffect,gl);compactUniforms(sceneEffect,gl);
+  bind(7,0);bind(3,0);bindVideo(sceneEffect,gl);compactUniforms(sceneEffect,gl,RenderPass::Prefilter);
   sceneEffect.setUniformValue(sceneEffect.u.embeddedEnabled,0);
   drawRegions(2);sceneEffect.release();
   if(validate&&gl->glGetError()!=GL_NO_ERROR){return unavailable("scene draw");}
   if(!history->bind()||!resultEffect.bind()){return unavailable("result bind");}
-  states();gl->glViewport(0,0,crop.width(),crop.height());bind(7,prefilter->texture());bind(3,0);
-  bindVideo(resultEffect,gl);compactUniforms(resultEffect,gl);resultEffect.setUniformValue(resultEffect.u.embeddedEnabled,0);
-  if(validate)ambientClock.invalidate();
-  float alpha=ambientClock.isValid()?float(1-std::exp(-qBound(.001,ambientClock.restart()/1000.,1.)/.20)):1.f;
-  if(!ambientClock.isValid())ambientClock.start();
-  if(validate||overlayVisible)alpha=1.f;
-  if(alpha<1.f){gl->glEnable(GL_BLEND);gl->glBlendEquation(GL_FUNC_ADD);gl->glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);}
-  resultEffect.setUniformValue(resultEffect.u.historyAlpha,alpha);
-  drawRegions(1);resultEffect.release();gl->glDisable(GL_BLEND);
+  // The preceding pass leaves blending and scissoring disabled. The
+  // reduction reads only the prefiltered components on unit 7. Source
+  // planes and the YUV transform are needed again at presentation.
+  gl->glViewport(0,0,crop.width(),crop.height());bind(7,prefilter->texture());
+  compactUniforms(resultEffect,gl,RenderPass::Reduce);
+  drawRegions(1);resultEffect.release();
   // Even a steady advanced frame owns the compact draw's result.
   // Never publish stale history or carry its GL error into the edge pass.
   const auto boundary=effect_retry::finishCompactDraw(readError,[&]{return unavailable("result draw");});
@@ -1465,7 +1474,7 @@ public:
    drawProgram->setUniformValue(drawProgram->u.overlayRadiusPx,float(8.0*devicePixelRatioF()));
    drawProgram->setUniformValue(drawProgram->u.outputQuantization,outputQuantization);
    drawProgram->setUniformValue(drawProgram->u.ambientHistoryMissing,history?0:1);
-   if(history)renderer.compactUniforms(*drawProgram,gl);
+   if(history)renderer.compactUniforms(*drawProgram,gl,RenderPass::Presentation);
    else{
     const int historyW=qBound(1,(w+47)/48,80),historyH=qBound(1,(h+47)/48,45);
     drawProgram->setUniformValue(drawProgram->u.compactMode,0);
@@ -1586,7 +1595,7 @@ public:
     gl->glViewport(0,0,tiny.width(),tiny.height());gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DITHER);gl->glDisable(GL_DEPTH_TEST);
     renderer.bindVideo(*artwork,gl);artwork->setUniformValue(artwork->u.compactMode,0);artwork->setUniformValue(artwork->u.embeddedEnabled,0);
     artwork->setUniformValue("prefilterEnabled",0);
-    artwork->setUniformValue(artwork->u.historyAlpha,1.f);artwork->setUniformValue(artwork->u.backdropTexel,QVector2D(1.f/tiny.width(),1.f/tiny.height()));
+    artwork->setUniformValue(artwork->u.backdropTexel,QVector2D(1.f/tiny.width(),1.f/tiny.height()));
     presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,3);presentationVao.release();artwork->release();
     if(gl->glGetError()==GL_NO_ERROR)image=sample.toImage();
     if(renderer.info.dma_buf)my_video_sampled(renderer.renderer);
@@ -2945,7 +2954,7 @@ public:
   connect(volume,&QSlider::valueChanged,this,[this](int n){changeVolume(n);});
   controlPrefsTimer.setSingleShot(true);connect(&controlPrefsTimer,&QTimer::timeout,this,[this]{persistControlPrefs();});
   if(controlPrefsEnabled()){
-   QSettings prefs("myvid","myvid");controlModel.initPrefs(prefs.value("speed",prefs.value("videoSpeed",prefs.value("audioSpeed",10))).toInt(),prefs.value("volume",100).toInt());
+   QSettings prefs("myvid","myvid");controlModel.initPrefs(prefs.value("speed",10).toInt(),prefs.value("volume",100).toInt());
    presentationModel.setPos(prefs.value("subtitlePosition",100).toInt());presentationModel.setScale(prefs.value("subtitleScale",0.85).toDouble());
   }else controlModel.initPrefs(10,100);
   {const auto prefs=controlModel.prefs();QSignalBlocker b(volume);volume->setValue(prefs.volume);volume->setToolTip(tr("Volume: %1%").arg(prefs.volume));speedButton->setText(QString::number(prefs.speed/10.0,'f',1)+"×");

@@ -140,7 +140,12 @@ int main(int argc,char** argv){
   if(!configure(scene,packed)||!configure(result,packed))return QImage();
   bind(7,0);bind(3,0);bind(0,tex[0]);if(format)bind(1,tex[1]);
   if(!draw(scene,3,crop,packed,blur))return QImage();
+  // Reduction must depend only on the prefiltered component texture.
+  // Deliberately remove both source planes. Presentation needs them again.
+  bind(0,0);bind(1,0);
   bind(7,scene.texture());if(!draw(result,1,crop,packed,blur))return QImage();
+  bind(0,tex[0]);if(format)bind(1,tex[1]);
+  gl->glActiveTexture(GL_TEXTURE7); // leave framebuffer creation off the video units
   if(!presentation)return result.toImage();
   QOpenGLFramebufferObject out(QSize(160,120));if(!out.isValid()||!p.bind())return QImage();
   bind(3,result.texture());bind(7,scene.texture());
