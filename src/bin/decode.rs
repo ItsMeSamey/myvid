@@ -105,6 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut textures = None;
     let mut registered = None;
     let mut gl_frames = 0;
+    let mut readback = Vec::new();
     let exact = std::env::var_os("MYVID_TEST_CUDA_EXACT").is_some();
     if exact && (mode != "cuda" || egl.is_none()) {
         return Err("exact comparison requires --cuda and MYVID_TEST_CUDA_GL".into());
@@ -150,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Ok(reference)
                             };
                             if shared {
-                                egl.compare_shared(api, &p, &download()?).map_err(|e| {
+                                egl.compare_shared(api, &p, &download()?, &mut readback).map_err(|e| {
                                     eprintln!("shared frame {gl_frames}: {e}");
                                     ffmpeg::Error::External
                                 })?;
@@ -179,7 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ffmpeg::Error::External
                                 })?;
                                 if exact {
-                                    target.compare(&download()?).map_err(|e| {
+                                    target.compare(&download()?, &mut readback).map_err(|e| {
                                         eprintln!("frame {gl_frames}: {e}");
                                         ffmpeg::Error::InvalidData
                                     })?;

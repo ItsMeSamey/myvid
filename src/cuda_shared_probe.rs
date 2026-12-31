@@ -209,6 +209,7 @@ impl Egl {
         api: &CudaGl,
         p: &CudaPlanes<'_>,
         frame: &Video,
+        scratch: &mut Vec<u8>,
     ) -> Result<(), String> {
         // Never allocate a destination texture store. The two names refer
         // only to imported views and are deleted before releasing the FD.
@@ -307,7 +308,7 @@ impl Egl {
                     return Err(format!("invalid imported texture {i}"));
                 }
             }
-            let result = textures.compare(frame);
+            let result = textures.compare(frame, scratch);
             glFinish();
             result
         }
@@ -342,7 +343,12 @@ fn export_requires_one_aligned_owned_range() {
 }
 
 #[cfg(test)]
-pub(super) fn verify_siblings(egl: &Egl, source: &Textures, frame: &Video) -> Result<(), String> {
+pub(super) fn verify_siblings(
+    egl: &Egl,
+    source: &Textures,
+    frame: &Video,
+    scratch: &mut Vec<u8>,
+) -> Result<(), String> {
     // A software EGL image exercises the same attachment and lifetime,
     // independently of the driver's ability to export a CUDA allocation.
     unsafe {
@@ -370,6 +376,6 @@ pub(super) fn verify_siblings(egl: &Egl, source: &Textures, frame: &Video) -> Re
                 return Err("EGL sibling bind failed".into());
             }
         }
-        views.compare(frame)
+        views.compare(frame, scratch)
     }
 }

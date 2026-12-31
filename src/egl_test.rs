@@ -146,7 +146,7 @@ impl Textures {
 
     // Synchronous QA only. Compare the GL copy against a direct FFmpeg
     // download of the same surface, excluding decoder pitch padding.
-    pub fn compare(&self, frame: &Video) -> Result<(), String> {
+    pub fn compare(&self, frame: &Video, scratch: &mut Vec<u8>) -> Result<(), String> {
         let Self(ids, w, h, ten) = *self;
         let (pixel, ty, bytes) = if ten {
             (Pixel::P010LE, 0x1403, 2)
@@ -163,7 +163,14 @@ impl Textures {
                 (2 * w.div_ceil(2), h.div_ceil(2), 0x8227)
             };
             let row = samples as usize * bytes;
-            let mut gl = vec![0u8; row.checked_mul(rows as usize).ok_or("plane too large")?];
+            // Shared views are ephemeral. Keep CPU readback storage with the
+            // caller across frames and compare only this plane's valid span.
+            let len = row.checked_mul(rows as usize).ok_or("plane too large")?;
+            if scratch.len() < len {
+                scratch.try_reserve_exact(len - scratch.len()).map_err(|_| "plane too large")?;
+                scratch.resize(len, 0);
+            }
+            let gl = &mut scratch[..len];
             unsafe {
                 let f = &*frame.as_ptr();
                 if f.data[i].is_null() || f.linesize[i] <= 0 || (f.linesize[i] as usize) < row {
@@ -210,8 +217,9 @@ impl Drop for Textures {
 #[ignore = "requires a private EGL OpenGL device context"]
 fn exact_readback_detects_luma_and_chroma_errors() {
     let egl = Egl::new().unwrap();
-    for ten in [false, true] {
-        let (w, h) = (66, 38);
+    let mut scratch = Vec::new();
+    let mut peak = 0;
+    for (w, h, ten) in [(66, 38, false), (3840, 2160, false), (3840, 2160, true), (66, 38, true)] {
         let textures = egl.textures(w, h, ten).unwrap();
         assert!(!textures.matches(w, h, !ten));
         assert!(!textures.matches(w + 2, h, ten));
@@ -219,7 +227,9 @@ fn exact_readback_detects_luma_and_chroma_errors() {
         let bytes = if ten { 2 } else { 1 };
         for i in 0..2 {
             let pitch = frame.stride(i);
-            assert!(pitch > w as usize * bytes);
+            if w == 66 {
+                assert!(pitch > w as usize * bytes);
+            }
             for (n, sample) in frame.data_mut(i).chunks_exact_mut(bytes).enumerate() {
                 let value = (n * 13 + i * 37) as u16;
                 if ten {
@@ -242,17 +252,29 @@ fn exact_readback_detects_luma_and_chroma_errors() {
                 assert_eq!(glGetError(), 0);
             }
         }
-        textures.compare(&frame).unwrap();
+        textures.compare(&frame, &mut scratch).unwrap();
+        peak = peak.max(w as usize * h as usize * bytes);
+        assert_eq!(scratch.len(), peak);
+        let calls = crate::test_alloc::measure(|| {
+            for _ in 0..16 {
+                textures.compare(&frame, &mut scratch).unwrap();
+            }
+        });
+        assert_eq!(calls, [0; 3], "steady readbacks must reuse the plane buffer");
         if std::env::var_os("MYVID_TEST_EGL_SIBLINGS").is_some() {
-            shared::verify_siblings(&egl, &textures, &frame).unwrap();
+            shared::verify_siblings(&egl, &textures, &frame, &mut scratch).unwrap();
         }
         for i in 0..2 {
             let row = (h as usize >> i) - 1;
             let offset = row * frame.stride(i) + (w as usize - 1) * bytes;
             let mask = if ten { 64 } else { 1 };
             frame.data_mut(i)[offset] ^= mask;
-            assert_eq!(textures.compare(&frame).unwrap_err(), format!("plane {i} row {row} differs"));
+            assert_eq!(
+                textures.compare(&frame, &mut scratch).unwrap_err(),
+                format!("plane {i} row {row} differs")
+            );
             frame.data_mut(i)[offset] ^= mask;
+            textures.compare(&frame, &mut scratch).unwrap();
         }
     }
 }
