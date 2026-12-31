@@ -75,7 +75,7 @@ void* my_new(); void my_drop(void*);
 void my_video_expect(void*,bool); void my_video_subtitle_viewport(void*,unsigned,unsigned); bool my_video_presented(void*,uint64_t); bool my_video_suspend(void*); bool my_video_parked_frame(void*); bool my_video_hidden_park_ready(void*);
 uint64_t my_seek(void*,const char*,const char*);
 uint64_t my_seek_for_serial(void*,const char*,const char*,uint64_t);
-int my_display_fd(void*); void my_display_drain(void*);
+bool my_video_frame_waiting(void*); int my_display_fd(void*); void my_display_drain(void*);
 int my_idle_ui_fd(void*); void my_idle_ui_drain(void*);
 bool my_video_memory_stats(void*,video_memory::CoreMemory*,size_t);
 uint64_t my_video_cpu_rgba_scratch_pitched_bytes(const void*);
@@ -1749,6 +1749,7 @@ class Window:public QMainWindow{
  // Adopt a single native video host on first media. All video/overlay
  // children remain ordinary Qt widgets within that same host.
  Video* preparedVideo=nullptr;
+ QSocketNotifier* openingDisplay=nullptr;
  QPointF lastControlPointer;bool controlPointerKnown=false;
  QTimer scrubTimer;
  SeekUiView seekView()const{return my_ui_seek_view(seekModel);}
@@ -1990,9 +1991,13 @@ class Window:public QMainWindow{
    return ticket;
   }
   if(video&&command=="set"&&b=="vid"&&c!="no")video->setNoVideo(false);
-  if(video&&QByteArray(a)=="set"&&(b=="brightness"||b=="contrast"||b=="saturation"||b=="gamma"||b=="hue")){properties.set(b,c);video->setAdjustment(b.toUtf8(),c.toInt());}
+  if((video||openingDisplay)&&command=="set"&&(b=="brightness"||b=="contrast"||b=="saturation"||b=="gamma"||b=="hue")){
+   if(openingDisplay)finishRemoteSurface();
+   properties.set(b,c);video->setAdjustment(b.toUtf8(),c.toInt());
+  }
   if(my_cmd(p,a,b.toUtf8().constData(),c.toUtf8().constData())==0&&command=="stop"){
    my_ui_seek_stop_state(seekModel,1);if(video)video->endSeekFrame();
+   if(openingDisplay){cancelOpeningDisplay();my_video_expect(p,false);}
   }
   return 0;
  }
@@ -2120,6 +2125,7 @@ class Window:public QMainWindow{
   if(visualExposed==allowed){if(video)video->setSurfaceExposed(allowed);return;}
   visualExposed=allowed;
   if(video)video->setSurfaceExposed(allowed);
+  else if(openingDisplay)my_video_expect(p,allowed);
   if(seek)seek->setPresentationEnabled(allowed);
   if(hints)hints->setPresentationEnabled(allowed);
   if(!allowed){
@@ -2613,11 +2619,46 @@ class Window:public QMainWindow{
   preparedVideo->hide();
   videoHost->layout()->addWidget(preparedVideo);
  }
+ void cancelOpeningDisplay(){
+  if(auto events=std::exchange(openingDisplay,nullptr)){
+   events->setEnabled(false);
+   events->deleteLater();
+  }
+ }
  void activateVideo(){
   if(video)return;
+  cancelOpeningDisplay();
   prepareVideo();
   video=preparedVideo;
   if(video)video->setSurfaceExposed(visualExposed);
+ }
+ void finishRemoteSurface(){
+  activateVideo();
+  if(!video){my_video_expect(p,false);return;}
+  video->show();positionBar();bar->raise();
+  if(!QApplication::activePopupWidget()&&!QApplication::activeModalWidget())video->setFocus();
+ }
+ // HTTP dispatch is already running. Give the raster controls one UI
+ // update to paint and take input before native GL setup. A display wake
+ // bypasses that grace period, so fast streams need not wait for a timer.
+ bool postRemoteSurface(const QString& source){
+  if(video||source.startsWith('/'))return false;
+  if(openingDisplay)return true;
+  const int fd=my_display_fd(p);
+  if(fd<0)return false;
+  auto* events=openingDisplay=new QSocketNotifier(fd,QSocketNotifier::Read,this);
+  connect(events,&QSocketNotifier::activated,this,[this,events]{
+   if(openingDisplay!=events)return;
+   // Invalidation and first-frame publication share this pipe. An old
+   // wake must not start GL while the new origin is still opening.
+   my_display_drain(p);
+   if(my_video_frame_waiting(p))finishRemoteSurface();
+  });
+  QTimer::singleShot(50,events,[this,events]{
+   if(openingDisplay==events)finishRemoteSurface();
+  });
+  reveal();positionBar();bar->raise();
+  return true;
  }
  void primeSubtitleViewport(){
   if(!visualExposed||!videoHost->isVisible())return;
@@ -2631,14 +2672,14 @@ class Window:public QMainWindow{
   const bool headless=QA_ENV_SET("MYVID_HEADLESS_TEST");
   const bool arm=!headless&&!video;
   if(arm){primeSubtitleViewport();my_video_expect(p,visualExposed&&videoHost->isVisible());}
-  if(dispatchSources(p,sources,forward,false)!=0){if(arm)my_video_expect(p,false);return false;}
+  if(dispatchSources(p,sources,forward,false)!=0){if(arm&&!openingDisplay)my_video_expect(p,false);return false;}
   // Only a successful admission can discard the current UI transaction.
   discardSubtitleSearch();
   physicalWheel.cancelDeferred();setStatus(tr("Opening…"));
   my_ui_seek_stop_state(seekModel,0);
   stopScrub(false);
   my_ui_seek_requested(seekModel,0,0,0);if(video)video->endSeekFrame();
-  if(headless)return true;
+  if(headless||postRemoteSurface(sources.front()))return true;
   activateVideo();
   if(!video){my_video_expect(p,false);return true;}
   video->setAmbient(ambient);
@@ -2650,13 +2691,14 @@ class Window:public QMainWindow{
   const bool headless=QA_ENV_SET("MYVID_HEADLESS_TEST");
   if(!headless&&!video){primeSubtitleViewport();my_video_expect(p,visualExposed&&videoHost->isVisible());}
   if(dispatchSources(p,sources,forward,true)!=0){
-   if(!headless&&!video)my_video_expect(p,false);
+   if(!headless&&!video&&!openingDisplay)my_video_expect(p,false);
    return false;
   }
   my_ui_seek_stop_state(seekModel,0);
   // Never clear, remap, reset a seek, or recreate the current renderer.
   // An idle player still needs its first video surface.
   if(!headless&&!video){
+   if(openingDisplay||postRemoteSurface(sources.front()))return true;
    activateVideo();
    if(video){video->setAmbient(ambient);video->show();positionBar();bar->raise();}
    else my_video_expect(p,false);
@@ -3892,7 +3934,31 @@ public:
   if(qEnvironmentVariable("MYVID_ISOLATED_TEST")!="1"||qEnvironmentVariable("QT_QPA_PLATFORM")!="wayland"){QCoreApplication::exit(86);return;}
   const auto url=qEnvironmentVariable("MYVID_QUEUE_TEST_URL");
   if(url.isEmpty()){QCoreApplication::exit(86);return;}
-  changeVolume(5);open(file);
+  changeVolume(5);
+  if(qEnvironmentVariableIsSet("MYVID_QUEUE_FIRST_TEST")){
+   // No event loop turn yet. A rejected replacement must not cancel
+   // the pending display and a stop must retire its delayed callback.
+   open(url);
+   if(video||!openingDisplay||openSources({QString()})||enqueueSources({QString()})||!openingDisplay){QCoreApplication::exit(86);return;}
+   cmd("stop");
+   if(video||openingDisplay){QCoreApplication::exit(86);return;}
+   open(url);
+   if(video||!openingDisplay){QCoreApplication::exit(86);return;}
+   auto check=new QTimer(this);
+   connect(check,&QTimer::timeout,this,[this,url]{
+    if(!video||video->actualSwaps()<3||!loadedSerial()||playlistSnapshot.isEmpty())return;
+    // The demux path belongs to the RAM transport. The playlist keeps
+    // the public URL that was actually admitted.
+    const bool ok=!openingDisplay&&video->presentationDemand()&&playlistSnapshot.size()==1
+        &&playlistSnapshot[0].toObject()["title"]==url;
+    fprintf(stderr,"FIRST_REMOTE %s swaps=%llu\n",ok?"PASS":"FAIL",static_cast<unsigned long long>(video->actualSwaps()));
+    QCoreApplication::exit(ok?0:86);
+   });
+   check->start(25);
+   QTimer::singleShot(12000,this,[]{QCoreApplication::exit(86);});
+   return;
+  }
+  open(file);
   auto check=new QTimer(this);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
   auto child=new QProcess(this);
   connect(check,&QTimer::timeout,this,[this,check,elapsed,child,url,file,step=0,original=quint64{},initial=0.,surface=static_cast<Video*>(nullptr),duplicateAt=qint64{}]() mutable{

@@ -40,8 +40,9 @@ with tempfile.TemporaryDirectory(prefix="queue-ui-", dir=root / ".tmp") as direc
         if mesa.is_file():
             env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(mesa)
         try:
-            subprocess.run([str(root / "tests/sandbox.sh"), "wayland", str(binary),
-                            "--self-test", str(fixture)], env=env, check=True, timeout=30)
+            for extra in ({}, {"MYVID_QUEUE_FIRST_TEST": "1"}):
+                subprocess.run([str(root / "tests/sandbox.sh"), "wayland", str(binary),
+                                "--self-test", str(fixture)], env={**env, **extra}, check=True, timeout=30)
         finally:
             server.shutdown()
             thread.join()

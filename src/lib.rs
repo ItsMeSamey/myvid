@@ -530,6 +530,17 @@ pub unsafe extern "C" fn my_video_memory_stats(p: *mut c_void, out: *mut video_m
     true
 }
 
+// A display wake can also signal invalidation. Do not start the first
+// remote GL surface for a withdrawn epoch, or consume a decoder owner.
+#[no_mangle]
+pub extern "C" fn my_video_frame_waiting(p: *mut c_void) -> bool {
+    frontend(p).is_some_and(|front| {
+        front.frames.try_lock().is_ok_and(|frames| {
+            frames.has_epoch(front.present_revision.load(Ordering::Acquire))
+        })
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn my_display_fd(p: *mut c_void) -> c_int {
     frontend(p)
