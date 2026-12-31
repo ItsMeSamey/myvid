@@ -85,6 +85,10 @@ def main():
                   "decoder_sha256": args.expect_sha256.lower(), "fixture": media}
         results[case] = result
         print(json.dumps({case: result}), flush=True)
+        # Preserve the failed receipt, but do not launch another codec on a
+        # busy host, timed-out driver, unsupported route or changed fixture.
+        if not passed:
+            break
     (out / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     return int(not all(r["passed"] for r in results.values()))
 
