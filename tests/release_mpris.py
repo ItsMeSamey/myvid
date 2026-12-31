@@ -37,12 +37,18 @@ with tempfile.TemporaryDirectory(prefix="owned-media-",dir=os.environ["TMPDIR"])
         clips.append(clip)
     data=clips[1].read_bytes()
     requests=[]
+    requested,release,expired=threading.Event(),threading.Event(),threading.Event()
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_): pass
         def respond(self, head):
             if self.path!="/owned-1.mp4":
                 self.send_error(404); return
             requests.append((self.command,self.headers.get("Range")))
+            requested.set()
+            if not release.wait(8):
+                expired.set()
+                self.send_error(504)
+                return
             start,end=0,len(data)-1
             rng=self.headers.get("Range")
             if rng:
@@ -91,6 +97,9 @@ with tempfile.TemporaryDirectory(prefix="owned-media-",dir=os.environ["TMPDIR"])
         def prop(key):
             return call("org.freedesktop.DBus.Properties.Get",iface,key).stdout
         def status(): return prop("PlaybackStatus").strip()
+        def check_volume(level):
+            actual=prop("Volume")
+            assert abs(float(actual.split("<")[1].split(">")[0])-level)<.001,(level,actual)
         def pos(): return int(re.search(r"int64 (-?\d+)",prop("Position")).group(1))
         def track():
             match=re.search(r"objectpath '([^']+)'",prop("Metadata"))
@@ -123,8 +132,19 @@ with tempfile.TemporaryDirectory(prefix="owned-media-",dir=os.environ["TMPDIR"])
             wait(lambda:"true" in prop("CanGoNext"),"ordinary second launch enqueues")
             assert not requests,requests
             call(iface+".Next")
+            assert requested.wait(6), "queue never requested the remote item"
+            # No headers or bytes are available. Require a control round trip
+            # before releasing the origin, including the observable new value.
+            for level in (0.17,0.23,0.11):
+                start=time.monotonic()
+                call("org.freedesktop.DBus.Properties.Set",iface,"Volume",f"<{level}>")
+                check_volume(level)
+                assert not expired.is_set()
+                print("HELD HTTP volume feedback ms",round((time.monotonic()-start)*1000,1),flush=True)
+            release.set()
             wait(lambda:(current:=track()) and current!=first and "'Playing'" in status() and pos()>300000 and any(method=="GET" for method,_ in requests),"actual next remote queue item")
             second_id=track()
+            check_volume(0.11)
             print("NEXT remote",second_id,"position",pos(),"requests",requests,flush=True)
             call(iface+".Pause")
             wait(lambda:"'Paused'" in status(),"pause second")
@@ -142,6 +162,7 @@ with tempfile.TemporaryDirectory(prefix="owned-media-",dir=os.environ["TMPDIR"])
             assert not (tmp/"forbidden-popup.png").exists()
             print("PASS: ordinary play, pause, exact seek, resume, CLI enqueue, next, stale seek rejection, valid next seek, stop, quit; no QA interface/screenshots",flush=True)
         finally:
+            release.set()
             if process.poll() is None:
                 process.terminate()
                 try: process.wait(timeout=3)
