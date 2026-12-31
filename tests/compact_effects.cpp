@@ -151,7 +151,7 @@ int main(int argc,char** argv){
   bind(3,result.texture());bind(7,scene.texture());
   p.setUniformValue(p.u.ambientHistoryMissing,0);p.setUniformValue("ambientGridEnabled",0);p.setUniformValue("backdropPhase",0);
   p.setUniformValue("compactAmbientScene",0);p.setUniformValue(p.u.overlayRadiusPx,0.f);
-  p.setUniformValue(p.u.overlayStrength,presentation==1?1.f:0.f);
+  p.setUniformValue(p.u.overlayStrength,(presentation==1||presentation==3)?1.f:0.f);
   p.setUniformValue(p.u.stripRect,presentation==1?QVector4D(0,0,1,1):QVector4D());
   p.setUniformValue(p.u.ambientStrength,presentation==2?.8f:0.f);
   p.setUniformValue(p.u.videoRect,presentation==2?QVector4D(0,.2f,1,.6f):QVector4D(0,0,1,1));p.release();
@@ -773,6 +773,26 @@ int main(int argc,char** argv){
   if(!source(format,2))return 23;
   const auto gradient=sample(format,full,packed,false,2);
   if(gradient.isNull()||gradient!=sample(format,full,packed,false,2))return 24;
+  // Closing a menu leaves its old geometry in the linked program. Compare
+  // the entire frame, including the ambient margin, after deactivation.
+  if(!p.bind())return 208;
+  const QVector4D stale(0,0,1,1);
+  p.setUniformValue(p.u.popupCount,4);
+  for(auto location:{p.u.overlayRect,p.u.nestedOverlay1,p.u.nestedOverlay2,p.u.nestedOverlay3,p.u.osdRect,p.u.tooltipRect})
+   p.setUniformValue(location,stale);
+  p.release();
+  if(gradient!=sample(format,full,packed,false,2))return 209;
+  if(!p.bind())return 210;
+  p.setUniformValue(p.u.popupCount,0);
+  for(auto location:{p.u.overlayRect,p.u.osdRect,p.u.tooltipRect})p.setUniformValue(location,QVector4D());
+  p.release();
+  // A stale nested panel must not mask the video under a smaller stack.
+  if(!source(format,0))return 211;
+  const auto collapsed=sample(format,full,packed,true,3);
+  if(!p.bind())return 212;
+  for(auto location:{p.u.nestedOverlay1,p.u.nestedOverlay2,p.u.nestedOverlay3})p.setUniformValue(location,QVector4D());
+  p.release();
+  if(collapsed.isNull()||collapsed!=sample(format,full,packed,true,3))return 213;
   int previous=-1,lo=255,hi=0;
   for(int x=10;x<150;++x){auto c=gradient.pixelColor(x,6);
    if(qMax(qAbs(c.red()-c.green()),qAbs(c.red()-c.blue()))>1||

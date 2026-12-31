@@ -942,9 +942,7 @@ class Video:public QOpenGLWidget{
   // retaining original libass storage size. No GL query or decode needed.
   my_video_subtitle_viewport(player,unsigned(target.width()),unsigned(target.height()));
  }
- void reportVideoTarget(QOpenGLExtraFunctions* gl){
-  const QSize target(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
-  const auto fbo=defaultFramebufferObject();
+ void reportVideoTarget(QOpenGLExtraFunctions* gl,GLuint fbo,QSize target){
   if(!fbo||target.isEmpty()||(fbo==lastReportedFbo&&target==lastReportedTarget))return;
   lastReportedFbo=fbo;lastReportedTarget=target;
   const GLenum channels[]={GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
@@ -1423,15 +1421,17 @@ public:
   }
   if(advanced){clearPendingSwap();drawReceipt.candidate(renderer.uploads,renderer.info.epoch);}
   if(nativePending())requestPaint();
-  if(!renderer.haveFrame||!presentation){seekEffectResume.clear();gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);retirePresentationReceipt();if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);QA_ONLY(if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;)return;}
+  const auto dpr=devicePixelRatioF();
+  const QSize target(qRound(width()*dpr),qRound(height()*dpr));
+  const auto targetFbo=defaultFramebufferObject();
+  if(!renderer.haveFrame||!presentation){seekEffectResume.clear();gl->glBindFramebuffer(GL_FRAMEBUFFER,targetFbo);reportVideoTarget(gl,targetFbo,target);retirePresentationReceipt();if(renderer.historySampled)my_video_sampled(renderer.renderer);renderer.reclaimBlank(gl);gl->glClearColor(0,0,0,1);gl->glClear(GL_COLOR_BUFFER_BIT);QA_ONLY(if(testBlankStorage&&!renderer.haveFrame)++testBlankPaintCount;)return;}
   {
    int w=renderer.info.width,h=renderer.info.height;
    const double ar=frameAspect();
    double fittedW=qMin(double(width()),height()*ar),fittedH=qMin(double(height()),width()/ar);
    QVector4D rect(float((width()-fittedW)/2/width()),float((height()-fittedH)/2/height()),float(fittedW/width()),float(fittedH/height()));
-   auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
    const QRect widgetRect(0,0,width(),height());
-   const bool marginVisible=renderer.ambient&&((width()-fittedW)*devicePixelRatioF()>0.5||(height()-fittedH)*devicePixelRatioF()>0.5);
+   const bool marginVisible=renderer.ambient&&((width()-fittedW)*dpr>0.5||(height()-fittedH)*dpr>0.5);
    const bool popupVisible=std::any_of(renderer.popupRegions.begin(),renderer.popupRegions.end(),[&](const QRect& r){return r.intersects(widgetRect);});
    const bool overlayVisible=popupVisible||renderer.tooltipRegion.intersects(widgetRect)||renderer.osdRegion.intersects(widgetRect)||renderer.strip>0;
    const bool softVisible=marginVisible||overlayVisible;
@@ -1444,16 +1444,16 @@ public:
    if(!embeddedCandidate&&(renderer.embedded[0]||renderer.embedded[1]))renderer.clearEmbedded(); // retire before expanding compact budget
    auto programs=[this](RenderPass pass){return effectProgram(pass);};
    auto retryCompact=[this](const NativeSurface::CompactGeometry& geometry,QRectF fitted,QSize viewport,QSize physicalFit,bool embedded){queueStaticCompactRetry(geometry,fitted,viewport,physicalFit,embedded);};
-   const bool compactBoundaryClear=renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,!playDemand&&!seekDemand,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*devicePixelRatioF()),qRound(fittedH*devicePixelRatioF())),retryCompact);
+   const bool compactBoundaryClear=renderer.updateHistory(gl,programs,presentationVao,advanced,overlayVisible,embeddedCandidate,!playDemand&&!seekDemand,QRectF((width()-fittedW)/2,(height()-fittedH)/2,fittedW,fittedH),size(),QSize(qRound(fittedW*dpr),qRound(fittedH*dpr)),retryCompact);
    // Same tiny edge storage for known external margins or conservatively
    // detected encoded borders. Popup visibility never changes the strip.
    // A context that did not clear its compact error flags cannot give
    // an independent edge-failure receipt. Keep its retry budget intact.
-   const bool edgeReady=compactBoundaryClear&&renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,!playDemand&&!seekDemand,rect,knownEdgeAxis,QSize(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
+   const bool edgeReady=compactBoundaryClear&&renderer.updateEmbedded(gl,programs,presentationVao,embeddedCandidate,seekDemand,!playDemand&&!seekDemand,rect,knownEdgeAxis,target);
    QA_ONLY(renderer.peakDrawEffectBytes=qMax(renderer.peakDrawEffectBytes,renderer.totalEffectBytes());)
    if(compactBoundaryClear&&embeddedCandidate&&!edgeReady)queueStaticEdgeRetry();
    const bool embeddedReady=edgeReady&&!seekDemand;
-   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());reportVideoTarget(gl);gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
+   gl->glBindFramebuffer(GL_FRAMEBUFFER,targetFbo);reportVideoTarget(gl,targetFbo,target);gl->glViewport(0,0,target.width(),target.height());
    gl->glDisable(GL_BLEND);gl->glDisable(GL_SCISSOR_TEST);gl->glDisable(GL_DEPTH_TEST);gl->glDisable(GL_STENCIL_TEST);gl->glDisable(GL_CULL_FACE);
    auto bind=[&](int unit,GLuint tex){gl->glActiveTexture(GL_TEXTURE0+unit);gl->glBindSampler(unit,0);gl->glBindTexture(GL_TEXTURE_2D,tex);};
    auto history=renderer.usableHistory()?renderer.history.get():nullptr;if(history){bind(3,history->texture());bind(7,renderer.prefilter->texture());}
@@ -1483,11 +1483,26 @@ public:
     bind(4,renderer.subtitleTexture);
     drawProgram->setUniformValue(drawProgram->u.subtitleRect,renderer.subtitleRect);
    }
-   drawProgram->setUniformValue(drawProgram->u.overlayRect,region(renderer.popupRegions[0]));
-   drawProgram->setUniformValue(drawProgram->u.nestedOverlay1,region(renderer.popupRegions[1]));drawProgram->setUniformValue(drawProgram->u.nestedOverlay2,region(renderer.popupRegions[2]));drawProgram->setUniformValue(drawProgram->u.nestedOverlay3,region(renderer.popupRegions[3]));
-   int popups=0;for(const auto& r:renderer.popupRegions)if(!r.isEmpty())++popups;drawProgram->setUniformValue(drawProgram->u.popupCount,popups);drawProgram->setUniformValue(drawProgram->u.tooltipRect,region(renderer.tooltipRegion));drawProgram->setUniformValue(drawProgram->u.osdRect,region(renderer.osdRegion));drawProgram->setUniformValue(drawProgram->u.stripRect,region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
-   drawProgram->setUniformValue(drawProgram->u.targetPixels,QVector2D(qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF())));
-   drawProgram->setUniformValue(drawProgram->u.overlayRadiusPx,float(8.0*devicePixelRatioF()));
+   // The fragment shader reads coverage geometry only with positive
+   // overlay strength. Refresh every active rectangle on the first draw
+   // after a hidden interval, program switch or compact-pass recovery.
+   const bool overlayActive=overlayVisible&&history;
+   if(overlayActive){
+    auto region=[&](QRect r){return QVector4D(float(r.x())/width(),float(height()-r.y()-r.height())/height(),float(r.width())/width(),float(r.height())/height());};
+    const auto& u=drawProgram->u;
+    const auto& panels=renderer.popupRegions;
+    int popups=0;for(const auto& r:panels)if(!r.isEmpty())++popups;
+    drawProgram->setUniformValue(u.popupCount,popups);
+    drawProgram->setUniformValue(u.overlayRect,region(panels[0]));
+    if(popups>1)drawProgram->setUniformValue(u.nestedOverlay1,region(panels[1]));
+    if(popups>2)drawProgram->setUniformValue(u.nestedOverlay2,region(panels[2]));
+    if(popups>3)drawProgram->setUniformValue(u.nestedOverlay3,region(panels[3]));
+    drawProgram->setUniformValue(u.tooltipRect,region(renderer.tooltipRegion));
+    drawProgram->setUniformValue(u.osdRect,region(renderer.osdRegion));
+    drawProgram->setUniformValue(u.stripRect,region(QRect(0,height()-renderer.strip,width(),renderer.strip)));
+    drawProgram->setUniformValue(u.overlayRadiusPx,float(8.0*dpr));
+   }
+   drawProgram->setUniformValue(drawProgram->u.targetPixels,QVector2D(target.width(),target.height()));
    drawProgram->setUniformValue(drawProgram->u.outputQuantization,outputQuantization);
    drawProgram->setUniformValue(drawProgram->u.ambientHistoryMissing,history?0:1);
    if(history)renderer.compactUniforms(*drawProgram,gl,RenderPass::Presentation);
@@ -1504,9 +1519,8 @@ public:
     drawProgram->setUniformValue("gammaValue",float(std::pow(2.0,adjustments.value("gamma")/100.0)));
     drawProgram->setUniformValue("hue",float(adjustments.value("hue")*3.141592653589793/100.0));
    }
-   drawProgram->setUniformValue(drawProgram->u.ambientStrength,marginVisible?0.8f:0.f);drawProgram->setUniformValue(drawProgram->u.overlayStrength,overlayVisible&&history?1.f:0.f);
+   drawProgram->setUniformValue(drawProgram->u.ambientStrength,marginVisible?0.8f:0.f);drawProgram->setUniformValue(drawProgram->u.overlayStrength,overlayActive?1.f:0.f);
 
-   gl->glBindFramebuffer(GL_FRAMEBUFFER,defaultFramebufferObject());gl->glViewport(0,0,qRound(width()*devicePixelRatioF()),qRound(height()*devicePixelRatioF()));
    QA_ONLY(const bool inject=advanced&&std::exchange(testDrawArmed,false);)
    presentationVao.bind();gl->glDrawArrays(GL_TRIANGLES,0,QA_ONLY(inject?-1:)3);presentationVao.release();drawProgram->release();gl->glActiveTexture(GL_TEXTURE0);
    // The actual draw owns this receipt. A successful decoded upload is
