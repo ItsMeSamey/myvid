@@ -22,6 +22,7 @@ struct Page {
 
 struct Pool {
     pages: Vec<Option<Page>>,
+    vacancy_floor: usize,
     index: HashMap<Key, usize>,
     cursors: HashMap<u64, Cursor>,
     limit: usize,
@@ -97,7 +98,7 @@ fn pool() -> &'static (Mutex<Pool>, Condvar) {
             .clamp(16, 128);
         (
             Mutex::new(Pool {
-                pages: Vec::new(),
+                pages: Vec::new(), vacancy_floor: 0,
                 index: HashMap::new(),
                 cursors: HashMap::new(),
                 limit: mib * 1024 * 1024 / PAGE,
@@ -146,6 +147,8 @@ impl Pool {
             while self.pages.last().is_some_and(Option::is_none) {
                 self.pages.pop();
             }
+            // Removing a source can create a hole before the previous lower bound.
+            self.vacancy_floor=0;
             self.coverage_changed();
         }
     }
@@ -332,6 +335,7 @@ impl Pool {
         #[cfg(test)]
         if let Some(trace)=&mut self.eviction_trace {trace.push(i);}
         let page=self.pages[i].take().unwrap();
+        self.vacancy_floor=self.vacancy_floor.min(i);
         self.index.remove(&page.key);
         self.coverage_changed();
         let mut lost=false;
@@ -350,7 +354,12 @@ impl Pool {
 
     fn free_slot(&mut self) -> usize {
         if self.index.len() < self.pages.len() {
-            return self.pages.iter().position(Option::is_none).unwrap();
+            // All lower slots were occupied at the last search, unless a
+            // preceding removal lowered the bound. Leave the found slot in
+            // range until it is actually filled.
+            let i=self.vacancy_floor+self.pages[self.vacancy_floor..].iter().position(Option::is_none).unwrap();
+            self.vacancy_floor=i;
+            return i;
         }
         let i = self.pages.len();
         self.pages.push(None);
@@ -873,7 +882,7 @@ mod tests {
 
 
     fn moving_fixture() -> Pool {
-        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
+        let mut p=Pool{pages:Vec::new(), vacancy_floor: 0,index:HashMap::new(),cursors:HashMap::new(),limit:8,
             tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
         for (id,base,start,end) in [
             (1,0,0,PAGE),(1,PAGE as u64,0,20),(1,3*PAGE as u64,10,20),
@@ -900,6 +909,37 @@ mod tests {
         p.remove_source(3);
         assert!(p.pages.is_empty());
         assert_eq!(p.free_slot(), 0);
+    }
+
+    #[test]
+    fn vacancy_search_rewinds_after_eviction_and_source_removal() {
+        let mut p = moving_fixture();
+        // Refill progressively later holes, then evict an earlier slot.
+        for (old, source) in [(1, 11), (2, 12), (0, 13)] {
+            p.evict(old);
+            let expected = p.pages.iter().position(Option::is_none).unwrap();
+            assert_eq!(p.free_slot(), expected);
+            assert_eq!(p.free_slot(), expected);
+            p.install_page(expected, Page {
+                key: (source, 0), data: Box::new([source as u8; PAGE]),
+                start: 0, end: PAGE, touched: source,
+            });
+        }
+        // Source removal may create an earlier hole or trim the tail.
+        p.remove_source(11);
+        p.remove_source(2);
+        for source in 20..24 {
+            let expected = p.pages.iter().position(Option::is_none).unwrap_or(p.pages.len());
+            assert_eq!(p.free_slot(), expected);
+            p.install_page(expected, Page {
+                key: (source, 0), data: Box::new([source as u8; PAGE]),
+                start: 0, end: PAGE, touched: source,
+            });
+        }
+        assert_eq!(p.pages.len(), p.index.len());
+        for (key, &slot) in &p.index {
+            assert_eq!(p.pages[slot].as_ref().unwrap().key, *key);
+        }
     }
 
     #[test]
@@ -974,7 +1014,7 @@ mod tests {
 
     #[test]
     fn stable_sample_avoids_all_page_and_interval_walks_until_exact_change() {
-        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:8,
+        let mut p=Pool{pages:Vec::new(), vacancy_floor: 0,index:HashMap::new(),cursors:HashMap::new(),limit:8,
             tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
         let add=|p:&mut Pool,id:u64,base:u64,start:usize,end:usize|{
             let i=p.free_slot();let key=(id,base);
@@ -1062,7 +1102,7 @@ mod tests {
             revision:p.coverage_revision,memo_invalidated:p.sample.is_none()}
     }
     fn reserve_fixture(limit:usize,excess:usize,eligible:Option<usize>)->Pool{
-        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit,
+        let mut p=Pool{pages:Vec::new(), vacancy_floor: 0,index:HashMap::new(),cursors:HashMap::new(),limit,
             tick:0,active_playback:Some(7),coverage_revision:0,sample:None,sample_scans:0,
             eviction_checks:std::cell::Cell::new(0),eviction_trace:Some(Vec::new())};
         p.cursors.insert(1,Cursor{generation:5,parked:true,..Cursor::default()});
@@ -1266,7 +1306,7 @@ mod tests {
 
     #[test]
     fn selected_queue_can_reclaim_parked_nonresumable_bytes_without_silent_resume() {
-        let mut p=Pool{pages:Vec::new(),index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
+        let mut p=Pool{pages:Vec::new(), vacancy_floor: 0,index:HashMap::new(),cursors:HashMap::new(),limit:2,tick:0,active_playback:None,coverage_revision:0,sample:None,sample_scans:0,eviction_checks:std::cell::Cell::new(0),eviction_trace:None};
         let page_for=|p:&mut Pool,id:u64| {
             let slot=p.free_slot();let key=(id,0);
             p.pages[slot]=Some(Page{key,data:Box::new([0;PAGE]),start:0,end:PAGE,touched:id});
@@ -1400,7 +1440,7 @@ mod tests {
     #[test]
     fn reserve_only_admits_waiting_readers_and_releases_consumed_pages() {
         let mut p = Pool {
-            pages: Vec::new(),
+            pages: Vec::new(), vacancy_floor: 0,
             index: HashMap::new(),
             cursors: HashMap::new(),
             limit: 2,
