@@ -25,6 +25,16 @@ impl Projection {
         if !range.start.is_finite()||!range.end.is_finite()||!duration.is_finite()||duration<=0.{return}
         range.start=range.start.clamp(0.,duration);range.end=range.end.clamp(0.,duration);
         if range.end<=range.start{return}
+        // The common contiguous packet/index run expands its sole range.
+        // This is the same union as removing and reinserting that range,
+        // without shifting the bounded range array for every packet.
+        if self.count==1 {
+            let old=self.ranges[0];
+            if old.end+1e-6>=range.start&&range.end+1e-6>=old.start {
+                self.ranges[0]=TimeRange{start:range.start.min(old.start),end:range.end.max(old.end)};
+                return
+            }
+        }
         // Keep only the largest bounded set; never bridge an unknown gap.
         let mut i=0;
         while i<self.count{
@@ -46,6 +56,14 @@ impl Projection {
         self.ranges.copy_within(i..self.count,i+1);self.ranges[i]=range;self.count+=1;
     }
     fn subtract(&mut self,range:TimeRange,duration:f64){
+        // A missing packet outside an already normalized sole stripe
+        // cannot alter it. Keep the original reinsert path if duration
+        // changed or any portion overlaps.
+        if self.count==1 {
+            let item=self.ranges[0];
+            if duration.is_finite()&&duration>0.&&item.start>=0.&&item.end<=duration
+                &&(item.start>=range.end||item.end<=range.start){return}
+        }
         let old=self.ranges;let n=self.count;self.count=0;
         for item in old.into_iter().take(n){
             if item.start>=range.end||item.end<=range.start{self.insert(item,duration);}
@@ -232,5 +250,40 @@ mod tests{
                 }
             }
         }
+    }
+
+    #[test]
+    fn contiguous_insert_preserves_union_and_unknown_gap() {
+        let mut p=Projection::default();
+        p.insert(TimeRange{start:2.,end:3.},10.);
+        p.current=Some((TimeRange{start:2.,end:2.5},true));
+        p.insert(TimeRange{start:3.+0.5e-6,end:4.},10.);
+        p.insert(TimeRange{start:1.,end:2.},10.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:4.}]);
+        assert_eq!(p.current,Some((TimeRange{start:2.,end:2.5},true)));
+        p.insert(TimeRange{start:4.+2e-6,end:5.},10.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:4.},TimeRange{start:4.+2e-6,end:5.}]);
+        p.insert(TimeRange{start:3.,end:5.},10.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:5.}]);
+        p.insert(TimeRange{start:f64::NAN,end:6.},10.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:5.}]);
+    }
+    #[test]
+    fn outside_packet_keeps_stripe_but_duration_and_overlap_still_reconcile() {
+        let mut p=Projection::default();
+        p.insert(TimeRange{start:1.,end:5.},10.);
+        for range in [TimeRange{start:0.,end:1.},TimeRange{start:5.,end:8.}] {
+            p.subtract(range,10.);
+            assert_eq!(p.ranges(),&[TimeRange{start:1.,end:5.}]);
+        }
+        // The unchanged range must still be revalidated when duration shrinks.
+        p.subtract(TimeRange{start:7.,end:8.},4.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:4.}]);
+        p.subtract(TimeRange{start:2.,end:3.},4.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:2.},TimeRange{start:3.,end:4.}]);
+        p.subtract(TimeRange{start:3.,end:4.},4.);
+        assert_eq!(p.ranges(),&[TimeRange{start:1.,end:2.}]);
+        p.subtract(TimeRange{start:4.,end:5.},f64::NAN);
+        assert!(p.ranges().is_empty());
     }
 }
