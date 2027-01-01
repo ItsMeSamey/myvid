@@ -122,16 +122,27 @@ impl Pool {
     // A read/touch or rewriting the same valid byte interval cannot alter
     // coverage telemetry. Invalidate only at actual ownership/extent
     // changes while the existing pool guard owns the mutation.
-    fn coverage_changed(&mut self) {
+    fn coverage_changed(&mut self, source: u64) {
         self.coverage_revision = self.coverage_revision.wrapping_add(1);
-        self.sample = None;
+        // A mutation on another source cannot change this source's extents
+        // or byte counts. Only the pool-wide allocation depends on it.
+        if let Some(sample) = self.sample.as_mut().filter(|sample| {
+            self.coverage_revision != 0 && sample.key.source != source
+        }) {
+            sample.key.revision = self.coverage_revision;
+            let stats = &mut sample.value.0;
+            stats.allocated_bytes = self.index.len() as u64 * PAGE as u64;
+            stats.reserve_bytes = stats.allocated_bytes.saturating_sub(stats.limit_bytes);
+        } else {
+            self.sample = None;
+        }
     }
 
     fn install_page(&mut self, i:usize, page:Page) {
         let key=page.key;
         self.pages[i]=Some(page);
         self.index.insert(key,i);
-        self.coverage_changed();
+        self.coverage_changed(key.0);
     }
 
     fn remove_source(&mut self, id:u64) {
@@ -149,7 +160,7 @@ impl Pool {
             }
             // Removing a source can create a hole before the previous lower bound.
             self.vacancy_floor=0;
-            self.coverage_changed();
+            self.coverage_changed(id);
         }
     }
 
@@ -168,7 +179,8 @@ impl Pool {
         page.data[start..end].copy_from_slice(bytes);
         page.touched = tick;
         if old != (page.start, page.end) {
-            self.coverage_changed();
+            let source = page.key.0;
+            self.coverage_changed(source);
         }
     }
 
@@ -337,7 +349,7 @@ impl Pool {
         let page=self.pages[i].take().unwrap();
         self.vacancy_floor=self.vacancy_floor.min(i);
         self.index.remove(&page.key);
-        self.coverage_changed();
+        self.coverage_changed(page.key.0);
         let mut lost=false;
         if let Some(cursor)=self.cursors.get_mut(&page.key.0) {
             // An unverified previous stream cannot recreate a missing
@@ -995,21 +1007,21 @@ mod tests {
             pool.evict(foreign);
         }
         check(&mut p,&mut previous,1,page,Some(island+20));
-        assert_eq!(p.sample_scans,6);
+        assert_eq!(p.sample_scans,5);
         // Revision wrap never resurrects a prior memo.
         for pool in [&mut p,&mut previous] {
             pool.coverage_revision=u64::MAX;
-            pool.coverage_changed();
+            pool.coverage_changed(2);
             assert!(pool.sample.is_none());
             assert_eq!(pool.coverage_revision,0);
         }
         check(&mut p,&mut previous,1,page,Some(island+20));
-        assert_eq!(p.sample_scans,7);
+        assert_eq!(p.sample_scans,6);
         for pool in [&mut p,&mut previous] {
             pool.remove_source(1);
         }
         check(&mut p,&mut previous,1,0,Some(island));
-        assert_eq!(p.sample_scans,8);
+        assert_eq!(p.sample_scans,7);
     }
 
     #[test]
@@ -1050,22 +1062,83 @@ mod tests {
         assert_eq!(p.sample_scans,3);
         p.evict(foreign);
         assert_eq!(p.sample_stats(1,cursor,probe).0.allocated_bytes,3*PAGE as u64);
-        assert_eq!(p.sample_scans,4);
+        assert_eq!(p.sample_scans,3);
         p.cursors.entry(1).or_default().recoverable=true;
         assert!(p.sample_stats(1,cursor,probe).0.range_verified);
-        assert_eq!(p.sample_scans,4);
+        assert_eq!(p.sample_scans,3);
         assert_eq!(p.sample_stats(2,cursor,probe).0.source_valid_bytes,0);
-        assert_eq!(p.sample_scans,5);
+        assert_eq!(p.sample_scans,4);
         // The actual drop path changes global counts even for another route.
         add(&mut p,2,0,0,1);
         let before_drop=p.sample_stats(1,cursor,probe);
         assert_eq!(before_drop.0.allocated_bytes,4*PAGE as u64);
         p.remove_source(2);
         assert_eq!(p.sample_stats(1,cursor,probe).0.allocated_bytes,3*PAGE as u64);
-        assert_eq!(p.sample_scans,7);
+        assert_eq!(p.sample_scans,5);
         p.remove_source(1);
         assert_eq!(p.sample_stats(1,cursor,probe).0.source_allocated_bytes,0);
-        assert_eq!(p.sample_scans,8);
+        assert_eq!(p.sample_scans,6);
+    }
+
+    #[test]
+    fn foreign_changes_preserve_source_sample_and_exact_reserve_accounting() {
+        let mut p = moving_fixture();
+        let mut reference = moving_fixture();
+        let bytes = PAGE as u64;
+        let id = 1;
+        let mut seed = 0x551acfeu32;
+        for step in 0..512u64 {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            let source = 1 + u64::from(seed % 3);
+            let base = u64::from((seed >> 8) % 6) * bytes;
+            for pool in [&mut p, &mut reference] {
+                match (seed >> 20) % 5 {
+                    0 => {
+                        if !pool.index.contains_key(&(source, base)) {
+                            let slot = pool.free_slot();
+                            pool.install_page(slot, Page {
+                                key: (source, base), data: Box::new([0; PAGE]),
+                                start: 0, end: 1, touched: step,
+                            });
+                        }
+                    }
+                    1 => if let Some(&slot) = pool.index.get(&(source, base)) {
+                        let at = (seed as usize >> 24) % 16;
+                        pool.fill_page(slot, at, &[7; 3], step);
+                    },
+                    2 => if let Some(&slot) = pool.index.get(&(source, base)) {
+                        pool.evict(slot);
+                    },
+                    3 => pool.remove_source(source),
+                    _ => pool.cursors.entry(source).or_default().recoverable = seed & 8 != 0,
+                }
+            }
+            let sample_id = if step % 8 == 0 { source } else { id };
+            let cursor = u64::from(seed % 7) * bytes + u64::from((seed >> 16) % 18);
+            let probe = (step % 3 != 0).then_some(base + u64::from(seed % 20));
+            // Force the independent full-scan reference after every mutation,
+            // even when the exact cursor/probe key repeats.
+            reference.sample = None;
+            assert_eq!(p.sample_stats(sample_id, cursor, probe),
+                previous_sample_stats(&mut reference, sample_id, cursor, probe),
+                "source {sample_id}, step {step}");
+        }
+        // Explicit reserve-tier allocation/removal, including a foreign fill
+        // with no change in global allocation.
+        let mut p = moving_fixture();
+        p.limit = p.index.len();
+        let first = p.sample_stats(id, 0, Some(bytes));
+        let i = p.free_slot();
+        p.install_page(i, Page { key: (3, 0), data: Box::new([0; PAGE]), start: 0, end: 1, touched: 0 });
+        let grown = p.sample_stats(id, 0, Some(bytes));
+        assert_eq!(grown.0.reserve_bytes, bytes);
+        assert_eq!(grown.0.source_valid_bytes, first.0.source_valid_bytes);
+        assert_eq!(grown.1, first.1);
+        p.fill_page(i, 4, &[1, 2], 1);
+        assert_eq!(p.sample_stats(id, 0, Some(bytes)), grown);
+        p.remove_source(3);
+        assert_eq!(p.sample_stats(id, 0, Some(bytes)), first);
+        assert_eq!(p.sample_scans, 1);
     }
 
     // Keep the reference scan independent of cursor reuse and candidate ordering.
