@@ -140,7 +140,14 @@ impl Pool {
         self.index.retain(|(source,_),i|{
             if *source==id { self.pages[*i]=None; false } else {true}
         });
-        if self.index.len()!=before {self.coverage_changed();}
+        if self.index.len() != before {
+            // Keep live slot indices stable. Dropping the empty tail lets the
+            // next stream append pages without rescanning its growing prefix.
+            while self.pages.last().is_some_and(Option::is_none) {
+                self.pages.pop();
+            }
+            self.coverage_changed();
+        }
     }
 
     fn fill_page(&mut self, i: usize, start: usize, bytes: &[u8], tick: u64) {
@@ -876,6 +883,23 @@ mod tests {
             p.install_page(i, Page{key:(id,base),data:Box::new([0;PAGE]),start,end,touched:0});
         }
         p
+    }
+
+    #[test]
+    fn source_drop_trims_only_vacant_trailing_slots() {
+        let mut p = moving_fixture();
+        p.remove_source(2);
+        assert_eq!(p.pages.len(), p.index.len());
+        assert_eq!(p.free_slot(), 3);
+        p.install_page(3, Page {
+            key: (3, 0), data: Box::new([0; PAGE]), start: 0, end: 1, touched: 0,
+        });
+        p.remove_source(1);
+        assert_eq!(p.index[&(3, 0)], 3);
+        assert_eq!(p.free_slot(), 0);
+        p.remove_source(3);
+        assert!(p.pages.is_empty());
+        assert_eq!(p.free_slot(), 0);
     }
 
     #[test]
