@@ -6602,8 +6602,10 @@ fn serve_cached_reader(mut stream: TcpStream, routes: &CacheRoutes) {
         if request_bytes.len() + n > 16384 {
             return;
         }
+        // A split terminator can start up to three bytes before this read.
+        let scan_from = request_bytes.len().saturating_sub(3);
         request_bytes.extend_from_slice(&buffer[..n]);
-        if request_bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        if request_bytes[scan_from..].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
             break;
         }
     }
